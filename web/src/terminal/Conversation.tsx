@@ -4855,7 +4855,7 @@ export function ConversationView({
       )}
       </div>
       {/* (The pane the keys go to says its branch and quota on the status bar — in its terminal view too.) */}
-      {inWb && kActive && wbSlot && createPortal(<StatusFacts runsRef={setRunsSlot} of={convo.status === 'ready' ? convo.of : undefined} meta={convo.status === 'ready' ? convo.meta : undefined} bind={convo.status === 'ready' ? convo.bind : undefined} gen={convo.gen} revSig={`${convo.entries.length}:${convo.entries[convo.entries.length - 1]?.rev ?? 0}:${agent?.status ?? ''}`} via={convo.bind?.via} auth={convo.bind?.auth} quota={convo.status === 'ready' ? quotaOf : undefined} />, wbSlot)}
+      {inWb && kActive && wbSlot && createPortal(<StatusFacts runsRef={setRunsSlot} of={convo.status === 'ready' ? convo.of : undefined} meta={convo.status === 'ready' ? convo.meta : undefined} bind={convo.status === 'ready' ? convo.bind : undefined} gen={convo.gen} agentStatus={agent?.status} via={convo.bind?.via} auth={convo.bind?.auth} quota={convo.status === 'ready' ? quotaOf : undefined} />, wbSlot)}
       </div>
       {splitShown && splitPane && (
         <>
@@ -8003,77 +8003,124 @@ function useUpstream(
   branch: string | undefined,
   bind?: ConvoBind,
   gen = 0,
-  revSig?: string,
+  agentStatus?: string,
 ): Upstream | null {
-  const [sid, pane] = of ? of.split(' ') : ['', '']
+  const [sid, ofPane] = of ? of.split(' ') : ['', '']
+  const effectivePane = ofPane || bind?.pane || ''
   const swrKey =
     of && branch
       ? formatSwrKey({
           accountGen: authGen(),
           sessionId: sid,
-          pane: pane || bind?.pane,
+          pane: effectivePane,
           pid: bind?.pid,
           start: bind?.start,
           agentSession: bind?.session,
           gen,
         })
       : ''
-  const fullRevSig = `${branch ?? ''}\0${revSig ?? ''}`
-  const readCached = (): { hit: boolean; up: Upstream | null; fresh: boolean } => {
-    if (!swrKey) return { hit: false, up: null, fresh: false }
-    const res = gitSwrCache.read(swrKey, Date.now(), { freshMs: GIT_SWR_FRESH_MS, revSig: fullRevSig })
-    return { hit: res.hit, up: res.hit ? upstreamFromGit(res.value, branch) : null, fresh: res.fresh }
+  const readCached = (key: string, br: string | undefined): { hit: boolean; up: Upstream | null; fresh: boolean } => {
+    if (!key) return { hit: false, up: null, fresh: false }
+    const res = gitSwrCache.read(key, Date.now(), { freshMs: GIT_SWR_FRESH_MS, revSig: br ?? '' })
+    return { hit: res.hit, up: res.hit ? upstreamFromGit(res.value, br) : null, fresh: res.fresh }
   }
   const [got, setGot] = useState<{ key: string; up: Upstream | null } | null>(() => {
     if (!swrKey) return null
-    const cached = readCached()
+    const cached = readCached(swrKey, branch)
     return cached.hit ? { key: swrKey, up: cached.up } : null
   })
+  const refreshRef = useRef<((force: boolean) => void) | null>(null)
+  // Identity / scope / branch effect: never aborts on streaming message `rev` updates.
   useEffect(() => {
-    if (!swrKey || !of) return
-    const cached = readCached()
-    if (cached.hit) setGot((cur) => (cur?.key === swrKey && cur.up?.upstream === cached.up?.upstream && cur.up?.ahead === cached.up?.ahead && cur.up?.behind === cached.up?.behind ? cur : { key: swrKey, up: cached.up }))
-    let ctl: AbortController | null = null
-    const read = (force = false) => {
-      if (document.hidden) return
-      if (!force) {
-        const snap = gitSwrCache.read(swrKey, Date.now(), { freshMs: GIT_SWR_FRESH_MS, revSig: fullRevSig })
-        if (snap.hit && snap.fresh) return
-      }
-      ctl?.abort()
-      const c = (ctl = new AbortController())
-      const reqAccount = authGen()
-      api<GitSwrSnapshot>('GET', `/api/sessions/${sid}/git` + (pane ? '?pane=' + encodeURIComponent(pane) : ''), undefined, { signal: c.signal, timeoutMs: 20000 }).then(
-        (g) => {
-          if (c.signal.aborted || authGen() !== reqAccount) return
-          gitSwrCache.write(swrKey, g, Date.now(), fullRevSig)
-          setGot({ key: swrKey, up: upstreamFromGit(g, branch) })
-        },
-        () => {},
+    if (!swrKey || !of) {
+      refreshRef.current = null
+      return
+    }
+    const cached = readCached(swrKey, branch)
+    if (cached.hit) {
+      setGot((cur) =>
+        cur?.key === swrKey &&
+        cur.up?.upstream === cached.up?.upstream &&
+        cur.up?.ahead === cached.up?.ahead &&
+        cur.up?.behind === cached.up?.behind
+          ? cur
+          : { key: swrKey, up: cached.up },
       )
     }
-    if (!cached.hit || !cached.fresh) read(true)
+    let alive = true
+    let inFlight = false
+    let pendingRefresh = false
+    let ctl: AbortController | null = null
+    const read = (force = false) => {
+      if (!alive || document.hidden) return
+      if (inFlight) {
+        if (force) pendingRefresh = true
+        return
+      }
+      if (!force) {
+        const snap = gitSwrCache.read(swrKey, Date.now(), { freshMs: GIT_SWR_FRESH_MS, revSig: branch ?? '' })
+        if (snap.hit && snap.fresh) return
+      }
+      inFlight = true
+      const c = (ctl = new AbortController())
+      const reqAccount = authGen()
+      const writeToken = gitSwrCache.beginRequest(swrKey)
+      api<GitSwrSnapshot>(
+        'GET',
+        `/api/sessions/${sid}/git` + (effectivePane ? '?pane=' + encodeURIComponent(effectivePane) : ''),
+        undefined,
+        { signal: c.signal, timeoutMs: 20000 },
+      )
+        .then(
+          (g) => {
+            if (!alive || c.signal.aborted || authGen() !== reqAccount) return
+            gitSwrCache.commit(writeToken, g, Date.now(), branch ?? '')
+            setGot({ key: swrKey, up: upstreamFromGit(g, branch) })
+          },
+          () => {},
+        )
+        .finally(() => {
+          if (ctl === c) ctl = null
+          inFlight = false
+          if (alive && pendingRefresh) {
+            pendingRefresh = false
+            read(true)
+          }
+        })
+    }
+    refreshRef.current = read
+    if (!cached.hit || !cached.fresh) read(false)
     const timer = window.setInterval(() => read(true), UPSTREAM_EVERY)
     const onVis = () => read(false)
     document.addEventListener('visibilitychange', onVis)
     return () => {
+      alive = false
+      if (refreshRef.current === read) refreshRef.current = null
       ctl?.abort()
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', onVis)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [swrKey, of, sid, pane, branch, fullRevSig])
+  }, [swrKey, of, sid, effectivePane, branch])
+  // Coalesced refresh when a working turn finishes (working -> idle/done), without aborting in-flight reads.
+  const prevStatusRef = useRef<{ key: string; status?: string }>({ key: swrKey, status: agentStatus })
+  useEffect(() => {
+    const prev = prevStatusRef.current
+    prevStatusRef.current = { key: swrKey, status: agentStatus }
+    if (prev.key === swrKey && prev.status === 'working' && (agentStatus === 'idle' || agentStatus === 'done')) {
+      refreshRef.current?.(true)
+    }
+  }, [swrKey, agentStatus])
   if (!swrKey) return null
   if (got && got.key === swrKey) return got.up
-  const fallback = readCached()
+  const fallback = readCached(swrKey, branch)
   return fallback.hit ? fallback.up : null
 }
 
 // What the pane in front says on the workbench's status bar: its branch,
 // where its requests go, the subscription's quota.
-function StatusFacts({ runsRef, of, meta, bind, gen, revSig, via, auth, quota }: { runsRef?: (el: HTMLElement | null) => void; of?: string; meta?: ConvoMeta; bind?: ConvoBind; gen?: number; revSig?: string; via?: string; auth?: string; quota?: QuotaOf }) {
+function StatusFacts({ runsRef, of, meta, bind, gen, agentStatus, via, auth, quota }: { runsRef?: (el: HTMLElement | null) => void; of?: string; meta?: ConvoMeta; bind?: ConvoBind; gen?: number; agentStatus?: string; via?: string; auth?: string; quota?: QuotaOf }) {
   const where = via || (auth === 'bedrock' ? 'Amazon Bedrock' : auth === 'vertex' ? 'Google Vertex AI' : '')
-  const up = useUpstream(of, meta?.branch, bind, gen, revSig)
+  const up = useUpstream(of, meta?.branch, bind, gen, agentStatus)
   const ab = up ? [up.ahead ? '↑' + up.ahead : '', up.behind ? '↓' + up.behind : ''].filter(Boolean).join(' ') : ''
   return (
     <>
@@ -8646,8 +8693,9 @@ export const SidebarRow = memo(function SidebarRow({
   // "Background" said in its hover card, not in the line — workbench 11-23, plan 2.)
   const bgWords = flat ? '' : bgSaid
   const iconDot = flat ? mark : ''
-  const reasonTag = groupKind === 'todo' ? todoReasonOf(r) : null
-  const exitedTag = groupKind !== 'todo' && exited
+  const todoReason = todoReasonOf(r)
+  const reasonTag = groupKind === 'todo' || (todoReason?.key === 'convo.reason.error' && exited && exitAbnormal) ? todoReason : null
+  const exitedTag = !reasonTag && groupKind !== 'todo' && exited
   const subLabels = sub ? parentToggleLabels(sub.counts, sub.collapsed, t) : null
   const showAge = (bgWords || hasSince || drafted) && !reasonTag
   const whenEl =
@@ -10318,6 +10366,9 @@ function cardData(
     sid,
     pane,
     hostId,
+    pid: convo.bind?.pid,
+    start: convo.bind?.start,
+    gen: convo.gen,
     sessionId: convo.bind?.session,
     agent: convo.bind?.agent,
     sessionName: convo.bind?.agent === 'claude' || convo.bind?.agent === 'agy' ? convo.bind?.session_name : undefined,

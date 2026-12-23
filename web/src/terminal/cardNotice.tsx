@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useEffectOnChange } from '../shown'
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import { api, ApiError, authGen, errorText } from '../api'
@@ -6,12 +6,13 @@ import { t, type I18nKey } from '../i18n'
 import { cardLooker } from './cardLooker'
 import { readSessionsNow } from './agents'
 import { isPaneOwnershipErrorCode } from './busyCode'
-import { CARD_SWR_FRESH_MS, claudeCardSwrCache, formatSwrKey } from './swrCache'
+import { CARD_SWR_FRESH_MS, claudeCardSwrCache, formatSwrKey, type SwrWriteToken } from './swrCache'
 import {
   activeBusyKey,
   expireCardSettle,
   failCardPress,
   finishCardPress,
+  hydrateCachedCard,
   initialCardState,
   pollCardFailed,
   pollCardFound,
@@ -95,7 +96,7 @@ export function useClaudeCard(
     if (!key) return initialCardState()
     const cacheKey = swrKeyOf(sid, body(), gen, authGen())
     const cached = claudeCardSwrCache.read(cacheKey, Date.now(), { freshMs: CARD_SWR_FRESH_MS, revSig })
-    return cached.hit ? pollCardFound(initialCardState(), cached.value ?? null, cached.fetchedAt) : initialCardState()
+    return cached.hit ? hydrateCachedCard(initialCardState(), cached.value ?? null, cached.fresh, cached.fetchedAt) : initialCardState()
   })
   const viewRef = useRef(view)
   viewRef.current = view
@@ -113,25 +114,42 @@ export function useClaudeCard(
   }, [])
   const now = useRef({ sid, body, gen, revSig, key })
   now.current = { sid, body, gen, revSig, key }
+  type LookMeta = {
+    reqAccount: number
+    reqSid: string
+    reqBody: Body | null
+    reqKey: string
+    reqRev: string
+    cacheKey: string
+    writeToken: SwrWriteToken
+  }
   const looker = useMemo(
     () =>
-      cardLooker<ClaudeCard>({
-        fetch: () => {
+      cardLooker<ClaudeCard, LookMeta>({
+        capture: () => {
           const reqAccount = authGen()
           const reqSid = now.current.sid
           const reqBody = now.current.body()
-          const reqGen = now.current.gen
+          const reqKey = now.current.key
           const reqRev = now.current.revSig
-          const cacheKey = swrKeyOf(reqSid, reqBody, reqGen, reqAccount)
+          const cacheKey = swrKeyOf(reqSid, reqBody, now.current.gen, reqAccount)
+          return {
+            reqAccount,
+            reqSid,
+            reqBody,
+            reqKey,
+            reqRev,
+            cacheKey,
+            writeToken: claudeCardSwrCache.beginRequest(cacheKey),
+          }
+        },
+        fetch: (meta) => {
+          const reqSid = meta ? meta.reqSid : now.current.sid
+          const reqBody = meta ? meta.reqBody : now.current.body()
           // (for=card: said apart from the suggestion's own looks, in the gateway's log and the tests; not read.)
+          // Do NOT write SWR cache here before cardLooker validates request sequence; commit happens in `found` only.
           return api<{ card?: ClaudeCard }>('POST', `/api/sessions/${reqSid}/conversation/suggestion?for=card`, reqBody, { timeoutMs: 20000 }).then(
-            (r) => {
-              const c = r.card ?? null
-              if (authGen() === reqAccount && cacheKey) {
-                claudeCardSwrCache.write(cacheKey, c, Date.now(), reqRev)
-              }
-              return c
-            },
+            (r) => r.card ?? null,
           )
         },
         // (Not now: the page not in front, or nothing to look at.)
@@ -141,20 +159,24 @@ export function useClaudeCard(
         setInterval: (f, ms) => setInterval(f, ms),
         clearInterval: (t) => clearInterval(t as ReturnType<typeof setInterval>),
         now: () => Date.now(),
-        found: (c) => {
-          const reqAccount = authGen()
-          const cacheKey = swrKeyOf(now.current.sid, now.current.body(), now.current.gen, reqAccount)
-          if (cacheKey) {
-            claudeCardSwrCache.write(cacheKey, c, Date.now(), now.current.revSig)
+        found: (c, meta) => {
+          const tsNow = Date.now()
+          if (meta) {
+            // Only commit to the exact scope captured at request start, and only if
+            // account generation and SWR invalidation epoch have not moved since.
+            if (authGen() === meta.reqAccount && meta.cacheKey) {
+              claudeCardSwrCache.commit(meta.writeToken, c, tsNow, meta.reqRev)
+            }
+            if (authGen() !== meta.reqAccount || now.current.key !== meta.reqKey) return
           }
-          update((s) => pollCardFound(s, c, Date.now()))
+          update((s) => pollCardFound(s, c, tsNow))
         },
         failed: () => update((s) => pollCardFailed(s)),
       }),
     [update],
   )
   useEffect(() => () => looker.stop(), [looker])
-  // Another conversation: hydrate from SWR cache if available, else reset cleanly.
+  // Another conversation: hydrate from SWR cache if available (stale when expired/rev-mismatched), else reset cleanly.
   // (Not as it is shown again from a tab behind with the same key, the card kept.)
   useEffectOnChange(() => {
     if (!key) {
@@ -164,20 +186,27 @@ export function useClaudeCard(
     const cacheKey = swrKeyOf(now.current.sid, now.current.body(), now.current.gen, authGen())
     const cached = claudeCardSwrCache.read(cacheKey, Date.now(), { freshMs: CARD_SWR_FRESH_MS, revSig: now.current.revSig })
     if (cached.hit) {
-      commit(pollCardFound(resetCardState(viewRef.current), cached.value ?? null, cached.fetchedAt))
+      commit(hydrateCachedCard(resetCardState(viewRef.current), cached.value ?? null, cached.fresh, cached.fetchedAt))
     } else {
       commit(resetCardState(viewRef.current))
     }
   }, [key])
+  useLayoutEffect(() => {
+    if (!key) return
+    const cacheKey = swrKeyOf(now.current.sid, now.current.body(), now.current.gen, authGen())
+    const cached = claudeCardSwrCache.read(cacheKey, Date.now(), { freshMs: CARD_SWR_FRESH_MS, revSig: now.current.revSig })
+    if (cached.hit) {
+      commit(hydrateCachedCard(viewRef.current, cached.value ?? null, cached.fresh, cached.fetchedAt))
+    } else if (viewRef.current.card !== null) {
+      commit(resetCardState(viewRef.current))
+    }
+  }, [key, commit])
   useEffect(() => {
     let skipImmediateLook = false
     if (key) {
       const cacheKey = swrKeyOf(now.current.sid, now.current.body(), now.current.gen, authGen())
       const cached = claudeCardSwrCache.read(cacheKey, Date.now(), { freshMs: CARD_SWR_FRESH_MS, revSig: now.current.revSig })
       if (cached.hit) {
-        if (!viewRef.current.card && cached.value) {
-          commit(pollCardFound(viewRef.current, cached.value, cached.fetchedAt))
-        }
         skipImmediateLook = cached.fresh
       }
     }
@@ -185,7 +214,7 @@ export function useClaudeCard(
     const onSeen = () => looker.shown()
     document.addEventListener('visibilitychange', onSeen)
     return () => document.removeEventListener('visibilitychange', onSeen)
-  }, [key, looker, commit])
+  }, [key, looker])
   // After a turn's end.
   useEffect(() => {
     if (key && turnKey) looker.turnEnded()

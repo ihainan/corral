@@ -391,31 +391,47 @@ export function reconcileDrawnViewPool<TEl, TBox>(
     const req = visible[i]
     let matched: DrawnViewSlot<TEl, TBox> | undefined
 
-    // 1) Exact (entryKey, sid) match anywhere in the pool (own tab, another moved tab, or warm pool).
+    // 1) Current tab's own slot ALWAYS has top priority for both exact match and
+    //    convoCarry unknown-pane upgrade (pane: undefined -> '%pane' on same sid),
+    //    so a historical warm-pooled slot can never hijack an active/protected
+    //    tab (e.g. active dictation or upload) during pane upgrade.
     for (const slot of next.values()) {
       if (visibleSlotIds.has(slot.slotId)) continue
+      if (slot.tabId !== req.tabId) continue
       if (slot.entryKey === req.entryKey && slot.sid === req.sid) {
+        matched = slot
+        break
+      }
+      if (req.pane !== undefined && slot.sid === req.sid && slot.pane === undefined) {
         matched = slot
         break
       }
     }
 
-    // 2) convoCarry unknown-pane upgrade: same sid upgraded from pane === undefined to a concrete pane.
+    // 2) Exact (entryKey, sid) match anywhere in the pool (moved tab, split claim,
+    //    or warm pool hit on A <-> B preview toggle), preferring protected/tab-owned slots.
+    if (!matched) {
+      for (const slot of next.values()) {
+        if (visibleSlotIds.has(slot.slotId)) continue
+        if (slot.entryKey === req.entryKey && slot.sid === req.sid) {
+          if (
+            !matched ||
+            (protectedSlotIds.has(slot.slotId) && !protectedSlotIds.has(matched.slotId)) ||
+            (!slot.warmPooled && matched.warmPooled)
+          ) {
+            matched = slot
+          }
+        }
+      }
+    }
+
+    // 3) convoCarry unknown-pane upgrade on a warm-pooled slot when current tab did not own it.
     if (!matched && req.pane !== undefined) {
       for (const slot of next.values()) {
         if (visibleSlotIds.has(slot.slotId)) continue
-        if (slot.tabId === req.tabId && slot.sid === req.sid && slot.pane === undefined) {
+        if (slot.warmPooled && slot.sid === req.sid && slot.pane === undefined) {
           matched = slot
           break
-        }
-      }
-      if (!matched) {
-        for (const slot of next.values()) {
-          if (visibleSlotIds.has(slot.slotId)) continue
-          if (slot.warmPooled && slot.sid === req.sid && slot.pane === undefined) {
-            matched = slot
-            break
-          }
         }
       }
     }

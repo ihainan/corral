@@ -303,6 +303,7 @@ const groupStatus = (r: ConvoListRow): ConvoListRow['status'] =>
   (r.lost || r.reconnecting) && r.status === 'unknown' && r.lastStatus ? r.lastStatus : r.status
 const isStaleBlocked = (r: ConvoListRow) => !!(r.lost || r.reconnecting) && r.status === 'unknown' && r.lastStatus === 'blocked'
 const isDone = (r: ConvoListRow) => groupStatus(r) === 'done'
+export const isUnreadAbnormalExit = (r: ConvoListRow): boolean => isDone(r) && !!r.exited && !!r.exitAbnormal
 const isIdleMember = (r: ConvoListRow) => ((r.lost || r.reconnecting) && r.status === 'unknown' ? r.lastStatus === 'idle' : (r.since ?? 0) > 0)
 
 // A confirmed subagent whose parent is present in the full live agent list.
@@ -316,7 +317,7 @@ function groupCounts(rows: ConvoListRow[], liveKeys: { has(key: string): boolean
   for (const r of rows) {
     if (r.lost || r.reconnecting) continue
     if (isLiveBlocked(r)) blockedCount++
-    else if (r.status === 'done' && !isLiveSubagent(r, liveKeys)) doneCount++
+    else if (r.status === 'done' && (!isLiveSubagent(r, liveKeys) || isUnreadAbnormalExit(r))) doneCount++
     else if (working(r)) workingCount++
   }
   return { blockedCount, workingCount, doneCount }
@@ -340,7 +341,7 @@ const working = (r: ConvoListRow) =>
 export const isWorkingRow = working
 export const isWaitingForUserRow = (r: ConvoListRow): boolean => isLiveBlocked(r) || isStaleBlocked(r)
 export const isUnseenDoneRow = (r: ConvoListRow, liveKeys: { has(key: string): boolean }): boolean =>
-  !isWaitingForUserRow(r) && isDone(r) && !isLiveSubagent(r, liveKeys)
+  !isWaitingForUserRow(r) && isDone(r) && (!isLiveSubagent(r, liveKeys) || isUnreadAbnormalExit(r))
 export const isTodoRow = (r: ConvoListRow, liveKeys: { has(key: string): boolean }): boolean =>
   isWaitingForUserRow(r) || isUnseenDoneRow(r, liveKeys)
 const forYou = (r: ConvoListRow) => isLiveBlocked(r) || isStaleBlocked(r) || isDone(r)
@@ -1342,8 +1343,10 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
 
   if (groupMode === 'status') {
     if (!nestChildren) {
-      // Flat Status-mode behavior; subagent completion does not enter "For you".
-      const doneForYou = (r: ConvoListRow) => (isStaleBlocked(r) || (isDone(r) && !isLiveSubagent(r, liveParentKeys))) && !working(r)
+      // Flat Status-mode behavior; normal subagent completion does not enter "For you",
+      // while unread abnormal exits ALWAYS surface in "For you" (never buried in collapsed Exited).
+      const doneForYou = (r: ConvoListRow) =>
+        (isStaleBlocked(r) || (isDone(r) && (!isLiveSubagent(r, liveParentKeys) || isUnreadAbnormalExit(r)))) && !working(r)
       const blockedRows = sortRows(remaining.filter(isLiveBlocked), sort).map((r) => stripNestMeta(r, allByKey, false))
       const nonBlocked = remaining.filter((r) => !isLiveBlocked(r))
       const doneRows = sortRows(nonBlocked.filter(doneForYou), sort).map((r) => stripNestMeta(r, allByKey, false))
@@ -1382,7 +1385,10 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
     for (const t of forest.trees) {
       const members = [t.root, ...t.children]
       const hasBlocked = members.some(isLiveBlocked)
-      const hasDone = (isStaleBlocked(t.root) || (isDone(t.root) && !isLiveSubagent(t.root, liveParentKeys))) && !working(t.root)
+      const hasUnreadAbnormal = members.some(isUnreadAbnormalExit)
+      const hasDone =
+        ((isStaleBlocked(t.root) || (isDone(t.root) && !isLiveSubagent(t.root, liveParentKeys))) && !working(t.root)) ||
+        hasUnreadAbnormal
       const hasWorking = members.some(working)
       const hasUnreadMember = members.some(isDone)
       const isExitedTree = !!t.root.exited && !hasUnreadMember

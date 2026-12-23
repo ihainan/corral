@@ -864,6 +864,7 @@ export function createItemsCache(): ItemsCache {
   let prevItems: Item[] = []
   let prevClaudeBang = false
   let prevAgent: string | undefined
+  let prevWaitingToolId: string | undefined
   let prevWaitingToolName: string | undefined
   // Maps entry index (at a top-level non-mid user turn boundary) -> item index in prevItems.
   let turnEntryIdx: number[] = []
@@ -895,6 +896,7 @@ export function createItemsCache(): ItemsCache {
     compute(entriesIn: ConvoEntry[], live: boolean, moving: boolean, opts?: ItemsOpts): Item[] {
       const claudeBang = !!opts?.claudeBang
       const agent = opts?.agent
+      const waitingToolId = opts?.waitingToolId
       const waitingToolName = opts?.waitingToolName
       const lastRev = entriesIn.length > 0 ? entriesIn[entriesIn.length - 1]?.rev : undefined
 
@@ -908,6 +910,7 @@ export function createItemsCache(): ItemsCache {
         prevMoving === moving &&
         prevClaudeBang === claudeBang &&
         prevAgent === agent &&
+        prevWaitingToolId === waitingToolId &&
         prevWaitingToolName === waitingToolName
       ) {
         return prevItems
@@ -952,6 +955,7 @@ export function createItemsCache(): ItemsCache {
           prevItems = combined
           prevClaudeBang = claudeBang
           prevAgent = agent
+          prevWaitingToolId = waitingToolId
           prevWaitingToolName = waitingToolName
           // Update turn index only for the tail turns (O(tail) instead of O(N)!).
           turnEntryIdx.length = safeIdx
@@ -985,6 +989,7 @@ export function createItemsCache(): ItemsCache {
       prevItems = full
       prevClaudeBang = claudeBang
       prevAgent = agent
+      prevWaitingToolId = waitingToolId
       prevWaitingToolName = waitingToolName
       rebuildIndex(entriesIn, full)
       return full

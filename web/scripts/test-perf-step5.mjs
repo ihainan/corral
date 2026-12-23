@@ -1139,4 +1139,477 @@ export const {
   console.log('4/4 PaneTerminal explicit visible decoupled from active: passed')
 }
 
+// =============================================================================
+// 5. Review R1 regressions: P1-1..P1-4 & P2-1..P2-6
+// =============================================================================
+{
+  // 5a (P1-3): Unread abnormal-exited subagent WITH live parent must enter Needs you (flat & nested)
+  //            and never be hidden in default-collapsed Exited; normal finished child stays out of Needs you.
+  {
+    const agentOrder = await import(transpileFile('src/terminal/agentOrder.ts'))
+    const { buildAgentGroups, isUnreadAbnormalExit, todoReasonOf } = agentOrder
+    const mkRow = (p) => ({ where: 'proj', status: 'idle', current: false, onPick: () => {}, ...p })
+    const parent = mkRow({ key: 'live-parent', title: 'Live Parent', status: 'idle', since: 5000 })
+    const crashedChild = mkRow({
+      key: 'crashed-child',
+      title: 'Crashed Subagent',
+      parentKey: 'live-parent',
+      status: 'done',
+      liveStatus: 'done',
+      exited: true,
+      exitAbnormal: true,
+      failed: 'exit_code:137',
+      since: 5100,
+    })
+    const normalDoneChild = mkRow({
+      key: 'normal-done-child',
+      title: 'Normal Done Subagent',
+      parentKey: 'live-parent',
+      status: 'done',
+      liveStatus: 'done',
+      exited: false,
+      since: 5050,
+    })
+    assert.equal(isUnreadAbnormalExit(crashedChild), true)
+    assert.equal(isUnreadAbnormalExit(normalDoneChild), false)
+    assert.deepEqual(todoReasonOf(crashedChild), { key: 'convo.reason.error', tone: 'failed' })
+
+    // Flat mode: crashedChild goes to `todo`, NOT `exited`; normalDoneChild stays out of `todo`.
+    const flatGroups = buildAgentGroups([parent, crashedChild, normalDoneChild], {
+      group: 'status',
+      sort: 'recent',
+      nestChildren: false,
+    })
+    assert.deepEqual(
+      flatGroups.find((g) => g.kind === 'todo')?.rows.map((r) => r.key),
+      ['crashed-child'],
+      'P1-3 flat: unread abnormal-exited subagent must enter Needs you',
+    )
+    assert.equal(flatGroups.find((g) => g.kind === 'exited'), undefined, 'P1-3 flat: must NOT fall into Exited')
+
+    // Nested mode: tree containing unread abnormal-exited subagent promotes into `todo`.
+    const nestedGroups = buildAgentGroups([parent, crashedChild], {
+      group: 'status',
+      sort: 'recent',
+      nestChildren: true,
+    })
+    assert.deepEqual(
+      nestedGroups.find((g) => g.kind === 'todo')?.rows.map((r) => r.key),
+      ['live-parent', 'crashed-child'],
+      'P1-3 nested: tree with unread abnormal-exited subagent must promote to Needs you',
+    )
+    assert.equal(nestedGroups.find((g) => g.kind === 'exited'), undefined)
+
+    // Nested mode: normal done child still does NOT promote idle parent to `todo`.
+    const nestedNormalOnly = buildAgentGroups([parent, normalDoneChild], {
+      group: 'status',
+      sort: 'recent',
+      nestChildren: true,
+    })
+    assert.equal(nestedNormalOnly.find((g) => g.kind === 'todo'), undefined, 'P1-3: normal finished subagent must stay out of Needs you')
+    assert.match(
+      readSrc('src/terminal/Conversation.tsx'),
+      /const reasonTag = groupKind === 'todo' \|\| \(todoReason\?\.key === 'convo\.reason\.error' && exited && exitAbnormal\) \? todoReason : null/,
+      'P1-3: SidebarRow must show Error reason tag for unread abnormal exits',
+    )
+  }
+
+  // 5b (P1-2): Protected pane-less active tab convoCarry upgrade beats historical warm-pool slot for S/%1
+  {
+    const convoPerf = await import(transpileFile('src/terminal/convoPerf.ts'))
+    const { reconcileDrawnViewPool } = convoPerf
+    let seq = 0
+    const mkId = () => `slot-${++seq}`
+    const mkBox = (label) => ({ label })
+    let pool = new Map()
+
+    // 1. Preview S/%1 -> slot-1, then switch to B -> slot-1 parked in warm pool
+    let res = reconcileDrawnViewPool({
+      prev: pool,
+      visible: [{ tabId: 't1', entryKey: 'S:%1', sid: 'S', pane: '%1', isPreview: true, renderEl: (id) => `el:${id}` }],
+      workspaceTabs: new Map([['t1', { key: 'S:%1', preview: true }]]),
+      waitingEntryKeys: new Set(),
+      protectedSlotIds: new Set(),
+      now: 100,
+      makeSlotId: mkId,
+      makeBox: () => mkBox('S-old'),
+    })
+    pool = res.next
+    const oldSlotS1 = res.visibleSlotByTabId.get('t1')
+
+    res = reconcileDrawnViewPool({
+      prev: pool,
+      visible: [{ tabId: 't1', entryKey: 'B', sid: 'B', pane: '%2', isPreview: true, renderEl: (id) => `el:${id}` }],
+      workspaceTabs: new Map([['t1', { key: 'B', preview: true }]]),
+      waitingEntryKeys: new Set(),
+      protectedSlotIds: new Set(),
+      now: 200,
+      makeSlotId: mkId,
+      makeBox: () => mkBox('B'),
+    })
+    pool = res.next
+    assert.equal(pool.get(oldSlotS1)?.warmPooled, true)
+
+    // 2. Reopen S without concrete pane -> creates slot-3; user starts dictation (protected!) & tab pinned
+    res = reconcileDrawnViewPool({
+      prev: pool,
+      visible: [{ tabId: 't1', entryKey: 'S', sid: 'S', pane: undefined, isPreview: false, renderEl: (id) => `el:${id}` }],
+      workspaceTabs: new Map([['t1', { key: 'S', preview: false }]]),
+      waitingEntryKeys: new Set(),
+      protectedSlotIds: new Set(),
+      now: 300,
+      makeSlotId: mkId,
+      makeBox: () => mkBox('S-active-dictation'),
+    })
+    pool = res.next
+    const activeSlotS = res.visibleSlotByTabId.get('t1')
+    assert.notEqual(activeSlotS, oldSlotS1)
+
+    // 3. Next poll discovers %1 on S (convoCarry upgrade on t1) while activeSlotS is protected!
+    res = reconcileDrawnViewPool({
+      prev: pool,
+      visible: [{ tabId: 't1', entryKey: 'S:%1', sid: 'S', pane: '%1', isPreview: false, renderEl: (id) => `el:${id}` }],
+      workspaceTabs: new Map([['t1', { key: 'S:%1', preview: false }]]),
+      waitingEntryKeys: new Set(),
+      protectedSlotIds: new Set([activeSlotS]),
+      now: 400,
+      makeSlotId: mkId,
+      makeBox: () => mkBox('unused'),
+    })
+    pool = res.next
+    assert.equal(res.visibleSlotByTabId.get('t1'), activeSlotS, 'P1-2: protected active tab must win convoCarry upgrade over warm-pooled old S/%1')
+    assert.equal(pool.get(activeSlotS)?.pane, '%1')
+    assert.equal(pool.get(activeSlotS)?.entryKey, 'S:%1')
+    assert.equal(pool.has(oldSlotS1), false, 'P1-2: duplicate historical warm-pool slot must be disposed cleanly')
+    assert.ok(res.removedSlotIds.includes(oldSlotS1))
+    assert.ok(res.goneBoxes.some((b) => b.label === 'S-old'))
+  }
+
+  // 5c (P1-1 + P2-3 + P2-4): Real React 19 useClaudeCard out-of-order response, stale non-actionable hydration,
+  //                          hidden invalidation sync, and synchronous approval invalidation.
+  {
+    let authGenVal = 1
+    let authListeners = []
+    let pendingRequests = []
+    let cardPressCalls = 0
+
+    globalThis.__STEP5_CARD_API__ = {
+      api: (method, url, body) => {
+        if (url.includes('/conversation/card')) {
+          cardPressCalls++
+          return Promise.resolve({ ok: true })
+        }
+        return new Promise((resolve, reject) => {
+          pendingRequests.push({ method, url, body, resolve, reject })
+        })
+      },
+      ApiError: class FakeApiError extends Error {
+        constructor(code, msg) { super(msg); this.code = code }
+      },
+      authGen: () => authGenVal,
+      onAuthChange: (fn) => {
+        authListeners.push(fn)
+        return () => { authListeners = authListeners.filter((x) => x !== fn) }
+      },
+      bumpAuth: () => {
+        authGenVal++
+        for (const fn of [...authListeners]) fn()
+      },
+    }
+
+    const apiCardStubUrl = transpileToDataUrl(`
+      export const api = (...args) => globalThis.__STEP5_CARD_API__.api(...args)
+      export const ApiError = globalThis.__STEP5_CARD_API__.ApiError
+      export const authGen = () => globalThis.__STEP5_CARD_API__.authGen()
+      export const errorText = (e) => e?.message || 'err'
+      export const onAuthChange = (fn) => globalThis.__STEP5_CARD_API__.onAuthChange(fn)
+    `)
+    const shownUrl = transpileFile('src/shown.ts', { react: reactStubUrl })
+    const swrUrl = transpileFile('src/terminal/swrCache.ts', { '../api': apiCardStubUrl })
+    const cardStateUrl = transpileFile('src/terminal/cardState.ts')
+    const cardLookerUrl = transpileFile('src/terminal/cardLooker.ts')
+    const cardNoticeMod = await import(
+      transpileFile(
+        'src/terminal/cardNotice.tsx',
+        {
+          react: reactStubUrl,
+          '../shown': shownUrl,
+          'lucide-react': transpileToDataUrl(`export const ChevronDown = () => null; export const ChevronRight = () => null`),
+          '../api': apiCardStubUrl,
+          '../i18n': transpileToDataUrl(`export const t = (k) => k`),
+          './cardLooker': cardLookerUrl,
+          './agents': transpileToDataUrl(`export const readSessionsNow = () => {}`),
+          './busyCode': transpileToDataUrl(`export const isPaneOwnershipErrorCode = () => false`),
+          './swrCache': swrUrl,
+          './cardState': cardStateUrl,
+        },
+        true,
+      ),
+    )
+    const swrMod = await import(swrUrl)
+    const { useClaudeCard, invalidateClaudeCardScope } = cardNoticeMod
+    const { claudeCardSwrCache, formatSwrKey } = swrMod
+
+    const oldCard = {
+      state: 'offer',
+      tag: 'Heads up',
+      text: 'Stale Old Card',
+      choices: [{ key: '1', label: 'Dismiss' }],
+      actionable: true,
+      empty: true,
+    }
+    const bodyObj = { pane: '%1', pid: 42, start: 1000, session: 'sess-card' }
+    const scopeKey = formatSwrKey({ accountGen: 1, sessionId: 's1', pane: '%1', pid: 42, start: 1000, agentSession: 'sess-card', gen: 1 })
+
+    let latestHook = null
+    function CardHarness({ activeKey, revSig, hidden = false }) {
+      return React.createElement(
+        Activity,
+        { mode: hidden ? 'hidden' : 'visible' },
+        React.createElement(CardInner, { activeKey, revSig }),
+      )
+    }
+    function CardInner({ activeKey, revSig }) {
+      latestHook = useClaudeCard('s1', activeKey, revSig, () => bodyObj, { gen: 1, revSig })
+      return React.createElement('div', { 'data-card': latestHook.card?.text ?? '', 'data-stale': String(latestHook.stale) })
+    }
+
+    const c = dom.document.createElement('div')
+    dom.document.body.appendChild(c)
+    const r = createRoot(c)
+
+    // P1-1: Request A delayed -> refresh() triggers Request B -> B resolves null -> A resolves late with oldCard
+    flushSync(() => r.render(React.createElement(CardHarness, { activeKey: 's1:%1 1', revSig: '10:0:idle' })))
+    assert.equal(pendingRequests.length, 1, 'initial query A issued')
+    const reqA = pendingRequests[0]
+
+    flushSync(() => latestHook.refresh())
+    assert.equal(pendingRequests.length, 2, 'refresh query B issued')
+    const reqB = pendingRequests[1]
+
+    reqB.resolve({ card: null })
+    await new Promise((res) => setTimeout(res, 10))
+    assert.equal(latestHook.card, null)
+    assert.equal(claudeCardSwrCache.read(scopeKey, Date.now()).value, null)
+
+    // Late A arrives with stale oldCard -> MUST NOT overwrite UI or cache!
+    reqA.resolve({ card: oldCard })
+    await new Promise((res) => setTimeout(res, 10))
+    assert.equal(latestHook.card, null, 'P1-1: late query A must not restore old card to UI')
+    assert.equal(claudeCardSwrCache.read(scopeKey, Date.now()).value, null, 'P1-1: late query A must not overwrite cache with old card')
+
+    // Remount within 4s -> must still show null (0 stale revival!)
+    flushSync(() => r.unmount())
+    const r2 = createRoot(c)
+    flushSync(() => r2.render(React.createElement(CardHarness, { activeKey: 's1:%1 1', revSig: '10:0:idle' })))
+    assert.equal(latestHook.card, null, 'P1-1: remount within 4s must NOT revive late old card')
+
+    // Pre-invalidation / approval synchronous invalidation blocks in-flight response from backfilling cache
+    pendingRequests = []
+    flushSync(() => latestHook.refresh())
+    assert.equal(pendingRequests.length, 1)
+    const reqBeforeApprove = pendingRequests[0]
+    // Simulate synchronous approval invalidation (P2-4) BEFORE reqBeforeApprove resolves
+    invalidateClaudeCardScope('s1', bodyObj, 1, 1)
+    reqBeforeApprove.resolve({ card: oldCard })
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(claudeCardSwrCache.read(scopeKey, Date.now()).hit, false, 'P1-1/P2-4: in-flight request started before invalidation must NOT backfill cache')
+
+    // P2-3: Expired cached card (10 minutes old) renders display-only with stale=true and rejects press()!
+    flushSync(() => r2.unmount())
+    pendingRequests = []
+    cardPressCalls = 0
+    claudeCardSwrCache.write(scopeKey, oldCard, Date.now() - 10 * 60_000, '10:0:idle')
+    const r3 = createRoot(c)
+    flushSync(() => r3.render(React.createElement(CardHarness, { activeKey: 's1:%1 1', revSig: '10:0:idle' })))
+    assert.equal(latestHook.card?.text, 'Stale Old Card', 'P2-3: expired snapshot renders for zero-flicker display')
+    assert.equal(latestHook.stale, true, 'P2-3: expired snapshot MUST be marked stale=true until live poll confirms')
+    await latestHook.press('1', 'Dismiss')
+    assert.equal(cardPressCalls, 0, 'P2-3: pressing an expired/stale cached card MUST be rejected (0 network requests)')
+
+    // Live poll confirms card -> flips stale=false!
+    assert.equal(pendingRequests.length, 1)
+    pendingRequests[0].resolve({ card: oldCard })
+    await new Promise((res) => setTimeout(res, 10))
+    assert.equal(latestHook.stale, false, 'P2-3: live poll confirmation clears stale flag')
+
+    // P2-3: While <Activity> is hidden, cache becomes null -> revealing <Activity> clears residual old card!
+    flushSync(() => r3.render(React.createElement(CardHarness, { activeKey: 's1:%1 1', revSig: '10:0:idle', hidden: true })))
+    claudeCardSwrCache.write(scopeKey, null, Date.now(), '10:0:idle')
+    flushSync(() => r3.render(React.createElement(CardHarness, { activeKey: 's1:%1 1', revSig: '10:0:idle', hidden: false })))
+    assert.equal(latestHook.card, null, 'P2-3: revealing <Activity> after cache updated to null must clear residual card')
+
+    flushSync(() => r3.unmount())
+    c.parentNode?.removeChild(c)
+
+    // P2-4 source wiring: AgentsChat passes handleApprovalAct (with synchronous invalidateClaudeCardScope) to onAct
+    const agentsChatSrc = readSrc('src/pages/AgentsChat.tsx')
+    assert.match(agentsChatSrc, /const handleApprovalAct = useCallback\(\(\) => \{\s*const b = convo\.bind[\s\S]*?invalidateClaudeCardScope\(sid, b, convo\.gen\)/)
+    const onActMatches = agentsChatSrc.match(/onAct=\{handleApprovalAct\}/g) ?? []
+    assert.ok(onActMatches.length >= 3, 'P2-4: StructuredPermissionStack (main + subagent) and InlineReply must wire handleApprovalAct to onAct')
+  }
+
+  // 5d (P1-4 + P2-1 + P2-2): Real React 19 useUpstream streaming rev stability & effectivePane unification + SessionCard isolation
+  {
+    const convoSrc = readSrc('src/terminal/Conversation.tsx')
+    const convoAst = ts.createSourceFile('Conversation.tsx', convoSrc, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX)
+    const extractFn = (sf, src, name) => {
+      for (const st of sf.statements) {
+        if (ts.isFunctionDeclaration(st) && st.name?.text === name) return src.slice(st.getStart(sf), st.end)
+      }
+      throw new Error(`Function ${name} not found`)
+    }
+    const upstreamCode = [
+      `const UPSTREAM_EVERY = 60_000`,
+      extractFn(convoAst, convoSrc, 'upstreamFromGit'),
+      extractFn(convoAst, convoSrc, 'useUpstream'),
+      `export { useUpstream }`,
+    ].join('\n')
+
+    let gitReqs = []
+    let gitAborts = 0
+    let gitAuthGen = 1
+    globalThis.__STEP5_GIT_API__ = {
+      api: (method, url, _body, opts) =>
+        new Promise((resolve, reject) => {
+          const entry = { method, url, aborted: false, resolve, reject }
+          opts?.signal?.addEventListener('abort', () => {
+            entry.aborted = true
+            gitAborts++
+            reject(new Error('aborted'))
+          })
+          gitReqs.push(entry)
+        }),
+      authGen: () => gitAuthGen,
+      onAuthChange: () => () => {},
+    }
+    const gitApiStub = transpileToDataUrl(`
+      export const api = (...args) => globalThis.__STEP5_GIT_API__.api(...args)
+      export const authGen = () => globalThis.__STEP5_GIT_API__.authGen()
+      export const onAuthChange = (fn) => globalThis.__STEP5_GIT_API__.onAuthChange(fn)
+    `)
+    const swrGitUrl = transpileFile('src/terminal/swrCache.ts', { '../api': gitApiStub })
+    const upstreamMod = await import(
+      transpileToDataUrl(
+        `import { useEffect, useRef, useState } from '${reactStubUrl}'
+         import { api, authGen } from '${gitApiStub}'
+         import { formatSwrKey, GIT_SWR_FRESH_MS, gitSwrCache } from '${swrGitUrl}'
+         ${upstreamCode}`,
+      ),
+    )
+
+    let latestUp = null
+    function UpHarness({ of, branch, bind, gen, agentStatus, tick }) {
+      void tick
+      latestUp = upstreamMod.useUpstream(of, branch, bind, gen, agentStatus)
+      return React.createElement('div', { 'data-up': latestUp ? `${latestUp.ahead}/${latestUp.behind}` : '' })
+    }
+    const c = dom.document.createElement('div')
+    dom.document.body.appendChild(c)
+    const r = createRoot(c)
+    const bind1 = { pane: '%1', pid: 101, start: 202, session: 'ag-1' }
+
+    // P2-2: `of` without pane + `bind.pane === '%1'` -> request URL MUST include `?pane=%251`!
+    flushSync(() => r.render(React.createElement(UpHarness, { of: 's1', branch: 'main', bind: bind1, gen: 1, agentStatus: 'working', tick: 1 })))
+    assert.equal(gitReqs.length, 1)
+    assert.equal(gitReqs[0].url, '/api/sessions/s1/git?pane=%251', 'P2-2: useUpstream must send unified effectivePane in /git URL')
+
+    // P1-4: 6 consecutive streaming re-renders while agent is working and first /git is in flight -> 0 aborts, 0 extra requests!
+    for (let tick = 2; tick <= 7; tick++) {
+      flushSync(() => r.render(React.createElement(UpHarness, { of: 's1', branch: 'main', bind: bind1, gen: 1, agentStatus: 'working', tick })))
+    }
+    assert.equal(gitReqs.length, 1, 'P1-4: streaming updates must NOT spawn extra /git requests')
+    assert.equal(gitAborts, 0, 'P1-4: streaming updates must NOT abort in-flight /git request')
+
+    // Status transitions working -> idle while first request is still in flight -> coalesces into 1 follow-up after completion (0 aborts!)
+    flushSync(() => r.render(React.createElement(UpHarness, { of: 's1', branch: 'main', bind: bind1, gen: 1, agentStatus: 'idle', tick: 8 })))
+    assert.equal(gitAborts, 0, 'P1-4: status transition must NOT abort in-flight /git request')
+    assert.equal(gitReqs.length, 1, 'P1-4: follow-up waits for in-flight request to settle')
+
+    gitReqs[0].resolve({ repo: true, branch: 'main', upstream: 'origin/main', ahead: 1, behind: 0 })
+    await new Promise((res) => setTimeout(res, 10))
+    assert.equal(gitReqs.length, 2, 'P1-4: coalesced follow-up runs once after in-flight finishes')
+    gitReqs[1].resolve({ repo: true, branch: 'main', upstream: 'origin/main', ahead: 2, behind: 0 })
+    await new Promise((res) => setTimeout(res, 10))
+    assert.deepEqual(latestUp, { upstream: 'origin/main', ahead: 2, behind: 0 })
+
+    // P2-2: Upgrading `of` from `'s1'` to `'s1 %1'` hits the exact same SWR key within 4s (0 extra requests!)
+    flushSync(() => r.render(React.createElement(UpHarness, { of: 's1 %1', branch: 'main', bind: bind1, gen: 1, agentStatus: 'idle', tick: 9 })))
+    assert.equal(gitReqs.length, 2, 'P2-2: unified effectivePane shares cache between paneless and paned of')
+
+    flushSync(() => r.unmount())
+    c.parentNode?.removeChild(c)
+
+    // P2-1: sessionCard.tsx CardData & useGit isolate by (pid, start, agentSession, gen) and reset git/pr on scope change
+    const sessionCardSrc = readSrc('src/terminal/sessionCard.tsx')
+    assert.match(sessionCardSrc, /pid\?:\s*number[\s\S]*start\?:\s*number[\s\S]*gen\?:\s*number/)
+    assert.match(sessionCardSrc, /useGit\(data\.sid, data\.pane, data\.hostId, \{\s*pid: data\.pid,\s*start: data\.start,\s*agentSession: data\.sessionId,\s*gen: data\.gen,\s*\}\)/)
+    assert.match(convoSrc, /pid:\s*convo\.bind\?\.pid,\s*start:\s*convo\.bind\?\.start,\s*gen:\s*convo\.gen,/)
+  }
+
+  // 5e (P2-5): Composer embedded PanelWindow passes keys={kActive} so unfocused split panel never steals focus
+  {
+    const agentsChatSrc = readSrc('src/pages/AgentsChat.tsx')
+    const composerPanelKeys = agentsChatSrc.match(/<PanelWindow[\s\S]{0,220}keys=\{kActive\}[\s\S]{0,120}visible=\{active && !composerHidden\}/g) ?? []
+    assert.equal(composerPanelKeys.length, 2, 'P2-5: both Composer PanelWindow call sites must pass keys={kActive} alongside visible')
+
+    const termViewKeep = await import(transpileFile('src/terminal/termViewKeep.ts'))
+    assert.equal(
+      termViewKeep.paneFocusAction({
+        active: false, // keys={kActive} on unfocused split pane
+        wasActive: false,
+        coarse: false,
+        isLive: false, // non-live Composer PanelWindow auto-opened on right split
+        isMain: false,
+        modalOpen: false,
+        hasFocus: false,
+      }),
+      'none',
+      'P2-5: auto-opened non-live panel on unfocused split must NOT steal focus',
+    )
+  }
+
+  // 5f (P2-6): ItemsCache exact-hit respects waitingToolId changes on identical entries reference
+  {
+    const i18nStubUrl = transpileToDataUrl(`export const t = (k) => k`)
+    const activeStepUrl = transpileFile('src/terminal/activeStep.ts')
+    const rewindFilesUrl = transpileFile('src/terminal/rewindFiles.ts')
+    const shellCardUrl = transpileFile('src/terminal/shellCard.ts')
+    const convoItems = await import(
+      transpileFile('src/terminal/convoItems.ts', {
+        '../i18n': i18nStubUrl,
+        './activeStep': activeStepUrl,
+        './rewindFiles': rewindFilesUrl,
+        './shellCard': shellCardUrl,
+      }),
+    )
+    const cache = convoItems.createItemsCache()
+    const entries = [
+      { seq: 1, rev: 1, role: 'user', ts: '2026-12-23T00:00:00Z', parts: [{ kind: 'text', text: 'run two commands' }] },
+      {
+        seq: 2,
+        rev: 1,
+        role: 'assistant',
+        ts: '2026-12-23T00:00:01Z',
+        parts: [
+          { kind: 'tool', tool: { id: 'tool-a', name: 'Bash', detail: 'echo a', done: false } },
+          { kind: 'tool', tool: { id: 'tool-b', name: 'Bash', detail: 'echo b', done: false } },
+        ],
+      },
+    ]
+    const resA = cache.compute(entries, true, false, { agent: 'claude', waitingToolId: 'tool-a', waitingToolName: 'Bash' })
+    const resB = cache.compute(entries, true, false, { agent: 'claude', waitingToolId: 'tool-b', waitingToolName: 'Bash' })
+    const directB = convoItems.items(entries, true, false, { agent: 'claude', waitingToolId: 'tool-b', waitingToolName: 'Bash' })
+    const workA = resA.find((it) => it.kind === 'work')
+    const workB = resB.find((it) => it.kind === 'work')
+    const workDirectB = directB.find((it) => it.kind === 'work')
+    assert.equal(workA?.busy?.tool?.id, 'tool-a')
+    assert.equal(workB?.busy?.tool?.id, 'tool-b', 'P2-6: ItemsCache must recompute when waitingToolId changes on same entries ref')
+    assert.deepEqual(workB, workDirectB)
+  }
+
+  console.log('5/5 Review R1 regressions (P1-1..P1-4, P2-1..P2-6): passed')
+}
+
 console.log('test-perf-step5: all checks passed')

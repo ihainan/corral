@@ -8,9 +8,11 @@ import type { ClaudeCard } from './cardState'
 // 1. Key includes (accountGen, sessionId, pane, pid, start, agentSession, gen),
 //    and all entries are synchronously cleared on auth changes and
 //    forgetConversations(), guaranteeing zero cross-account or cross-process leak.
-// 2. Approval / question / card press interactions never rely on cached values
-//    and immediately invalidate the corresponding cache entry.
-// 3. Server unread clearing (`doneHere` / `/seen`) is completely independent of
+// 2. Write-token / invalidation epoch guards prevent any out-of-order or
+//    pre-invalidation in-flight response from backfilling a newer or cleared entry.
+// 3. Approval / question / card press interactions never rely on cached values
+//    and immediately invalidate the corresponding cache entry synchronously.
+// 4. Server unread clearing (`doneHere` / `/seen`) is completely independent of
 //    this cache and strictly requires a live conversation read after `shownAt`.
 
 export const GIT_SWR_FRESH_MS = 4_000
@@ -52,8 +54,16 @@ export interface SwrReadResult<T> {
   fetchedAt: number
 }
 
+export interface SwrWriteToken {
+  key: string
+  globalGen: number
+  keyGen: number
+}
+
 export interface BoundedSwrCache<T> {
   read: (key: string, now: number, opts?: { freshMs?: number; revSig?: string }) => SwrReadResult<T>
+  beginRequest: (key: string) => SwrWriteToken
+  commit: (token: SwrWriteToken, value: T, now: number, revSig?: string) => boolean
   write: (key: string, value: T, now: number, revSig?: string) => void
   invalidate: (key: string) => boolean
   invalidatePrefix: (prefix: string) => number
@@ -64,6 +74,32 @@ export interface BoundedSwrCache<T> {
 export function createBoundedSwrCache<T>(maxEntries = SWR_CACHE_MAX_ENTRIES): BoundedSwrCache<T> {
   const cap = Math.max(1, maxEntries)
   const store = new Map<string, SwrEntry<T>>()
+  let globalGen = 0
+  const keyGens = new Map<string, number>()
+
+  const currentKeyGen = (key: string): number => keyGens.get(key) ?? 0
+  const bumpKeyGen = (key: string) => {
+    if (!key) return
+    const next = currentKeyGen(key) + 1
+    keyGens.delete(key)
+    keyGens.set(key, next)
+    // Keep epoch map bounded; if trimmed, bump globalGen so no dropped key epoch can be reused.
+    if (keyGens.size > cap * 4) {
+      keyGens.clear()
+      globalGen++
+    }
+  }
+
+  const writeInternal = (key: string, value: T, now: number, revSig?: string) => {
+    if (!key) return
+    store.delete(key)
+    store.set(key, { value, fetchedAt: now, revSig })
+    while (store.size > cap) {
+      const oldest = store.keys().next().value
+      if (oldest === undefined) break
+      store.delete(oldest)
+    }
+  }
 
   return {
     read(key, now, opts) {
@@ -78,21 +114,30 @@ export function createBoundedSwrCache<T>(maxEntries = SWR_CACHE_MAX_ENTRIES): Bo
       const fresh = revMatches && now >= entry.fetchedAt && now - entry.fetchedAt < freshMs
       return { hit: true, value: entry.value, fresh, fetchedAt: entry.fetchedAt }
     },
-    write(key, value, now, revSig) {
-      if (!key) return
-      store.delete(key)
-      store.set(key, { value, fetchedAt: now, revSig })
-      while (store.size > cap) {
-        const oldest = store.keys().next().value
-        if (oldest === undefined) break
-        store.delete(oldest)
+    beginRequest(key) {
+      return {
+        key,
+        globalGen,
+        keyGen: currentKeyGen(key),
       }
     },
+    commit(token, value, now, revSig) {
+      if (!token.key) return false
+      if (token.globalGen !== globalGen) return false
+      if (token.keyGen !== currentKeyGen(token.key)) return false
+      writeInternal(token.key, value, now, revSig)
+      return true
+    },
+    write(key, value, now, revSig) {
+      writeInternal(key, value, now, revSig)
+    },
     invalidate(key) {
+      bumpKeyGen(key)
       return store.delete(key)
     },
     invalidatePrefix(prefix) {
       if (!prefix) return 0
+      globalGen++
       let removed = 0
       for (const k of [...store.keys()]) {
         if (k.startsWith(prefix)) {
@@ -103,6 +148,8 @@ export function createBoundedSwrCache<T>(maxEntries = SWR_CACHE_MAX_ENTRIES): Bo
       return removed
     },
     clear() {
+      globalGen++
+      keyGens.clear()
       store.clear()
     },
     size() {

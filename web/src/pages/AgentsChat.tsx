@@ -8947,6 +8947,11 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   pressRef.current = press
   const stableStop = useCallback(() => pressRef.current('stop'), [])
 
+  const handleApprovalAct = useCallback(() => {
+    const b = convo.bind ? { pane: convo.bind.pane, pid: convo.bind.pid, start: convo.bind.start, session: convo.bind.session } : null
+    invalidateClaudeCardScope(sid, b, convo.gen)
+    onInteract?.()
+  }, [sid, convo.bind, convo.gen, onInteract])
   const renderSubAskRef = useRef<(subAgentId: string, subExtra?: readonly ConvoPermissionRequest[]) => ReactNode>(() => null)
   renderSubAskRef.current = (subAgentId: string, subExtra?: readonly ConvoPermissionRequest[]) => {
     const merged = mergeSubagentPermRequests(structuredPerms, subExtra, subAgentId, releasedPermIds)
@@ -8961,7 +8966,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         latestEntryMs={latestEntryMs}
         agentRunning={agentRunningForOutcome}
         onReceiptConfirmed={handleReceiptConfirmed}
-        onAct={onInteract}
+        onAct={handleApprovalAct}
         onDone={handlePermDone}
       />
     )
@@ -9054,7 +9059,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             latestEntryMs={latestEntryMs}
             agentRunning={agentRunningForOutcome}
             onReceiptConfirmed={handleReceiptConfirmed}
-            onAct={onInteract}
+            onAct={handleApprovalAct}
             onDone={handlePermDone}
           />
         ) : waits && replyTo ? (
@@ -9079,8 +9084,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
               call={asked}
               pending={pendingCall}
               agentVersion={convo.meta?.version}
-              onTyped={onInteract}
-              onAct={onInteract}
+              onTyped={handleApprovalAct}
+              onAct={handleApprovalAct}
               onRefreshStatus={() => {
                 readSessionsNow()
                 convo.refresh()
@@ -10202,6 +10207,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           sid={sid}
           agent={convoBindAgent}
           active={active}
+          keys={kActive}
           visible={active && !composerHidden}
           allowPty={herdr}
           press={pressBody}
@@ -10230,6 +10236,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           sid={sid}
           agent={convoBindAgent}
           active={active}
+          keys={kActive}
           visible={active && !composerHidden}
           allowPty={herdr}
           press={pressBody}

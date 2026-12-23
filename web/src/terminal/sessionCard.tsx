@@ -98,6 +98,9 @@ export interface CardData {
   sid: string
   pane: string
   hostId?: number
+  pid?: number
+  start?: number
+  gen?: number
   sessionId?: string
   agent?: string
   sessionName?: string
@@ -135,30 +138,55 @@ const shortDir = (p: string) => {
 const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1)
 const FILES_SHOWN = 5
 
-function useGit(sid: string, pane: string, hostId?: number) {
-  const swrKey = sid ? formatSwrKey({ accountGen: authGen(), sessionId: sid, pane }) : ''
-  const [git, setGit] = useState<GitInfo | null>(() => {
-    if (!swrKey) return null
+function useGit(
+  sid: string,
+  pane: string,
+  hostId?: number,
+  scope?: { pid?: number; start?: number; agentSession?: string; gen?: number },
+) {
+  const swrKey = sid
+    ? formatSwrKey({
+        accountGen: authGen(),
+        sessionId: sid,
+        pane,
+        pid: scope?.pid,
+        start: scope?.start,
+        agentSession: scope?.agentSession,
+        gen: scope?.gen,
+      })
+    : ''
+  const [gitState, setGitState] = useState<{ key: string; git: GitInfo | null }>(() => {
+    if (!swrKey) return { key: '', git: null }
     const cached = gitSwrCache.read(swrKey, Date.now(), { freshMs: GIT_SWR_FRESH_MS })
-    return cached.hit && cached.value ? (cached.value as GitInfo) : null
+    return { key: swrKey, git: cached.hit && cached.value ? (cached.value as GitInfo) : null }
   })
-  const [pr, setPR] = useState<GitPR | null>(null)
+  const [prState, setPRState] = useState<{ key: string; pr: GitPR | null }>({ key: swrKey, pr: null })
   const [error, setError] = useState('')
   const [again, setAgain] = useState(0)
   useEffect(() => {
     const ctl = new AbortController()
     const q = pane ? '?pane=' + encodeURIComponent(pane) : ''
     setError('')
+    setPRState((cur) => (cur.key === swrKey ? cur : { key: swrKey, pr: null }))
     const reqAccount = authGen()
-    const cached = swrKey ? gitSwrCache.read(swrKey, Date.now(), { freshMs: GIT_SWR_FRESH_MS }) : { hit: false, value: undefined, fresh: false, fetchedAt: 0 }
+    const cached = swrKey
+      ? gitSwrCache.read(swrKey, Date.now(), { freshMs: GIT_SWR_FRESH_MS })
+      : { hit: false, value: undefined, fresh: false, fetchedAt: 0 }
     if (cached.hit && cached.value) {
-      setGit(cached.value as GitInfo)
+      setGitState({ key: swrKey, git: cached.value as GitInfo })
+    } else {
+      setGitState({ key: swrKey, git: null })
     }
     const fetchPR = (g: GitInfo) => {
       // (Its pull request only of a branch of a repository: gh asked apart, a network call of the host's.)
       if (g.repo && g.branch)
-        api<GitPR>('GET', `/api/sessions/${sid}/git/pr?` + new URLSearchParams({ pane, root: g.root ?? '', branch: g.branch }).toString(), undefined, { signal: ctl.signal, timeoutMs: 20000 }).then(
-          (p) => !ctl.signal.aborted && authGen() === reqAccount && setPR(p),
+        api<GitPR>(
+          'GET',
+          `/api/sessions/${sid}/git/pr?` + new URLSearchParams({ pane, root: g.root ?? '', branch: g.branch }).toString(),
+          undefined,
+          { signal: ctl.signal, timeoutMs: 20000 },
+        ).then(
+          (p) => !ctl.signal.aborted && authGen() === reqAccount && setPRState({ key: swrKey, pr: p }),
           () => {},
         )
     }
@@ -166,11 +194,12 @@ function useGit(sid: string, pane: string, hostId?: number) {
       fetchPR(cached.value as GitInfo)
       return () => ctl.abort()
     }
+    const writeToken = gitSwrCache.beginRequest(swrKey)
     api<GitInfo>('GET', `/api/sessions/${sid}/git${q}`, undefined, { signal: ctl.signal, timeoutMs: 20000 }).then(
       (g) => {
         if (ctl.signal.aborted || authGen() !== reqAccount) return
-        if (swrKey) gitSwrCache.write(swrKey, g, Date.now())
-        setGit(g)
+        if (swrKey) gitSwrCache.commit(writeToken, g, Date.now())
+        setGitState({ key: swrKey, git: g })
         recordGitInfoWorktree(hostId, g)
         fetchPR(g)
       },
@@ -178,6 +207,8 @@ function useGit(sid: string, pane: string, hostId?: number) {
     )
     return () => ctl.abort()
   }, [sid, pane, hostId, again, swrKey])
+  const git = gitState.key === swrKey ? gitState.git : null
+  const pr = prState.key === swrKey ? prState.pr : null
   return { git, pr, error, retry: () => setAgain((n) => n + 1) }
 }
 
@@ -467,7 +498,12 @@ function Counts({ add, del }: { add: number; del: number }) {
 
 export function CardBody({ data, acts, quota, close }: { data: CardData; acts: CardActs; quota?: ReactNode; close: () => void }) {
   const toast = useToast()
-  const { git, pr, error, retry } = useGit(data.sid, data.pane, data.hostId)
+  const { git, pr, error, retry } = useGit(data.sid, data.pane, data.hostId, {
+    pid: data.pid,
+    start: data.start,
+    agentSession: data.sessionId,
+    gen: data.gen,
+  })
   const [copiedWtPath, setCopiedWtPath] = useState(false)
   const [copiedId, setCopiedId] = useState<'session' | 'name' | ''>('')
   const sessionIdentity = useMemo(
