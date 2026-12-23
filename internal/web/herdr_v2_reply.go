@@ -459,9 +459,12 @@ func (s *Server) populateHerdrScreenV2(
 		}
 	}
 	if agentKind == "agy" {
-		_, _, _, agyPID, agyStart, _ := s.resolveAgyHerdrBinding(sess, pane, hp)
+		agySID, _, _, agyPID, agyStart, _ := s.resolveAgyHerdrBinding(sess, pane, hp)
 		if (agyPID <= 0 || agyStart <= 0) && sess != nil {
 			if loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane); hasLoc && loc.agent == "agy" {
+				if agySID == "" {
+					agySID = normalizeRealSID(loc.sid)
+				}
 				if agyPID <= 0 && loc.pid > 0 {
 					agyPID = loc.pid
 				}
@@ -489,6 +492,11 @@ func (s *Server) populateHerdrScreenV2(
 					}
 				}
 			}
+		}
+		if agySID != "" {
+			resp["session"] = agySID
+		} else {
+			resp["session"] = convoNoSession
 		}
 		if agyPID > 0 {
 			resp["pid"] = agyPID

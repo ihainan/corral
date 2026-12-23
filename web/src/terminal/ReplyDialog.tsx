@@ -173,6 +173,7 @@ interface Screen {
   waiting?: boolean
   pid?: number
   start?: number
+  session?: string
   instance_id?: string
   instance_status?: string
   prompt_kind?: string
@@ -266,13 +267,16 @@ export interface ReplyTarget {
 export function herdrTarget(sessionId: string, agent: HerdrAgent): ReplyTarget {
   const base = `/api/sessions/${sessionId}/herdr/panes/${encodeURIComponent(agent.pane_id)}`
   const convoBase = `/api/sessions/${sessionId}/conversation`
-  const convoWho = { pane: agent.pane_id, ...(agent.session ? { session: agent.session } : {}) }
+  const convoWho = { pane: agent.pane_id }
+  const agentSession = typeof agent.session === 'string' && agent.session.trim() ? agent.session.trim() : undefined
   let lastPid: number | undefined
   let lastStart: number | undefined
+  let lastSession: string | undefined
   const screen = async () => {
     const s = keepShown(await api<Screen>('GET', base + '/screen'))
     lastPid = typeof s.pid === 'number' && s.pid > 0 ? s.pid : undefined
     lastStart = typeof s.start === 'number' && s.start > 0 ? s.start : undefined
+    lastSession = typeof s.session === 'string' && s.session.trim() ? s.session.trim() : undefined
     noteKeptScreen(sessionId, agent.pane_id, s.text, agent.agent)
     return s
   }
@@ -280,8 +284,10 @@ export function herdrTarget(sessionId: string, agent: HerdrAgent): ReplyTarget {
     const { pid, start, ...rest } = b
     const resolvedPid = typeof pid === 'number' && pid > 0 ? pid : lastPid
     const resolvedStart = typeof start === 'number' && start > 0 ? start : lastStart
+    const resolvedSession = agentSession || lastSession || '00000000-0000-0000-0000-000000000000'
     return {
       ...convoWho,
+      session: resolvedSession,
       ...rest,
       ...(resolvedPid ? { pid: resolvedPid } : {}),
       ...(resolvedStart ? { start: resolvedStart } : {}),

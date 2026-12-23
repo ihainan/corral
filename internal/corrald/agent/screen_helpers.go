@@ -1322,9 +1322,7 @@ var (
 	agyNuxCardLineRe          = regexp.MustCompile(`^[ \t]*┃`)
 	agyInFileSearchRe         = regexp.MustCompile(`(?i)(?:^[ \t]*(?:search|find)[ \t]*:|^[ \t]*[0-9]+[ \t]+of[ \t]+[0-9]+[ \t]+match(?:es)?\b|\b[0-9]+[ \t]+of[ \t]+[0-9]+[ \t]+match(?:es)?\b|\bno[ \t]+matches\b.*\besc\b|\breverse-i-search\b|\bsearch[ \t]+mode\b)`)
 	agyPositiveRunSpinnerRe   = regexp.MustCompile(`^[ \t]*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◑◒◓✽✢✳✶✻✼][ \t]*\S`)
-	agyPositiveRunVerbRe      = regexp.MustCompile(`(?i)(?:^|[ \t●○◐▸►▶])(?:running|thinking|working|generating|searching|reading|writing|editing|analyzing|planning|compacting|executing|calling|fetching|building|testing|streaming|waiting[ \t]+for)\b.*(?:\.\.\.|…|\([0-9]+[smh]|\([0-9]+m[ \t]*[0-9]+s\)|\[[0-9]{1,2}:[0-9]{2}|running|working|in[ \t]+progress)`)
-	agyPositiveRunBulletRe    = regexp.MustCompile(`(?i)^[ \t]*●[ \t]+(?:running|thinking|working|generating|searching|reading|writing|editing|analyzing|planning|compacting|executing|calling|run[ \t]*\()`)
-	agyPositiveRunTimerRe     = regexp.MustCompile(`(?i)\([0-9]+s\)|\([0-9]+m[ \t]*[0-9]+s\)`)
+	agyPositiveRunVerbRe      = regexp.MustCompile(`(?i)(?:^|[ \t○◐▸►▶])(?:running|thinking|working|generating|searching|reading|writing|editing|analyzing|planning|compacting|executing|calling|fetching|building|testing|streaming|waiting[ \t]+for)\b.*(?:\.\.\.|…|\([0-9]+[smh]|\([0-9]+m[ \t]*[0-9]+s\)|\[[0-9]{1,2}:[0-9]{2}|running|working|in[ \t]+progress)`)
 	agyPositiveRunQueuedRe    = regexp.MustCompile(`(?i)press[ \t]+(?:↑|up)[ \t]+to[ \t]+edit[ \t]+queued[ \t]+messages|alt\+m[ \t]+to[ \t]+send[ \t]+immediately`)
 )
 
@@ -1354,7 +1352,10 @@ func stripAgyCardBorders(s string) string {
 var (
 	agyCloseFenceLineRe       = regexp.MustCompile("^[ \t]*(?:```|~~~)[ \t]*$")
 	agyApprovalOptionOrCueRe  = regexp.MustCompile(`(?i)(?:^[ \t]*(?:[>›❯][ \t]*)?[0-9]+\.[ \t]+\S|^[ \t]*[>›❯][ \t]+(?:allow|approve|deny|reject|yes|no)\b|\b(?:allow once|allow always|deny|reject|confirm|cancel|1-[2-9][ \t]+select|enter[ \t]+confirm|esc(?:ape)?[ \t]+(?:to[ \t]+)?deny)\b)`)
-	agyPositiveRunStrictTimRe = regexp.MustCompile(`(?i)^[ \t]*(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◑◒◓✽✢✳✶✻✼]|[●○◐▸►▶][ \t]+)?(?:running|thinking|working|generating|searching|reading|writing|editing|analyzing|planning|compacting|executing|calling|fetching|building|testing|streaming|waiting[ \t]+for)\b.*(?:\([0-9]+s\)|\([0-9]+m[ \t]*[0-9]+s\))`)
+	agyToolApprOptionRe       = regexp.MustCompile(`(?i)^[ \t]*(?:[>›❯][ \t]*)?(?:[0-9]+\.[ \t]+\S|(?:yes|no|allow|deny|approve|reject)\b)`)
+	agyToolApprFooterCueRe    = regexp.MustCompile(`(?i)\b(?:enter[ \t]+confirm|esc(?:ape)?[ \t]+cancel|esc(?:ape)?[ \t]+(?:to[ \t]+)?deny|esc[ \t]+skip|esc[ \t]+later|tab[ \t]+amend)\b`)
+	agyToolApprQuestionRe     = regexp.MustCompile(`(?i)^[ \t]*question[ \t]+[0-9]+/[0-9]+`)
+	agyPositiveRunStrictTimRe = regexp.MustCompile(`(?i)^[ \t]*(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◑◒◓✽✢✳✶✻✼]|[○◐▸►▶][ \t]+)?(?:running|thinking|working|generating|searching|reading|writing|editing|analyzing|planning|compacting|executing|calling|fetching|building|testing|streaming|waiting[ \t]+for)\b.*(?:\([0-9]+s\)|\([0-9]+m[ \t]*[0-9]+s\))`)
 )
 
 func agyTextHasSubagentApprovalActionBar(s string) bool {
@@ -1384,10 +1385,6 @@ func agyTextHasSubagentApprovalHeader(s string) bool {
 	return agySubagentApprovalHeadRe.MatchString(s) || agySubagentApproveTitleRe.MatchString(s)
 }
 
-func agyTextMatchesSubagentApproval(s string) bool {
-	return agyTextHasSubagentApprovalActionBar(s)
-}
-
 func agyIsInsideFenceBefore(plainLines []string, idx int) bool {
 	fences := 0
 	for i := 0; i < idx && i < len(plainLines); i++ {
@@ -1400,26 +1397,32 @@ func agyIsInsideFenceBefore(plainLines []string, idx int) bool {
 
 // agyIsInsideClosedFence reports true ONLY when idx lies strictly inside a
 // closed fenced code block (odd fence count before idx AND a closing fence line
-// after idx). A dangling closing fence scrolled to the top of a rolling buffer
-// with no closing fence below the active tail MUST return false (fail-closed)
-// so real approval cards are never bypassed.
-func agyIsInsideClosedFence(plainLines []string, idx int) bool {
+// after idx within [idx+1, maxEnd), never crossing a user/assistant turn
+// boundary "• " or "● " or the PromptModel input box top).
+func agyIsInsideClosedFence(plainLines []string, idx, maxEnd int) bool {
 	if !agyIsInsideFenceBefore(plainLines, idx) {
 		return false
 	}
-	for j := idx + 1; j < len(plainLines); j++ {
-		if agyCloseFenceLineRe.MatchString(plainLines[j]) {
+	if maxEnd <= 0 || maxEnd > len(plainLines) {
+		maxEnd = len(plainLines)
+	}
+	for j := idx + 1; j < maxEnd; j++ {
+		lj := plainLines[j]
+		if strings.HasPrefix(lj, "• ") || agyCol0AssistantRe.MatchString(lj) {
+			return false
+		}
+		if agyCloseFenceLineRe.MatchString(lj) {
 			return true
 		}
 	}
 	return false
 }
 
-func agyIsInsideAssistantBubbleQuote(plainLines []string, idx int) bool {
+func agyIsInsideAssistantBubbleQuoteBounded(plainLines []string, idx, maxEnd int) bool {
 	if idx < 0 || idx >= len(plainLines) {
 		return false
 	}
-	if agyIsInsideClosedFence(plainLines, idx) {
+	if agyIsInsideClosedFence(plainLines, idx, maxEnd) {
 		return true
 	}
 	l := plainLines[idx]
@@ -1445,6 +1448,13 @@ func agyIsInsideAssistantBubbleQuote(plainLines []string, idx int) bool {
 	return false
 }
 
+func agyFenceMaxEndFor(n, idx, skipStart int) int {
+	if skipStart >= 0 && idx < skipStart {
+		return skipStart
+	}
+	return n
+}
+
 func agyBlockHasApprovalCueNear(plainLines []string, idx, skipStart, skipEnd int) bool {
 	n := len(plainLines)
 	lo := max(0, idx-8)
@@ -1457,7 +1467,7 @@ func agyBlockHasApprovalCueNear(plainLines []string, idx, skipStart, skipEnd int
 		if trimAgyASCIISpace(raw) == "" {
 			continue
 		}
-		if agyIsInsideAssistantBubbleQuote(plainLines, j) {
+		if agyIsInsideAssistantBubbleQuoteBounded(plainLines, j, agyFenceMaxEndFor(n, j, skipStart)) {
 			continue
 		}
 		clean := stripAgyCardBorders(raw)
@@ -1496,7 +1506,7 @@ func agyHasSubagentApprovalCardExcluding(plainLines []string, skipStart, skipEnd
 			continue
 		}
 		checked++
-		if agyIsInsideAssistantBubbleQuote(plainLines, i) {
+		if agyIsInsideAssistantBubbleQuoteBounded(plainLines, i, agyFenceMaxEndFor(n, i, skipStart)) {
 			prevClean = ""
 			prevIdx = -1
 			continue
@@ -1550,11 +1560,11 @@ func agyHasSubagentApprovalAboveBox(plainLines []string, top int) bool {
 		if trimAgyASCIISpace(raw) == "" {
 			break
 		}
-		if agyCol0AssistantRe.MatchString(raw) || agyFenceLineRe.MatchString(raw) {
+		if agyCol0AssistantRe.MatchString(raw) || strings.HasPrefix(raw, "• ") || agyFenceLineRe.MatchString(raw) {
 			break
 		}
 		scanned++
-		if agyIsInsideClosedFence(plainLines, i) {
+		if agyIsInsideClosedFence(plainLines, i, top) {
 			break
 		}
 		clean := stripAgyCardBorders(raw)
@@ -1584,6 +1594,97 @@ func agyHasSubagentApprovalAboveBox(plainLines []string, top int) bool {
 		prevIdx = i
 	}
 	return false
+}
+
+// agyHasUnboundToolApprovalAboveBox reports whether an active ordinary unbound
+// tool approval prompt (question/header + cursor/numbered options + confirm/cancel
+// action cue, e.g. "Run this command?" + "› 1. Yes, run command" + "Enter confirm")
+// sits directly above a PromptModel box without being separated by a completed
+// assistant/user turn ("● " / "• ") or enclosed in a closed code fence.
+func agyHasUnboundToolApprovalAboveBox(plainLines []string, top int) bool {
+	if top <= 0 || top > len(plainLines) {
+		return false
+	}
+	i := top - 1
+	blanks := 0
+	for i >= 0 && trimAgyASCIISpace(plainLines[i]) == "" {
+		blanks++
+		if blanks > 2 {
+			return false
+		}
+		i--
+	}
+	scanned := 0
+	hasAskHdr := false
+	hasOpt := false
+	hasFooter := false
+	hasAllowOnce := false
+	hasAllowPeer := false
+	prevClean := ""
+	prevIdx := -1
+	for ; i >= 0 && scanned < 24; i-- {
+		raw := plainLines[i]
+		if trimAgyASCIISpace(raw) == "" {
+			prevClean = ""
+			prevIdx = -1
+			continue
+		}
+		if agyCol0AssistantRe.MatchString(raw) || strings.HasPrefix(raw, "• ") {
+			break
+		}
+		if agyFenceLineRe.MatchString(raw) {
+			if agyIsInsideClosedFence(plainLines, i, top) {
+				break
+			}
+			continue
+		}
+		if strings.HasPrefix(raw, "> ") || strings.HasPrefix(raw, ">\t") {
+			continue
+		}
+		scanned++
+		if agyIsInsideClosedFence(plainLines, i, top) {
+			continue
+		}
+		clean := stripAgyCardBorders(raw)
+		low := strings.ToLower(clean)
+		for _, w := range agyStrongAskingPhrases {
+			if strings.Contains(low, w) {
+				hasAskHdr = true
+				break
+			}
+		}
+		if agyToolApprQuestionRe.MatchString(clean) {
+			hasAskHdr = true
+		}
+		if prevClean != "" && prevIdx == i+1 && clean != "" {
+			sp := strings.ToLower(clean + " " + prevClean)
+			tight := strings.ToLower(clean + prevClean)
+			for _, w := range agyStrongAskingPhrases {
+				if strings.Contains(sp, w) || strings.Contains(tight, w) {
+					hasAskHdr = true
+					break
+				}
+			}
+		}
+		if agyToolApprOptionRe.MatchString(clean) {
+			hasOpt = true
+		}
+		if agyToolApprFooterCueRe.MatchString(clean) {
+			hasFooter = true
+		}
+		if strings.Contains(low, "allow once") {
+			hasAllowOnce = true
+		}
+		if strings.Contains(low, "allow always") || strings.Contains(low, "deny") || strings.Contains(low, "reject") || strings.Contains(low, "confirm") || strings.Contains(low, "skip") {
+			hasAllowPeer = true
+		}
+		prevClean = clean
+		prevIdx = i
+	}
+	if hasAllowOnce && hasAllowPeer {
+		return true
+	}
+	return hasOpt && (hasAskHdr || hasFooter) && (hasAskHdr && hasFooter || hasAllowOnce)
 }
 
 // agyDetectFeedbackSurvey reports whether plainLines ends with agy 1.6.3's
@@ -2045,7 +2146,7 @@ func agyPromptBoxWithBoundsColsOpt(rawLines, plainLines []string, paneCols int, 
 			return nil, 0, 0, false
 		}
 		if pi, found := agyBoxPromptLine(plainLines, r, candBot); found {
-			if checkSubagentAbove && agyHasSubagentApprovalAboveBox(plainLines, r) {
+			if checkSubagentAbove && (agyHasSubagentApprovalAboveBox(plainLines, r) || agyHasUnboundToolApprovalAboveBox(plainLines, r)) {
 				return nil, 0, 0, false
 			}
 			if isAutocomplete && !agyBoxSpanHasUserDraft(rawLines, plainLines, r, pi, candBot) {
@@ -2567,17 +2668,11 @@ func agyHasPositiveRunningEvidence(bodyLines, footerLines []string) bool {
 		if agyWorkingCancelRe.MatchString(l) || isAgyDivider(l) {
 			continue
 		}
-		// Never treat user message bullets ("• ...") or prompt lines ("> ...", "! ...", ": ...")
-		// as active running evidence.
-		if strings.HasPrefix(l, "• ") || agyHasCol0Chevron(l) {
-			continue
-		}
-		// A col-0 assistant bullet ("● ...") only counts when it explicitly shows
-		// an active tool/status execution indicator (not historical "● Tests passed (4s)").
-		if agyCol0AssistantRe.MatchString(l) {
-			if agyPositiveRunBulletRe.MatchString(l) || agyActiveItemRowRe.MatchString(l) {
-				return true
-			}
+		// Never treat completed assistant bullets ("● ..."), user message bullets
+		// ("• ..."), or prompt lines ("> ...", "! ...", ": ...") as active running
+		// indicators (prevents "● Running tests is now complete." + stale cancel
+		// footer from passing strict astop).
+		if agyCol0AssistantRe.MatchString(l) || strings.HasPrefix(l, "• ") || agyHasCol0Chevron(l) {
 			continue
 		}
 		if agyPositiveRunSpinnerRe.MatchString(l) ||
@@ -2626,7 +2721,7 @@ func agyStopGateState(ags string, paneCols int) string {
 		plainLines[i] = trimRightAgyASCIISpace(panelSGRRe.ReplaceAllString(l, ""))
 	}
 	if box, top, bot, hasRawBox := agyPromptBoxWithBoundsColsOpt(rawLines, plainLines, paneCols, false); hasRawBox {
-		if agyHasSubagentApprovalAboveBox(plainLines, top) || agyHasSubagentApprovalCardExcluding(plainLines, top, bot) {
+		if agyHasSubagentApprovalAboveBox(plainLines, top) || agyHasUnboundToolApprovalAboveBox(plainLines, top) || agyHasSubagentApprovalCardExcluding(plainLines, top, bot) {
 			return "waiting"
 		}
 		if agyBoxChevron(box) == ':' {
@@ -2724,7 +2819,7 @@ func agyHasSubagentApprovalOrUnboundApproval(raw []byte, paneCols int) bool {
 		plainLines[i] = trimRightAgyASCIISpace(panelSGRRe.ReplaceAllString(l, ""))
 	}
 	if _, top, bot, hasRawBox := agyPromptBoxWithBoundsColsOpt(rawLines, plainLines, paneCols, false); hasRawBox {
-		return agyHasSubagentApprovalAboveBox(plainLines, top) || agyHasSubagentApprovalCardExcluding(plainLines, top, bot)
+		return agyHasSubagentApprovalAboveBox(plainLines, top) || agyHasUnboundToolApprovalAboveBox(plainLines, top) || agyHasSubagentApprovalCardExcluding(plainLines, top, bot)
 	}
 	if agyHasSubagentApprovalCard(plainLines) {
 		return true

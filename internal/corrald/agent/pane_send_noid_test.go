@@ -329,7 +329,7 @@ func TestPaneSendAgyClassfixV3GatesAndAltMFallback(t *testing.T) {
 	val := NewPathValidator(home, uid, procRoot)
 
 	rule := strings.Repeat("─", 48)
-	workingScr := "● Running build...\nesc to cancel   auto · Gemini Carbon · high\n"
+	workingScr := "⠋ Running build...\nesc to cancel   auto · Gemini Carbon · high\n"
 	approvalScr := "Allow calling this tool?\n  mcp__docs\n> 1. Allow once\n  2. Deny\n"
 	pickerScr := "Quota limit reached\n> 1. Switch model\n  2. Dismiss\nEsc to close\n"
 	idleBoxScr := rule + "\n> \n" + rule + "\n? for shortcuts   auto · Gemini Carbon · high\n"

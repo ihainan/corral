@@ -265,15 +265,27 @@ func (s *Server) verifyAgyHerdrPanelForeground(ctx context.Context, sess *term.S
 func (s *Server) convoHerdrPanelKey(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket string, claude, agy, codex bool, key, digest string, wantPID, wantStart int64, outcome, reason *string, release func()) bool {
 	// P0-2: Never blindly trust a cached agy=false flag if the pane recently
 	// switched from Claude/shell to agy. Inspect live herdr foreground process
-	// info BEFORE deciding whether agy protections apply.
+	// info BEFORE deciding whether agy protections apply; when pane.process_info
+	// returns nil or an empty list, probe host /proc via runHerdrClaudeProbe.
 	livePI := s.herdrPaneProcessInfo(ctx, sess, socket, pane)
+	hasLiveFG := livePI != nil && len(livePI.ForegroundProcesses) > 0
 	liveAgy := false
-	if livePI != nil {
+	if hasLiveFG {
 		for _, pe := range livePI.ForegroundProcesses {
 			if isAgyProcessEntry(pe) {
 				liveAgy = true
 				break
 			}
+		}
+	} else if !agy {
+		probe, probed := s.runHerdrClaudeProbe(ctx, sess, socket, pane, "", 16)
+		if !probed || probe.noProc {
+			// Cannot verify foreground process over fast path; fall back to full
+			// convoPress + host /proc verification (without calling release).
+			return false
+		}
+		if canonicalAgentKind(probe.otherFGAgent) == "agy" {
+			liveAgy = true
 		}
 	}
 	effectiveAgy := agy || liveAgy
@@ -303,18 +315,19 @@ func (s *Server) convoHerdrPanelKey(w http.ResponseWriter, ctx context.Context, 
 		return true
 	}
 	paneCols := s.agyPaneCols(sess, pane)
-	if effectiveAgy || livePI == nil {
+	if effectiveAgy {
 		if liveCols, _ := herdrReadLivePaneCols(ctx, sess, socket, pane); liveCols >= 12 {
 			paneCols = liveCols
 			s.agyPaneColsCache.Store(sess.ID+"\x00"+pane, liveCols)
 		}
 	}
-	// Highest-priority P0 guard (runs unconditionally, even when cached agy=false):
-	// reject agy subagentApprovalCard always, and reject any unbound agy tool
-	// approval when effectiveAgy or when live foreground process could not be
-	// ruled out (livePI == nil).
+	// Highest-priority P0 guard:
+	// - Unconditionally reject agy subagentApprovalCard even when !effectiveAgy;
+	// - When effectiveAgy (confirmed by cache, pane.process_info, or /proc probe),
+	//   also reject any unbound agy tool approval / trust dialog before checking
+	//   lookDigest or agyEscPanelSafe.
 	_, plainLines := splitAgyScreenLines(string(raw))
-	if agyHasSubagentApprovalCard(plainLines) || ((effectiveAgy || livePI == nil) && agyHasSubagentApprovalOrUnboundApproval(raw, paneCols)) {
+	if agyHasSubagentApprovalCard(plainLines) || (effectiveAgy && agyHasSubagentApprovalOrUnboundApproval(raw, paneCols)) {
 		release()
 		*outcome, *reason = "refused", "agent_waiting"
 		writeError(w, http.StatusConflict, "agent_waiting", "an approval prompt is open; use the approval card or open the terminal")

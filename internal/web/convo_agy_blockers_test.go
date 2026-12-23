@@ -13,6 +13,7 @@ import (
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/term"
 )
 
 func TestAgyBlockersContractNuxResizeAndSubagentGuard(t *testing.T) {
@@ -286,6 +287,42 @@ func TestAgyBlockersContractNuxResizeAndSubagentGuard(t *testing.T) {
 			t.Fatalf("P0-1 AWK: dangling top fence got %q, want waiting", got)
 		}
 
+		// P0-1 r2: Orphan ~~~ above card + ~~~ inside box draft MUST NOT pair across boxTop to hide card!
+		orphanTildeDraftCard := "~~~\n╭─ Subagent approval ───────────────╮\n│ ↑/↓ navigate · 1-3 select · enter confirm · esc deny │\n╰───────────────────────────────────╯\n" + r80 + "\n> sample\n  ~~~\n" + r80 + "\n? for shortcuts   auto · Gemini Carbon · high\n"
+		if !agyHasSubagentApprovalOrUnboundApproval([]byte(orphanTildeDraftCard), 80) {
+			t.Fatal("P0-1 r2 Go: orphan ~~~ above + ~~~ inside box draft MUST still detect subagentApprovalCard")
+		}
+		if _, okBox := agyBoxWithCols([]byte(orphanTildeDraftCard), 80); okBox {
+			t.Fatal("P0-1 r2 Go: agyBoxWithCols MUST refuse when subagentApprovalCard sits above box")
+		}
+		if got := runGuard(orphanTildeDraftCard, true); got != "waiting" {
+			t.Fatalf("P0-1 r2 AWK guard: got %q, want waiting", got)
+		}
+		boxCmdR2 := exec.Command("sh", "-c", agyBoxPipe)
+		boxCmdR2.Env = append(boxCmdR2.Environ(), "pcols=80")
+		boxCmdR2.Stdin = strings.NewReader(orphanTildeDraftCard)
+		if boxOutR2, err := boxCmdR2.CombinedOutput(); err != nil || len(bytes.TrimSpace(boxOutR2)) != 0 {
+			t.Fatalf("P0-1 r2 AWK agyBoxPipe must return empty (refused), got err=%v out=%q", err, string(boxOutR2))
+		}
+
+		// P0-4 r2: Ordinary unbound tool approval above input box MUST also be rejected in Go + AWK!
+		toolApprAboveBox := "Run this command?\n  rm -rf /tmp/demo\n› 1. Yes, run command\n  2. No, cancel\nEnter confirm · Esc cancel\n" + idleBox
+		if !agyHasSubagentApprovalOrUnboundApproval([]byte(toolApprAboveBox), 80) {
+			t.Fatal("P0-4 r2 Go: ordinary unbound tool approval above input box MUST return true")
+		}
+		if _, okBox := agyBoxWithCols([]byte(toolApprAboveBox), 80); okBox {
+			t.Fatal("P0-4 r2 Go: agyBoxWithCols MUST refuse when ordinary tool approval sits above box")
+		}
+		if got := runGuard(toolApprAboveBox, true); got != "waiting" {
+			t.Fatalf("P0-4 r2 AWK guard: got %q, want waiting", got)
+		}
+		boxCmdTool := exec.Command("sh", "-c", agyBoxPipe)
+		boxCmdTool.Env = append(boxCmdTool.Environ(), "pcols=80")
+		boxCmdTool.Stdin = strings.NewReader(toolApprAboveBox)
+		if boxOutTool, err := boxCmdTool.CombinedOutput(); err != nil || len(bytes.TrimSpace(boxOutTool)) != 0 {
+			t.Fatalf("P0-4 r2 AWK agyBoxPipe must return empty, got err=%v out=%q", err, string(boxOutTool))
+		}
+
 		// P1-6: User draft "Explain subagent approval" inside PromptModel MUST NOT trip approval guard.
 		draftSubAppr := r80 + "\n> Explain subagent approval\n" + r80 + "\n? for shortcuts   auto · Gemini Carbon · high\n"
 		if agyHasSubagentApprovalOrUnboundApproval([]byte(draftSubAppr), 80) {
@@ -293,6 +330,15 @@ func TestAgyBlockersContractNuxResizeAndSubagentGuard(t *testing.T) {
 		}
 		if got := runGuard(draftSubAppr, true); got == "waiting" {
 			t.Fatalf("P1-6 AWK: input draft 'Explain subagent approval' must NOT return waiting")
+		}
+
+		// P1-6 r2: 3-divider ActiveItemsModel layout with "> esc deny" draft inside [div1..div2] MUST NOT be waiting!
+		threeDivEscDenyDraft := r80 + "\n> esc deny\n" + r80 + "\n  ● Agent(research)  Running · 1m\n" + r80 + "\n? for shortcuts   auto · Gemini Carbon · high\n"
+		if agyHasSubagentApprovalOrUnboundApproval([]byte(threeDivEscDenyDraft), 80) {
+			t.Fatal("P1-6 r2 Go: 3-divider '> esc deny' draft must NOT trigger approval guard")
+		}
+		if got := runGuard(threeDivEscDenyDraft, true); got == "waiting" {
+			t.Fatalf("P1-6 r2 AWK: 3-divider '> esc deny' draft must NOT return waiting")
 		}
 
 		// P0-4: Unbound tool approval above survey MUST beat survey in BOTH Go and AWK.
@@ -333,13 +379,16 @@ func TestAgyBlockersContractNuxResizeAndSubagentGuard(t *testing.T) {
 			t.Fatalf("P1-2 AWK: narrow survey with wrapped effort footer got %q, want survey", got)
 		}
 
-		// P1-7: Completed "● Tests passed (4s)" and input draft "> timeout (4s)" MUST NOT pass astop!
+		// P1-7: Completed "● Tests passed (4s)", "● Running tests is now complete.",
+		// input draft "> timeout (4s)", and 3-divider draft "  ⠋ Thinking... (4s)" MUST NOT pass astop!
 		for _, tc := range []struct {
 			name string
 			scr  string
 		}{
 			{"completed_assistant_4s", "● Tests passed (4s)\n" + r80 + "\n> \n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"},
+			{"completed_assistant_running_prose", "● Running tests is now complete.\n" + r80 + "\n> \n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"},
 			{"draft_timeout_4s", r80 + "\n> timeout (4s)\n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"},
+			{"three_divider_draft_spinner", r80 + "\n> hello\n  ⠋ Thinking... (4s)\n" + r80 + "\n? for shortcuts\n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"},
 		} {
 			if got := runGuard(tc.scr, true); got == "running" {
 				t.Fatalf("P1-7 AWK(%s): got running, want dialog (refused)", tc.name)
@@ -396,6 +445,55 @@ func TestAgyBlockersContractNuxResizeAndSubagentGuard(t *testing.T) {
 				t.Fatalf("P0-2 %s: handled=%v code=%d reason=%q released=%v sent=%d", tc.name, handled, rec.Code, reason, released, sentN)
 			}
 		}
+
+		// P0-2 r2: When cached agy=false and pane.process_info returns an empty
+		// ForegroundProcesses list, convoHerdrPanelKey MUST probe host /proc:
+		//   - probe reports otherfg=agy -> block approval with 409 (0 keys);
+		//   - probe reports noProc / unknown -> return handled=false without calling release().
+		hd.mu.Lock()
+		hd.procInfo["w1:p1"] = herdr.PaneProcessInfoResult{PaneID: "w1:p1", ForegroundProcesses: nil}
+		hd.sent = nil
+		hd.mu.Unlock()
+		hd.setScreen(toolApprScr)
+		hd.setRecent(toolApprScr)
+
+		notifyTimingMu.Lock()
+		origProbeHook := herdrReplyProbeHook
+		herdrReplyProbeHook = func(_ context.Context, _ *term.Session, _, _, _ string, _ int) (herdrClaudeProbeResult, bool) {
+			return herdrClaudeProbeResult{probed: true, otherFGAgent: "agy", otherFGPID: 501, otherFGStart: 601}, true
+		}
+		notifyTimingMu.Unlock()
+		t.Cleanup(func() {
+			notifyTimingMu.Lock()
+			herdrReplyProbeHook = origProbeHook
+			notifyTimingMu.Unlock()
+		})
+		recProbeAgy := httptest.NewRecorder()
+		outcome, reason := "", ""
+		released := false
+		handled := h.srv.convoHerdrPanelKey(recProbeAgy, context.Background(), sess, "w1:p1", hd.path, true, false, false, "enter", lookDigest([]byte(toolApprScr)), 0, 0, &outcome, &reason, func() { released = true })
+		hd.mu.Lock()
+		sentN := len(hd.sent)
+		hd.mu.Unlock()
+		if !handled || recProbeAgy.Code != http.StatusConflict || !released || sentN != 0 {
+			t.Fatalf("P0-2 r2 empty procInfo + /proc=agy: handled=%v code=%d reason=%q released=%v sent=%d", handled, recProbeAgy.Code, reason, released, sentN)
+		}
+
+		notifyTimingMu.Lock()
+		herdrReplyProbeHook = func(_ context.Context, _ *term.Session, _, _, _ string, _ int) (herdrClaudeProbeResult, bool) {
+			return herdrClaudeProbeResult{probed: true, noProc: true}, true
+		}
+		notifyTimingMu.Unlock()
+		recNoProc := httptest.NewRecorder()
+		outcome, reason = "", ""
+		released = false
+		handled = h.srv.convoHerdrPanelKey(recNoProc, context.Background(), sess, "w1:p1", hd.path, true, false, false, "enter", lookDigest([]byte(toolApprScr)), 0, 0, &outcome, &reason, func() { released = true })
+		hd.mu.Lock()
+		sentN = len(hd.sent)
+		hd.mu.Unlock()
+		if handled || released || sentN != 0 {
+			t.Fatalf("P0-2 r2 empty procInfo + /proc=noProc must fallback (handled=false, released=false, sent=0): got handled=%v released=%v sent=%d", handled, released, sentN)
+		}
 	})
 
 	t.Run("p1_8_screen_subview_split_pid_start_and_mandatory_pid_start_on_actions", func(t *testing.T) {
@@ -437,7 +535,19 @@ func TestAgyBlockersContractNuxResizeAndSubagentGuard(t *testing.T) {
 				if startF, _ := body["start"].(float64); startF <= 0 {
 					t.Fatalf("expected start > 0 in /screen response, got %v", body["start"])
 				}
+				if sessS, _ := body["session"].(string); sessS == "" {
+					t.Fatalf("expected non-empty session in /screen response, got %v", body["session"])
+				}
 			})
+		}
+
+		// P1-8 r2: close-dialog with empty session + valid pid/start/16-hex screen_digest must NOT fail 400!
+		_, admin2, _, _, id2 := setupHerdrAgyEnv(t, subDetailScr, func() []byte { return nil })
+		resCloseNoSess := admin2.do("POST", "/api/sessions/"+id2+"/conversation/close-dialog", map[string]any{
+			"pane": "w1:p1", "pid": 501, "start": 601, "screen_digest": agyScreenDigest16([]byte(subDetailScr)),
+		})
+		if resCloseNoSess.Status == http.StatusBadRequest {
+			t.Fatalf("close-dialog with empty session + valid pid/start/screen_digest must not return 400: body=%s", string(resCloseNoSess.Body))
 		}
 
 		// Mandatory (pid, start) enforcement on agy-trust and agy-dismiss-survey: missing pid/start MUST return 400!

@@ -1147,7 +1147,7 @@ func TestAgyClassfixV3CorraldMatrixAndGates(t *testing.T) {
 		t.Fatalf("parseGate(aescp:<dig>) = %+v", pg)
 	}
 
-	workingScr := "● Running tests...\nesc to cancel   auto · Gemini Carbon · high\n"
+	workingScr := "⠋ Running tests...\nesc to cancel   auto · Gemini Carbon · high\n"
 	approvalScr := "Allow access to this URL?\n  https://example.com\n> 1. Allow once\n  2. Deny\n"
 	pickerScr := "Quota limit reached\n> 1. Upgrade\n  2. Dismiss\nEsc to close\n"
 	btwScr := "BTW note\nPress Enter/Esc to dismiss\n"

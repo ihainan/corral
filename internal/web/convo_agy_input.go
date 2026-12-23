@@ -373,16 +373,6 @@ var (
 // cause false mismatches. Never applied to arbitrary text inside the input box.
 const agyCanonicalTopRule = "────────────"
 
-// agySurveyBox is the canonical 3-line virtual box emitted by agyBoxWithCols,
-// agyBoxPipe, and corrald when agy 1.6.1's idle ProactiveFeedbackModel survey
-// replaces PromptModel.View, enabling atomic '0' auto-skip under afree:<digest>.
-var agySurveyBox = []string{agyCanonicalTopRule, "?", agyCanonicalTopRule}
-
-var agySurveyBoxDigest = func() string {
-	sum := sha256.Sum256([]byte(strings.Join(agySurveyBox, "\n") + "\n"))
-	return hex.EncodeToString(sum[:])
-}()
-
 func isAgyVirtualSurveyBox(box []string) bool {
 	return len(box) == 3 && box[0] == agyCanonicalTopRule && box[1] == "?" && box[2] == agyCanonicalTopRule
 }
@@ -845,15 +835,12 @@ var (
 	agySubagentApprovalHeadRe = regexp.MustCompile(`(?i)\bsubagent\b.*(?:needs[ \t]+approval|waiting[ \t]+for[ \t]+approval|awaiting[ \t]+approval|tool[ \t]+confirmation|wants[ \t]+to[ \t]+run|requesting[ \t]+permission|approval[ \t]+required|pending[ \t]+approval)`)
 	agySubagentApproveTitleRe = regexp.MustCompile(`(?i)(?:subagent[ \t]+approval|approve[ \t]+subagent)`)
 	agyApprovalOptionOrCueRe  = regexp.MustCompile(`(?i)(?:^[ \t]*(?:[>›❯][ \t]*)?[0-9]+\.[ \t]+\S|^[ \t]*[>›❯][ \t]+(?:allow|approve|deny|reject|yes|no)\b|\b(?:allow once|allow always|deny|reject|confirm|cancel|1-[2-9][ \t]+select|enter[ \t]+confirm|esc(?:ape)?[ \t]+(?:to[ \t]+)?deny)\b)`)
+	agyToolApprOptionRe       = regexp.MustCompile(`(?i)^[ \t]*(?:[>›❯][ \t]*)?(?:[0-9]+\.[ \t]+\S|(?:yes|no|allow|deny|approve|reject)\b)`)
+	agyToolApprFooterCueRe    = regexp.MustCompile(`(?i)\b(?:enter[ \t]+confirm|esc(?:ape)?[ \t]+cancel|esc(?:ape)?[ \t]+(?:to[ \t]+)?deny|esc[ \t]+skip|esc[ \t]+later|tab[ \t]+amend)\b`)
+	agyToolApprQuestionRe     = regexp.MustCompile(`(?i)^[ \t]*question[ \t]+[0-9]+/[0-9]+`)
 	agyFenceLineRe            = regexp.MustCompile("^[ \t]*(?:```|~~~)")
 	agyCloseFenceLineRe       = regexp.MustCompile("^[ \t]*(?:```|~~~)[ \t]*$")
 	agyNuxCardLineRe          = regexp.MustCompile(`^[ \t]*┃`)
-	agyInFileSearchRe         = regexp.MustCompile(`(?i)(?:^[ \t]*(?:search|find)[ \t]*:|^[ \t]*[0-9]+[ \t]+of[ \t]+[0-9]+[ \t]+match(?:es)?\b|\b[0-9]+[ \t]+of[ \t]+[0-9]+[ \t]+match(?:es)?\b|\bno[ \t]+matches\b.*\besc\b|\breverse-i-search\b|\bsearch[ \t]+mode\b)`)
-	agyPositiveRunSpinnerRe   = regexp.MustCompile(`^[ \t]*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◑◒◓✽✢✳✶✻✼][ \t]*\S`)
-	agyPositiveRunVerbRe      = regexp.MustCompile(`(?i)(?:^|[ \t●○◐▸►▶])(?:running|thinking|working|generating|searching|reading|writing|editing|analyzing|planning|compacting|executing|calling|fetching|building|testing|streaming|waiting[ \t]+for)\b.*(?:\.\.\.|…|\([0-9]+[smh]|\([0-9]+m[ \t]*[0-9]+s\)|\[[0-9]{1,2}:[0-9]{2}|running|working|in[ \t]+progress)`)
-	agyPositiveRunBulletRe    = regexp.MustCompile(`(?i)^[ \t]*●[ \t]+(?:running|thinking|working|generating|searching|reading|writing|editing|analyzing|planning|compacting|executing|calling|run[ \t]*\()`)
-	agyPositiveRunStrictTimRe = regexp.MustCompile(`(?i)^[ \t]*(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◑◒◓✽✢✳✶✻✼]|[●○◐▸►▶][ \t]+)?(?:running|thinking|working|generating|searching|reading|writing|editing|analyzing|planning|compacting|executing|calling|fetching|building|testing|streaming|waiting[ \t]+for)\b.*(?:\([0-9]+s\)|\([0-9]+m[ \t]*[0-9]+s\))`)
-	agyPositiveRunQueuedRe    = regexp.MustCompile(`(?i)press[ \t]+(?:↑|up)[ \t]+to[ \t]+edit[ \t]+queued[ \t]+messages|alt\+m[ \t]+to[ \t]+send[ \t]+immediately`)
 	hex16Digest               = regexp.MustCompile(`^[0-9a-f]{16}$`)
 )
 
@@ -909,10 +896,6 @@ func agyTextHasSubagentApprovalHeader(s string) bool {
 	return agySubagentApprovalHeadRe.MatchString(s) || agySubagentApproveTitleRe.MatchString(s)
 }
 
-func agyTextMatchesSubagentApproval(s string) bool {
-	return agyTextHasSubagentApprovalActionBar(s)
-}
-
 func agyIsInsideFenceBefore(plainLines []string, idx int) bool {
 	fences := 0
 	for i := 0; i < idx && i < len(plainLines); i++ {
@@ -923,23 +906,30 @@ func agyIsInsideFenceBefore(plainLines []string, idx int) bool {
 	return fences%2 == 1
 }
 
-func agyIsInsideClosedFence(plainLines []string, idx int) bool {
+func agyIsInsideClosedFence(plainLines []string, idx, maxEnd int) bool {
 	if !agyIsInsideFenceBefore(plainLines, idx) {
 		return false
 	}
-	for j := idx + 1; j < len(plainLines); j++ {
-		if agyCloseFenceLineRe.MatchString(plainLines[j]) {
+	if maxEnd <= 0 || maxEnd > len(plainLines) {
+		maxEnd = len(plainLines)
+	}
+	for j := idx + 1; j < maxEnd; j++ {
+		lj := plainLines[j]
+		if strings.HasPrefix(lj, "• ") || agyCol0AssistantRe.MatchString(lj) {
+			return false
+		}
+		if agyCloseFenceLineRe.MatchString(lj) {
 			return true
 		}
 	}
 	return false
 }
 
-func agyIsInsideAssistantBubbleQuote(plainLines []string, idx int) bool {
+func agyIsInsideAssistantBubbleQuoteBounded(plainLines []string, idx, maxEnd int) bool {
 	if idx < 0 || idx >= len(plainLines) {
 		return false
 	}
-	if agyIsInsideClosedFence(plainLines, idx) {
+	if agyIsInsideClosedFence(plainLines, idx, maxEnd) {
 		return true
 	}
 	l := plainLines[idx]
@@ -963,6 +953,13 @@ func agyIsInsideAssistantBubbleQuote(plainLines []string, idx int) bool {
 	return false
 }
 
+func agyFenceMaxEndFor(n, idx, skipStart int) int {
+	if skipStart >= 0 && idx < skipStart {
+		return skipStart
+	}
+	return n
+}
+
 func agyBlockHasApprovalCueNear(plainLines []string, idx, skipStart, skipEnd int) bool {
 	n := len(plainLines)
 	lo := max(0, idx-8)
@@ -975,7 +972,7 @@ func agyBlockHasApprovalCueNear(plainLines []string, idx, skipStart, skipEnd int
 		if trimAgyASCIISpace(raw) == "" {
 			continue
 		}
-		if agyIsInsideAssistantBubbleQuote(plainLines, j) {
+		if agyIsInsideAssistantBubbleQuoteBounded(plainLines, j, agyFenceMaxEndFor(n, j, skipStart)) {
 			continue
 		}
 		clean := stripAgyCardBorders(raw)
@@ -1011,7 +1008,7 @@ func agyHasSubagentApprovalCardExcluding(plainLines []string, skipStart, skipEnd
 			continue
 		}
 		checked++
-		if agyIsInsideAssistantBubbleQuote(plainLines, i) {
+		if agyIsInsideAssistantBubbleQuoteBounded(plainLines, i, agyFenceMaxEndFor(n, i, skipStart)) {
 			prevClean = ""
 			prevIdx = -1
 			continue
@@ -1063,11 +1060,11 @@ func agyHasSubagentApprovalAboveBox(plainLines []string, top int) bool {
 		if trimAgyASCIISpace(raw) == "" {
 			break
 		}
-		if agyCol0AssistantRe.MatchString(raw) || agyFenceLineRe.MatchString(raw) {
+		if agyCol0AssistantRe.MatchString(raw) || strings.HasPrefix(raw, "• ") || agyFenceLineRe.MatchString(raw) {
 			break
 		}
 		scanned++
-		if agyIsInsideClosedFence(plainLines, i) {
+		if agyIsInsideClosedFence(plainLines, i, top) {
 			break
 		}
 		clean := stripAgyCardBorders(raw)
@@ -1097,6 +1094,92 @@ func agyHasSubagentApprovalAboveBox(plainLines []string, top int) bool {
 		prevIdx = i
 	}
 	return false
+}
+
+func agyHasUnboundToolApprovalAboveBox(plainLines []string, top int) bool {
+	if top <= 0 || top > len(plainLines) {
+		return false
+	}
+	i := top - 1
+	blanks := 0
+	for i >= 0 && trimAgyASCIISpace(plainLines[i]) == "" {
+		blanks++
+		if blanks > 2 {
+			return false
+		}
+		i--
+	}
+	scanned := 0
+	hasAskHdr := false
+	hasOpt := false
+	hasFooter := false
+	hasAllowOnce := false
+	hasAllowPeer := false
+	prevClean := ""
+	prevIdx := -1
+	for ; i >= 0 && scanned < 24; i-- {
+		raw := plainLines[i]
+		if trimAgyASCIISpace(raw) == "" {
+			prevClean = ""
+			prevIdx = -1
+			continue
+		}
+		if agyCol0AssistantRe.MatchString(raw) || strings.HasPrefix(raw, "• ") {
+			break
+		}
+		if agyFenceLineRe.MatchString(raw) {
+			if agyIsInsideClosedFence(plainLines, i, top) {
+				break
+			}
+			continue
+		}
+		if strings.HasPrefix(raw, "> ") || strings.HasPrefix(raw, ">\t") {
+			continue
+		}
+		scanned++
+		if agyIsInsideClosedFence(plainLines, i, top) {
+			continue
+		}
+		clean := stripAgyCardBorders(raw)
+		low := strings.ToLower(clean)
+		for _, w := range agyStrongAsking {
+			if strings.Contains(low, w) {
+				hasAskHdr = true
+				break
+			}
+		}
+		if agyToolApprQuestionRe.MatchString(clean) {
+			hasAskHdr = true
+		}
+		if prevClean != "" && prevIdx == i+1 && clean != "" {
+			sp := strings.ToLower(clean + " " + prevClean)
+			tight := strings.ToLower(clean + prevClean)
+			for _, w := range agyStrongAsking {
+				if strings.Contains(sp, w) || strings.Contains(tight, w) {
+					hasAskHdr = true
+					break
+				}
+			}
+		}
+		if agyToolApprOptionRe.MatchString(clean) {
+			hasOpt = true
+		}
+		if agyToolApprFooterCueRe.MatchString(clean) {
+			hasFooter = true
+		}
+		if strings.Contains(low, "allow once") {
+			hasAllowOnce = true
+		}
+		if strings.Contains(low, "allow always") || strings.Contains(low, "deny") || strings.Contains(low, "reject") || strings.Contains(low, "confirm") || strings.Contains(low, "skip") {
+			hasAllowPeer = true
+		}
+		prevClean = clean
+		prevIdx = i
+	}
+	if hasAllowOnce && hasAllowPeer {
+		return true
+	}
+	return hasOpt && (hasAskHdr || hasFooter) && (hasAskHdr && hasFooter || hasAllowOnce)
 }
 
 // agyFeedbackSurveyFooterStart reports whether plainLines (when no PromptModel
@@ -2168,59 +2251,6 @@ func agyFooterLooksLikePicker(tail []string) bool {
 	return hasNav && hasEsc
 }
 
-func agyHasPositiveRunningEvidence(bodyLines, footerLines []string) bool {
-	for _, l := range footerLines {
-		if agyPositiveRunQueuedRe.MatchString(l) || agyActiveItemRowRe.MatchString(l) || agyActiveSummaryRe.MatchString(l) {
-			return true
-		}
-	}
-	checked := 0
-	for i := len(bodyLines) - 1; i >= 0 && checked < 24; i-- {
-		l := bodyLines[i]
-		if trimAgyASCIISpace(l) == "" {
-			continue
-		}
-		checked++
-		if agyWorkingCancelRe.MatchString(l) || isAgyDivider(l) {
-			continue
-		}
-		if strings.HasPrefix(l, "• ") || agyHasCol0Chevron(l) {
-			continue
-		}
-		if agyCol0AssistantRe.MatchString(l) {
-			if agyPositiveRunBulletRe.MatchString(l) || agyActiveItemRowRe.MatchString(l) {
-				return true
-			}
-			continue
-		}
-		if agyPositiveRunSpinnerRe.MatchString(l) ||
-			agyPositiveRunVerbRe.MatchString(l) ||
-			agyPositiveRunStrictTimRe.MatchString(l) ||
-			agyPositiveRunQueuedRe.MatchString(l) ||
-			agyActiveItemRowRe.MatchString(l) ||
-			agyActiveSummaryRe.MatchString(l) {
-			return true
-		}
-	}
-	return false
-}
-
-func agyHasAutocompleteOrInFileSearch(lines []string) bool {
-	checked := 0
-	for i := len(lines) - 1; i >= 0 && checked < 20; i-- {
-		l := lines[i]
-		if trimAgyASCIISpace(l) == "" {
-			continue
-		}
-		checked++
-		low := strings.ToLower(l)
-		if strings.Contains(low, "tab complete") || agyInFileSearchRe.MatchString(l) {
-			return true
-		}
-	}
-	return false
-}
-
 // agyEscPanelSafe reports whether an agy screen is currently showing an active
 // non-input, non-working, non-approval panel where pressing Esc is safe (has
 // NOT closed back to PromptModel, entered a working turn, or opened an
@@ -2265,7 +2295,7 @@ func agyHasSubagentApprovalOrUnboundApproval(raw []byte, paneCols int) bool {
 	}
 	rawLines, plainLines := splitAgyScreenLines(body)
 	if top, bot, _, hasRawBox := agyBoxBoundsWithPromptColsOpt(rawLines, plainLines, paneCols, false); hasRawBox {
-		return agyHasSubagentApprovalAboveBox(plainLines, top) || agyHasSubagentApprovalCardExcluding(plainLines, top, bot)
+		return agyHasSubagentApprovalAboveBox(plainLines, top) || agyHasUnboundToolApprovalAboveBox(plainLines, top) || agyHasSubagentApprovalCardExcluding(plainLines, top, bot)
 	}
 	if agyHasSubagentApprovalCard(plainLines) {
 		return true
@@ -2525,7 +2555,7 @@ func agyBoxBoundsWithPromptColsOpt(rawLines, plainLines []string, paneCols int, 
 			return 0, 0, 0, false
 		}
 		if pi, found := agyBoxPromptLine(plainLines, r, candBot); found {
-			if checkSubagentAbove && agyHasSubagentApprovalAboveBox(plainLines, r) {
+			if checkSubagentAbove && (agyHasSubagentApprovalAboveBox(plainLines, r) || agyHasUnboundToolApprovalAboveBox(plainLines, r)) {
 				return 0, 0, 0, false
 			}
 			if isAutocomplete && !agyBoxSpanHasUserDraft(rawLines, plainLines, r, pi, candBot) {
@@ -3156,11 +3186,14 @@ function is_sa_cue_box(s,  low) {
   if (low ~ /(allow once|allow always|(^|[^a-z0-9_])(deny|reject|confirm|cancel)([^a-z0-9_]|$)|1-[2-9][ 	]+select|enter[ 	]+confirm|esc(ape)?[ 	]+(to[ 	]+)?deny)/) return 1
   return 0
 }
-function inside_closed_fence_box(idx,  i, fc, j) {
+function inside_closed_fence_box(idx, max_e,  i, fc, j) {
   fc = 0
   for (i = 1; i < idx; i++) if (pl[i] ~ /^[ 	]*(\140\140\140|~~~)/) fc++
   if ((fc % 2) != 1) return 0
-  for (j = idx + 1; j <= NR; j++) if (pl[j] ~ /^[ 	]*(\140\140\140|~~~)[ 	]*$/) return 1
+  for (j = idx + 1; j <= max_e; j++) {
+    if (pl[j] ~ /^(\342\200\242|\342\227\217)[ 	]/) return 0
+    if (pl[j] ~ /^[ 	]*(\140\140\140|~~~)[ 	]*$/) return 1
+  }
   return 0
 }
 function has_subagent_appr_above(top,  i, bl, sc, pc, pi_prev, cl, hh, hc) {
@@ -3169,9 +3202,9 @@ function has_subagent_appr_above(top,  i, bl, sc, pc, pi_prev, cl, hh, hc) {
   sc = 0; pc = ""; pi_prev = 0; hh = 0; hc = 0
   for (; i >= 1 && sc < 16; i--) {
     if (pl[i] ~ /^[ 	]*$/) break
-    if (pl[i] ~ /^\342\227\217[ 	]/ || pl[i] ~ /^[ 	]*(\140\140\140|~~~)/) break
+    if (pl[i] ~ /^\342\227\217[ 	]/ || pl[i] ~ /^\342\200\242[ 	]/ || pl[i] ~ /^[ 	]*(\140\140\140|~~~)/) break
     sc++
-    if (inside_closed_fence_box(i)) break
+    if (inside_closed_fence_box(i, top - 1)) break
     cl = strip_card_b(pl[i])
     if (is_sa_bar_box(cl)) return 1
     if (is_sa_hdr_box(cl)) hh = 1
@@ -3184,6 +3217,29 @@ function has_subagent_appr_above(top,  i, bl, sc, pc, pi_prev, cl, hh, hc) {
     pc = cl; pi_prev = i
   }
   return 0
+}
+function has_tool_appr_above(top,  i, bl, sc, hh, ho, hf, hao, hap, pc, pi_p, cl, low) {
+  i = top - 1; bl = 0
+  while (i >= 1 && pl[i] ~ /^[ 	]*$/) { bl++; if (bl > 2) return 0; i-- }
+  sc = 0; hh = 0; ho = 0; hf = 0; hao = 0; hap = 0; pc = ""; pi_p = 0
+  for (; i >= 1 && sc < 24; i--) {
+    if (pl[i] ~ /^[ 	]*$/) { pc = ""; pi_p = 0; continue }
+    if (pl[i] ~ /^\342\227\217[ 	]/ || pl[i] ~ /^\342\200\242[ 	]/) break
+    if (pl[i] ~ /^[ 	]*(\140\140\140|~~~)/) { if (inside_closed_fence_box(i, top - 1)) break; continue }
+    if (pl[i] ~ /^>[ 	]/) continue
+    sc++
+    if (inside_closed_fence_box(i, top - 1)) continue
+    cl = strip_card_b(pl[i]); low = tolower(cl)
+    if (is_modal_phrase(low) || low ~ /^[ 	]*question[ 	]+[0-9]+\/[0-9]+/) hh = 1
+    if (pc != "" && pi_p == i + 1 && cl != "" && (is_modal_phrase(tolower(cl " " pc)) || is_modal_phrase(tolower(cl pc)))) hh = 1
+    if (cl ~ /^[ 	]*((>|\342\200\272|\342\235\257)[ 	]*)?([0-9]+\.[ 	]+[^ 	]|(Yes|No|Allow|Deny|Approve|Reject|yes|no|allow|deny|approve|reject)([^a-zA-Z0-9_]|$))/) ho = 1
+    if (low ~ /(enter[ 	]+confirm|esc(ape)?[ 	]+cancel|esc(ape)?[ 	]+(to[ 	]+)?deny|esc[ 	]+skip|esc[ 	]+later|tab[ 	]+amend)/) hf = 1
+    if (index(low, "allow once") > 0) hao = 1
+    if (low ~ /(allow always|deny|reject|confirm|skip)/) hap = 1
+    pc = cl; pi_p = i
+  }
+  if (hao && hap) return 1
+  return (ho && (hh || hf) && ((hh && hf) || hao))
 }
 function is_grey_256(s,  n) {
   if (s !~ /^[0-9]+$/) return 0
@@ -3328,7 +3384,7 @@ function emit_prompt_box(canon,  ws, i, cand_bot, fn, has_tab, has_ud, prev_nb, 
     if (r < 1 || cand_bot - r < 2) return 0
     pi = find_prompt(r, cand_bot)
     if (pi > 0) {
-      if (has_subagent_appr_above(r)) return 0
+      if (has_subagent_appr_above(r) || has_tool_appr_above(r)) return 0
       if (has_tab && !span_has_draft(r, pi, cand_bot)) return 0
       if (!is_plain_rule(pl[r])) print canon
       else print pl[r]
@@ -3529,13 +3585,20 @@ function in_fence(idx,  i, fc) {
   for (i = 1; i < idx; i++) if (pl[i] ~ /^[ 	]*(\140\140\140|~~~)/) fc++
   return (fc % 2) == 1
 }
-function in_closed_fence(idx,  j) {
+function in_closed_fence(idx, max_e,  j) {
   if (!in_fence(idx)) return 0
-  for (j = idx + 1; j <= NR; j++) if (pl[j] ~ /^[ 	]*(\140\140\140|~~~)[ 	]*$/) return 1
+  for (j = idx + 1; j <= max_e; j++) {
+    if (pl[j] ~ /^(\342\200\242|\342\227\217)[ 	]/) return 0
+    if (pl[j] ~ /^[ 	]*(\140\140\140|~~~)[ 	]*$/) return 1
+  }
   return 0
 }
-function in_asst_quote(idx,  l, j, lj) {
-  if (in_closed_fence(idx)) return 1
+function fence_max_e(idx, slo) {
+  if (slo > 0 && idx < slo) return slo - 1
+  return NR
+}
+function in_asst_quote(idx, max_e,  l, j, lj) {
+  if (in_closed_fence(idx, max_e)) return 1
   l = pl[idx]
   if (l ~ /(\342\224\202|\342\224\203|\342\225\255|\342\224\214)/) return 0
   if (l ~ /^\342\227\217[ 	]/) return 1
@@ -3554,7 +3617,7 @@ function has_sa_cue_near(idx, slo, shi,  lo, hi, j, cl) {
   for (j = lo; j <= hi; j++) {
     if (slo > 0 && j >= slo && j <= shi) continue
     if (pl[j] ~ /^[ 	]*$/) continue
-    if (in_asst_quote(j)) continue
+    if (in_asst_quote(j, fence_max_e(j, slo))) continue
     cl = strip_cb(pl[j])
     if (is_sa_bar(cl) || is_sa_cue(cl)) return 1
   }
@@ -3566,7 +3629,7 @@ function has_subagent_appr(slo, shi,  i, ch, pc, pi_p, cl) {
     if (slo > 0 && i >= slo && i <= shi) { pc = ""; pi_p = 0; continue }
     if (pl[i] ~ /^[ 	]*$/) { pc = ""; pi_p = 0; continue }
     ch++
-    if (in_asst_quote(i)) { pc = ""; pi_p = 0; continue }
+    if (in_asst_quote(i, fence_max_e(i, slo))) { pc = ""; pi_p = 0; continue }
     cl = strip_cb(pl[i])
     if (is_sa_bar(cl)) return 1
     if (is_sa_hdr(cl) && has_sa_cue_near(i, slo, shi)) return 1
@@ -3577,6 +3640,29 @@ function has_subagent_appr(slo, shi,  i, ch, pc, pi_p, cl) {
     pc = cl; pi_p = i
   }
   return 0
+}
+function has_tool_appr_above(top,  i, bl, sc, hh, ho, hf, hao, hap, pc, pi_p, cl, low) {
+  i = top - 1; bl = 0
+  while (i >= 1 && pl[i] ~ /^[ 	]*$/) { bl++; if (bl > 2) return 0; i-- }
+  sc = 0; hh = 0; ho = 0; hf = 0; hao = 0; hap = 0; pc = ""; pi_p = 0
+  for (; i >= 1 && sc < 24; i--) {
+    if (pl[i] ~ /^[ 	]*$/) { pc = ""; pi_p = 0; continue }
+    if (pl[i] ~ /^\342\227\217[ 	]/ || pl[i] ~ /^\342\200\242[ 	]/) break
+    if (pl[i] ~ /^[ 	]*(\140\140\140|~~~)/) { if (in_closed_fence(i, top - 1)) break; continue }
+    if (pl[i] ~ /^>[ 	]/) continue
+    sc++
+    if (in_closed_fence(i, top - 1)) continue
+    cl = strip_cb(pl[i]); low = tolower(cl)
+    if (is_ask(low) || low ~ /^[ 	]*question[ 	]+[0-9]+\/[0-9]+/) hh = 1
+    if (pc != "" && pi_p == i + 1 && cl != "" && (is_ask(tolower(cl " " pc)) || is_ask(tolower(cl pc)))) hh = 1
+    if (cl ~ /^[ 	]*((>|\342\200\272|\342\235\257)[ 	]*)?([0-9]+\.[ 	]+[^ 	]|(Yes|No|Allow|Deny|Approve|Reject|yes|no|allow|deny|approve|reject)([^a-zA-Z0-9_]|$))/) ho = 1
+    if (low ~ /(enter[ 	]+confirm|esc(ape)?[ 	]+cancel|esc(ape)?[ 	]+(to[ 	]+)?deny|esc[ 	]+skip|esc[ 	]+later|tab[ 	]+amend)/) hf = 1
+    if (index(low, "allow once") > 0) hao = 1
+    if (low ~ /(allow always|deny|reject|confirm|skip)/) hap = 1
+    pc = cl; pi_p = i
+  }
+  if (hao && hap) return 1
+  return (ho && (hh || hf) && ((hh && hf) || hao))
 }
 function has_search_or_ac(max_i,  i, ch, low) {
   ch = 0
@@ -3593,7 +3679,6 @@ function has_pos_run_foot(min_i, max_i,  i, low) {
   for (i = min_i; i <= max_i; i++) {
     low = tolower(pl[i])
     if (low ~ /(press[ 	]+(\342\206\221|up)[ 	]+to[ 	]+edit[ 	]+queued[ 	]+messages|alt\+m[ 	]+to[ 	]+send[ 	]+immediately)/) return 1
-    if (low ~ /^\342\227\217[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|(.*[ 	]+)?\((running|working|queued|in progress)\)[ 	]*$)/) return 1
     if (low ~ /^([ 	]+\342\227\217|[ 	]*(\342\227\220|\342\227\213|\342\227\214|\342\226\270|\342\226\272|\342\226\266))[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|.*[ 	]+(running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ 	]*$)/) return 1
     if (low ~ /^[ 	]*(\302\267[ 	]*)?[0-9]+[ 	]+(background[ 	]+tasks?|task\(s\)|subagents?)([^a-z0-9_]|$)/) return 1
   }
@@ -3606,15 +3691,10 @@ function has_pos_run(max_i,  i, ch, l, low) {
     if (l ~ /^[ 	]*$/) continue
     ch++
     if (is_wc(l) || is_div(l)) continue
-    if (l ~ /^\342\200\242[ 	]/ || l ~ /^[>!:]([ 	]|$)/) continue
+    if (l ~ /^\342\227\217[ 	]/ || l ~ /^\342\200\242[ 	]/ || l ~ /^[>!:]([ 	]|$)/) continue
     low = tolower(l)
-    if (l ~ /^\342\227\217[ 	]/) {
-      if (low ~ /^\342\227\217[ 	]+(running|thinking|working|generating|searching|reading|writing|editing|analyzing|planning|compacting|executing|calling|run[ 	]*\()/) return 1
-      if (low ~ /^\342\227\217[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|(.*[ 	]+)?\((running|working|queued|in progress)\)[ 	]*$)/) return 1
-      continue
-    }
     if (l ~ /^[ 	]*(\342\240[\200-\277]|\342\241[\200-\277]|\342\227\220|\342\227\221|\342\227\222|\342\227\223|\342\234\275|\342\234\242|\342\234\263|\342\234\266|\342\234\273|\342\234\274)[ 	]*[^ 	]/) return 1
-    if (low ~ /(^|[ 	]|\342\227\217|\342\227\213|\342\227\220|\342\226\270|\342\226\272|\342\226\266)(running|thinking|working|generating|searching|reading|writing|editing|analyzing|planning|compacting|executing|calling|fetching|building|testing|streaming|waiting[ 	]+for)([^a-z0-9_]|$).*(\.\.\.|\342\200\246|\([0-9]+[smh]|\([0-9]+m[ 	]*[0-9]+s\)|\[[0-9][0-9]?:[0-9][0-9]|running|working|in[ 	]+progress)/) return 1
+    if (low ~ /(^|[ 	]|\342\227\213|\342\227\220|\342\226\270|\342\226\272|\342\226\266)(running|thinking|working|generating|searching|reading|writing|editing|analyzing|planning|compacting|executing|calling|fetching|building|testing|streaming|waiting[ 	]+for)([^a-z0-9_]|$).*(\.\.\.|\342\200\246|\([0-9]+[smh]|\([0-9]+m[ 	]*[0-9]+s\)|\[[0-9][0-9]?:[0-9][0-9]|running|working|in[ 	]+progress)/) return 1
     if (low ~ /(press[ 	]+(\342\206\221|up)[ 	]+to[ 	]+edit[ 	]+queued[ 	]+messages|alt\+m[ 	]+to[ 	]+send[ 	]+immediately)/) return 1
     if (low ~ /^([ 	]+\342\227\217|[ 	]*(\342\227\220|\342\227\213|\342\227\214|\342\226\270|\342\226\272|\342\226\266))[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|.*[ 	]+(running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ 	]*$)/) return 1
     if (low ~ /^[ 	]*(\302\267[ 	]*)?[0-9]+[ 	]+(background[ 	]+tasks?|task\(s\)|subagents?)([^a-z0-9_]|$)/) return 1
@@ -3696,17 +3776,26 @@ function is_survey_strict(  ws, end_i, skipped, i, nb, canon, clen, acc, bsq, ss
 { pl[NR] = strip_sgr($0) }
 END {
   if (boxed == 1) {
-    has_wc_b = 0; bot_d = 0; top_d = 0
+    has_wc_b = 0; bot_d = 0; top_d = 0; cand_b = 0
     for (i = NR; i >= 1; i--) {
       if (pl[i] ~ /^[ 	]*$/) continue
-      if (is_div(pl[i])) { bot_d = i; break }
+      if (is_div(pl[i])) { cand_b = i; break }
     }
-    if (bot_d >= 3) {
-      for (i = bot_d - 1; i >= 1 && bot_d - i <= 88; i--) {
-        if (is_div(pl[i])) { top_d = i; break }
+    for (sh = 0; sh <= 2 && cand_b >= 3; sh++) {
+      r_d = 0
+      for (i = cand_b - 1; i >= 1 && cand_b - i <= 88; i--) {
+        if (is_div(pl[i])) { r_d = i; break }
       }
+      if (r_d < 1 || cand_b - r_d < 2) break
+      found_p = 0
+      for (i = r_d + 1; i < cand_b; i++) {
+        if (pl[i] ~ /^[>!:]([ 	]|$)/) { found_p = 1; break }
+      }
+      if (found_p) { top_d = r_d; bot_d = cand_b; break }
+      cand_b = r_d
     }
     if (has_subagent_appr(top_d, bot_d)) { print "waiting"; exit }
+    if (top_d > 0 && has_tool_appr_above(top_d)) { print "waiting"; exit }
     if (bot_d < 3 || top_d < 1) { print "dialog"; exit }
     for (i = NR; i > bot_d; i--) {
       if (pl[i] ~ /^[ 	]*$/) continue
@@ -3900,7 +3989,7 @@ function append_path(cur, seg, ls, bi) {
   if (ls > bi && substr(cur, length(cur), 1) != " " && substr(cur, length(cur), 1) != "/") return cur " " seg
   return cur seg
 }
-function is_rule(s) { return (s ~ /^[ 	]*(\342\224\200|\342\224\201|\342\225\220){4,}[ 	]*$/) }
+function is_rule(s,  t) { t = trim_sp(s); return (length(t) >= 12 && t ~ /^(\342\224\200|\342\224\201|\342\225\220)+$/) }
 function is_trust_hdr(s,  low) {
   low = tolower(s)
   return (index(low, "do you trust the contents of this project?") > 0 || index(low, "do you trust the files in this folder?") > 0)

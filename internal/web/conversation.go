@@ -7330,6 +7330,7 @@ agy_recover_mode() {
   [ -n "$box" ] && [ "$agy_chev" = '>' ] || exit 27
   if printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then exit 27; fi
 }
+AGYBOXHELPERS_BLOCK
 AGYCLEARDRAFT_BLOCK
 # (Before the paste: its box as it was, empty or a greyed suggestion — only
 # where the screen shows Claude Code's own conversation box. When the greyed
@@ -7856,6 +7857,27 @@ fi`
 	isReplyGate := strings.Contains(gate, "reply")
 	isAgyGate := isAgyBoxGate || isAgyGuardGate || strings.HasPrefix(gate, "areply:") || strings.HasPrefix(gate, "areplyv2:")
 
+	subAgyBoxHelpers := `_agy_box_has_attach() { return 1; }
+_agy_box_has_folded() { return 1; }
+_agy_box_has_draft() { return 1; }`
+	if isAgyBoxGate {
+		subAgyBoxHelpers = `_agy_box_has_attach() {
+  _att=$(printf '\360\237\223\216')
+  case $1 in *"$_att"*) return 0 ;; esac
+  return 1
+}
+_agy_box_has_folded() {
+  printf '%s\n' "$1" | LC_ALL=C awk '{a[NR]=$0} END {pi=0; for(i=2;i<NR;i++) if(a[i]~/^[>!:]([ 	]|$)/){pi=i;break}; if(!pi)exit 1; for(i=2;i<pi;i++) if(a[i]~/^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/)exit 0; if(pi+1<NR&&a[pi]~/^[>!:][ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?\t$/)exit 0; for(i=pi+1;i<NR;i++) if(a[i]~/^[ 	]*\342\206\223[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/)exit 0; exit 1}'
+}
+_agy_box_has_draft() {
+  [ -n "$box" ] && [ "$agy_chev" = '>' ] || return 1
+  if printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then return 0; fi
+  if _agy_box_has_folded "$box"; then return 0; fi
+  if _agy_box_has_attach "$box"; then return 0; fi
+  return 1
+}`
+	}
+
 	subAgyClearDraft := "agy_clear_draft() { exit 4; }"
 	if strings.HasPrefix(gate, "abox:") {
 		subAgyClearDraft = `_agy_clear_pass() {
@@ -7923,21 +7945,6 @@ _agy_footer_has_vim() {
     }
     exit 1
   }'
-}
-_agy_box_has_attach() {
-  _att=$(printf '\360\237\223\216')
-  case $1 in *"$_att"*) return 0 ;; esac
-  return 1
-}
-_agy_box_has_folded() {
-  printf '%s\n' "$1" | LC_ALL=C awk '{a[NR]=$0} END {pi=0; for(i=2;i<NR;i++) if(a[i]~/^[>!:]([ 	]|$)/){pi=i;break}; if(!pi)exit 1; for(i=2;i<pi;i++) if(a[i]~/^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/)exit 0; if(pi+1<NR&&a[pi]~/^[>!:][ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?\t$/)exit 0; for(i=pi+1;i<NR;i++) if(a[i]~/^[ 	]*\342\206\223[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/)exit 0; exit 1}'
-}
-_agy_box_has_draft() {
-  [ -n "$box" ] && [ "$agy_chev" = '>' ] || return 1
-  if printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then return 0; fi
-  if _agy_box_has_folded "$box"; then return 0; fi
-  if _agy_box_has_attach "$box"; then return 0; fi
-  return 1
 }
 agy_clear_draft() {
   [ "$gate" = abox ] || exit 4
@@ -8385,8 +8392,8 @@ reply_check_same() {
 }`
 	}
 
+	script = strings.ReplaceAll(script, "AGYBOXHELPERS_BLOCK", subAgyBoxHelpers)
 	script = strings.ReplaceAll(script, "AGYCLEARDRAFT_BLOCK", subAgyClearDraft)
-	script = strings.ReplaceAll(script, "CHECKCLAUDEINST_BLOCK", subCheckClaudeInst)
 	script = strings.ReplaceAll(script, "AGYSURVEYTRUST_BLOCK", subAgySurveyTrust)
 	script = strings.ReplaceAll(script, "REPLYCHECK_BLOCK", subReplyCheck)
 	subAgyBox, subAgyHasText, subAgyMeta, subAgyGuard := compactAwkPipe(agyBoxPipe), compactAwkPipe(agyBoxHasTextPipe), compactAwkPipe(agyBoxMetaPipe), compactAwkPipe(agyScreenGuardPipe)
@@ -8488,6 +8495,7 @@ reply_check_same() {
 	script = strings.ReplaceAll(script, "BOXAWK", subBoxAwk)
 	script = strings.ReplaceAll(script, "SQUEEZEAWK", subSqueezeAwk)
 	script = compactConvoShellScript(script)
+	script = strings.ReplaceAll(script, "CHECKCLAUDEINST_BLOCK", subCheckClaudeInst)
 	cmd := "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(session) + " " + sshx.QuoteShell(pane) + " " +
 		strconv.FormatInt(pid, 10) + " " + strconv.FormatInt(start, 10) + " " + n + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(sid) + " " + strconv.Itoa(max(0, min(read, 60))) + " " + sshx.QuoteShell(gate) + " " + sshx.QuoteShell(inst.ID) + " " + sshx.QuoteShell(inst.LogPath)
 	for _, k := range keys {
@@ -9239,6 +9247,9 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			writeError(w, http.StatusBadRequest, "bad_request", "the pane, the process (and, to send, a message) are required")
 		}
 		return
+	}
+	if what == "close_dialog" && b.Session == "" && b.PID > 0 && b.Start > 0 && hex16Digest.MatchString(b.ScreenDigest) {
+		b.Session = convoNoSession
 	}
 	if b.PID <= 0 || b.Start <= 0 || !(convoUUID.MatchString(b.Session) || ocSessionID.MatchString(b.Session) || devinSessionID.MatchString(b.Session)) ||
 		(sess.CurrentPersistence() == "herdr" && !herdrPane.MatchString(b.Pane)) || (sess.CurrentPersistence() == "tmux" && !tmuxPane.MatchString(b.Pane)) {

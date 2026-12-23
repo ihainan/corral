@@ -725,6 +725,46 @@ function findEls(node, pred, out = []) {
   assert.equal(apiCalls[1].body.pid, undefined, 'stale pid must be cleared when fresh screen omits pid')
   assert.equal(apiCalls[1].body.start, undefined, 'stale start must be cleared when fresh screen omits start')
 
+  // P1-8 edge case: HerdrAgent with omitted/empty session MUST still include a valid session field
+  // (falling back to /screen's session when present, else NO_SESSION zero UUID) in close-dialog / agy-trust / agy-dismiss-survey.
+  apiCalls.length = 0
+  mockScreenResp = { text: 'detail', digest: 'd-nosess', pid: 4242, start: 987654, screen_digest: HEX16 }
+  const htNoSess = targetMod.herdrTarget('s1', { pane_id: 'w1:p1', agent: 'agy' })
+  await htNoSess.screen()
+  await htNoSess.agyCloseDialog({ screen_digest: HEX16 })
+  await htNoSess.agyTrust({ workspace_path: '/home/user/projects/demo', trust_digest: HEX16, action: 'trust' })
+  await htNoSess.agyDismissSurvey({ survey_digest: HEX16 })
+  assert.deepEqual(apiCalls[1], {
+    method: 'POST',
+    path: '/api/sessions/s1/conversation/close-dialog',
+    body: {
+      pane: 'w1:p1',
+      session: '00000000-0000-0000-0000-000000000000',
+      screen_digest: HEX16,
+      pid: 4242,
+      start: 987654,
+    },
+  })
+  assert.equal(apiCalls[2].body.session, '00000000-0000-0000-0000-000000000000')
+  assert.equal(apiCalls[3].body.session, '00000000-0000-0000-0000-000000000000')
+
+  // When /screen provides session while HerdrAgent.session is absent, forward /screen's session.
+  apiCalls.length = 0
+  mockScreenResp = { text: 'detail', digest: 'd-withsess', pid: 4242, start: 987654, screen_digest: HEX16, session: 'screen-sess-9' }
+  await htNoSess.screen()
+  await htNoSess.agyCloseDialog({ screen_digest: HEX16 })
+  assert.deepEqual(apiCalls[1], {
+    method: 'POST',
+    path: '/api/sessions/s1/conversation/close-dialog',
+    body: {
+      pane: 'w1:p1',
+      session: 'screen-sess-9',
+      screen_digest: HEX16,
+      pid: 4242,
+      start: 987654,
+    },
+  })
+
   // convoTarget must never overwrite bind.pid / bind.start with undefined.
   apiCalls.length = 0
   const ct = targetMod.convoTarget('sess-2', { pane: 'w2:p1', pid: 777, start: 888999, session: 'conv-2', agent: 'agy' })

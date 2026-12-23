@@ -246,7 +246,9 @@ func TestPaneSendAgySurveyTrustStrictStopAndSubagentGuard(t *testing.T) {
 			{"in_file_search_with_esc_cancel", "Search: foo (1 of 3 matches)\nesc to cancel\n"},
 			{"survey_with_esc_cancel", "How's the CLI experience so far? Help us improve:\n[1] Good  [2] Fine  [3] Bad  [0] Skip\nesc to cancel   auto · Gemini Carbon\n"},
 			{"p1_7_completed_assistant_4s_not_running", "● Tests passed (4s)\n" + r80 + "\n> \n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"},
+			{"p1_7_completed_assistant_running_prose_not_running", "● Running tests is now complete.\n" + r80 + "\n> \n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"},
 			{"p1_7_input_draft_4s_not_running", r80 + "\n> timeout (4s)\n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"},
+			{"p1_7_three_divider_draft_spinner_not_running", r80 + "\n> hello\n  ⠋ Thinking... (4s)\n" + r80 + "\n? for shortcuts\n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"},
 		}
 		for _, tc := range refuseCases {
 			setState(tc.scr, nil)
@@ -282,6 +284,14 @@ func TestPaneSendAgySurveyTrustStrictStopAndSubagentGuard(t *testing.T) {
 			{
 				name: "p0_1_dangling_closing_fence_at_top_of_window",
 				scr:  "```\nSome prior output\n╭─ Subagent approval ───────────────╮\n│ ↑/↓ navigate · 1-3 select · enter confirm · esc deny │\n╰───────────────────────────────────╯\n" + idleBox,
+			},
+			{
+				name: "p0_1_r2_orphan_tilde_above_and_tilde_inside_draft_box",
+				scr:  "~~~\n╭─ Subagent approval ───────────────╮\n│ ↑/↓ navigate · 1-3 select · enter confirm · esc deny │\n╰───────────────────────────────────╯\n" + r80 + "\n> sample\n  ~~~\n" + r80 + "\n? for shortcuts   auto · Gemini Carbon · high\n",
+			},
+			{
+				name: "p0_4_r2_ordinary_unbound_tool_approval_above_input_box",
+				scr:  "Run this command?\n  rm -rf /tmp/demo\n› 1. Yes, run command\n  2. No, cancel\nEnter confirm · Esc cancel\n" + idleBox,
 			},
 		}
 		for _, sc := range subagentCards {
