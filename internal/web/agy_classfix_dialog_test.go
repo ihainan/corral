@@ -52,9 +52,11 @@ func TestAgyClassFixSubagentAndTrustReadonlyWithoutFallbackError(t *testing.T) {
 	parentLog := []byte(`{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"go test ./..."}}]}` + "\n")
 
 	cases := []struct {
-		name       string
-		screen     string
-		wantReason string
+		name                string
+		screen              string
+		wantReadonly        bool
+		wantReason          string
+		wantInteractivePath string
 	}{
 		{
 			name: "subagent_detail_view_36col",
@@ -66,7 +68,8 @@ func TestAgyClassFixSubagentAndTrustReadonlyWithoutFallbackError(t *testing.T) {
 				"view · use /bots to",
 				"return",
 			}, "\n"),
-			wantReason: "subagent_view",
+			wantReadonly: true,
+			wantReason:   "subagent_view",
 		},
 		{
 			name: "workspace_trust_project_38col_hard",
@@ -81,7 +84,8 @@ func TestAgyClassFixSubagentAndTrustReadonlyWithoutFallbackError(t *testing.T) {
 				"",
 				"↑/↓ Navigate · enter Confirm",
 			}, "\n"),
-			wantReason: "workspace_trust",
+			wantReadonly:        false,
+			wantInteractivePath: "/workspace/demo",
 		},
 		{
 			name: "workspace_trust_folder_36col_soft",
@@ -94,7 +98,22 @@ func TestAgyClassFixSubagentAndTrustReadonlyWithoutFallbackError(t *testing.T) {
 				"  2. No, exit",
 				"Enter confirm · Esc cancel",
 			}, "\n"),
-			wantReason: "workspace_trust",
+			wantReadonly:        false,
+			wantInteractivePath: "/workspace/demo",
+		},
+		{
+			name: "workspace_trust_truncated_path_fail_closed_readonly",
+			screen: strings.Join([]string{
+				strings.Repeat("─", 36),
+				"Do you trust the files in this",
+				"folder?",
+				"  /workspace/…/demo",
+				"› 1. Yes, trust this folder",
+				"  2. No, exit",
+				"Enter confirm · Esc cancel",
+			}, "\n"),
+			wantReadonly: true,
+			wantReason:   "workspace_trust",
 		},
 	}
 
@@ -106,11 +125,23 @@ func TestAgyClassFixSubagentAndTrustReadonlyWithoutFallbackError(t *testing.T) {
 				t.Fatalf("GET /screen status=%d body=%s", res.Status, string(res.Body))
 			}
 			body := res.json()
-			if body["approval_readonly"] != true {
-				t.Fatalf("approval_readonly=%v, want true (body=%v)", body["approval_readonly"], body)
-			}
-			if body["approval_readonly_reason"] != tc.wantReason {
-				t.Fatalf("approval_readonly_reason=%v, want %q", body["approval_readonly_reason"], tc.wantReason)
+			if tc.wantReadonly {
+				if body["approval_readonly"] != true {
+					t.Fatalf("approval_readonly=%v, want true (body=%v)", body["approval_readonly"], body)
+				}
+				if body["approval_readonly_reason"] != tc.wantReason {
+					t.Fatalf("approval_readonly_reason=%v, want %q", body["approval_readonly_reason"], tc.wantReason)
+				}
+			} else {
+				if body["approval_readonly"] != false || body["waiting"] != true || body["prompt_kind"] != "agy_workspace_trust" {
+					t.Fatalf("expected interactive agy_workspace_trust response, got body=%v", body)
+				}
+				if body["workspace_path"] != tc.wantInteractivePath {
+					t.Fatalf("workspace_path=%v, want %q", body["workspace_path"], tc.wantInteractivePath)
+				}
+				if td, _ := body["trust_digest"].(string); !hex16Digest.MatchString(td) {
+					t.Fatalf("trust_digest=%q, want 16-hex", td)
+				}
 			}
 			if _, hasInst := body["instance_id"]; hasInst {
 				t.Fatalf("unexpected parent instance_id bound on %s: %v", tc.name, body["instance_id"])

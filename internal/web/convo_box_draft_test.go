@@ -158,12 +158,12 @@ func TestInspectScreenBlockerOtherAgents(t *testing.T) {
 	if got := inspectScreenBlocker("agy", agyAsk, false); got.Code != "agent_waiting" {
 		t.Fatalf("agy ask: got %+v, want agent_waiting", got)
 	}
-	// Post-turn ProactiveFeedbackModel survey is auto-skipped on send -> clear (Code == "").
+	// Post-turn ProactiveFeedbackModel survey reports proactive_feedback with 16-hex survey_digest + screen_digest.
 	agySurvey := "● Done.\n\nHow's the CLI experience so far? Help us improve:\n[1] Good   [2] Fine   [3] Bad   [0] Skip\n\n? for shortcuts           auto · Gemini Carbon · high\n"
-	if got := inspectScreenBlocker("agy", agySurvey, false); got.Code != "" {
-		t.Fatalf("agy feedback survey: got %+v, want clear", got)
+	if got := inspectScreenBlocker("agy", agySurvey, false); got.Code != "proactive_feedback" || !hex16Digest.MatchString(got.SurveyDigest) || got.ScreenDigest != got.SurveyDigest {
+		t.Fatalf("agy feedback survey: got %+v, want proactive_feedback with 16-hex survey_digest+screen_digest", got)
 	}
-	// Ctrl+O renderTranscriptBar scrollback view reports subagent_view (not no_input).
+	// Ctrl+O renderTranscriptBar scrollback view reports transcript_view with 16-hex screen_digest.
 	for _, tc := range []struct {
 		name string
 		scr  string
@@ -171,9 +171,19 @@ func TestInspectScreenBlockerOtherAgents(t *testing.T) {
 		{"en_dash", "● Tool output line\ntranscript · (1–40 of 120 lines)\nesc close · prev/next prompt · copy prompt\n"},
 		{"ascii_hyphen", "● Tool output line\ntranscript · (1-40 of 120 lines)\nesc close · prev/next prompt\n"},
 	} {
-		if got := inspectScreenBlocker("agy", tc.scr, false); got.Code != "subagent_view" {
-			t.Fatalf("agy transcript bar (%s): got %+v, want subagent_view", tc.name, got)
+		if got := inspectScreenBlocker("agy", tc.scr, false); got.Code != "transcript_view" || !hex16Digest.MatchString(got.ScreenDigest) {
+			t.Fatalf("agy transcript bar (%s): got %+v, want transcript_view with 16-hex screen_digest", tc.name, got)
 		}
+	}
+	// Subagent detail view ("Viewing subagent" / "esc to return") reports subagent_detail;
+	// read-only bot trajectory view ("use /bots to return") reports subagent_view.
+	subDetail := "Viewing subagent (research-1)\n● Reading files...\nesc to return · ctrl+o\n"
+	if got := inspectScreenBlocker("agy", subDetail, false); got.Code != "subagent_detail" || !hex16Digest.MatchString(got.ScreenDigest) {
+		t.Fatalf("agy subagent detail: got %+v, want subagent_detail with 16-hex screen_digest", got)
+	}
+	botTraj := "Trajectory — research-1 (4 steps)\nRead-only trajectory view\nuse /bots to return\n"
+	if got := inspectScreenBlocker("agy", botTraj, false); got.Code != "subagent_view" || !hex16Digest.MatchString(got.ScreenDigest) {
+		t.Fatalf("agy bot trajectory: got %+v, want subagent_view with 16-hex screen_digest", got)
 	}
 
 	// OpenCode: empty placeholder clear, typed text draft, permission prompt agent_waiting.

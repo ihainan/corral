@@ -91,7 +91,6 @@ type gatedReq struct {
 	RefusalOut                  **gatedRefusalMeta                                                                          // optional out-parameter receiving structured corrald refusal evidence
 	LogCursorOut                **proto.PaneSendLogCursor                                                                   // optional out-parameter receiving host-snapshotted pre-send log cursor from corrald
 	ForceSSH                    bool                                                                                        // force SSH fallback path (e.g. when host corrald lacks clipped semantic support)
-	AgySurveyRecover            bool                                                                                        // true when an agy screen shows ProactiveFeedbackModel survey (amode fallback for pre-update corrald)
 	VerifyFinalScreen           func(ctx context.Context, raw []byte) *sshFinalRefusal                                      // optional final-screen instance verifier before pressing Enter on SSH fallback
 	VerifyFinalScreenWithReader func(ctx context.Context, readScreen func(context.Context) ([]byte, error)) ([]byte, error) // optional atomic Log1 -> Screen -> Log2 verifier that re-reads screen on retry
 }
@@ -1295,15 +1294,6 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			if s.corrald != nil {
 				s.corrald.ReportCapSuccess(sess.HostID, cl, capName)
 			}
-			// Race-window safety net: if amode was sent to a pre-update corrald
-			// lacking FeatureAgySurveyRecover (e.g. survey appeared right after
-			// the earlier screen read) and corrald rejected with Exit == 9
-			// before sending any keys, transparently retry via sshFallback().
-			if req.Gate == "amode" && res.Exit == 9 && res.KeysSent == 0 {
-				if nh := cl.LastHello(); nh == nil || !nh.HasFeature(proto.FeatureAgySurveyRecover) {
-					return sshFallback()
-				}
-			}
 			if req.RefusalOut != nil {
 				*req.RefusalOut = refusalMetaFromPaneSend(res)
 			}
@@ -1434,6 +1424,9 @@ func isAgyV3Gate(gate string) bool {
 	return strings.HasPrefix(gate, "afree:") ||
 		strings.HasPrefix(gate, "abox:") ||
 		gate == "amode" ||
+		strings.HasPrefix(gate, "amode:") ||
+		strings.HasPrefix(gate, "asurvey:") ||
+		strings.HasPrefix(gate, "atrust:") ||
 		gate == "astop" ||
 		gate == "aescp" ||
 		strings.HasPrefix(gate, "aescp:") ||
@@ -1479,13 +1472,32 @@ func corraldSupportsGate(cl *gw.Client, req gatedReq, lenSpec string, isCallGate
 		}
 	}
 	if isAgyV3Gate(req.Gate) {
-		if hello == nil || !hello.HasFeature(proto.FeatureAgyPhase1) || !hello.HasFeature(proto.FeatureAgyClassfixV3) {
+		if hello == nil || !hello.HasFeature(proto.FeatureAgyPhase1) || !hello.HasFeature(proto.FeatureAgyClassfixV3) || !hello.HasFeature(proto.FeatureAgyPanelGuardV1) {
 			return false, true
 		}
-		if (strings.HasPrefix(req.Gate, "afree:") || strings.HasPrefix(req.Gate, "abox:")) && !hello.HasFeature(proto.FeatureAgyClassfixV4) {
+		if strings.HasPrefix(req.Gate, "afree:") || strings.HasPrefix(req.Gate, "abox:") {
+			if !hello.HasFeature(proto.FeatureAgyClassfixV4) || !hello.HasFeature(proto.FeatureAgySurveyGateV1) {
+				return false, true
+			}
+		}
+		if strings.HasPrefix(req.Gate, "asendnow:") && !hello.HasFeature(proto.FeatureAgySurveyGateV1) {
 			return false, true
 		}
-		if (req.Gate == "afree:"+agySurveyBoxDigest || (req.Gate == "amode" && req.AgySurveyRecover)) && !hello.HasFeature(proto.FeatureAgySurveyRecover) {
+		if strings.HasPrefix(req.Gate, "asurvey:") && !hello.HasFeature(proto.FeatureAgySurveyGateV1) {
+			return false, true
+		}
+		if strings.HasPrefix(req.Gate, "atrust:") && !hello.HasFeature(proto.FeatureAgyTrustGateV1) {
+			return false, true
+		}
+		if (req.Gate == "amode" || strings.HasPrefix(req.Gate, "amode:")) && !hello.HasFeature(proto.FeatureAgyModeDigestV1) {
+			return false, true
+		}
+		if req.Gate == "astop" && !hello.HasFeature(proto.FeatureAgyStopStrictV1) {
+			return false, true
+		}
+	}
+	if (req.Gate == "look" || strings.HasPrefix(req.Gate, "look:")) && strings.EqualFold(req.Agent, "agy") {
+		if hello == nil || !hello.HasFeature(proto.FeatureAgyPanelGuardV1) {
 			return false, true
 		}
 	}

@@ -51,6 +51,7 @@ type fakeHerdr struct {
 	panes        []any                                  // the snapshot's panes
 	agents       []any                                  // the snapshot's agent panes
 	procInfo     map[string]herdr.PaneProcessInfoResult // pane.process_info answers by pane_id
+	paneCols     int                                    // optional pane.get cols override (>=12)
 }
 
 func newFakeHerdr(t *testing.T) *fakeHerdr {
@@ -117,6 +118,12 @@ func (f *fakeHerdr) serve(c net.Conn) {
 				}
 			}
 			result = map[string]any{"read": map[string]any{"text": text}}
+		case "pane.get":
+			if f.paneCols >= 12 {
+				result = map[string]any{"pane": map[string]any{"cols": f.paneCols}}
+			} else {
+				result = map[string]any{"pane": map[string]any{}}
+			}
 		case "pane.process_info":
 			pid, _ := req.Params["pane_id"].(string)
 			if pi, ok := f.procInfo[pid]; ok {

@@ -29,11 +29,17 @@ import (
 func TestScreenMatchPhase4ConvoGatedScriptSizeBudget(t *testing.T) {
 	const budget = 116 * 1024
 	hex64 := strings.Repeat("a", 64)
+	hex16 := "0123456789abcdef"
 	gates := []string{
 		"creply:" + hex64,
 		"afree:" + hex64,
 		"abox:" + hex64,
-		"amode",
+		"amode:" + hex64,
+		"asurvey:" + hex16,
+		"atrust:" + hex16 + ":trust",
+		"aescp:" + hex16,
+		"astop",
+		"look:" + hex64,
 	}
 	for _, g := range gates {
 		cmd := convoGatedWithTmuxAndInstance(

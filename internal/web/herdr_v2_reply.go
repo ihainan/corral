@@ -512,6 +512,14 @@ func (s *Server) populateHerdrScreenV2(
 			s.recordV2ScreenFallback(sess.OwnerID, sess.HostID, sess.HostName, agentKind, roReason, full)
 			return
 		}
+		if agentKind == "agy" {
+			if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw([]byte(full), s.agyPaneCols(sess, pane)); okSurvey {
+				resp["waiting"] = false
+				resp["proactive_feedback"] = true
+				resp["survey_digest"] = sd
+				return
+			}
+		}
 		resp["screen_not_ready"] = true
 		if rd.Reason != "" {
 			resp["screen_not_ready_reason"] = rd.Reason
@@ -531,6 +539,14 @@ func (s *Server) populateHerdrScreenV2(
 
 	if agentKind == "agy" {
 		if convo.IsAgyWorkspaceTrustDialog(rd) {
+			if trustInfo, ok := convo.ParseAgyWorkspaceTrust(full); ok {
+				resp["waiting"] = true
+				resp["prompt_kind"] = "agy_workspace_trust"
+				resp["workspace_path"] = trustInfo.WorkspacePath
+				resp["trust_digest"] = trustInfo.Digest
+				resp["approval_readonly"] = false
+				return
+			}
 			resp["approval_readonly"] = true
 			resp["approval_readonly_reason"] = "workspace_trust"
 			resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}

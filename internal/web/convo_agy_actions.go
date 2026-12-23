@@ -1,0 +1,526 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ihainan/corral/internal/convo"
+	"github.com/ihainan/corral/internal/corrald/gw"
+	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/term"
+)
+
+// flexInt64 unmarshals either a JSON integer (12345), a decimal string
+// ("12345"), empty string (""), or null into an int64 so new endpoints accept
+// both string and numeric process start times.
+type flexInt64 int64
+
+func (f *flexInt64) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" || s == `""` {
+		*f = 0
+		return nil
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		unq, err := strconv.Unquote(s)
+		if err != nil {
+			return err
+		}
+		unq = strings.TrimSpace(unq)
+		if unq == "" {
+			*f = 0
+			return nil
+		}
+		v, err := strconv.ParseInt(unq, 10, 64)
+		if err != nil {
+			return err
+		}
+		*f = flexInt64(v)
+		return nil
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return err
+	}
+	*f = flexInt64(v)
+	return nil
+}
+
+type agyDismissSurveyReq struct {
+	Pane          string    `json:"pane"`
+	PID           int64     `json:"pid"`
+	Start         flexInt64 `json:"start"`
+	ClaudeSession string    `json:"claude_session"`
+	Session       string    `json:"session"`
+	SurveyDigest  string    `json:"survey_digest"`
+}
+
+type agyTrustReq struct {
+	Pane          string    `json:"pane"`
+	PID           int64     `json:"pid"`
+	Start         flexInt64 `json:"start"`
+	ClaudeSession string    `json:"claude_session"`
+	Session       string    `json:"session"`
+	WorkspacePath string    `json:"workspace_path"`
+	TrustDigest   string    `json:"trust_digest"`
+	Action        string    `json:"action"`
+}
+
+func agyReqSID(claudeSess, sess string) string {
+	if s := strings.TrimSpace(claudeSess); s != "" {
+		return s
+	}
+	return strings.TrimSpace(sess)
+}
+
+func (s *Server) locateAgyActionFront(ctx context.Context, sess *term.Session, pane, socket string, wantPID, wantStart int64, wantSID string) (*convoProc, int, string, string) {
+	tmuxTarget := ""
+	if sess.CurrentPersistence() == "tmux" {
+		tmuxTarget = pane
+		s.ensureTmuxTarget(ctx, sess)
+	}
+	tmuxName := sess.CurrentTmuxSession()
+	boundID := sess.CurrentTmuxSessionID()
+	boundSrv, boundSock := sess.CurrentTmuxServerIdentity()
+	if boundSock == "" || !isValidTmuxSocket(boundSock) {
+		boundSock = tmuxSocketOf(sess)
+	}
+
+	var out []byte
+	var err error
+	usedCorrald := false
+	if cl, ok := s.CorraldClient(sess.OwnerID, sess.HostID, "agent.locate"); ok && cl != nil && !cl.Closed() {
+		lp := proto.AgentLocateParams{
+			Mode:     sess.CurrentPersistence(),
+			TmuxName: tmuxName,
+			TmuxPane: tmuxTarget,
+		}
+		if sess.CurrentPersistence() == "tmux" {
+			lp.TmuxSessionID = boundID
+			lp.TmuxServerPID = boundSrv
+			if boundSock != "" && !isDefaultTmuxSocketPath(boundSock) {
+				lp.TmuxSocket = boundSock
+			}
+		}
+		if locOut, lerr := cl.Locate(ctx, lp); lerr == nil && len(locOut) > 0 {
+			out = locOut
+			usedCorrald = true
+		}
+	}
+	if !usedCorrald {
+		locCmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, tmuxTarget)
+		if sess.CurrentPersistence() == "tmux" {
+			locCmd = convoLocateTmuxWithIdentity(tmuxName, boundID, boundSrv, boundSock, tmuxTarget)
+		}
+		lr, lerr := sshx.Exec(ctx, sess.Client(), locCmd, convoLocateMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		out, err = lr.Out, lerr
+		if errors.Is(err, sshx.ErrBusy) {
+			return nil, http.StatusTooManyRequests, "ssh_channels_busy", "host is busy"
+		}
+		if err != nil {
+			return nil, http.StatusBadGateway, "host_error", "the host did not answer"
+		}
+	}
+	l := parseConvoLocate(string(out))
+	if !l.noProc {
+		s.recordLocatedProcs(sess, l, true, "", time.Now())
+	}
+	if sess.CurrentPersistence() == "tmux" && pane != "" && l.paneOther {
+		return nil, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session"
+	}
+	if sess.CurrentPersistence() == "tmux" && pane != "" && l.paneMissing {
+		s.revokeTmuxPaneMoved(sess, pane)
+		return nil, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session"
+	}
+	front := pickConvoProc(l.procs, sess.CurrentPersistence(), pane, socket, l.tmuxPID, l.paneTTY, s.herdrWantSID(sess, pane))
+	if front == nil || front.agent != "agy" {
+		return nil, http.StatusConflict, "agent_changed", "that pane no longer runs Antigravity CLI"
+	}
+	if !front.fg {
+		return nil, http.StatusConflict, "agent_changed", "Antigravity CLI is not in front in its pane"
+	}
+	if wantPID > 0 && front.pid != wantPID {
+		return nil, http.StatusConflict, "agent_changed", "that pane no longer runs the requested Antigravity CLI process"
+	}
+	if wantStart > 0 && front.start > 0 && front.start != wantStart {
+		return nil, http.StatusConflict, "agent_changed", "that pane no longer runs the requested Antigravity CLI process"
+	}
+	if realWant := normalizeRealSID(wantSID); realWant != "" {
+		if realFront := normalizeRealSID(front.sid); realFront != "" && realFront != realWant {
+			return nil, http.StatusConflict, "agent_changed", "that pane is running a different Antigravity CLI conversation"
+		}
+	}
+	return front, 0, "", ""
+}
+
+// agyTranscriptContainsSurveyEcho reports whether recent assistant output in
+// agy's transcript_full.jsonl verbatim echoes the ProactiveFeedbackModel survey
+// lines, so Corral fails closed rather than treating assistant-quoted survey
+// text as a real interactive survey prompt.
+func agyTranscriptContainsSurveyEcho(tail []byte) bool {
+	if len(tail) == 0 {
+		return false
+	}
+	const maxInspect = 64 << 10
+	if len(tail) > maxInspect {
+		tail = tail[len(tail)-maxInspect:]
+		if idx := bytes.IndexByte(tail, '\n'); idx >= 0 && idx+1 < len(tail) {
+			tail = tail[idx+1:]
+		}
+	}
+	var assistantText strings.Builder
+	for _, rawLine := range bytes.Split(tail, []byte{'\n'}) {
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 {
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(line, &obj); err != nil {
+			continue
+		}
+		if isAgyAssistantTranscriptRow(obj) {
+			collectAgyRowStrings(obj, &assistantText)
+		}
+	}
+	sq := agySurveySqueeze(assistantText.String())
+	if sq == "" {
+		return false
+	}
+	return strings.Contains(sq, "how'sthecliexperiencesofar?") && strings.Contains(sq, "[1]good[2]fine[3]bad[0]skip")
+}
+
+func isAgyAssistantTranscriptRow(obj map[string]any) bool {
+	if t, ok := obj["type"].(string); ok {
+		tl := strings.ToLower(t)
+		if strings.Contains(tl, "planner") || strings.Contains(tl, "assistant") || strings.Contains(tl, "model") || strings.Contains(tl, "response") {
+			return true
+		}
+	}
+	if r, ok := obj["role"].(string); ok {
+		rl := strings.ToLower(r)
+		if rl == "assistant" || rl == "model" {
+			return true
+		}
+	}
+	if _, ok := obj["plannerResponse"]; ok {
+		return true
+	}
+	if _, ok := obj["planner_response"]; ok {
+		return true
+	}
+	return false
+}
+
+func collectAgyRowStrings(v any, out *strings.Builder) {
+	switch x := v.(type) {
+	case string:
+		out.WriteString(x)
+		out.WriteByte('\n')
+	case []any:
+		for _, elem := range x {
+			collectAgyRowStrings(elem, out)
+		}
+	case map[string]any:
+		for _, val := range x {
+			collectAgyRowStrings(val, out)
+		}
+	}
+}
+
+// POST /api/sessions/{id}/conversation/agy-dismiss-survey
+// Explicitly dismisses Antigravity CLI's ProactiveFeedbackModel survey via the
+// asurvey:<16-hex> gate (sends ONLY a single '0' after foreground, double-read,
+// upward anti-quote, transcript anti-echo, and non-approval checks).
+func (s *Server) apiConversationAgyDismissSurvey(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.runningSession(w, r)
+	if !ok {
+		return
+	}
+	var req agyDismissSurveyReq
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid request body")
+		return
+	}
+	if sess.CurrentPersistence() != "herdr" && sess.CurrentPersistence() != "tmux" {
+		writeError(w, http.StatusConflict, "unsupported", "only in tmux and herdr sessions")
+		return
+	}
+	if (sess.CurrentPersistence() == "herdr" && !herdrPane.MatchString(req.Pane)) || (sess.CurrentPersistence() == "tmux" && !tmuxPane.MatchString(req.Pane)) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid pane")
+		return
+	}
+	if !hex16Digest.MatchString(req.SurveyDigest) {
+		writeError(w, http.StatusBadRequest, "bad_request", "survey_digest must be 16 lowercase hex characters")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	lock, err := s.replies.lock(ctx, s.convoReplyKey(sess, req.Pane))
+	if err != nil {
+		writeError(w, http.StatusTooManyRequests, "busy", "an earlier answer to this pane is still under way")
+		return
+	}
+	var unlockOnce sync.Once
+	unlockAnswer := func() { unlockOnce.Do(func() { s.replies.unlock(lock) }) }
+	turn, tok := convoSending.take(ctx, convoTurnKey(sess.ID, req.Pane))
+	if !tok {
+		unlockAnswer()
+		writeError(w, http.StatusTooManyRequests, "busy", "another message to this agent is still being sent")
+		return
+	}
+	var ended sync.WaitGroup
+	defer func() {
+		go func() {
+			ended.Wait()
+			turn()
+			unlockAnswer()
+		}()
+	}()
+
+	socket := s.herdrSocks.get(sess.ID)
+	wantSID := agyReqSID(req.ClaudeSession, req.Session)
+	front, status, code, msg := s.locateAgyActionFront(ctx, sess, req.Pane, socket, req.PID, int64(req.Start), wantSID)
+	if status != 0 {
+		if code == "ssh_channels_busy" {
+			writeSSHChannelsBusy(w)
+		} else {
+			writeError(w, status, code, msg)
+		}
+		return
+	}
+
+	cleanOut, paneCols, _, serr := s.readAgyColorScreenWithCols(ctx, sess, req.Pane, socket)
+	if serr != nil {
+		if isPaneMovedExit(serr) {
+			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+			return
+		}
+		if errors.Is(serr, sshx.ErrBusy) {
+			writeSSHChannelsBusy(w)
+			return
+		}
+		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
+		return
+	}
+	sd, _, hasAssistantAbove, okSurvey := agyDetectFeedbackSurveyFromRaw(cleanOut, paneCols)
+	if !okSurvey || sd != req.SurveyDigest {
+		writeError(w, http.StatusConflict, "screen_changed", "the experience survey is no longer displayed or changed; refresh before retrying")
+		return
+	}
+
+	// Gateway-side transcript_full.jsonl anti-echo check:
+	// If the session already has conversation history or any "● " assistant
+	// output appears above the survey, require readable transcript_full.jsonl
+	// and verify recent assistant output does not verbatim echo the survey.
+	// Newly started sessions with no log and no "● " lines above have no echo risk.
+	hasHistory := normalizeRealSID(front.sid) != ""
+	if hasAssistantAbove || hasHistory || strings.TrimSpace(front.log) != "" {
+		logPath := strings.TrimSpace(front.log)
+		if logPath == "" {
+			writeError(w, http.StatusConflict, "cannot_verify", "cannot verify transcript for survey anti-echo; skip in the terminal")
+			return
+		}
+		tail, okTail := s.readAgyTranscriptTailBytes(ctx, sess, logPath)
+		if !okTail {
+			writeError(w, http.StatusConflict, "cannot_verify", "cannot read transcript for survey anti-echo; skip in the terminal")
+			return
+		}
+		if agyTranscriptContainsSurveyEcho(tail) {
+			writeError(w, http.StatusConflict, "cannot_verify", "assistant output echoes the survey text; skip in the terminal")
+			return
+		}
+	}
+
+	sid := front.sid
+	if sid == "" {
+		sid = convoNoSession
+	}
+	ended.Add(1)
+	s.agyPressed(sess, req.Pane)
+	defer s.agyPressed(sess, req.Pane)
+	_, gerr := s.runGated(ctx, sess, gatedReq{
+		Gate:      "asurvey:" + req.SurveyDigest,
+		Mode:      sess.CurrentPersistence(),
+		Session:   sess.CurrentTmuxSession(),
+		Pane:      req.Pane,
+		Socket:    socket,
+		PID:       front.pid,
+		Start:     front.start,
+		SID:       sid,
+		LenSpec:   "keys",
+		Keys:      []string{"0"},
+		Read:      0,
+		MaxOut:    16 << 10,
+		Release:   ended.Done,
+		AwaitSlot: 0,
+		What:      "agy_dismiss_survey",
+		Agent:     "agy",
+	})
+	var exitErr *sshx.ExitError
+	switch {
+	case gerr == nil:
+		s.notePaneInput(sess.ID, req.Pane)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	case errors.Is(gerr, gw.ErrUnknownResult):
+		writeCorraldUnknownResult(w)
+	case errors.Is(gerr, sshx.ErrBusy):
+		writeSSHChannelsBusy(w)
+	case errors.As(gerr, &exitErr) && exitErr.Status == exitTmuxPaneMoved:
+		writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+	case errors.As(gerr, &exitErr) && exitErr.Status == 3:
+		writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs Antigravity CLI")
+	case errors.As(gerr, &exitErr) && (exitErr.Status == 9 || exitErr.Status == 10):
+		writeError(w, http.StatusConflict, "screen_changed", "the screen changed before skipping the survey; nothing was sent")
+	case errors.As(gerr, &exitErr) && exitErr.Status == 7:
+		writeError(w, http.StatusTooManyRequests, "busy", "the host is still answering earlier requests")
+	default:
+		writeError(w, http.StatusConflict, "cannot_verify", "could not verify survey dismissal; check the terminal")
+	}
+}
+
+// POST /api/sessions/{id}/conversation/agy-trust
+// Explicitly confirms ("trust") or declines ("exit") Antigravity CLI's
+// WorkspaceTrustModel startup prompt via the atrust:<16-hex>:<action> gate.
+// Strictly uses Esc (exit) or Up/Enter (trust) — never sends digits '1'/'2'.
+func (s *Server) apiConversationAgyTrust(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.runningSession(w, r)
+	if !ok {
+		return
+	}
+	var req agyTrustReq
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid request body")
+		return
+	}
+	if sess.CurrentPersistence() != "herdr" && sess.CurrentPersistence() != "tmux" {
+		writeError(w, http.StatusConflict, "unsupported", "only in tmux and herdr sessions")
+		return
+	}
+	if (sess.CurrentPersistence() == "herdr" && !herdrPane.MatchString(req.Pane)) || (sess.CurrentPersistence() == "tmux" && !tmuxPane.MatchString(req.Pane)) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid pane")
+		return
+	}
+	if req.Action != "trust" && req.Action != "exit" {
+		writeError(w, http.StatusBadRequest, "bad_request", "action must be trust or exit")
+		return
+	}
+	if !hex16Digest.MatchString(req.TrustDigest) || strings.TrimSpace(req.WorkspacePath) == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "workspace_path and 16-hex trust_digest are required")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	lock, err := s.replies.lock(ctx, s.convoReplyKey(sess, req.Pane))
+	if err != nil {
+		writeError(w, http.StatusTooManyRequests, "busy", "an earlier answer to this pane is still under way")
+		return
+	}
+	var unlockOnce sync.Once
+	unlockAnswer := func() { unlockOnce.Do(func() { s.replies.unlock(lock) }) }
+	turn, tok := convoSending.take(ctx, convoTurnKey(sess.ID, req.Pane))
+	if !tok {
+		unlockAnswer()
+		writeError(w, http.StatusTooManyRequests, "busy", "another message to this agent is still being sent")
+		return
+	}
+	var ended sync.WaitGroup
+	defer func() {
+		go func() {
+			ended.Wait()
+			turn()
+			unlockAnswer()
+		}()
+	}()
+
+	socket := s.herdrSocks.get(sess.ID)
+	wantSID := agyReqSID(req.ClaudeSession, req.Session)
+	front, status, code, msg := s.locateAgyActionFront(ctx, sess, req.Pane, socket, req.PID, int64(req.Start), wantSID)
+	if status != 0 {
+		if code == "ssh_channels_busy" {
+			writeSSHChannelsBusy(w)
+		} else {
+			writeError(w, status, code, msg)
+		}
+		return
+	}
+
+	cleanOut, _, _, serr := s.readAgyColorScreenWithCols(ctx, sess, req.Pane, socket)
+	if serr != nil {
+		if isPaneMovedExit(serr) {
+			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+			return
+		}
+		if errors.Is(serr, sshx.ErrBusy) {
+			writeSSHChannelsBusy(w)
+			return
+		}
+		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
+		return
+	}
+	trustInfo, okTrust := convo.ParseAgyWorkspaceTrust(string(cleanOut))
+	if !okTrust || trustInfo.WorkspacePath != req.WorkspacePath || trustInfo.Digest != req.TrustDigest {
+		writeError(w, http.StatusConflict, "screen_changed", "the workspace trust prompt changed or no longer matches; refresh before confirming")
+		return
+	}
+
+	sid := front.sid
+	if sid == "" {
+		sid = convoNoSession
+	}
+	ended.Add(1)
+	s.agyPressed(sess, req.Pane)
+	defer s.agyPressed(sess, req.Pane)
+	_, gerr := s.runGated(ctx, sess, gatedReq{
+		Gate:      "atrust:" + req.TrustDigest + ":" + req.Action,
+		Mode:      sess.CurrentPersistence(),
+		Session:   sess.CurrentTmuxSession(),
+		Pane:      req.Pane,
+		Socket:    socket,
+		PID:       front.pid,
+		Start:     front.start,
+		SID:       sid,
+		LenSpec:   "keys",
+		Keys:      []string{},
+		Read:      0,
+		MaxOut:    16 << 10,
+		Release:   ended.Done,
+		AwaitSlot: 0,
+		What:      "agy_trust",
+		Agent:     "agy",
+	})
+	var exitErr *sshx.ExitError
+	switch {
+	case gerr == nil:
+		s.notePaneInput(sess.ID, req.Pane)
+		s.convoRelocNow(sess, req.Pane)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": req.Action})
+	case errors.Is(gerr, gw.ErrUnknownResult):
+		writeCorraldUnknownResult(w)
+	case errors.Is(gerr, sshx.ErrBusy):
+		writeSSHChannelsBusy(w)
+	case errors.As(gerr, &exitErr) && exitErr.Status == exitTmuxPaneMoved:
+		writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+	case errors.As(gerr, &exitErr) && exitErr.Status == 3:
+		writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs Antigravity CLI")
+	case errors.As(gerr, &exitErr) && (exitErr.Status == 9 || exitErr.Status == 10):
+		writeError(w, http.StatusConflict, "screen_changed", "the workspace trust prompt changed before confirming; nothing was sent")
+	case errors.As(gerr, &exitErr) && exitErr.Status == exitPartialSent:
+		writeError(w, http.StatusConflict, "partial_sent", "selection moved before confirmation completed; check the terminal")
+	case errors.As(gerr, &exitErr) && exitErr.Status == 7:
+		writeError(w, http.StatusTooManyRequests, "busy", "the host is still answering earlier requests")
+	default:
+		writeError(w, http.StatusConflict, "cannot_verify", "could not verify workspace trust confirmation; check the terminal")
+	}
+}

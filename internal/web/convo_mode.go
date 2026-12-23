@@ -101,8 +101,6 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 	gate := "free"
 	if agent == "codex" {
 		gate = "cfree" // (whether Codex waits, its title says)
-	} else if agent == "agy" {
-		gate = "amode" // (agy's input box must be visible; Shift+Tab cycles mode)
 	}
 	var ended sync.WaitGroup
 	defer func() {
@@ -114,11 +112,23 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 	ended.Add(1)
-	scrCmd := convoScreenForSession(sess, pane, socket)
+	var scrOut []byte
+	paneCols := 0
+	var err error
+	tRead := time.Now()
 	if agent == "agy" {
-		scrCmd = agyColorScreenForSession(sess, pane, socket)
+		scrOut, paneCols, _, err = s.readAgyColorScreenWithColsOpts(ctx, sess, pane, socket, agyReadScreenOpts{
+			Interactive: true,
+			AwaitSlot:   2 * time.Second,
+			MaxBytes:    256 << 10,
+			Release:     ended.Done,
+		})
+	} else {
+		scrCmd := convoScreenForSession(sess, pane, socket)
+		var res sshx.ExecResult
+		res, err = sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Release: ended.Done, Interactive: true, AwaitSlot: 2 * time.Second})
+		scrOut = res.Out
 	}
-	res, err := sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Release: ended.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil {
 		if isPaneMovedExit(err) {
 			*reason = "pane_moved"
@@ -130,19 +140,21 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 			writeSSHChannelsBusy(w)
 			return
 		}
+		if agent != "agy" {
+			logNoScreenWarn(sess, pane, agent, "ssh_exec", tRead, err)
+		}
 		*reason = "no_screen"
 		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 		return
 	}
-	scrOut := res.Out
-	isSurvey := false
-	paneCols := 0
+	agyBoxDig := ""
 	if agent == "agy" {
-		clean, cols := s.unwrapAndNoteAgyScreen(sess, pane, res.Out)
-		scrOut = clean
-		paneCols = cols
-		if box, ok := agyBoxWithCols(scrOut, paneCols); ok && agyBoxChevron(box) == '?' {
-			isSurvey = true
+		if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(scrOut, paneCols); okSurvey {
+			*outcome, *reason = "refused", "proactive_feedback"
+			writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
+				"survey_digest": sd,
+			})
+			return
 		}
 		from := agyModeOnScreenWithCols(string(scrOut), paneCols)
 		if from == "" {
@@ -155,6 +167,13 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": from, "pressed": false})
 			return
 		}
+		dig, okBox := agyBoxDigestWithCols(scrOut, paneCols)
+		if !okBox || dig == "" {
+			*outcome, *reason = "refused", "cannot_verify"
+			writeError(w, http.StatusConflict, "cannot_verify", "could not verify Antigravity's input box: nothing sent")
+			return
+		}
+		agyBoxDig = dig
 	}
 	from := modeOnScreenOf(agent, string(scrOut))
 	if agent == "agy" {
@@ -170,28 +189,43 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": from, "pressed": false})
 		return
 	}
+	scrCmd := convoScreenForSession(sess, pane, socket)
 	now := from
 	for i := 0; i < convoModeMost; i++ {
 		prev := now
+		stepGate := gate
+		if agent == "agy" {
+			if agyBoxDig == "" {
+				if i > 0 {
+					*outcome, *reason = "unknown", "stopped"
+					writeError(w, http.StatusBadGateway, "unknown", "the switch stopped on the way")
+				} else {
+					*outcome, *reason = "refused", "cannot_verify"
+					writeError(w, http.StatusConflict, "cannot_verify", "could not verify Antigravity's input box: nothing sent")
+				}
+				return
+			}
+			stepGate = "amode:" + agyBoxDig
+		}
 		ended.Add(1)
 		// (Not while it waits: Shift+Tab is a question's then. Exit 9.)
 		// Terminal keypress after checking screen mode: intentionally AwaitSlot: 0
 		// so a busy connection refuses immediately rather than pressing against a stale screen.
 		outBytes, err := s.runGated(ctx, sess, gatedReq{
-			Gate:             gate,
-			Mode:             sess.CurrentPersistence(),
-			Session:          sess.CurrentTmuxSession(),
-			Pane:             pane,
-			Socket:           socket,
-			PID:              pid,
-			Start:            start,
-			SID:              sid,
-			Keys:             press,
-			Read:             convoModeLines,
-			MaxOut:           16 << 10,
-			Release:          ended.Done,
-			What:             "mode",
-			AgySurveyRecover: isSurvey,
+			Gate:    stepGate,
+			Mode:    sess.CurrentPersistence(),
+			Session: sess.CurrentTmuxSession(),
+			Pane:    pane,
+			Socket:  socket,
+			PID:     pid,
+			Start:   start,
+			SID:     sid,
+			Keys:    press,
+			Read:    convoModeLines,
+			MaxOut:  16 << 10,
+			Release: ended.Done,
+			What:    "mode",
+			Agent:   agent,
 		})
 		var exitErr *sshx.ExitError
 		switch {
@@ -256,32 +290,54 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 				paneCols = cols
 			}
 			now = agyModeOnScreenWithCols(string(clean), paneCols)
-			box, ok := agyBoxWithCols(clean, paneCols)
-			isSurvey = ok && agyBoxChevron(box) == '?'
+			if bytes.Contains(outBytes, []byte("\x1b[")) {
+				if dig, ok := agyBoxDigestWithCols(clean, paneCols); ok {
+					agyBoxDig = dig
+				} else {
+					agyBoxDig = ""
+				}
+			} else {
+				agyBoxDig = ""
+			}
 		} else {
 			now = modeOnScreenOf(agent, string(outBytes))
 		}
 		// (A Codex's: one press goes to its other mode, its footer drawn a while
 		// after — longer in 0.169 —: read again for it before taking it for
 		// missing, or pressing again, back where it began. For agy, if runGated
-		// returned plain text without ANSI, re-read once with scrCmd so narrow-
-		// screen grey mode placeholders are verified with ANSI styling.)
-		for j := 0; (agent == "codex" || agent == "agy") && (now == prev || (agent == "agy" && j == 0 && !bytes.Contains(outBytes, []byte("\x1b[")))) && j < 6; j++ {
+		// returned plain text without ANSI or a fresh box digest is needed for
+		// the next Shift+Tab step, re-read via readAgyColorScreenWithCols.)
+		for j := 0; (agent == "codex" || agent == "agy") && (now == prev || (agent == "agy" && now != target && now != "" && agyBoxDig == "")) && j < 6; j++ {
 			if j > 0 || now == prev {
 				time.Sleep(400 * time.Millisecond)
 			}
-			// Fast 400ms screen-redraw poll loop: intentionally AwaitSlot: 0 so
-			// a busy tick yields immediately to the next poll iteration.
-			if r, err := sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Interactive: true}); err == nil {
-				if agent == "agy" {
-					clean, cols := s.unwrapAndNoteAgyScreen(sess, pane, r.Out)
+			if agent == "agy" {
+				if clean, cols, _, rerr := s.readAgyColorScreenWithColsOpts(ctx, sess, pane, socket, agyReadScreenOpts{
+					Interactive: true,
+					AwaitSlot:   0,
+					MaxBytes:    256 << 10,
+				}); rerr == nil {
 					if cols >= 12 {
 						paneCols = cols
 					}
+					if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(clean, paneCols); okSurvey {
+						*outcome, *reason = "refused", "proactive_feedback"
+						writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
+							"survey_digest": sd,
+						})
+						return
+					}
 					now = agyModeOnScreenWithCols(string(clean), paneCols)
-					box, ok := agyBoxWithCols(clean, paneCols)
-					isSurvey = ok && agyBoxChevron(box) == '?'
-				} else {
+					if dig, ok := agyBoxDigestWithCols(clean, paneCols); ok {
+						agyBoxDig = dig
+					} else {
+						agyBoxDig = ""
+					}
+				}
+			} else {
+				// Fast 400ms screen-redraw poll loop: intentionally AwaitSlot: 0 so
+				// a busy tick yields immediately to the next poll iteration.
+				if r, err := sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Interactive: true}); err == nil {
 					now = modeOnScreenOf(agent, string(r.Out))
 				}
 			}

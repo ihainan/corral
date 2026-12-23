@@ -58,6 +58,7 @@ func panelOK(keys []string, digest string) bool {
 func (s *Server) convoPanelScreen(w http.ResponseWriter, ctx context.Context, sess *term.Session, agent, pane, socket string, outcome, reason *string, release func()) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	tRead := time.Now()
 	cmd := convoColorScreenForSession(sess, pane, socket)
 	if agent == "agy" {
 		cmd = agyColorScreenForSession(sess, pane, socket)
@@ -80,6 +81,7 @@ func (s *Server) convoPanelScreen(w http.ResponseWriter, ctx context.Context, se
 			writeSSHChannelsBusy(w)
 			return
 		}
+		logNoScreenWarn(sess, pane, agent, "ssh_exec", tRead, err)
 		*outcome, *reason = "unknown", "no_screen"
 		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 		return
@@ -141,6 +143,7 @@ func herdrReadPanelANSI(ctx context.Context, sess *term.Session, socket, pane st
 // avoiding the full-host /proc scan and SSH shell spawn on every poll.
 // Returns false when the socket cannot be reached so the caller can fall back.
 func (s *Server) convoHerdrPanelScreen(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket, agent string, waiting bool, outcome, reason *string, release func()) bool {
+	tRead := time.Now()
 	raw, dialed, err := herdrReadPanelANSI(ctx, sess, socket, pane, agent == "agy")
 	if !dialed {
 		return false
@@ -151,6 +154,7 @@ func (s *Server) convoHerdrPanelScreen(w http.ResponseWriter, ctx context.Contex
 			*outcome, *reason = "unknown", "cancelled"
 			return true
 		}
+		logNoScreenWarn(sess, pane, agent, "herdr", tRead, err)
 		*outcome, *reason = "unknown", "no_screen"
 		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 		return true
@@ -161,10 +165,95 @@ func (s *Server) convoHerdrPanelScreen(w http.ResponseWriter, ctx context.Contex
 	if agent == "claude" {
 		s.lookCountdowns.rememberNormalized(look, lookNormalized(raw))
 	}
-	blocker := inspectScreenBlockerWithCols(agent, string(raw), waiting, s.agyPaneCols(sess, pane))
+	paneCols := s.agyPaneCols(sess, pane)
+	if agent == "agy" {
+		if liveCols, _ := herdrReadLivePaneCols(ctx, sess, socket, pane); liveCols >= 12 {
+			paneCols = liveCols
+			s.agyPaneColsCache.Store(sess.ID+"\x00"+pane, liveCols)
+		}
+	}
+	blocker := inspectScreenBlockerWithCols(agent, string(raw), waiting, paneCols)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{"text": text, "digest": panelDigest(raw), "look": look, "blocker": blocker})
 	return true
+}
+
+func isAgyProcessEntry(pe herdr.ProcessEntry) bool {
+	name := strings.ToLower(strings.TrimSpace(pe.Name))
+	if name == "agy" || name == "antigravity" || name == "antigravity-cli" {
+		return true
+	}
+	if len(pe.Argv) > 0 {
+		a0 := strings.ToLower(pe.Argv[0])
+		if strings.HasSuffix(a0, "/agy") || a0 == "agy" || strings.Contains(a0, "antigravity") {
+			return true
+		}
+	}
+	cmd := strings.ToLower(pe.Cmdline)
+	return strings.Contains(cmd, "antigravity") || strings.HasPrefix(cmd, "agy ") || cmd == "agy"
+}
+
+// verifyAgyHerdrPanelForeground verifies before sending a key over the herdr
+// panel fast path that the live foreground process in pane is still the
+// expected agy (pid, start).
+// Returns (ok, mismatch, fallback):
+//   - ok=true: verified live foreground agy matches expected identity
+//   - mismatch=true: proven foreground agent/PID/start mismatch (reject 409 agent_changed)
+//   - fallback=true: cannot verify exact (pid, start) via herdr alone; caller
+//     should fall back to full convoPress + runGated host /proc verification.
+func (s *Server) verifyAgyHerdrPanelForeground(ctx context.Context, sess *term.Session, socket, pane string, wantPID, wantStart int64) (ok, mismatch, fallback bool) {
+	loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane)
+	if !hasLoc {
+		if st := s.peekConvoStateForPane(sess, pane); st != nil {
+			st.mu.Lock()
+			if st.bind != nil {
+				loc = locatedAt{agent: st.bind.Agent, pid: st.bind.PID, start: st.bind.Start}
+				hasLoc = true
+			}
+			st.mu.Unlock()
+		}
+	}
+	if hasLoc {
+		if loc.agent != "" && loc.agent != "agy" {
+			return false, true, false
+		}
+		if wantPID > 0 && loc.pid > 0 && loc.pid != wantPID {
+			return false, true, false
+		}
+		if wantStart > 0 && loc.start > 0 && loc.start != wantStart {
+			return false, true, false
+		}
+	}
+	if wantPID <= 0 && hasLoc && loc.pid > 0 {
+		wantPID = loc.pid
+	}
+	if wantStart <= 0 && hasLoc && loc.start > 0 {
+		wantStart = loc.start
+	}
+	pi := s.herdrPaneProcessInfo(ctx, sess, socket, pane)
+	if pi == nil {
+		return false, false, true
+	}
+	if len(pi.ForegroundProcesses) == 0 {
+		return false, false, true
+	}
+	matchedAgy := false
+	matchedPID := false
+	for _, pe := range pi.ForegroundProcesses {
+		if isAgyProcessEntry(pe) {
+			matchedAgy = true
+			if wantPID <= 0 || int64(pe.PID) == wantPID {
+				matchedPID = true
+			}
+		}
+	}
+	if !matchedAgy || (wantPID > 0 && !matchedPID) {
+		return false, true, false
+	}
+	if wantStart > 0 && !(hasLoc && loc.pid == wantPID && loc.start == wantStart) {
+		return false, false, true
+	}
+	return true, false, false
 }
 
 // convoHerdrPanelKey serves live PanelWindow keypresses directly over herdr's
@@ -172,9 +261,9 @@ func (s *Server) convoHerdrPanelScreen(w http.ResponseWriter, ctx context.Contex
 // immediate ANSI screen read (each RPC on its own short-lived connection
 // because herdr closes a connection after one request).
 // Returns false if the socket cannot be reached so the caller can fall back.
-func (s *Server) convoHerdrPanelKey(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket string, claude, agy, codex bool, key, digest string, outcome, reason *string, release func()) bool {
+func (s *Server) convoHerdrPanelKey(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket string, claude, agy, codex bool, key, digest string, wantPID, wantStart int64, outcome, reason *string, release func()) bool {
 	agyEscGuard := agy && key == "esc"
-	if agyEscGuard && !hexDigest.MatchString(digest) {
+	if agyEscGuard && !hexDigest.MatchString(digest) && !hex16Digest.MatchString(digest) {
 		// Never send a digest-less blind Esc to an agy panel: force the client
 		// to refresh the panel view and pass the verified frame digest.
 		release()
@@ -183,25 +272,44 @@ func (s *Server) convoHerdrPanelKey(w http.ResponseWriter, ctx context.Context, 
 		return true
 	}
 	needDigest := panelSettles(key) || (codex && panelLetter.MatchString(key))
-	if needDigest || agyEscGuard {
+	if needDigest || agy {
+		tRead := time.Now()
 		raw, dialed, err := herdrReadPanelANSI(ctx, sess, socket, pane, agy)
 		if !dialed {
 			return false
 		}
 		if err != nil {
+			logNoScreenWarn(sess, pane, herdrAgentKind("", agy), "herdr", tRead, err)
 			release()
 			*reason = "no_screen"
 			writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 			return true
 		}
+		paneCols := s.agyPaneCols(sess, pane)
+		if agy {
+			if liveCols, _ := herdrReadLivePaneCols(ctx, sess, socket, pane); liveCols >= 12 {
+				paneCols = liveCols
+				s.agyPaneColsCache.Store(sess.ID+"\x00"+pane, liveCols)
+			}
+			// Highest-priority P0 guard: reject subagentApprovalCard and unbound
+			// tool approvals on BOTH Esc and non-Esc ANSI panel keys BEFORE
+			// checking lookDigest or agyEscPanelSafe.
+			if agyHasSubagentApprovalOrUnboundApproval(raw, paneCols) {
+				release()
+				*outcome, *reason = "refused", "agent_waiting"
+				writeError(w, http.StatusConflict, "agent_waiting", "an approval prompt is open; use the approval card or open the terminal")
+				return true
+			}
+		}
 		if agyEscGuard {
-			if lookDigest(raw) != digest || !agyEscPanelSafe(raw, s.agyPaneCols(sess, pane)) {
+			digOK := (len(digest) == 16 && agyScreenDigest16(raw) == digest) || (len(digest) == 64 && lookDigest(raw) == digest)
+			if !digOK || !agyEscPanelSafe(raw, paneCols) {
 				release()
 				*outcome, *reason = "refused", "screen_changed"
 				writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering")
 				return true
 			}
-		} else if lookDigest(raw) != digest {
+		} else if needDigest && lookDigest(raw) != digest {
 			if !claude || !s.lookCountdowns.matchesNormalized(digest, lookNormalized(raw), time.Now()) {
 				release()
 				*outcome, *reason = "refused", "screen_changed"
@@ -210,9 +318,21 @@ func (s *Server) convoHerdrPanelKey(w http.ResponseWriter, ctx context.Context, 
 			}
 		}
 	}
+	if agy {
+		fgOK, fgMismatch, fgFallback := s.verifyAgyHerdrPanelForeground(ctx, sess, socket, pane, wantPID, wantStart)
+		if fgMismatch {
+			release()
+			*outcome, *reason = "refused", "agent_changed"
+			writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this agent")
+			return true
+		}
+		if !fgOK || fgFallback {
+			return false
+		}
+	}
 	c, err := herdr.DialWait(ctx, sess.Client(), socket, 2*time.Second)
 	if err != nil {
-		if needDigest || agyEscGuard {
+		if needDigest || agy {
 			release()
 			*outcome, *reason = "refused", "send_failed"
 			writeError(w, http.StatusBadGateway, "send_failed", "could not send key to pane")

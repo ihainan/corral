@@ -970,8 +970,7 @@ func (s *Server) convoAgyModel(w http.ResponseWriter, ctx context.Context, sess 
 	}
 	// Read live colored screen once to verify idle + empty input AND learn current effort.
 	sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-	rawRes, err := sshx.Exec(sctx, sess.Client(), agyColorScreenForSession(sess, pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-	rawAnsi, paneCols := s.unwrapAndNoteAgyScreen(sess, pane, rawRes.Out)
+	rawAnsi, paneCols, _, err := s.readAgyColorScreenWithCols(sctx, sess, pane, socket)
 	scancel()
 	if err != nil {
 		if errors.Is(err, sshx.ErrBusy) {
@@ -981,6 +980,13 @@ func (s *Server) convoAgyModel(w http.ResponseWriter, ctx context.Context, sess 
 		}
 		*reason = "cannot_verify"
 		writeError(w, http.StatusConflict, "cannot_verify", "could not read Antigravity's screen: nothing sent")
+		return
+	}
+	if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(rawAnsi, paneCols); okSurvey {
+		*outcome, *reason = "refused", "proactive_feedback"
+		writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
+			"survey_digest": sd,
+		})
 		return
 	}
 	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawAnsi)), "")
@@ -1049,8 +1055,7 @@ func (s *Server) convoAgyEffort(w http.ResponseWriter, ctx context.Context, sess
 	defer func() { doneLock(); release() }()
 
 	sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-	rawRes, err := sshx.Exec(sctx, sess.Client(), agyColorScreenForSession(sess, pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-	rawAnsi, paneCols := s.unwrapAndNoteAgyScreen(sess, pane, rawRes.Out)
+	rawAnsi, paneCols, _, err := s.readAgyColorScreenWithCols(sctx, sess, pane, socket)
 	scancel()
 	if err != nil {
 		if errors.Is(err, sshx.ErrBusy) {
@@ -1060,6 +1065,13 @@ func (s *Server) convoAgyEffort(w http.ResponseWriter, ctx context.Context, sess
 		}
 		*reason = "cannot_verify"
 		writeError(w, http.StatusConflict, "cannot_verify", "could not read Antigravity's screen: nothing sent")
+		return
+	}
+	if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(rawAnsi, paneCols); okSurvey {
+		*outcome, *reason = "refused", "proactive_feedback"
+		writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
+			"survey_digest": sd,
+		})
 		return
 	}
 	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawAnsi)), "")

@@ -274,7 +274,7 @@ except OSError:
 				keys    []string
 			}{
 				{"agy_chat", "agy", "afree:" + agyDig, []byte(agyIdle), "2", "hi", []string{"Enter"}},
-				{"agy_mode", "agy", "amode", []byte(agyIdle), "keys", "", []string{"BTab"}},
+				{"agy_mode", "agy", "amode:" + agyDig, []byte(agyIdle), "keys", "", []string{"BTab"}},
 				{"devin_chat", "devin", "dfree:" + dvDig, devinIdle, "0", "", []string{"Enter"}},
 			} {
 				t.Run(mode+"_"+tc.name, func(t *testing.T) {

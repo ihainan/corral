@@ -459,8 +459,18 @@ func TestAgyPhase2InspectScreenBlockerTopLevel(t *testing.T) {
 			want:   "workspace_trust",
 		},
 		{
-			name:   "subagent_view",
+			name:   "subagent_detail",
 			screen: "Viewing subagent (research-1)\n  reading files...\nesc to return · ctrl+o\n",
+			want:   "subagent_detail",
+		},
+		{
+			name:   "transcript_view",
+			screen: "Transcript · (1/3)\n  ● Done\nctrl+o to return\n",
+			want:   "transcript_view",
+		},
+		{
+			name:   "subagent_view",
+			screen: "Read-only trajectory view — use /bots to return\n  ● Subagent output\n",
 			want:   "subagent_view",
 		},
 		{

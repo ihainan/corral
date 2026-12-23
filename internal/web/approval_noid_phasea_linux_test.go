@@ -230,7 +230,7 @@ func TestNoIDPhaseAFourCombosReplyRefusedAndChatModeAllowed(t *testing.T) {
 					text string
 				}{
 					{"agy_chat", "afree:100", "send", nil, "hello agy"},
-					{"agy_mode", "amode", "mode", []string{"BTab"}, ""},
+					{"agy_mode", "amode:" + strings.Repeat("a", 64), "mode", []string{"BTab"}, ""},
 					{"devin_chat", "dfree:100", "send", nil, "hello devin"},
 					{"opencode_chat", "ofree:100", "send", nil, "hello opencode"},
 				}

@@ -834,30 +834,80 @@ func TestCorraldAgyProactiveFeedbackSurveyVirtualBox(t *testing.T) {
 		{"47col_alt_agents_only", survey47AltAgentsOnly, 47},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			box, ok := agyBoxWithCols(tc.scr, tc.cols)
-			if !ok {
-				t.Fatalf("corrald agyBoxWithCols(%s) = false, want true", tc.name)
+			// Retired: agyBoxWithCols MUST NOT emit a virtual '?' box for surveys.
+			if _, ok := agyBoxWithCols(tc.scr, tc.cols); ok {
+				t.Fatalf("corrald agyBoxWithCols(%s) = true, want false (virtual '?' box retired)", tc.name)
 			}
-			if got := agyBoxChevron(box); got != '?' {
-				t.Fatalf("corrald agyBoxChevron = %q, want '?'", got)
-			}
-			if agyBoxHasText(box) {
-				t.Fatalf("corrald agyBoxHasText = true, want false")
-			}
-			if dig, okDig := agyBoxDigestWithCols(tc.scr, tc.cols); !okDig || dig != wantDigest {
-				t.Fatalf("corrald agyBoxDigest = (%q, %v), want %q", dig, okDig, wantDigest)
+			// Dedicated survey detector MUST recognize all valid survey variants.
+			lines := strings.Split(strings.TrimRight(tc.scr, "\n"), "\n")
+			if _, ok := agyDetectFeedbackSurvey(lines); !ok {
+				t.Fatalf("corrald agyDetectFeedbackSurvey(%s) = false, want true", tc.name)
 			}
 		})
 	}
+	_ = wantDigest
 
-	// Running turn with "esc to cancel", subagent views, and transcript views quoting
-	// survey text MUST NOT match as an idle feedback survey.
+	// Survey with "esc to cancel" and agent badge MUST be recognized by
+	// agyDetectFeedbackSurvey (while STILL never matching agyBoxWithCols).
 	runningWithFeedback := strings.Join([]string{
 		"● Running (cd /srv/workspace/app && node scripts/check.mjs)",
+		"",
 		"How's the CLI experience so far? Help us improve:",
 		"[1] Good   [2] Fine   [3] Bad   [0] Skip",
 		"",
 		"esc to cancel                                          auto · Gemini Carbon · high",
+	}, "\n")
+	runningWithAgentBadge := strings.Join([]string{
+		"● Running command...",
+		"",
+		"How's the CLI experience so far? Help us improve:",
+		"[1] Good   [2] Fine   [3] Bad   [0] Skip",
+		"",
+		"esc to cancel      ⚑ 1 needs you · alt+[ agents",
+	}, "\n")
+	for _, tc := range []struct {
+		name, scr string
+	}{
+		{"running_with_esc_to_cancel", runningWithFeedback},
+		{"running_with_esc_to_cancel_and_agent_badge", runningWithAgentBadge},
+	} {
+		if _, ok := agyBoxWithCols(tc.scr, 80); ok {
+			t.Fatalf("corrald agyBoxWithCols matched %s, want false", tc.name)
+		}
+		hasWC, ok := agyDetectFeedbackSurvey(strings.Split(strings.TrimRight(tc.scr, "\n"), "\n"))
+		if !ok || !hasWC {
+			t.Fatalf("corrald agyDetectFeedbackSurvey(%s) = (hasWC=%v, ok=%v), want (true, true)", tc.name, hasWC, ok)
+		}
+		if st := agyStopGateState(tc.scr, 80); st != "survey" {
+			t.Fatalf("corrald agyStopGateState(%s) = %q, want survey", tc.name, st)
+		}
+	}
+
+	// Assistant quotes, fenced code blocks, duplicate survey blocks, subagent views,
+	// transcript views, and bare ":" MUST be rejected by BOTH agyBoxWithCols and agyDetectFeedbackSurvey.
+	assistantQuotedSurvey := strings.Join([]string{
+		"● Example:",
+		"  How's the CLI experience so far? Help us improve:",
+		"  [1] Good  [2] Fine  [3] Bad  [0] Skip",
+		"",
+		"? for shortcuts           auto · Gemini Carbon · high",
+	}, "\n")
+	fencedSurvey := strings.Join([]string{
+		"● Here is the prompt:",
+		"```",
+		"How's the CLI experience so far? Help us improve:",
+		"[1] Good  [2] Fine  [3] Bad  [0] Skip",
+		"",
+		"? for shortcuts           auto · Gemini Carbon · high",
+	}, "\n")
+	duplicateSurvey := strings.Join([]string{
+		"How's the CLI experience so far? Help us improve:",
+		"[1] Good  [2] Fine  [3] Bad  [0] Skip",
+		"",
+		"How's the CLI experience so far? Help us improve:",
+		"[1] Good  [2] Fine  [3] Bad  [0] Skip",
+		"",
+		"? for shortcuts           auto · Gemini Carbon · high",
 	}, "\n")
 	subagentQuotingSurvey := strings.Join([]string{
 		"Viewing subagent (research-1)",
@@ -878,25 +928,22 @@ func TestCorraldAgyProactiveFeedbackSurveyVirtualBox(t *testing.T) {
 		":",
 		"? for shortcuts           auto · Gemini Carbon · high",
 	}, "\n")
-	runningWithAgentBadge := strings.Join([]string{
-		"● Running command...",
-		"How's the CLI experience so far? Help us improve:",
-		"[1] Good   [2] Fine   [3] Bad   [0] Skip",
-		"",
-		"esc to cancel      ⚑ 1 needs you · alt+[ agents",
-	}, "\n")
 	for _, tc := range []struct {
 		name string
 		scr  string
 	}{
-		{"running_with_esc_to_cancel", runningWithFeedback},
-		{"running_with_esc_to_cancel_and_agent_badge", runningWithAgentBadge},
+		{"assistant_quoted_survey", assistantQuotedSurvey},
+		{"fenced_survey", fencedSurvey},
+		{"duplicate_survey", duplicateSurvey},
 		{"subagent_quoting_survey", subagentQuotingSurvey},
 		{"transcript_quoting_survey", transcriptQuotingSurvey},
 		{"bare_colon_line_not_survey", bareColonPrompt},
 	} {
 		if _, ok := agyBoxWithCols(tc.scr, 80); ok {
 			t.Fatalf("corrald agyBoxWithCols matched %s, want false", tc.name)
+		}
+		if _, ok := agyDetectFeedbackSurvey(strings.Split(strings.TrimRight(tc.scr, "\n"), "\n")); ok {
+			t.Fatalf("corrald agyDetectFeedbackSurvey matched %s, want false", tc.name)
 		}
 	}
 }
@@ -1107,8 +1154,11 @@ func TestAgyClassfixV3CorraldMatrixAndGates(t *testing.T) {
 	subScr := "Trajectory — research (4 steps)\nRead-only trajectory view\nuse /bots to return\n"
 	idleBoxScr := r48 + "\n> \n" + r48 + "\n? for shortcuts\n"
 
-	if got := agyStopGateState(workingScr, 80); got != "ok" {
-		t.Fatalf("agyStopGateState(working) = %q, want ok", got)
+	if got := agyStopGateState(workingScr, 80); got != "running" {
+		t.Fatalf("agyStopGateState(working) = %q, want running", got)
+	}
+	if got := agyStopGateState(idleBoxScr, 48); got != "dialog" {
+		t.Fatalf("agyStopGateState(idle_box) = %q, want dialog (no running evidence)", got)
 	}
 	if got := agyStopGateState(approvalScr, 80); got != "waiting" {
 		t.Fatalf("agyStopGateState(approval) = %q, want waiting", got)

@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/term"
@@ -19,12 +20,16 @@ import (
 // messages from the web composer, as read off a pane's ANSI screen.
 // Code == "" means the main input box is visible and empty (clear to send).
 type screenBlocker struct {
-	Code      string `json:"code"`
-	Draft     string `json:"draft,omitempty"`
-	Digest    string `json:"digest,omitempty"`
-	Complete  bool   `json:"complete,omitempty"`
-	Truncated bool   `json:"truncated,omitempty"`
-	Chevron   string `json:"chevron,omitempty"`
+	Code          string `json:"code"`
+	Draft         string `json:"draft,omitempty"`
+	Digest        string `json:"digest,omitempty"`
+	Complete      bool   `json:"complete,omitempty"`
+	Truncated     bool   `json:"truncated,omitempty"`
+	Chevron       string `json:"chevron,omitempty"`
+	ScreenDigest  string `json:"screen_digest,omitempty"`
+	SurveyDigest  string `json:"survey_digest,omitempty"`
+	WorkspacePath string `json:"workspace_path,omitempty"`
+	TrustDigest   string `json:"trust_digest,omitempty"`
 }
 
 // POST /api/sessions/{id}/conversation/box-draft
@@ -110,10 +115,45 @@ func claudeScreenAsks(plain string) bool {
 }
 
 var (
-	agyBlockerTrustRe    = regexp.MustCompile(`(?i)(?:do you trust the (?:contents of this project|files in this folder)\?|\btrust folder\b)`)
-	agyBlockerSubagentRe = regexp.MustCompile(`(?i)(?:\b(?:viewing subagent|read-only trajectory view|use /bots to return|esc to return|ctrl\+o\s+to\s+return)\b|trajectory\s+—\s+|\btranscript\s*·\s*\(\d+[–-]\d+\s+of\s+\d+\s+lines\))`)
-	agyBlockerAuthRe     = regexp.MustCompile(`(?i)\b(?:Sign in with Google|authentication required|run agy login)\b`)
+	agyBlockerTrustRe      = regexp.MustCompile(`(?i)(?:do you trust the (?:contents of this project|files in this folder)\?|\btrust folder\b)`)
+	agyBlockerBotViewRe    = regexp.MustCompile(`(?i)(?:\b(?:read-only trajectory view|use /bots to return)\b|trajectory\s+—\s+)`)
+	agyBlockerTranscriptRe = regexp.MustCompile(`(?i)(?:\btranscript\s*·\s*\(\d+[–-]\d+\s+of\s+\d+\s+lines\)|\bctrl\+o\s+to\s+return\b)`)
+	agyBlockerSubDetailRe  = regexp.MustCompile(`(?i)(?:\b(?:viewing subagent|esc to return)\b)`)
+	agyBlockerAuthRe       = regexp.MustCompile(`(?i)\b(?:Sign in with Google|authentication required|run agy login)\b`)
 )
+
+func agySubagentBlockerCode(plain string) string {
+	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	tail, _ := agyAnchoredTailLines(lines)
+	if len(tail) == 0 {
+		tail = lines[max(0, len(lines)-30):]
+	}
+	joined := strings.Join(tail, "\n")
+	// Rejoin wrapped 2-line pairs too so narrow-screen wraps classify accurately.
+	var sb strings.Builder
+	sb.WriteString(joined)
+	for i := 0; i+1 < len(tail); i++ {
+		a := trimAgyASCIISpace(tail[i])
+		b := trimAgyASCIISpace(tail[i+1])
+		if a != "" && b != "" {
+			sb.WriteByte('\n')
+			sb.WriteString(a)
+			sb.WriteByte(' ')
+			sb.WriteString(b)
+		}
+	}
+	all := sb.String()
+	if agyBlockerTranscriptRe.MatchString(all) {
+		return "transcript_view"
+	}
+	if agyBlockerBotViewRe.MatchString(all) {
+		return "subagent_view"
+	}
+	if agyBlockerSubDetailRe.MatchString(all) {
+		return "subagent_detail"
+	}
+	return "subagent_view"
+}
 
 func agyPlainHasTrustPrompt(lines []string) bool {
 	if agyBlockerTrustRe.MatchString(strings.Join(lines, "\n")) {
@@ -143,8 +183,14 @@ func agyTopLevelBlocker(plain string) string {
 		return "workspace_trust"
 	}
 	joined := strings.Join(tail, "\n")
-	if agyBlockerSubagentRe.MatchString(joined) {
+	if agyBlockerTranscriptRe.MatchString(joined) {
+		return "transcript_view"
+	}
+	if agyBlockerBotViewRe.MatchString(joined) {
 		return "subagent_view"
+	}
+	if agyBlockerSubDetailRe.MatchString(joined) {
+		return "subagent_detail"
 	}
 	if agyBlockerAuthRe.MatchString(joined) {
 		return "auth_required"
@@ -218,10 +264,31 @@ func inspectScreenBlockerWithCols(agent, ansiScreen string, waiting bool, paneCo
 		return screenBlocker{Code: "no_input"}
 
 	case "agy":
+		scrDig := agyScreenDigest16([]byte(norm))
+		if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw([]byte(norm), paneCols); okSurvey {
+			return screenBlocker{
+				Code:         "proactive_feedback",
+				SurveyDigest: sd,
+				ScreenDigest: sd,
+			}
+		}
+		makeTop := func(top string) screenBlocker {
+			if top == "workspace_trust" {
+				if ti, okT := convo.ParseAgyWorkspaceTrust(norm); okT {
+					return screenBlocker{
+						Code:          "workspace_trust",
+						WorkspacePath: ti.WorkspacePath,
+						TrustDigest:   ti.Digest,
+						ScreenDigest:  ti.Digest,
+					}
+				}
+			}
+			return screenBlocker{Code: top, ScreenDigest: scrDig}
+		}
 		switch err := agyIdleInputColorWithCols(norm, paneCols); {
 		case err == nil, errors.Is(err, errAgyModePrompt):
 			if waiting {
-				return screenBlocker{Code: "agent_waiting"}
+				return screenBlocker{Code: "agent_waiting", ScreenDigest: scrDig}
 			}
 			return screenBlocker{}
 		case errors.Is(err, errDraft):
@@ -232,40 +299,42 @@ func inspectScreenBlockerWithCols(agent, ansiScreen string, waiting bool, paneCo
 					truncated := clipped != info.visibleDraft || !info.complete
 					complete := info.exactComplete() && !truncated
 					return screenBlocker{
-						Code:      "draft",
-						Draft:     clipped,
-						Digest:    info.digest,
-						Complete:  complete,
-						Truncated: truncated,
-						Chevron:   chev,
+						Code:         "draft",
+						Draft:        clipped,
+						Digest:       info.digest,
+						Complete:     complete,
+						Truncated:    truncated,
+						Chevron:      chev,
+						ScreenDigest: scrDig,
 					}
 				}
 				return screenBlocker{
-					Code:      "draft",
-					Digest:    info.digest,
-					Complete:  false,
-					Truncated: true,
-					Chevron:   chev,
+					Code:         "draft",
+					Digest:       info.digest,
+					Complete:     false,
+					Truncated:    true,
+					Chevron:      chev,
+					ScreenDigest: scrDig,
 				}
 			}
-			return screenBlocker{Code: "draft"}
+			return screenBlocker{Code: "draft", ScreenDigest: scrDig}
 		case errors.Is(err, errAgySubagentView):
-			return screenBlocker{Code: "subagent_view"}
+			return screenBlocker{Code: agySubagentBlockerCode(plain), ScreenDigest: scrDig}
 		case errors.Is(err, errAgyPicker):
 			if top := agyTopLevelBlocker(plain); top != "" {
-				return screenBlocker{Code: top}
+				return makeTop(top)
 			}
-			return screenBlocker{Code: "picker"}
+			return screenBlocker{Code: "picker", ScreenDigest: scrDig}
 		case errors.Is(err, errAgyAsks):
 			if top := agyTopLevelBlocker(plain); top != "" {
-				return screenBlocker{Code: top}
+				return makeTop(top)
 			}
-			return screenBlocker{Code: "agent_waiting"}
+			return screenBlocker{Code: "agent_waiting", ScreenDigest: scrDig}
 		default:
 			if top := agyTopLevelBlocker(plain); top != "" {
-				return screenBlocker{Code: top}
+				return makeTop(top)
 			}
-			return screenBlocker{Code: "no_input"}
+			return screenBlocker{Code: "no_input", ScreenDigest: scrDig}
 		}
 
 	case "opencode":
@@ -322,11 +391,23 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 			release()
 		}()
 	}()
-	screenCmd := convoColorScreenForSession(sess, pane, socket)
+	var rawOut []byte
+	paneCols := 0
+	var err error
+	tRead := time.Now()
 	if agent == "agy" {
-		screenCmd = agyColorScreenForSession(sess, pane, socket)
+		rawOut, paneCols, _, err = s.readAgyColorScreenWithColsOpts(ctx, sess, pane, socket, agyReadScreenOpts{
+			Interactive: true,
+			AwaitSlot:   2 * time.Second,
+			MaxBytes:    512 << 10,
+			Release:     held.Done,
+		})
+	} else {
+		screenCmd := convoColorScreenForSession(sess, pane, socket)
+		var res sshx.ExecResult
+		res, err = sshx.Exec(ctx, sess.Client(), screenCmd, 512<<10, sshx.ExecOptions{Release: held.Done, Interactive: true, AwaitSlot: 2 * time.Second})
+		rawOut = res.Out
 	}
-	res, err := sshx.Exec(ctx, sess.Client(), screenCmd, 512<<10, sshx.ExecOptions{Release: held.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil {
 		if isPaneMovedExit(err) {
 			*outcome, *reason = "refused", "pane_moved"
@@ -338,14 +419,12 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 			writeSSHChannelsBusy(w)
 			return
 		}
+		if agent != "agy" {
+			logNoScreenWarn(sess, pane, agent, "ssh_exec", tRead, err)
+		}
 		*outcome, *reason = "unknown", "no_screen"
 		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 		return
-	}
-	rawOut := res.Out
-	paneCols := 0
-	if agent == "agy" {
-		rawOut, paneCols = s.unwrapAndNoteAgyScreen(sess, pane, res.Out)
 	}
 	scr := strings.ReplaceAll(strings.ReplaceAll(string(rawOut), "\x00", ""), "\r", "")
 	plain := panelSGR.ReplaceAllString(scr, "")
