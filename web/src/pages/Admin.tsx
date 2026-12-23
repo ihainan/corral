@@ -2088,26 +2088,36 @@ const REFUSAL_REASON_ALIAS: Record<string, string> = {
   instance_ambiguous: 'ambiguous_call_id',
   multiple_candidates: 'ambiguous_call_id',
   pane_not_in_session: 'pane_moved',
+  pane_gone: 'pane_moved',
   no_claude_process: 'agent_changed',
   not_in_front: 'agent_changed',
+  occupant_changed: 'agent_changed',
+  session_changed: 'agent_changed',
+  not_claude: 'agent_changed',
   no_dialog: 'not_waiting',
   alert_gone: 'not_waiting',
   typed_check_failed: 'typed_not_sent',
   herdr_busy: 'busy',
   ssh_channels_busy: 'busy',
   agent_busy: 'busy',
+  restarting: 'busy',
+  herdr_error: 'herdr_unavailable',
+  not_allowed: 'approval_terminal_only',
   check_failed: 'cannot_verify',
   prompt_unverifiable: 'cannot_verify',
   log_unavailable: 'log_unreadable',
   log_rotated: 'log_unreadable',
+  too_many_logs: 'log_unreadable',
   instance_not_found: 'log_unreadable',
   subagent_instance_not_found: 'log_unreadable',
   semantic_unavailable: 'agent_unverified',
   locate_unreadable: 'agent_unverified',
+  not_located: 'agent_unverified',
   enter_not_taken: 'send_failed',
   host_error: 'send_failed',
   dialog_open: 'terminal_state_busy',
   draft: 'terminal_state_busy',
+  box_draft: 'terminal_state_busy',
   agent_waiting: 'terminal_state_busy',
   own_draft_corrald_outdated: 'terminal_state_busy',
   refused: 'unsupported',
@@ -2134,6 +2144,22 @@ export function refusalReasonLabel(reason?: string): string {
   return humanized ? t('admin.refusals.reason.unknown', { label: humanized }) : t('admin.refusals.reason.other')
 }
 
+export function buildRefusalReasonDisplayMap(reasons: string[]): Record<string, string> {
+  const labels = new Map<string, string>()
+  const counts = new Map<string, number>()
+  for (const r of reasons) {
+    if (labels.has(r)) continue
+    const lbl = refusalReasonLabel(r)
+    labels.set(r, lbl)
+    counts.set(lbl, (counts.get(lbl) ?? 0) + 1)
+  }
+  const out: Record<string, string> = {}
+  for (const [r, lbl] of labels) {
+    out[r] = (counts.get(lbl) ?? 0) > 1 ? `${lbl} (${r})` : lbl
+  }
+  return out
+}
+
 export function refusalReasonDesc(reason?: string): string {
   const canonical = canonicalRefusalReason(reason)
   if (canonical) {
@@ -2143,10 +2169,19 @@ export function refusalReasonDesc(reason?: string): string {
   return t('admin.refusals.reasonDesc.other')
 }
 
-export function formatRefusalKeysSent(keysSent?: number): string {
+export function formatRefusalKeysSent(keysSent?: number, reason?: string): string {
   const n = keysSent ?? 0
+  if (n <= 0 && canonicalRefusalReason(reason) === 'corrald_unknown_result') {
+    return t('admin.refusals.keysSentUnknown')
+  }
   if (n <= 0) return t('admin.refusals.keysSentZero')
   return t('admin.refusals.keysSentPartial', { n })
+}
+
+export function formatRefusalKeysCell(keysSent?: number, reason?: string): string {
+  const n = keysSent ?? 0
+  if (n <= 0 && canonicalRefusalReason(reason) === 'corrald_unknown_result') return '?'
+  return String(n)
 }
 
 function sortFallbackCounts(counts: Record<string, number> | undefined): [string, number][] {
@@ -2808,7 +2843,7 @@ export function AdminAuditPage() {
       [t('admin.refusals.host'), r.host_name || (r.host_id ? `#${r.host_id}` : '—')],
       [t('admin.refusals.user'), refusalUserLabel(r)],
       [t('admin.refusals.stage'), formatRefusalStage(r)],
-      [t('admin.refusals.keysSent'), formatRefusalKeysSent(r.keys_sent)],
+      [t('admin.refusals.keysSent'), formatRefusalKeysSent(r.keys_sent, r.reason)],
     ]
     if (r.screen_source === 'gateway_cache') {
       items.push([t('admin.refusals.screenSource'), t('admin.refusals.screenFromCache')])
@@ -2886,6 +2921,7 @@ export function AdminAuditPage() {
         .map(([k]) => k),
     [refusals, refusalFilterMeta],
   )
+  const refusalReasonDisplay = useMemo(() => buildRefusalReasonDisplayMap(refusalReasons), [refusalReasons])
   const refusalFilterControls = (
     <>
       <select
@@ -2897,7 +2933,7 @@ export function AdminAuditPage() {
         <option value="">{t('admin.refusals.allReasons')}</option>
         {refusalReasons.map((k) => (
           <option key={k} value={k}>
-            {refusalReasonLabel(k)}
+            {refusalReasonDisplay[k] ?? refusalReasonLabel(k)}
           </option>
         ))}
       </select>
@@ -2936,14 +2972,14 @@ export function AdminAuditPage() {
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .map(([k, n]) => {
           const active = refusalFilter.reason === k
-          const label = refusalReasonLabel(k)
+          const label = refusalReasonDisplay[k] ?? refusalReasonLabel(k)
           return (
             <button
               key={k}
               type="button"
               className={'admin-sys-badge tnum refusal-chip fallback-chip' + (active ? ' is-active' : '')}
               aria-pressed={active}
-              title={`${label} (${k})`}
+              title={`${refusalReasonLabel(k)} (${k})`}
               onClick={() => narrowRefusals({ ...refusalFilter, reason: active ? '' : k })}
             >
               {label} · {n}
@@ -2990,18 +3026,33 @@ export function AdminAuditPage() {
     return u ? formatParen(`#${r.last_user_id}`, u.username) : `#${r.last_user_id}`
   }
   const fallbackMetaList = (r: ScreenFallbackSummary): [string, string, boolean?, boolean?][] => [
-    [t('admin.fallbacks.agent'), formatFallbackAgent(r)],
-    [t('admin.fallbacks.ruleCode'), r.rule || '—', true],
+    [t('admin.fallbacks.agent'), formatFallbackAgent(r, true)],
     [t('admin.fallbacks.hits'), String(r.hit_count)],
     [t('admin.fallbacks.users'), r.user_count > 0 ? String(r.user_count) : '—'],
-    [t('admin.fallbacks.lines'), r.lines > 0 ? String(r.lines) : '—'],
-    [t('admin.fallbacks.failLine'), r.fail_line >= 0 ? `#${r.fail_line + 1}` : '—'],
-    [t('admin.fallbacks.shapeHash'), r.shape_hash, true, true],
     [t('admin.fallbacks.lastUser'), fallbackUserLabel(r), false, true],
     [t('admin.fallbacks.lastHost'), r.last_host_name || (r.last_host_id ? `#${r.last_host_id}` : '—'), false, true],
     [t('admin.fallbacks.firstSeen'), formatDateTime(Date.parse(r.first_seen_at)), false, true],
     [t('admin.fallbacks.lastSeen'), formatDateTime(Date.parse(r.last_seen_at)), false, true],
   ]
+  const fallbackTechMetaList = (r: ScreenFallbackSummary): [string, string, boolean?][] => [
+    [t('admin.fallbacks.ruleCode'), r.rule || '—', true],
+    [t('admin.fallbacks.shapeHash'), r.shape_hash, true],
+    [t('admin.fallbacks.lines'), r.lines > 0 ? String(r.lines) : '—', false],
+    [t('admin.fallbacks.failLine'), r.fail_line >= 0 ? `#${r.fail_line + 1}` : '—', false],
+  ]
+  const fallbackTechDetails = (r: ScreenFallbackSummary) => (
+    <details className="audit-raw refusal-tech">
+      <summary>{t('admin.refusals.techDetails')}</summary>
+      <dl className="refusal-tech-dl">
+        {fallbackTechMetaList(r).map(([k, v, isMono]) => (
+          <div key={k}>
+            <dt>{k}</dt>
+            <dd className={isMono ? 'mono' : undefined}>{v}</dd>
+          </div>
+        ))}
+      </dl>
+    </details>
+  )
   const fallbackDetailSections = (summary: ScreenFallbackSummary) => {
     const hash = summary.shape_hash
     const det = fallbackDetailsMap[hash]
@@ -3342,7 +3393,9 @@ export function AdminAuditPage() {
                               {reasonText}
                             </span>
                           </td>
-                          <td className="tnum desk-col-ref-keys">{r.keys_sent}</td>
+                          <td className="tnum desk-col-ref-keys" title={formatRefusalKeysSent(r.keys_sent, r.reason)}>
+                            {formatRefusalKeysCell(r.keys_sent, r.reason)}
+                          </td>
                         </tr>
                       )
                     })}
@@ -3546,6 +3599,7 @@ export function AdminAuditPage() {
                       </div>
                     ))}
                   </dl>
+                  {fallbackTechDetails(chosenFb)}
                 </aside>
               )}
             </div>
@@ -3867,6 +3921,7 @@ export function AdminAuditPage() {
                       </div>
                     ))}
                   </dl>
+                  {fallbackTechDetails(r)}
                 </div>
               </details>
             ))}

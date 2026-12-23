@@ -51,19 +51,23 @@ const helpersCode = [
   transpileDecl('canonicalRefusalReason'),
   transpileDecl('humanizeUnknownCode'),
   transpileDecl('refusalReasonLabel'),
+  transpileDecl('buildRefusalReasonDisplayMap'),
   transpileDecl('refusalReasonDesc'),
   transpileDecl('formatRefusalKeysSent'),
+  transpileDecl('formatRefusalKeysCell'),
 ].join('\n')
 
 const {
   formatDiagnosticAgentName,
   refusalReasonLabel,
+  buildRefusalReasonDisplayMap,
   refusalReasonDesc,
   formatRefusalKeysSent,
+  formatRefusalKeysCell,
 } = new Function(
   't',
   'hasKey',
-  `${helpersCode}\nreturn { formatDiagnosticAgentName, refusalReasonLabel, refusalReasonDesc, formatRefusalKeysSent }`,
+  `${helpersCode}\nreturn { formatDiagnosticAgentName, refusalReasonLabel, buildRefusalReasonDisplayMap, refusalReasonDesc, formatRefusalKeysSent, formatRefusalKeysCell }`,
 )(i18n.t, i18n.hasKey)
 
 // Agent name formatting
@@ -124,6 +128,17 @@ const KNOWN_REASONS = [
   'agent_unverified',
   'locate_unreadable',
   'corrald_unknown_result',
+  'herdr_unavailable',
+  'herdr_error',
+  'pane_gone',
+  'occupant_changed',
+  'session_changed',
+  'not_claude',
+  'not_located',
+  'box_draft',
+  'too_many_logs',
+  'restarting',
+  'not_allowed',
   'send_failed',
   'enter_not_taken',
   'host_error',
@@ -161,11 +176,31 @@ for (const lang of ['zh-CN', 'en']) {
 }
 
 i18n.setLang('zh-CN')
-assert.equal(formatRefusalKeysSent(0), '0（未发送任何按键）')
-assert.equal(formatRefusalKeysSent(2), '2（已发送部分按键，请核对终端）')
+assert.equal(formatRefusalKeysSent(0, 'screen_changed'), '0（未发送任何按键）')
+assert.equal(formatRefusalKeysSent(2, 'partial_sent'), '2（已发送部分按键，请核对终端）')
+assert.equal(formatRefusalKeysSent(0, 'corrald_unknown_result'), '未知（守护进程在确认前失联）')
+assert.equal(formatRefusalKeysCell(0, 'screen_changed'), '0')
+assert.equal(formatRefusalKeysCell(0, 'corrald_unknown_result'), '?')
+assert.equal(refusalReasonLabel('herdr_unavailable'), '无法连接会话守护服务（herdr）')
+{
+  const disp = buildRefusalReasonDisplayMap(['screen_changed', 'busy', 'ssh_channels_busy'])
+  assert.equal(disp.screen_changed, '点击前终端画面已刷新', 'unique label should stay plain natural language')
+  assert.equal(disp.busy, '终端通道正忙 (busy)', 'colliding alias must append raw code')
+  assert.equal(disp.ssh_channels_busy, '终端通道正忙 (ssh_channels_busy)', 'colliding alias must append raw code')
+}
+
 i18n.setLang('en')
-assert.equal(formatRefusalKeysSent(0), '0 (no keys sent)')
-assert.equal(formatRefusalKeysSent(2), '2 (partial keys sent; check terminal)')
+assert.equal(formatRefusalKeysSent(0, 'screen_changed'), '0 (no keys sent)')
+assert.equal(formatRefusalKeysSent(2, 'partial_sent'), '2 (partial keys sent; check terminal)')
+assert.equal(formatRefusalKeysSent(0, 'corrald_unknown_result'), 'Unknown (daemon lost contact before confirming)')
+assert.equal(formatRefusalKeysCell(0, 'corrald_unknown_result'), '?')
+assert.equal(refusalReasonLabel('herdr_unavailable'), 'Session service (herdr) unreachable')
+{
+  const disp = buildRefusalReasonDisplayMap(['screen_changed', 'busy', 'ssh_channels_busy'])
+  assert.equal(disp.screen_changed, 'Terminal screen changed before click')
+  assert.equal(disp.busy, 'Terminal channel was busy (busy)')
+  assert.equal(disp.ssh_channels_busy, 'Terminal channel was busy (ssh_channels_busy)')
+}
 
 // =========================================================================
 // Part 2: Headless Chrome E2E, geometry assertions & bilingual screenshots
@@ -221,8 +256,11 @@ function makeDaily(nowMs, countsByDaysAgo) {
 function createStubGateway(distDir) {
   const nowMs = Date.now()
   const ago = (mins) => new Date(nowMs - mins * 60_000).toISOString()
+  // Cross-year timestamp ("YYYY-12-31 12:00") so year-prefixed time width is tested year-round.
+  const prevYearEnd = new Date(new Date(nowMs).getFullYear() - 1, 11, 31, 12, 0, 0).toISOString()
 
-  // 15 rich records matching real production density (16806 screenshot scenario)
+  // 15 rich records matching real production density (16806 screenshot scenario),
+  // plus cross-year date, corrald_unknown_result, and colliding aliases (busy vs ssh_channels_busy).
   const refusalRecords = [
     { id: 15, at: ago(12), user_id: 1, host_id: 101, host_name: '101', pane: 'w1B:p1', agent: 'agy', agent_version: '1.14.2', cols: 114, rows: 85, gate_type: 'herdr', stage: 'pre_submit', reason: 'screen_not_ready', error_code: 'screen_not_ready', error_message: 'the dialog on screen is not ready; look again before answering', parser_version: 2, keys_sent: 0, screen_text: 'Waiting for confirmation...\n❯ 1. Allow\n  2. Deny' },
     { id: 14, at: ago(85), user_id: 1, host_id: 101, host_name: '101', pane: 'w1B:p2', agent: 'agy', agent_version: '1.14.2', cols: 165, rows: 36, gate_type: 'herdr', stage: 'pre_submit', reason: 'screen_changed', error_code: 'screen_changed', error_message: 'the screen changed; look again before answering', parser_version: 2, keys_sent: 0, screen_text: 'Run command?\n❯ 1. Yes\n  2. No' },
@@ -230,15 +268,15 @@ function createStubGateway(distDir) {
     { id: 12, at: ago(220), user_id: 1, host_id: 101, host_name: '101', pane: 'w1B:p1', agent: 'agy', cols: 114, rows: 85, gate_type: 'herdr', stage: 'pre_submit', reason: 'screen_changed', error_code: 'screen_changed', error_message: 'the screen changed; look again before answering', parser_version: 2, keys_sent: 0 },
     { id: 11, at: ago(290), user_id: 1, host_id: 101, host_name: '101', pane: 'w1B:p1', agent: 'agy', cols: 114, rows: 85, gate_type: 'herdr', stage: 'pre_submit', reason: 'screen_changed', error_code: 'screen_changed', error_message: 'the screen changed; look again before answering', parser_version: 2, keys_sent: 0 },
     { id: 10, at: ago(380), user_id: 1, host_id: 101, host_name: '101', pane: 'w1B:p1', agent: 'agy', cols: 114, rows: 85, gate_type: 'herdr', stage: 'pre_submit', reason: 'screen_changed', error_code: 'screen_changed', error_message: 'the screen changed; look again before answering', parser_version: 2, keys_sent: 0 },
-    { id: 9, at: ago(460), user_id: 1, host_id: 101, host_name: '101', pane: 'w1B:p1', agent: 'agy', cols: 114, rows: 85, gate_type: 'herdr', stage: 'pre_submit', reason: 'screen_changed', error_code: 'screen_changed', error_message: 'the screen changed; look again before answering', parser_version: 2, keys_sent: 0 },
+    { id: 9, at: ago(460), user_id: 1, host_id: 101, host_name: '101', pane: 'w1B:p1', agent: 'agy', cols: 114, rows: 85, gate_type: 'herdr', stage: 'pre_submit', reason: 'herdr_unavailable', error_code: 'herdr_unavailable', error_message: 'herdr socket unreachable', parser_version: 2, keys_sent: 0 },
     { id: 8, at: ago(1440), user_id: 1, host_id: 101, host_name: '101', pane: 'w2A:p1', agent: 'claude', agent_version: '2.1.346', cols: 150, rows: 37, gate_type: 'herdr', stage: 'pre_submit', reason: 'prompt_content_mismatch', error_code: 'prompt_content_mismatch', error_message: 'card command differed from live prompt', parser_version: 2, keys_sent: 0, screen_text: 'Bash command\n  git status\n❯ 1. Yes\n  2. No' },
     { id: 7, at: ago(2880), user_id: 1, host_id: 101, host_name: '101', pane: 'w2A:p1', agent: 'claude', agent_version: '2.1.346', cols: 114, rows: 85, gate_type: 'herdr', stage: 'pre_submit', reason: 'menu_unreadable', error_code: 'menu_unreadable', error_message: 'could not read approval menu', parser_version: 2, keys_sent: 0 },
     { id: 6, at: ago(2940), user_id: 1, host_id: 101, host_name: '101', pane: 'w2A:p1', agent: 'claude', agent_version: '2.1.346', cols: 114, rows: 85, gate_type: 'herdr', stage: 'pre_submit', reason: 'menu_unreadable', error_code: 'menu_unreadable', error_message: 'could not read approval menu', parser_version: 2, keys_sent: 0 },
     { id: 5, at: ago(4320), user_id: 1, host_id: 101, host_name: '101', pane: 'w1B:p1', agent: 'codex', agent_version: '0.168.0', cols: 53, rows: 40, gate_type: 'herdr', stage: 'pre_submit', reason: 'screen_changed', error_code: 'screen_changed', error_message: 'the screen changed; look again before answering', parser_version: 2, keys_sent: 0, screen_text: 'Approve command?\n› 1. Yes\n  2. No' },
-    { id: 4, at: ago(4440), user_id: 1, host_id: 101, host_name: '101', pane: 'w1B:p1', agent: 'codex', cols: 116, rows: 39, gate_type: 'herdr', stage: 'pre_submit', reason: 'screen_changed', error_code: 'screen_changed', error_message: 'the screen changed; look again before answering', parser_version: 2, keys_sent: 0 },
-    { id: 3, at: ago(4520), user_id: 1, host_id: 101, host_name: '101', pane: 'w1B:p1', agent: 'codex', cols: 116, rows: 39, gate_type: 'herdr', stage: 'before_enter', reason: 'screen_changed', error_code: 'screen_changed', error_message: 'the screen changed; look again before answering', parser_version: 2, keys_sent: 0 },
-    { id: 2, at: ago(4680), user_id: 1, host_id: 102, host_name: 'dev-box', pane: 'w3C:p1', agent: 'opencode', cols: 120, rows: 40, gate_type: 'tmux', stage: 'pre_submit', reason: 'screen_changed', error_code: 'screen_changed', error_message: 'the screen changed; look again before answering', parser_version: 2, keys_sent: 0 },
-    { id: 1, at: ago(4900), user_id: 1, host_id: 102, host_name: 'dev-box', pane: 'w4D:p1', agent: 'devin', cols: 120, rows: 40, gate_type: 'herdr', stage: 'pre_submit', reason: 'screen_changed', error_code: 'screen_changed', error_message: 'the screen changed; look again before answering', parser_version: 2, keys_sent: 0 },
+    { id: 4, at: ago(4440), user_id: 1, host_id: 101, host_name: '101', pane: 'w1B:p1', agent: 'codex', cols: 116, rows: 39, gate_type: 'herdr', stage: 'pre_submit', reason: 'corrald_unknown_result', error_code: 'corrald_unknown_result', error_message: 'daemon connection dropped before ack', parser_version: 2, keys_sent: 0 },
+    { id: 3, at: ago(4520), user_id: 1, host_id: 101, host_name: '101', pane: 'w1B:p1', agent: 'codex', cols: 116, rows: 39, gate_type: 'herdr', stage: 'before_enter', reason: 'busy', error_code: 'busy', error_message: 'pane busy', parser_version: 2, keys_sent: 0 },
+    { id: 2, at: ago(4680), user_id: 1, host_id: 102, host_name: 'dev-box', pane: 'w3C:p1', agent: 'opencode', cols: 120, rows: 40, gate_type: 'tmux', stage: 'pre_submit', reason: 'ssh_channels_busy', error_code: 'ssh_channels_busy', error_message: 'ssh channel busy', parser_version: 2, keys_sent: 0 },
+    { id: 1, at: prevYearEnd, user_id: 1, host_id: 102, host_name: 'dev-box', pane: 'w4D:p1', agent: 'devin', cols: 120, rows: 40, gate_type: 'herdr', stage: 'pre_submit', reason: 'screen_changed', error_code: 'screen_changed', error_message: 'the screen changed; look again before answering', parser_version: 2, keys_sent: 0 },
   ]
 
   const fallbackRecords = [
@@ -302,7 +340,7 @@ function createStubGateway(distDir) {
       fail_index: 3,
       fail_shape: 'AAAA AAAA AAAA AAAA # AAAAAAAAAA',
       lines: 4,
-      first_seen_at: ago(1440),
+      first_seen_at: prevYearEnd,
       last_seen_at: ago(420),
       hit_count: 5,
       user_count: 1,
@@ -597,6 +635,10 @@ async function runBrowserChecks(bin) {
         const audit = await evalJS(`(() => {
           const intro = document.querySelector('.refusal-intro')?.textContent?.trim() || ''
           const chips = [...document.querySelectorAll('.refusal-chip')].map((b) => b.textContent.trim())
+          const reasonOptions = [...document.querySelectorAll('select[aria-label]')[0].querySelectorAll('option')].map((o) => ({
+            value: o.value,
+            text: o.textContent.trim(),
+          }))
           const rows = [...document.querySelectorAll('.desk-refusals tbody tr')].map((tr) => {
             const spans = [...tr.querySelectorAll('td .desk-ellipsis')].map((s) => ({
               text: s.textContent.trim(),
@@ -604,23 +646,35 @@ async function runBrowserChecks(bin) {
               cw: Math.floor(s.clientWidth),
               w: Math.round(s.getBoundingClientRect().width),
             }))
-            return spans
+            const keysText = tr.querySelector('td.desk-col-ref-keys')?.textContent?.trim() || ''
+            return { id: tr.getAttribute('data-refusal'), spans, keysText }
           })
           const aside = document.querySelector('.desk-aside.refusal-aside')
-          const asideH2 = aside?.querySelector('h2')?.textContent?.trim() || ''
+          const asideH2El = aside?.querySelector('h2')
+          const asideH2 = asideH2El?.textContent?.trim() || ''
+          const asideH2Overflow = asideH2El ? Math.ceil(asideH2El.scrollWidth) - Math.floor(asideH2El.clientWidth) : 0
           const summaryTitle = aside?.querySelector('.refusal-summary-title')?.textContent?.trim() || ''
           const summaryDesc = aside?.querySelector('.refusal-summary-desc')?.textContent?.trim() || ''
           const dlText = aside?.querySelector('.desk-aside-list')?.textContent || ''
           const techDetails = aside?.querySelector('details.refusal-tech')
           const techOpenInitially = techDetails?.open ?? null
-          return { intro, chips, rows, asideH2, summaryTitle, summaryDesc, dlText, techOpenInitially }
+          return { intro, chips, reasonOptions, rows, asideH2, asideH2Overflow, summaryTitle, summaryDesc, dlText, techOpenInitially }
         })()`)
 
         assert.ok(audit.intro.length > 30, `${lang} ${vp.w}: missing plain-language intro`)
         for (const c of audit.chips) {
-          assert.ok(!/screen_changed|menu_unreadable|prompt_content_mismatch|screen_not_ready/.test(c), `${lang}: chip leaked raw code: ${c}`)
+          assert.ok(!/screen_changed|menu_unreadable|prompt_content_mismatch|screen_not_ready|herdr_unavailable/.test(c), `${lang}: chip leaked raw code: ${c}`)
         }
+        // P2-2: Colliding aliases (busy vs ssh_channels_busy) must be disambiguated in select options & chips
+        const busyOpt = audit.reasonOptions.find((o) => o.value === 'busy')
+        const sshBusyOpt = audit.reasonOptions.find((o) => o.value === 'ssh_channels_busy')
+        const scOpt = audit.reasonOptions.find((o) => o.value === 'screen_changed')
+        assert.ok(busyOpt && busyOpt.text.includes('(busy)'), `${lang}: busy option must disambiguate collision: ${busyOpt?.text}`)
+        assert.ok(sshBusyOpt && sshBusyOpt.text.includes('(ssh_channels_busy)'), `${lang}: ssh_channels_busy option must disambiguate collision: ${sshBusyOpt?.text}`)
+        assert.ok(scOpt && !scOpt.text.includes('(screen_changed)'), `${lang}: unique option must stay clean: ${scOpt?.text}`)
+
         assert.ok(!audit.asideH2.includes('_'), `${lang}: aside heading leaked raw code: ${audit.asideH2}`)
+        assert.ok(audit.asideH2Overflow <= 1, `${lang} ${vp.w}: aside heading truncated overflow=${audit.asideH2Overflow}`)
         assert.ok(audit.summaryTitle.length > 0 && audit.summaryDesc.length > 15, `${lang}: summary box incomplete`)
         assert.equal(audit.techOpenInitially, false, `${lang}: technical details must be collapsed by default`)
 
@@ -632,16 +686,23 @@ async function runBrowserChecks(bin) {
           assert.ok(audit.dlText.includes('Codex'), `zh-CN: agent must be formatted product name: ${audit.dlText}`)
         }
 
-        // Verify zero truncation on Time, Host, Agent (Claude Code / Antigravity / Codex / OpenCode / Devin), Stage (Before submit / 提交前), and readable Reason width!
-        for (const [idx, cols] of audit.rows.entries()) {
+        // Verify zero truncation on Time (including cross-year YYYY-12-31 12:00!), Host, Agent, Stage, and readable Reason width
+        let sawCrossYear = false
+        for (const [idx, row] of audit.rows.entries()) {
+          const cols = row.spans
           // cols: [0]=Time, [1]=Host, [2]=Agent, [3]=Stage, [4]=Reason
           assert.equal(cols.length, 5, `row ${idx} should have 5 ellipsis spans`)
+          if (/^\d{4}-12-31 /.test(cols[0].text)) sawCrossYear = true
           assert.ok(cols[0].sw <= cols[0].cw + 1, `${lang} ${vp.w} row ${idx}: Time truncated "${cols[0].text}" sw=${cols[0].sw} cw=${cols[0].cw}`)
           assert.ok(cols[2].sw <= cols[2].cw + 1, `${lang} ${vp.w} row ${idx}: Agent truncated "${cols[2].text}" sw=${cols[2].sw} cw=${cols[2].cw}`)
           assert.ok(cols[3].sw <= cols[3].cw + 1, `${lang} ${vp.w} row ${idx}: Stage truncated "${cols[3].text}" sw=${cols[3].sw} cw=${cols[3].cw}`)
           assert.ok(!cols[4].text.includes('_'), `${lang} ${vp.w} row ${idx}: Reason leaked raw code "${cols[4].text}"`)
           assert.ok(cols[4].w >= 260, `${lang} ${vp.w} row ${idx}: Reason column too narrow (${cols[4].w}px)`)
+          if (row.id === '4') {
+            assert.equal(row.keysText, '?', `${lang} ${vp.w}: corrald_unknown_result keys cell must show "?"`)
+          }
         }
+        assert.equal(sawCrossYear, true, `${lang} ${vp.w}: expected cross-year timestamp row in refusals table`)
 
         // Expand Technical details and verify raw diagnostic fields are preserved for developers
         await evalJS(`document.querySelector('.desk-aside.refusal-aside details.refusal-tech summary').click()`)
@@ -651,6 +712,63 @@ async function runBrowserChecks(bin) {
         assert.ok(techText.includes('w1B:p1'), `${lang}: tech details missing pane ID`)
         assert.ok(techText.includes('herdr'), `${lang}: tech details missing gate`)
         assert.ok(techText.includes('53 × 40'), `${lang}: tech details missing terminal size`)
+
+        // P2-1: Click record #4 (corrald_unknown_result) and verify detail shows Unknown instead of 0 (no keys sent)
+        await evalJS(`document.querySelector('.desk-refusals tbody tr[data-refusal="4"]').click()`)
+        await waitFor(
+          `(document.querySelector('.desk-aside.refusal-aside .desk-aside-list')?.textContent || '').includes(${JSON.stringify(lang === 'en' ? 'Unknown (daemon lost contact before confirming)' : '未知（守护进程在确认前失联）')})`,
+          `unknown keys_sent copy for corrald_unknown_result (${lang} ${vp.w})`,
+        )
+
+        // P2-5: Verify Terminal fallbacks at 1280px & 1440px (including ask_unexpected_after_options & cross-year first_seen_at)
+        await openPage(vp.w, vp.h, 'light', lang, '/admin/audit?tab=fallbacks')
+        await waitFor(`document.querySelectorAll('.desk-fallbacks tbody tr').length === 3`, `fallbacks rows ${lang} ${vp.w}`)
+        await evalJS(`document.querySelector('.desk-fallbacks tbody tr[data-shape="c3d4e5f60718293a"]').click()`)
+        await waitFor(`!!document.querySelector('.desk-aside.fallback-aside .fallback-screen-line')`, `fallback aside ${lang} ${vp.w}`)
+        await assertZeroOverflow(`fallbacks-${lang}-${vp.w}`, vp.w)
+
+        const fbAudit = await evalJS(`(() => {
+          const ths = [...document.querySelectorAll('.desk-fallbacks thead th')].map((th) => ({
+            text: th.textContent.trim(),
+            sw: Math.ceil(th.scrollWidth),
+            cw: Math.floor(th.clientWidth),
+          }))
+          const rows = [...document.querySelectorAll('.desk-fallbacks tbody tr')].map((tr) =>
+            [...tr.querySelectorAll('td .desk-ellipsis')].map((s) => ({
+              text: s.textContent.trim(),
+              sw: Math.ceil(s.scrollWidth),
+              cw: Math.floor(s.clientWidth),
+            })),
+          )
+          const aside = document.querySelector('.desk-aside.fallback-aside')
+          const h2 = aside?.querySelector('h2')
+          const h2Overflow = h2 ? Math.ceil(h2.scrollWidth) - Math.floor(h2.clientWidth) : 0
+          const mainDlText = aside?.querySelector('.fallback-meta-grid')?.textContent || ''
+          const tech = aside?.querySelector('details.refusal-tech')
+          return { ths, rows, h2Text: h2?.textContent?.trim() || '', h2Overflow, mainDlText, techOpen: tech?.open ?? null }
+        })()`)
+        for (const th of fbAudit.ths) {
+          assert.ok(th.sw <= th.cw + 1, `fallbacks ${lang} ${vp.w}: th truncated "${th.text}" sw=${th.sw} cw=${th.cw}`)
+        }
+        let fbSawCrossYear = false
+        for (const [idx, cols] of fbAudit.rows.entries()) {
+          // cols: [0]=Agent, [1]=Reason, [2]=First seen, [3]=Last seen
+          if (/^\d{4}-12-31 /.test(cols[2].text)) fbSawCrossYear = true
+          for (const [cIdx, col] of cols.entries()) {
+            assert.ok(col.sw <= col.cw + 1, `fallbacks ${lang} ${vp.w} row ${idx} col ${cIdx} truncated "${col.text}" sw=${col.sw} cw=${col.cw}`)
+          }
+        }
+        assert.equal(fbSawCrossYear, true, `fallbacks ${lang} ${vp.w}: expected cross-year first_seen_at`)
+        assert.ok(fbAudit.h2Overflow <= 1, `fallbacks ${lang} ${vp.w}: aside heading truncated "${fbAudit.h2Text}" overflow=${fbAudit.h2Overflow}`)
+        assert.equal(fbAudit.techOpen, false, `fallbacks ${lang} ${vp.w}: technical details must be collapsed by default`)
+        assert.ok(!fbAudit.mainDlText.includes('ask_unexpected_after_options'), `fallbacks ${lang}: raw rule code must live inside Technical details, not main meta`)
+        assert.ok(!fbAudit.mainDlText.includes('c3d4e5f60718293a'), `fallbacks ${lang}: raw shape hash must live inside Technical details, not main meta`)
+
+        await evalJS(`document.querySelector('.desk-aside.fallback-aside details.refusal-tech summary').click()`)
+        await waitFor(`document.querySelector('.desk-aside.fallback-aside details.refusal-tech')?.open === true`, 'fallback tech details expanded')
+        const fbTechText = await evalJS(`document.querySelector('.desk-aside.fallback-aside details.refusal-tech')?.textContent || ''`)
+        assert.ok(fbTechText.includes('ask_unexpected_after_options'), `fallbacks ${lang}: tech details missing rule code`)
+        assert.ok(fbTechText.includes('c3d4e5f60718293a'), `fallbacks ${lang}: tech details missing shape hash`)
       }
     }
 
