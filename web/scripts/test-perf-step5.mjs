@@ -1857,13 +1857,46 @@ export const {
   }
 
   // 6c (DOM ordering): AgentsChat renders visible <Activity> slots ahead of hidden warm-pool slots
+  // while preserving committed DOM order among existing visible slots to avoid insertBefore scroll resets.
   {
     const agentsChatSrc = readSrc('src/pages/AgentsChat.tsx')
     assert.match(
       agentsChatSrc,
-      /const orderedDrawnEntries = \[\.\.\.next\.entries\(\)\]\.sort\([\s\S]*?sa\.slotIndex - sb\.slotIndex[\s\S]*?\{orderedDrawnEntries\.map\(\(\[slotId, v\]\)/,
-      'AgentsChat must render visible <Activity> slots before hidden warm-pool slots in DOM order',
+      /const orderedDrawnEntries = orderDrawnSlotEntries\(\s*next\.entries\(\),\s*visibleSlotBySlotId,\s*committedDrawnOrderRef\.current,?\s*\)[\s\S]*?\{orderedDrawnEntries\.map\(\(\[slotId, v\]\)/,
+      'AgentsChat must order <Activity> slots via orderDrawnSlotEntries(next.entries(), visibleSlotBySlotId, committedDrawnOrderRef.current)',
     )
+    const convoPerf = await import(transpileFile('src/terminal/convoPerf.ts'))
+    const { orderDrawnSlotEntries } = convoPerf
+
+    const reactPlacedMoves = (prevOrder, nextOrder) => {
+      const prevIdx = new Map(prevOrder.map((id, i) => [id, i]))
+      let lastPlacedIndex = 0
+      const moved = []
+      for (const id of nextOrder) {
+        const oldIdx = prevIdx.get(id)
+        if (oldIdx === undefined) continue
+        if (oldIdx < lastPlacedIndex) moved.push(id)
+        else lastPlacedIndex = oldIdx
+      }
+      return moved
+    }
+
+    // Left switches from A to warm hidden C while Right B stays visible:
+    // B must NOT be moved by React's reconcileChildrenArray, and all visible slots precede hidden slots.
+    const prev1 = ['A', 'B', 'C']
+    const entries1 = new Map([['A', 'a'], ['B', 'b'], ['C', 'c']])
+    const vis1 = new Map([['C', { slotIndex: 0 }], ['B', { slotIndex: 1 }]])
+    const out1 = orderDrawnSlotEntries(entries1.entries(), vis1, prev1).map(([id]) => id)
+    assert.deepEqual(out1, ['B', 'C', 'A'], 'visible existing slots must preserve ascending prevIdx ahead of hidden slots')
+    assert.equal(reactPlacedMoves(prev1, out1).includes('B'), false, 'still-visible right pane B must suffer 0 DOM moves')
+    assert.equal(reactPlacedMoves(prev1, out1).includes('C'), false, 'promoted warm-pool pane C must suffer 0 DOM moves')
+
+    // Left switches from C to brand-new D while Right B stays visible (A evicted):
+    const entries2 = new Map([['B', 'b'], ['C', 'c'], ['D', 'd']])
+    const vis2 = new Map([['D', { slotIndex: 0 }], ['B', { slotIndex: 1 }]])
+    const out2 = orderDrawnSlotEntries(entries2.entries(), vis2, out1).map(([id]) => id)
+    assert.deepEqual(out2, ['B', 'D', 'C'], 'brand-new visible slot D must come after existing visible B and ahead of hidden C')
+    assert.deepEqual(reactPlacedMoves(out1, out2), [], 'switching left to brand-new tab must move 0 existing DOM nodes')
   }
 
   console.log('6/6 Review R2 regressions (P1-1, P1-2, P2-A..C, DOM order): passed')

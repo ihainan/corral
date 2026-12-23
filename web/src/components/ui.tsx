@@ -80,6 +80,22 @@ function isFocusableVisible(el: HTMLElement | null): el is HTMLElement {
   return true
 }
 
+function isSupersededByOtherFocusedSplitGroup(el: HTMLElement | null): boolean {
+  if (!el || typeof el.closest !== 'function') return false
+  const splitOwner = el.closest<HTMLElement>('.agent-pane-view, .agent-group-bar, .agent-group-slot')
+  if (!splitOwner || splitOwner.classList.contains('is-focused')) return false
+  const termRoot = splitOwner.closest<HTMLElement>('.term-root:not(.inactive)')
+  if (!termRoot) return false
+  const focused =
+    termRoot.querySelectorAll?.<HTMLElement>(
+      '.agent-pane-view.is-focused, .agent-group-bar.is-focused, .agent-group-slot.is-focused',
+    ) ?? []
+  for (const node of focused) {
+    if (isFocusableVisible(node)) return true
+  }
+  return false
+}
+
 export function restoreFocus(
   prev: HTMLElement | null,
   root: HTMLElement | null,
@@ -103,7 +119,7 @@ export function restoreFocus(
     }
     return document.activeElement === el
   }
-  if (tryFocus(prev)) return
+  if (!isSupersededByOtherFocusedSplitGroup(prev) && tryFocus(prev)) return
   const fb = fallback?.() ?? null
   if (tryFocus(fb)) return
   const main =
@@ -124,6 +140,49 @@ export function restoreFocus(
   const termRoots = document.querySelectorAll?.<HTMLElement>('.term-root:not(.inactive)') ?? []
   for (const termRoot of termRoots) {
     if (!isFocusableVisible(termRoot) || (root && root.contains(termRoot))) continue
+    // In split view, visible <Activity> panes preserve committed DOM order to
+    // avoid insertBefore scroll resets, so DOM order may put the unfocused pane
+    // before the focused pane. Always scope restoration to the focused split
+    // group first so closing a modal/palette never hijacks focus into the other pane.
+    const focusedPane = termRoot.querySelector<HTMLElement>('.agent-pane-view.is-focused')
+    const focusedBar = termRoot.querySelector<HTMLElement>('.agent-group-bar.is-focused')
+    const focusedSlot = termRoot.querySelector<HTMLElement>('.agent-group-slot.is-focused')
+    const focusedPaneVis = focusedPane && isFocusableVisible(focusedPane)
+    const focusedBarVis = focusedBar && isFocusableVisible(focusedBar)
+    const focusedSlotVis = focusedSlot && isFocusableVisible(focusedSlot)
+    if (focusedPaneVis || focusedBarVis || focusedSlotVis) {
+      if (focusedPaneVis && (!isCoarse() || lastWasKey)) {
+        if (tryFocus(focusedPane.querySelector<HTMLElement>('.convo-dock .composer-input'))) return
+        if (tryFocus(focusedPane.querySelector<HTMLElement>('.xterm-helper-textarea'))) return
+      }
+      if (focusedBarVis) {
+        if (
+          tryFocus(
+            focusedBar.querySelector<HTMLElement>(
+              '[role="tab"][aria-selected="true"], .term-tab-main[aria-current="page"], button.term-tab[aria-current="page"]',
+            ),
+          )
+        ) {
+          return
+        }
+        const barControls = focusedBar.querySelectorAll<HTMLElement>('button:not([disabled]), a[href]')
+        for (const ctrl of barControls) {
+          if (tryFocus(ctrl)) return
+        }
+      }
+      if (focusedPaneVis) {
+        const paneControls = focusedPane.querySelectorAll<HTMLElement>('button:not([disabled]), a[href]')
+        for (const ctrl of paneControls) {
+          if (tryFocus(ctrl)) return
+        }
+      }
+      if (focusedSlotVis) {
+        const slotControls = focusedSlot.querySelectorAll<HTMLElement>('button:not([disabled]), a[href]')
+        for (const ctrl of slotControls) {
+          if (tryFocus(ctrl)) return
+        }
+      }
+    }
     if (!isCoarse() || lastWasKey) {
       if (tryFocus(termRoot.querySelector<HTMLElement>('.convo-dock .composer-input'))) return
       if (tryFocus(termRoot.querySelector<HTMLElement>('.xterm-helper-textarea'))) return
