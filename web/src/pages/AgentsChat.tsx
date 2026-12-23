@@ -189,7 +189,7 @@ import { PhoneTabBar } from '../app'
 import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
 import { isCorraldUnknownResult } from '../corraldLogic'
-import { AgentTabBar, askPickInTab, isTabsKey, newGroupId, newTabId, OPEN_PICKER, readWorkspace, takePickInTabRequest, writeFront, writeWindowView, writeWorkspace, type AgentTab, type PickHow, type TabView } from './agentTabs'
+import { AgentTabBar, askPickInTab, dispatchOpenPicker, isTabsKey, newGroupId, newTabId, OPEN_PICKER, readWorkspace, takePickInTabRequest, writeFront, writeWindowView, writeWorkspace, type AgentTab, type PickHow, type TabView } from './agentTabs'
 import {
   AGENT_CLOSED_EVENT,
   activateTabInWorkspace,
@@ -1715,7 +1715,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     },
     [],
   )
-  const newTab = (groupId?: string) => {
+  const newTab = (groupId?: string, anchor?: HTMLElement | null) => {
     if (!cur && !frontTab) {
       const sideInput = rootRef.current?.querySelector<HTMLElement>('.convo-side .list-search input, .convo-side .convo-list-row')
       if (sideInput && sideInput.getClientRects().length > 0) {
@@ -1724,7 +1724,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       }
     }
     askPickInTab(groupId)
-    window.dispatchEvent(new Event(OPEN_PICKER))
+    dispatchOpenPicker({ groupId, anchorEl: anchor ?? null })
   }
   const openSplit = (e: Entry, dir?: SplitDirection): void => {
     if (!canSplit) return choose(e, 'tab')
@@ -3923,7 +3923,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onExternalDragMove={(info) => handleExternalDragMove(g.id, info)}
           onExternalDragEnd={(info) => handleExternalDragEnd(g.id, info)}
           dropInsertIndex={dropInsertIndex}
-          onNew={() => newTab(g.id)}
+          onNew={(el) => newTab(g.id, el)}
           newKey={standalone && isFocused ? (isMac ? '⌘T' : 'Ctrl+Shift+T') : undefined}
           endExtra={
             showDirToggle ? (
