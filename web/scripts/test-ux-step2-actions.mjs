@@ -466,7 +466,9 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
   i18nMod.setLang('en')
   assert.equal(i18nMod.t('agents.closeMenu'), 'Close menu (Esc)')
 
-  // P2-3: incomplete/truncated agy draft must NOT route to DraftCard.
+  // P2-3: incomplete/truncated agy draft must NOT route to DraftCard, and
+  // reduceBlockerOnScreen must update draftComplete while in dismissed mode so
+  // re-opening routes to 'terminal' instead of 'draft_card'.
   assert.equal(
     livePolicy.canUseDraftCard({ code: 'draft', agent: 'agy', draft: 'folded preview', digest: DIGEST_64, complete: false, truncated: true }),
     false,
@@ -475,6 +477,31 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
     livePolicy.decideLiveTerminal({ code: 'draft', agent: 'agy', draft: 'folded preview', digest: DIGEST_64, complete: false, truncated: true }),
     'open',
   )
+  {
+    const curDismissed = {
+      bind: 'b',
+      reason: 'draft',
+      mode: 'dismissed',
+      draft: 'short draft',
+      digest: DIGEST_64,
+      draftComplete: true,
+      openedEndSeq: 0,
+    }
+    const reduced = livePolicy.reduceBlockerOnScreen(curDismissed, 'agy', {
+      screenChecked: true,
+      screenBlocker: { code: 'draft', draft: 'folded preview', digest: 'b'.repeat(64), complete: false, truncated: true },
+    })
+    assert.equal(reduced.resolved, false)
+    assert.equal(reduced.next?.mode, 'dismissed')
+    assert.equal(reduced.next?.draftComplete, false)
+    assert.equal(reduced.next?.digest, 'b'.repeat(64))
+    const banner = livePolicy.resolveBlockedBannerActions({
+      reasonCode: 'blocker',
+      agent: 'agy',
+      activeBlocker: reduced.next,
+    })
+    assert.deepEqual(banner.dismissedAction, { labelKey: 'convo.pending.viewLive', targetMode: 'terminal' })
+  }
 
   // Relogin blocked_terminal offers inline panel action when live panel is supported.
   assert.equal(
@@ -502,11 +529,12 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
   assert.equal(uxStep2.canSubmitStuckDraft('claude', '继续'), false, 'Claude < 6 non-ws runes cannot pass sent_enter')
   assert.equal(uxStep2.canSubmitStuckDraft('codex', '123456'), true)
   assert.equal(uxStep2.canSubmitStuckDraft('codex', '1 2 3 4 5'), false, 'Codex < 6 non-ws runes cannot pass sent_enter')
+  assert.equal(uxStep2.canSubmitStuckDraft('devin', 'hello world'), true, 'Devin >= 6 non-ws runes supports sent_enter')
+  assert.equal(uxStep2.canSubmitStuckDraft('devin', 'hi'), false, 'Devin < 6 non-ws runes cannot pass sent_enter')
   assert.equal(uxStep2.canSubmitStuckDraft('agy', 'hi'), true)
   assert.equal(uxStep2.canSubmitStuckDraft('agy', 'line1\nline2'), false, 'agy multiline cannot pass exact sent_enter')
   assert.equal(uxStep2.canSubmitStuckDraft('agy', 'hi '), false, 'agy trailing space cannot pass exact sent_enter')
   assert.equal(uxStep2.canSubmitStuckDraft('opencode', 'hello world'), false, 'opencode has no sent_enter')
-  assert.equal(uxStep2.canSubmitStuckDraft('devin', 'hello world'), false, 'devin excluded from Submit now button')
   assert.equal(uxStep2.canSubmitStuckDraft('pi', 'hello world'), false)
 
   // Agent & batch support matrix for Withdraw to input box.
@@ -571,13 +599,17 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
   assert.equal(i18nMod.t('convo.missing.withdrawDraft'), 'Withdraw to input box')
   assert.match(i18nMod.t('convo.missing.withdrawModified'), /modified/i)
 
-  // Verify wiring in AgentsChat.tsx & Conversation.tsx (P0-1, P1-2, P1-5, P2-1, P2-2).
+  // Verify wiring in AgentsChat.tsx & Conversation.tsx (P0-1, P1-2, P1-5, R2-P1, P2-1, P2-2).
   assert.match(agentsChatSrc, /expected_text:\s*p\.text/, 'AgentsChat withdraw must pass expected_text: p.text')
   assert.match(agentsChatSrc, /requireInitialSession:\s*autoContinued/, 'P0-1: auto-continue must send require_initial_session: true')
   assert.match(agentsChatSrc, /if \(authGen\(\) !== account\) return/, 'P1-2: putBack must guard authGen() !== account')
-  assert.match(agentsChatSrc, /curDraft\.trim\(\)\s*\?\s*mergeResendDraft\(curDraft, was\)\s*:\s*was/, 'P1-5: putBack must merge with concurrent draft')
+  assert.match(agentsChatSrc, /if \(authGen\(\) !== accountAtOp\) \{/, 'R2-P1: agy Tier B failure must guard authGen() !== accountAtOp before keepDraft')
+  assert.match(agentsChatSrc, /const putBack = \(uncertain = false\) =>/, 'R2-P1: putBack must distinguish uncertain vs explicit failure')
+  assert.match(agentsChatSrc, /putBack\(true\)/, 'R2-P1: unknown/network outcome must call putBack(true) to avoid merging A into concurrent draft B')
+  assert.match(agentsChatSrc, /curDraft\.trim\(\)\s*\?\s*mergeResendDraft\(curDraft, was\)\s*:\s*was/, 'P1-5: explicit refusal putBack must merge with concurrent draft')
   assert.match(agentsChatSrc, /showSent\(null\)/, 'P2-1: withdraw must exit history browsing overlay via showSent(null)')
-  assert.match(agentsChatSrc, /canEnter=\{\(p\) => canSubmitStuckDraft\(convo\.bind\?\.agent, p\.text\)\}/, 'P2-2: AgentsChat must pass per-item canEnter guard')
+  assert.match(agentsChatSrc, /const candidateText = group\.length > 1 \? group\.map\(\(q\) => q\.text\)\.join\('\\n'\) : p\.text/, 'P2-2: canEnter must evaluate merged unqueued batch length')
+  assert.match(agentsChatSrc, /return canSubmitStuckDraft\(convo\.bind\?\.agent, candidateText\)/, 'P2-2: AgentsChat must pass per-item/batch canEnter guard')
   assert.match(agentsChatSrc, /state:\s*isStuckSendErrorCode\(e\.code\)\s*\?\s*'stuck'\s*:\s*'waiting'/, 'AgentsChat must mark typed_not_sent/enter_not_taken as stuck')
   assert.match(agentsChatSrc, /onWithdrawDraft=\{convo\.bind && canWithdrawStuckDraft\(convo\.bind\.agent\)/, 'AgentsChat must pass onWithdrawDraft only for supported agents')
   assert.match(convoSrc, /convo-missing-withdraw/, 'SentNote must render withdraw button')

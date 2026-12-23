@@ -394,6 +394,78 @@ func boxDigest(screen string) string {
 	return ""
 }
 
+// boxRawDigest hashes Claude Code's bottom input box while preserving internal
+// consecutive spaces and leading indentation (stripping only the prompt mark
+// plus at most one separator space/NBSP on row 0 and right-edge padding).
+// Matches claudeBoxRawAwk on the host and claudeBoxRawDigest in corrald.
+func boxRawDigest(screen string) string {
+	lines := strings.Split(screen, "\n")
+	for k, l := range lines {
+		lines[k] = strings.TrimSuffix(l, "\r")
+	}
+	for i := len(lines) - 1; i >= 1; i-- {
+		if !ownerPrompt.MatchString(lines[i]) || !ownerRule.MatchString(lines[i-1]) {
+			continue
+		}
+		end := -1
+		for j := i + 1; j < len(lines); j++ {
+			if ownerRule.MatchString(lines[j]) {
+				end = j
+				break
+			}
+		}
+		if end < 0 {
+			continue
+		}
+		var b strings.Builder
+		for j := i; j < end; j++ {
+			l := lines[j]
+			if j == i {
+				l = ownerPrompt.ReplaceAllString(l, "")
+				if strings.HasPrefix(l, "\u00a0") {
+					l = l[len("\u00a0"):]
+				} else if strings.HasPrefix(l, " ") {
+					l = l[1:]
+				}
+			}
+			l = strings.TrimRight(l, " \t")
+			if j > i {
+				b.WriteString("\n")
+			}
+			b.WriteString(l)
+		}
+		sum := sha256.Sum256([]byte(b.String() + "\n"))
+		return hex.EncodeToString(sum[:])
+	}
+	return ""
+}
+
+// claudeBoxRawAwk mirrors boxRawDigest on the host (preserving internal spaces
+// and leading indentation for expected_text draft withdrawal).
+var claudeBoxRawAwk = strings.ReplaceAll(`function isrule(s) { sub(/^[ \t]*/, "", s); return index(s, "────────") == 1 || index(s, "━━━━━━━━") == 1 }
+function isprompt(s) { sub(/^[ \t]*/, "", s); return index(s, "❯") == 1 }
+{ sub(/\r$/, ""); L[NR] = $0 }
+END {
+  for (i = NR; i >= 2; i--) {
+    if (!isprompt(L[i]) || !isrule(L[i-1])) continue
+    e = 0
+    for (j = i + 1; j <= NR; j++) if (isrule(L[j])) { e = j; break }
+    if (!e) continue
+    b = ""
+    for (j = i; j < e; j++) {
+      t = L[j]
+      if (j == i) {
+        sub(/^[ \t]*❯/, "", t)
+        if (index(t, "NBSP") == 1) t = substr(t, length("NBSP") + 1)
+        else if (index(t, " ") == 1) t = substr(t, 2)
+      }
+      sub(/[ \t]+$/, "", t)
+      b = (j == i) ? t : b "\n" t
+    }
+    print b; exit
+  }
+}`, "NBSP", "\u00a0")
+
 // claudeBoxAwk is boxDigest's words on the host (the hashing: sha256sum).
 // When invoked with -v bang=1 (after pasting a "!" shell-mode command), it
 // also reads a "!" shell-mode box (with "! for shell mode" in its footer),

@@ -392,6 +392,16 @@ export function reduceBlockerOnScreen(
         resolved: false,
       }
     }
+  } else if (cur.mode === 'dismissed') {
+    if (isLiveReason(sb.code) && sameBlockerReason(cur.reason, sb.code)) {
+      const draftComplete = sb.complete === false || sb.truncated === true ? false : sb.complete === true ? true : undefined
+      if (sb.code !== cur.reason || sb.draft !== cur.draft || sb.digest !== cur.digest || draftComplete !== cur.draftComplete) {
+        return {
+          next: { ...cur, reason: sb.code, draft: sb.draft, digest: sb.digest, draftComplete },
+          resolved: false,
+        }
+      }
+    }
   }
   return { next: cur, resolved: false }
 }

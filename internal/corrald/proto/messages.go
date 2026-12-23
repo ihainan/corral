@@ -195,11 +195,15 @@ const (
 	// and [Pasted text #<id> <K> chars], including narrow wrapped rows) and
 	// inline grey upward fold indicators (> ↑ N more lines on the prompt row).
 	FeatureAgyClassfixV4 = "agy_classfix_v4"
+	// FeatureRawBoxGate indicates the daemon supports rawbox:<sha256> gates
+	// that hash Claude Code's input box while preserving internal spaces and
+	// leading indentation (used by expected_text draft withdrawal).
+	FeatureRawBoxGate = "rawbox_gate"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2, FeatureAgySurveyRecover, FeatureAgyClassfixV3, FeatureAgyClassfixV4}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2, FeatureAgySurveyRecover, FeatureAgyClassfixV3, FeatureAgyClassfixV4, FeatureRawBoxGate}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

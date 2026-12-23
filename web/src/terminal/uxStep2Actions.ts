@@ -124,14 +124,14 @@ export function isStuckSendErrorCode(code?: string): boolean {
 
 /**
  * P2-2: Reports whether backend `/conversation/sent-enter` can verify and
- * submit this stuck draft: excludes opencode/devin/pi, requires >= 6
- * non-whitespace runes for Claude/Codex (matching backend `sentMark`), and
- * single-line non-empty text without trailing spaces for Antigravity.
+ * submit this stuck draft: excludes opencode/pi, requires >= 6 non-whitespace
+ * runes for Claude/Codex/Devin (matching backend `sentMark`), and single-line
+ * non-empty text without trailing spaces for Antigravity.
  */
 export function canSubmitStuckDraft(agent?: string, text?: string): boolean {
   const kind = agent ?? 'claude'
   const raw = text ?? ''
-  if (kind === 'claude' || kind === 'codex') {
+  if (kind === 'claude' || kind === 'codex' || kind === 'devin') {
     const compact = raw.replace(/\s+/gu, '')
     return [...compact].length >= SENT_ENTER_MIN_RUNES
   }

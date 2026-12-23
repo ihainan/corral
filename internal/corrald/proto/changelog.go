@@ -25,6 +25,17 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-23",
+		Zh: []string{
+			"改进向 Antigravity 发送消息前的空输入框核对：若终端仅发生边框或宽度重绘且输入框仍确认空白，不再误判为存在未发草稿，而会按画面刚更新处理并允许安全重试；一旦出现真实草稿或附件仍立即拦截。",
+			"增强撤回 Claude Code 终端草稿时的主机侧核对：在清空输入框前按原始空格与缩进逐字比对内容，若终端里的草稿在此期间被改动（包括增删空格或缩进），立即放弃清空并保留内容。",
+		},
+		En: []string{
+			"Improved pre-send empty-input verification for Antigravity: when the terminal only redraws its frame or width while the input box remains provably empty, the host helper reports a transient screen update instead of a false draft conflict so a safe retry can succeed, while real drafts or attachments are still blocked immediately.",
+			"Strengthened host-side verification when withdrawing a Claude Code terminal draft: input-box text is now checked verbatim including spaces and indentation before clearing, so any edit in the terminal aborts clearing and preserves the draft.",
+		},
+	},
+	{
 		Version: "2026-12-22",
 		Zh: []string{
 			"升级 Antigravity 终端的输入框与安全门禁核对：兼容窄屏下中断提示、压缩取消提示及展开态附件列表的折行显示；存在折叠草稿行或已附加媒体时不再误判为空输入框；为中断、面板关闭 Esc 与立即发送增加发键前实时画面核对，防止面板或审批切换瞬间误按；同时补齐新审批标题与子智能体只读视图的排除规则。",

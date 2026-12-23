@@ -432,6 +432,60 @@ func claudeBoxDigest(bs string) string {
 	return sha256Hex([]byte(txt + "\n"))
 }
 
+// claudeBoxRawText mirrors claudeBoxRawAwk on `printf '%s\n' "$bs"`: extracts
+// the bottom ❯ input box while preserving internal consecutive spaces and
+// leading indentation (stripping only the prompt prefix plus at most one
+// separator space/NBSP on row 0 and right-edge padding spaces).
+func claudeBoxRawText(bs string) (string, bool) {
+	lines := strings.Split(bs, "\n")
+	for k, l := range lines {
+		lines[k] = strings.TrimSuffix(l, "\r")
+	}
+	for i := len(lines) - 1; i >= 1; i-- {
+		if !ownerPromptRe.MatchString(lines[i]) || !ownerRuleRe.MatchString(lines[i-1]) {
+			continue
+		}
+		end := -1
+		for j := i + 1; j < len(lines); j++ {
+			if ownerRuleRe.MatchString(lines[j]) {
+				end = j
+				break
+			}
+		}
+		if end < 0 {
+			continue
+		}
+		var b strings.Builder
+		for j := i; j < end; j++ {
+			t := lines[j]
+			if j == i {
+				t = ownerPromptRe.ReplaceAllString(t, "")
+				if strings.HasPrefix(t, "\u00a0") {
+					t = t[len("\u00a0"):]
+				} else if strings.HasPrefix(t, " ") {
+					t = t[1:]
+				}
+			}
+			t = strings.TrimRight(t, " \t")
+			if j > i {
+				b.WriteByte('\n')
+			}
+			b.WriteString(t)
+		}
+		return b.String(), true
+	}
+	return "", false
+}
+
+// claudeBoxRawDigest mirrors `printf '%s\n' "$bs" | awk 'RAWBOXAWK' | sha256sum`.
+func claudeBoxRawDigest(bs string) string {
+	txt, ok := claudeBoxRawText(bs)
+	if !ok {
+		return sha256Hex(nil)
+	}
+	return sha256Hex([]byte(txt + "\n"))
+}
+
 // claudeBoxSqueeze mirrors claudeBoxSqueezeAwk (with command substitution
 // stripping trailing newline).
 func claudeBoxSqueeze(s string) string {
