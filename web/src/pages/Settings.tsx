@@ -71,7 +71,7 @@ import {
 import { currentPushEndpoint, disablePush, enablePush, pushState, syncPush, type PushState } from '../push'
 import { api, ApiError, authGen, beginActiveUpload, errorText, onAuthChange, type Me, type PersonalAccessToken } from '../api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
-import { getLang, hasKey, setLang, subscribeLang, t, type Lang } from '../i18n'
+import { getI18nRev, getLang, hasKey, setLang, subscribeLang, t, type Lang } from '../i18n'
 import { registerDraftCheck, reloadPage } from '../leaveGuard'
 import { setPrefs, setPrefsNow, syncUserLang, usePrefs } from '../prefs'
 import { triggerCorraldHintsCheck } from '../corraldApi'
@@ -3312,9 +3312,10 @@ function SettingsWorkbench({
     }),
     [oidcEnabled, prefs.chime, prefs.notifySubagents, prefs.keybar, pushEnabled],
   )
+  const i18nRev = getI18nRev()
   const { cats: matchedCats, unmatchedCats, links: matchedLinks, groups: navGroups, items: matchedItems } = useMemo(
     () => filterSettingsNav({ query, isAdmin, hasRecordings, visibility }),
-    [query, isAdmin, hasRecordings, visibility],
+    [query, isAdmin, hasRecordings, visibility, i18nRev],
   )
 
   // Keep activeCat pinned to the selected category while searching so
@@ -3925,9 +3926,10 @@ function MobileSettingsPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean)
     }),
     [oidcEnabled, prefs.chime, prefs.notifySubagents, prefs.keybar, pushEnabled],
   )
+  const i18nRev = getI18nRev()
   const { items: matchedItems, unmatchedCats, links: matchedLinks } = useMemo(
     () => filterSettingsNav({ query, isAdmin, hasRecordings, visibility }),
-    [query, isAdmin, hasRecordings, visibility],
+    [query, isAdmin, hasRecordings, visibility, i18nRev],
   )
 
   const pageSections = fullPageSettingsSections({ isAdmin, hasRecordings })

@@ -17,9 +17,11 @@
 //    - prints exact raw & Brotli size comparison against pre-Step-6 baseline
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
 import React from 'react'
 import ts from 'typescript-api'
 
@@ -272,13 +274,134 @@ async function flushMicrotasks(rounds = 6) {
     1,
     'cached PaneTerminal renders synchronously with zero flash on subsequent opens',
   )
+  // 1d. P1-1 race regression: two queued keys pressed while PaneTerminal chunk is pending.
+  // Chunk resolves mid-flight -> must wait for BOTH keys to finish before mounting PaneTerminal,
+  // and if PaneTerminal later exhausts retries (onFallback x3), ANSI polling must resume cleanly!
+  {
+    const stubbedRaceSrc = panelSrc
+      .replace(
+        /^import \{[^}]+\} from 'react'\r?\n/m,
+        'const React = { createElement: (...a) => globalThis.__pwReact.createElement(...a), Fragment: globalThis.__pwReact.Fragment };\n' +
+          'const Fragment = React.Fragment;\n' +
+          'const useCallback = (...a) => globalThis.__pwReact.useCallback(...a);\n' +
+          'const useEffect = (...a) => globalThis.__pwReact.useEffect(...a);\n' +
+          'const useId = (...a) => globalThis.__pwReact.useId(...a);\n' +
+          'const useLayoutEffect = (...a) => globalThis.__pwReact.useLayoutEffect(...a);\n' +
+          'const useMemo = (...a) => globalThis.__pwReact.useMemo(...a);\n' +
+          'const useRef = (...a) => globalThis.__pwReact.useRef(...a);\n' +
+          'const useState = (...a) => globalThis.__pwReact.useState(...a);\n',
+      )
+      // Realistic useWhenGone: immediately invokes gone(cb) on effect cleanup (mimicking shown.ts).
+      .replace(/^import \{ useWhenGone \} from '\.\.\/shown'\r?\n/m, 'const useWhenGone = () => ({ back() {}, gone(fn) { fn(); } });\n')
+      .replace(/^import \{ shouldIgnorePanelPollError \} from '\.\/busyCode'\r?\n/m, 'const shouldIgnorePanelPollError = () => false;\n')
+      .replace(/^import \{[^}]+\} from '\.\.\/api'\r?\n/m, 'class ApiError extends Error { constructor(s, c, m) { super(m); this.status = s; this.code = c; } }\nconst errorText = (e) => String(e);\nconst api = (...args) => globalThis.__pwApi(...args);\n')
+      .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const t = (k) => k;\n')
+      .replace(/^import \{ isCoarse \} from '\.\.\/components\/ui'\r?\n/m, 'const isCoarse = () => false;\n')
+      .replace(/^import \{ AppLink \} from '\.\.\/components\/AppLink'\r?\n/m, 'const AppLink = (p) => React.createElement("a", p);\n')
+      .replace(/^import \{[^}]+\} from '\.\/ansi'\r?\n/m, 'const ansiLines = (txt) => (txt || "").split("\\n").map((line) => [{ text: line }]);\nconst trimAnsiLines = (ls) => ls;\nconst uniformAnsiBg = () => undefined;\n')
+      .replace(/^import \{[^}]+\} from '\.\/noticeDialog'\r?\n/m, 'const readNoticeDialog = () => null;\n')
+      .replace(/^import type \{[^}]+\} from '\.\/PaneTerminal'\r?\n/m, '')
+      .replace(/^import \{[^}]+\} from '\.\/panelSteady'\r?\n/m, 'const rememberPanelScreen = () => {};\nconst sendPanelKeySteadily = async ({ send, digest }) => send({ digest });\n')
+      .replace(/^import \{[^}]+\} from '\.\/panelTouchKeys'\r?\n/m, 'const TOUCH_KEYS = [{ id: "enter", label: "Enter" }];\nconst PanelTouchKeys = (p) => React.createElement("PanelTouchKeysStub", p);\n')
+      .replace(/^import \{ claimPaneTerminal \} from '\.\/termViewKeep'\r?\n/m, 'const claimPaneTerminal = () => {};\n')
+      .replace(/^import type \{ ScreenBlocker \} from '\.\/liveTerminalPolicy'\r?\n/m, '')
+
+    const hRace = createHarness()
+    // Execute layout effects synchronously so at.current.shown tracks screen.digest.
+    hRace.hooks.useLayoutEffect = hRace.hooks.useEffect
+    globalThis.__pwReact = hRace.hooks
+
+    const sentKeys = []
+    const keyResolvers = []
+    let racePollCalls = 0
+    globalThis.__pwApi = async (_method, path, body) => {
+      if (path.endsWith('/panel-screen')) {
+        racePollCalls++
+        return { text: 'ANSI screen', digest: 'dig-race', look: 'dig-race' }
+      }
+      if (path.endsWith('/panel')) {
+        sentKeys.push(body.keys[0])
+        return new Promise((r) => keyResolvers.push(r))
+      }
+      return {}
+    }
+
+    const raceMod = await import(toDataUrl(transpile(stubbedRaceSrc, true)))
+    let resolveRaceChunk
+    raceMod.__setPaneTerminalLoaderForTest(
+      () => new Promise((r) => { resolveRaceChunk = r }),
+      true,
+    )
+
+    const t0 = hRace.render(raceMod.PanelWindow, baseProps)
+    await flushMicrotasks()
+    const t1 = hRace.render(raceMod.PanelWindow, baseProps)
+    const preEl = findAll(t1, (el) => el.type === 'pre' && el.props?.className === 'convo-panelwin-screen')[0]
+    assert.ok(preEl, 'ANSI screen <pre> must be rendered before chunk arrives')
+
+    // Press two keys rapidly while key #1 POST is still in flight.
+    const mkEvt = (key) => ({
+      key,
+      altKey: false,
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      keyCode: 0,
+      nativeEvent: { isComposing: false },
+      preventDefault() {},
+      stopPropagation() {},
+    })
+    preEl.props.onKeyDown(mkEvt('ArrowDown'))
+    preEl.props.onKeyDown(mkEvt('ArrowUp'))
+    assert.deepEqual(sentKeys, ['down'], 'first key should be in flight, second queued')
+
+    // Chunk arrives while key #1 is still in flight!
+    resolveRaceChunk({ PaneTerminal: StubPaneTerminal })
+    await flushMicrotasks()
+    const midTree = hRace.render(raceMod.PanelWindow, baseProps)
+    assert.equal(
+      findAll(midTree, (el) => el.type === StubPaneTerminal).length,
+      0,
+      'P1-1: PanelWindow must wait for in-flight key queue to drain before switching to PaneTerminal',
+    )
+
+    // Complete key #1 -> key #2 must be dispatched (not dropped!).
+    keyResolvers.shift()({ text: 'after down', digest: 'dig-2', look: 'dig-2' })
+    await flushMicrotasks()
+    assert.deepEqual(sentKeys, ['down', 'up'], 'P1-1: second queued key must NOT be dropped during async chunk arrival')
+
+    // Complete key #2 -> queue drained -> re-render now hands over cleanly to PaneTerminal!
+    keyResolvers.shift()({ text: 'after up', digest: 'dig-3', look: 'dig-3' })
+    await flushMicrotasks()
+    const ptyHandoverTree = hRace.render(raceMod.PanelWindow, baseProps)
+    const ptyNode = findAll(ptyHandoverTree, (el) => el.type === StubPaneTerminal)[0]
+    assert.ok(ptyNode, 'P1-1: once key queue drains, PanelWindow smoothly mounts PaneTerminal')
+
+    // Simulate PTY exhausting retries (PTY_TRIES = 2 -> 3rd onFallback sets ptyFailed = true).
+    const pollsBeforeFallback = racePollCalls
+    ptyNode.props.onFallback()
+    ptyNode.props.onFallback()
+    ptyNode.props.onFallback()
+    const fallbackTree = hRace.render(raceMod.PanelWindow, baseProps)
+    await flushMicrotasks()
+    assert.ok(
+      findAll(fallbackTree, (el) => el.props?.className?.includes('convo-panelwin')).length > 0,
+      'P1-1: after PTY retries exhaust, PanelWindow returns to ANSI view',
+    )
+    assert.ok(
+      racePollCalls > pollsBeforeFallback,
+      `P1-1: ANSI polling must resume after PTY fallback (before=${pollsBeforeFallback}, after=${racePollCalls})`,
+    )
+    hRace.cleanup()
+  }
+
   hOk.cleanup()
   hCached.cleanup()
   resolveSlow?.({ PaneTerminal: StubPaneTerminal })
   globalThis.document = origDoc
   delete globalThis.__pwReact
   delete globalThis.__pwApi
-  console.log('PASS 1: PanelWindow dynamic PaneTerminal loading, offline fallback, and cache')
+  console.log('PASS 1: PanelWindow dynamic PaneTerminal loading, offline fallback, queue drain & cache')
 }
 
 // ============================================================================
@@ -317,7 +440,7 @@ async function flushMicrotasks(rounds = 6) {
   }
 
   const i18nMod = await import(toDataUrl(transpile(readSrc('../src/i18n.ts'))))
-  const { t, setLang, getLang, subscribeLang, isLangLoaded, __setEnLoaderForTest } = i18nMod
+  const { t, setLang, getLang, subscribeLang, isLangLoaded, getI18nRev, __setEnLoaderForTest } = i18nMod
 
   // Confirm raw disk source (Node test mode) still loads complete en synchronously.
   setLang('en')
@@ -409,12 +532,44 @@ async function flushMicrotasks(rounds = 6) {
   assert.equal(t('settings.title'), '设置', 'non-essential key falls back to zh offline')
 
   // Simulate network restored (`online` event): retries automatically and upgrades to full English!
+  const revBeforeRecovery = getI18nRev()
   globalThis.window.dispatchEvent({ type: 'online' })
   await flushMicrotasks()
   assert.equal(offlineAttempts, 2, 'online event triggers automatic retry of failed en chunk')
   assert.equal(isLangLoaded('en'), true)
+  assert.ok(getI18nRev() > revBeforeRecovery, 'P2-5: getI18nRev() increments when async dictionary merges')
   assert.equal(notifications, 2, 'recovery notifies subscribers to re-render with full English')
   assert.equal(t('settings.title'), 'Settings')
+
+  // 2e (P2-4): `online` fires BEFORE the in-flight offline request rejects -> must schedule 1 compensating retry.
+  setLang('zh-CN')
+  let rejectInFlight
+  let raceAttempts = 0
+  __setEnLoaderForTest(
+    () => {
+      raceAttempts++
+      if (raceAttempts === 1) {
+        return new Promise((_res, rej) => { rejectInFlight = rej })
+      }
+      return Promise.resolve({ default: { 'settings.title': 'Settings' } })
+    },
+    syncEnSubset,
+  )
+  notifications = 0
+  const revBeforeCompensate = getI18nRev()
+  setLang('en')
+  assert.equal(raceAttempts, 1)
+  // Network comes back online BEFORE attempt #1 has rejected!
+  globalThis.window.dispatchEvent({ type: 'online' })
+  assert.equal(raceAttempts, 1, 'still awaiting in-flight attempt #1')
+  // Now attempt #1 fails -> compensating attempt #2 must trigger automatically!
+  rejectInFlight(new Error('offline timeout'))
+  await flushMicrotasks(12)
+  assert.equal(raceAttempts, 2, 'P2-4: compensating retry triggers once in-flight request rejects after early online event')
+  assert.equal(isLangLoaded('en'), true)
+  assert.ok(getI18nRev() > revBeforeCompensate, 'P2-5: getI18nRev() increments after compensating retry')
+  assert.equal(t('settings.title'), 'Settings')
+  assert.equal(notifications, 2, 'subscribers notified once compensating retry finishes')
 
   unsub()
   __setEnLoaderForTest(null)
@@ -424,16 +579,190 @@ async function flushMicrotasks(rounds = 6) {
   }
   globalThis.window = origWindow
   globalThis.document = origDocument
-  console.log('PASS 2: i18n async en injection, langLoadSeq race guard, offline fallback & retry')
+  console.log('PASS 2: i18n async en injection, langLoadSeq race guard, offline fallback & compensating retry')
+}
+
+// ============================================================================
+// 2b. P1-2 + P2-1 + P2-7: LoadFailed leaveGuard protection, SettingsDialog Ctrl+,
+//     close handling while loading/failed, and sw.js HTML cache poisoning guard
+// ============================================================================
+{
+  // P1-2 & P2-1: transpile lazyPages.tsx with stubbed leaveGuard & UI components.
+  const lazySrc = readSrc('../src/pages/lazyPages.tsx')
+  const stubbedLazySrc = lazySrc
+    .replace(
+      /^import \{[^}]+\} from 'react'\r?\n/m,
+      'const React = { createElement: (...a) => globalThis.__lpReact.createElement(...a) };\n' +
+        'const useEffect = (...a) => globalThis.__lpReact.useEffect(...a);\n' +
+        'const useRef = (...a) => globalThis.__lpReact.useRef(...a);\n' +
+        'const useState = (...a) => globalThis.__lpReact.useState(...a);\n',
+    )
+    .replace(/^import \{ hasActiveUploads \} from '\.\.\/api'\r?\n/m, 'const hasActiveUploads = () => globalThis.__lpGuard.uploads;\n')
+    .replace(/^import \{ t \} from '\.\.\/i18n'\r?\n/m, 'const t = (k) => k;\n')
+    .replace(
+      /^import \{ activeReloadBlocker, hasTrackedDrafts, reloadPage \} from '\.\.\/leaveGuard'\r?\n/m,
+      'const activeReloadBlocker = () => globalThis.__lpGuard.blocker;\nconst hasTrackedDrafts = () => globalThis.__lpGuard.drafts;\nconst reloadPage = () => { globalThis.__lpGuard.reloadPageCalls++; };\n',
+    )
+    .replace(/^import \{ hasActiveDownloads \} from '\.\.\/saveFile'\r?\n/m, 'const hasActiveDownloads = () => globalThis.__lpGuard.downloads;\n')
+    .replace(/^import \{ termScheme, usePrefs \} from '\.\.\/prefs'\r?\n/m, 'const termScheme = () => ({ dark: false });\nconst usePrefs = () => ({});\n')
+    .replace(
+      /^import \{ Confirm, Dialog \} from '\.\.\/components\/ui'\r?\n/m,
+      'const Confirm = (p) => React.createElement("ConfirmStub", p);\nconst Dialog = (p) => React.createElement("DialogStub", p);\n',
+    )
+    .replace(/^import \{ chromeVars \} from '\.\.\/terminal\/themes'\r?\n/m, 'const chromeVars = () => ({});\n')
+    .replace("() => import('./Settings')", '() => globalThis.__lpSettingsImport()')
+
+  function createSimpleHarness() {
+    let c = 0
+    const states = []
+    const refs = []
+    const effects = []
+    const pendingEffects = []
+    return {
+      hooks: {
+        createElement: React.createElement,
+        useState(init) {
+          const i = c++
+          if (!(i in states)) states[i] = typeof init === 'function' ? init() : init
+          return [states[i], (n) => { states[i] = typeof n === 'function' ? n(states[i]) : n }]
+        },
+        useRef(init) {
+          const i = c++
+          if (!(i in refs)) refs[i] = { current: init }
+          return refs[i]
+        },
+        useEffect(fn, deps) {
+          const i = c++
+          const prev = effects[i]
+          const changed = !prev || !deps || !prev.deps || deps.some((d, k) => !Object.is(d, prev.deps[k]))
+          if (changed) pendingEffects.push({ i, fn, deps })
+        },
+      },
+      render(fn, props) {
+        c = 0
+        pendingEffects.length = 0
+        const tree = fn(props)
+        for (const e of pendingEffects.splice(0)) {
+          effects[e.i]?.cleanup?.()
+          const cl = e.fn()
+          effects[e.i] = { deps: e.deps, cleanup: typeof cl === 'function' ? cl : undefined }
+        }
+        return tree
+      },
+    }
+  }
+
+  const origLocation = globalThis.location
+  let nativeReloadCalls = 0
+  globalThis.location = { reload: () => { nativeReloadCalls++ } }
+  globalThis.__lpGuard = { drafts: true, blocker: null, uploads: false, downloads: false, reloadPageCalls: 0 }
+  globalThis.__lpSettingsImport = () => new Promise(() => {})
+
+  const hLF = createSimpleHarness()
+  globalThis.__lpReact = hLF.hooks
+  const lazyMod = await import(toDataUrl(transpile(stubbedLazySrc, true)))
+
+  // P1-2a: With tracked drafts (e.g. HostEdit alwaysConfirm), LoadFailed reload MUST open Confirm, NOT bypass leaveGuard!
+  const lf1 = hLF.render(lazyMod.LoadFailed, {})
+  const reloadBtn = findAll(lf1, (el) => el.type === 'button')[0]
+  reloadBtn.props.onClick()
+  assert.equal(globalThis.__lpGuard.reloadPageCalls, 0, 'P1-2: must not call reloadPage() directly when drafts exist')
+  assert.equal(nativeReloadCalls, 0, 'P1-2: must not call location.reload() directly when drafts exist')
+  const lfConfirm = hLF.render(lazyMod.LoadFailed, {})
+  const confirmEl = findAll(lfConfirm, (el) => el.type?.name === 'Confirm')[0]
+  assert.ok(confirmEl, 'P1-2: clicking reload with unsaved drafts must show Confirm dialog')
+  confirmEl.props.onConfirm()
+  assert.equal(globalThis.__lpGuard.reloadPageCalls, 1, 'P1-2: confirming reload proceeds via reloadPage()')
+
+  // P1-2b: With no drafts or active blockers, LoadFailed calls native location.reload() without allowLeave()
+  // so browser beforeunload still protects open terminals when confirmLeave is enabled.
+  globalThis.__lpGuard = { drafts: false, blocker: null, uploads: false, downloads: false, reloadPageCalls: 0 }
+  const hLF2 = createSimpleHarness()
+  globalThis.__lpReact = hLF2.hooks
+  const lfClean = hLF2.render(lazyMod.LoadFailed, {})
+  findAll(lfClean, (el) => el.type === 'button')[0].props.onClick()
+  assert.equal(nativeReloadCalls, 1, 'P1-2: clean LoadFailed calls location.reload()')
+  assert.equal(globalThis.__lpGuard.reloadPageCalls, 0, 'P1-2: clean LoadFailed does not bypass beforeunload via allowLeave()')
+
+  // P2-1: SettingsDialog while loading handles Ctrl+, closeRequestNonce!
+  const hDlg = createSimpleHarness()
+  globalThis.__lpReact = hDlg.hooks
+  let dlgClosed = 0
+  const dlgProps = { initialCat: 'general', initialSub: null, initialFocusItem: null, targetNonce: 1, closeRequestNonce: 0, onClose: () => { dlgClosed++ } }
+  const dlgLoading = hDlg.render(lazyMod.SettingsDialog, dlgProps)
+  assert.ok(findAll(dlgLoading, (el) => el.type?.name === 'Dialog').length === 1, 'P2-1: SettingsDialog shows dismissible Dialog while loading')
+  hDlg.render(lazyMod.SettingsDialog, { ...dlgProps, closeRequestNonce: 1 })
+  assert.equal(dlgClosed, 1, 'P2-1: Ctrl+, closeRequestNonce closes SettingsDialog while chunk is loading')
+
+  globalThis.location = origLocation
+  delete globalThis.__lpReact
+  delete globalThis.__lpGuard
+  delete globalThis.__lpSettingsImport
+
+  // P2-7: sw.js must never cache or serve HTML fallback responses under /assets/
+  const swSrc = readSrc('../public/sw.js')
+  const cacheStore = new Map()
+  const fakeCache = {
+    async match(req) { return cacheStore.get(typeof req === 'string' ? req : req.url) },
+    async put(req, res) { cacheStore.set(typeof req === 'string' ? req : req.url, res) },
+    async delete(req) { return cacheStore.delete(typeof req === 'string' ? req : req.url) },
+  }
+  const listeners = new Map()
+  let swFetchCalls = 0
+  let serveHtml = true
+  const sandbox = {
+    URL,
+    location: { origin: 'https://corral.example' },
+    caches: { async open() { return fakeCache } },
+    fetch: async () => {
+      swFetchCalls++
+      const ct = serveHtml ? 'text/html; charset=utf-8' : 'application/javascript; charset=utf-8'
+      const body = serveHtml ? '<!doctype html><html></html>' : 'export default 42'
+      return {
+        ok: true,
+        headers: { get: (k) => (k.toLowerCase() === 'content-type' ? ct : null) },
+        body,
+        clone() { return { ...this } },
+      }
+    },
+    self: {
+      addEventListener(type, fn) { listeners.set(type, fn) },
+      skipWaiting: async () => {},
+      clients: { claim: async () => {} },
+      navigator: { language: 'zh-CN' },
+    },
+  }
+  vm.runInNewContext(swSrc, sandbox, { filename: 'sw.js' })
+  const onFetch = listeners.get('fetch')
+  const runSwFetch = async (url) => {
+    let responsePromise = null
+    onFetch({
+      request: { method: 'GET', url, mode: 'cors' },
+      respondWith(p) { responsePromise = p },
+    })
+    return await responsePromise
+  }
+  const r1 = await runSwFetch('https://corral.example/assets/chunk-abc.js')
+  assert.equal(r1.headers.get('content-type').includes('text/html'), true)
+  assert.equal(cacheStore.size, 0, 'P2-7: sw.js must NOT cache text/html fallback under /assets/')
+  serveHtml = false
+  const r2 = await runSwFetch('https://corral.example/assets/chunk-abc.js')
+  assert.equal(swFetchCalls, 2, 'P2-7: subsequent request after HTML fallback re-fetches from network')
+  assert.equal(r2.headers.get('content-type').includes('javascript'), true)
+  assert.equal(cacheStore.size, 1, 'P2-7: valid JS response is cached normally')
+  console.log('PASS 2b: LoadFailed leaveGuard confirm, SettingsDialog Ctrl+, close, and sw.js HTML cache guard')
 }
 
 // ============================================================================
 // 3. Isolated production Vite build & bundle-split verification
 // ============================================================================
 {
-  const outDir = `/home/ihainan/tmp/corral-devtools/step6-build-verify-${process.pid}`
+  // P1-3: portable unique temp directory (never hardcode a user-specific home path).
+  const tmpRoot = process.env.CORRAL_BUILD_VERIFY_TMP || tmpdir()
   const viteBin = join(webDir, 'node_modules/.bin/vite')
+  let outDir = ''
   try {
+    outDir = mkdtempSync(join(tmpRoot, 'corral-step6-build-'))
     const res = spawnSync(viteBin, ['build', '--outDir', outDir], {
       cwd: webDir,
       env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=2048' },
@@ -485,6 +814,14 @@ async function flushMicrotasks(rounds = 6) {
       indexJs.includes('Cannot reach server') || indexJs.includes('Unable to reach') || indexJs.includes('Reconnecting'),
       `entry ${indexJsName} must retain sync English boot/error essentials`,
     )
+    // P2-3: auth / setup / invite / 2FA sync English strings remain inline for cold English auth pages.
+    assert.ok(
+      indexJs.includes('Two-step sign-in') || indexJs.includes('authenticator app'),
+      `entry ${indexJsName} must retain sync English 2FA/auth essentials (P2-3)`,
+    )
+    // P2-6: vite.config.ts loader hook regex tolerates CRLF line endings.
+    const viteCfgSrc = readSrc('../vite.config.ts')
+    assert.match(viteCfgSrc, /\\r\?\\n/, 'P2-6: vite.config.ts split-i18n-en marker must tolerate CRLF')
 
     // Lazy route chunks emitted independently.
     const requiredChunks = ['Admin', 'Settings', 'Subscriptions', 'Keys', 'Hosts', 'HostEdit', 'HostDiagnostics', 'TwoStep', 'Auth', 'Terminal', 'PaneTerminal', 'Recordings']
@@ -542,7 +879,7 @@ async function flushMicrotasks(rounds = 6) {
     console.log(`total JS : ${toKiB(totalJsRaw)} KiB raw | ${toKiB(totalJsBr)} KiB br`)
     console.log(`total CSS: ${toKiB(totalCssRaw)} KiB raw | ${toKiB(totalCssBr)} KiB br`)
   } finally {
-    rmSync(outDir, { recursive: true, force: true })
+    if (outDir) rmSync(outDir, { recursive: true, force: true })
   }
 }
 

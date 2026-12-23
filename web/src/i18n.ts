@@ -12635,8 +12635,14 @@ type LocaleTableLoader = () => Promise<Partial<Record<Key, string>> | { default:
 let enFullLoaded = true
 let enLoader: LocaleTableLoader | null = null
 let enLoading: Promise<void> | null = null
+let enRetryPending = false
 let langLoadSeq = 0
 let enLoaderEpoch = 0
+let i18nRev = 0
+
+export function getI18nRev(): number {
+  return i18nRev
+}
 
 function extractLocaleDict(raw: unknown): Partial<Record<Key, string>> | null {
   if (!raw || typeof raw !== 'object') return null
@@ -12649,25 +12655,45 @@ function extractLocaleDict(raw: unknown): Partial<Record<Key, string>> | null {
 
 function ensureLangLoaded(l: Lang): Promise<void> {
   const seq = ++langLoadSeq
-  if (l !== 'en' || enFullLoaded || !enLoader) return Promise.resolve()
-  if (!enLoading) {
-    const loader = enLoader
-    const epoch = enLoaderEpoch
-    const load = loader()
-      .then((raw) => {
-        if (epoch !== enLoaderEpoch) return
-        const dict = extractLocaleDict(raw)
-        if (dict) Object.assign(tables.en, dict)
-        enFullLoaded = true
-      })
-      .catch(() => {
-        // Offline or chunk load error: retain sync English essentials + zh fallback
-        // and allow retry on the next language switch or online event.
-      })
-      .finally(() => {
-        if (enLoading === load) enLoading = null
-      })
-    enLoading = load
+  if (l !== 'en' || enFullLoaded || !enLoader) {
+    enRetryPending = false
+    return Promise.resolve()
+  }
+  if (enLoading) {
+    // A recovery or language-switch request arrived before the in-flight load
+    // settled (e.g. `online` fired before an offline request rejected): perform
+    // one compensating retry if the in-flight attempt fails.
+    enRetryPending = true
+  } else {
+    const startLoad = (): Promise<void> => {
+      const loader = enLoader
+      if (!loader || enFullLoaded) return Promise.resolve()
+      const epoch = enLoaderEpoch
+      enRetryPending = false
+      const load = loader()
+        .then((raw) => {
+          if (epoch !== enLoaderEpoch) return
+          const dict = extractLocaleDict(raw)
+          if (dict) Object.assign(tables.en, dict)
+          enFullLoaded = true
+          enRetryPending = false
+          i18nRev++
+        })
+        .catch(() => {
+          // Offline or chunk load error: retain sync English essentials + zh fallback
+          // and allow retry on the next language switch or online event.
+        })
+        .then(() => {
+          if (enLoading === load) enLoading = null
+          if (epoch === enLoaderEpoch && !enFullLoaded && enRetryPending && current === 'en' && enLoader) {
+            enRetryPending = false
+            enLoading = startLoad()
+            return enLoading
+          }
+        })
+      return load
+    }
+    enLoading = startLoad()
   }
   return enLoading.then(() => {
     if (seq === langLoadSeq && current === 'en' && enFullLoaded) {
@@ -12689,7 +12715,9 @@ export function __setEnLoaderForTest(loader: LocaleTableLoader | null, syncSubse
   langLoadSeq++
   enLoader = loader
   enLoading = null
+  enRetryPending = false
   enFullLoaded = !loader
+  i18nRev++
   tables.en = syncSubset ? { ...syncSubset } : { ...en }
 }
 
@@ -12741,6 +12769,7 @@ export function applyDefaultLanguage(def: string): boolean {
   if (saved !== null) {
     if (saved !== current) {
       current = saved
+      i18nRev++
       setDocumentLang(saved)
       tellServiceWorker(saved)
       void ensureLangLoaded(saved)
@@ -12752,6 +12781,7 @@ export function applyDefaultLanguage(def: string): boolean {
   const l: Lang = def ? (def.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en') : pickLanguage()
   if (l === current) return false
   current = l
+  i18nRev++
   setDocumentLang(l)
   tellServiceWorker(l)
   void ensureLangLoaded(l)
@@ -12766,6 +12796,7 @@ export function getLang(): Lang {
 export function setLang(l: Lang) {
   const changed = current !== l
   current = l
+  if (changed) i18nRev++
   try {
     localStorage.setItem('corral.lang', l)
     chosenInMemory = savedLanguage() !== l
@@ -12784,6 +12815,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
     const saved = savedLanguage()
     if (saved && saved !== current) {
       current = saved
+      i18nRev++
       setDocumentLang(saved)
       tellServiceWorker(saved)
       void ensureLangLoaded(saved)

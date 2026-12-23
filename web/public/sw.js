@@ -23,13 +23,17 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url)
   if (e.request.method !== 'GET' || url.origin !== location.origin || url.pathname.startsWith('/api/')) return
   if (url.pathname.startsWith('/assets/')) {
-    // Hashed file names never change: cache first.
+    // Hashed file names never change: cache first. Refuse to serve or store
+    // HTML fallback responses under /assets/ so missing chunks after a deploy
+    // never poison the asset cache.
     e.respondWith(
       caches.open(SHELL).then(async (c) => {
         const hit = await c.match(e.request)
-        if (hit) return hit
+        if (hit && !(hit.headers.get('content-type') || '').toLowerCase().includes('text/html')) return hit
+        if (hit) void c.delete(e.request)
         const res = await fetch(e.request)
-        if (res.ok) c.put(e.request, res.clone())
+        const ct = (res.headers.get('content-type') || '').toLowerCase()
+        if (res.ok && !ct.includes('text/html')) c.put(e.request, res.clone())
         return res
       }),
     )

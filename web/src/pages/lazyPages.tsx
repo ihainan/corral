@@ -1,8 +1,10 @@
-import { useEffect, useState, type ComponentProps, type CSSProperties } from 'react'
+import { useEffect, useRef, useState, type ComponentProps, type CSSProperties } from 'react'
+import { hasActiveUploads } from '../api'
 import { t } from '../i18n'
-import { reloadPage } from '../leaveGuard'
+import { activeReloadBlocker, hasTrackedDrafts, reloadPage } from '../leaveGuard'
+import { hasActiveDownloads } from '../saveFile'
 import { termScheme, usePrefs } from '../prefs'
-import { Dialog } from '../components/ui'
+import { Confirm, Dialog } from '../components/ui'
 import { chromeVars } from '../terminal/themes'
 
 // Non-primary routes and heavy pages (terminal emulator, recordings, settings,
@@ -85,13 +87,36 @@ function useModule<M>(now: M | null, load: () => Promise<M>): { mod: M | null; f
   return { mod: mod ?? now, failed }
 }
 
-function LoadFailed() {
+export function LoadFailed() {
+  const [confirmReload, setConfirmReload] = useState(false)
+  const requestReload = () => {
+    if (hasTrackedDrafts() || activeReloadBlocker() || hasActiveUploads() || hasActiveDownloads()) {
+      setConfirmReload(true)
+      return
+    }
+    // Reload without calling allowLeave() so installLeaveGuard's beforeunload
+    // still protects open terminals when confirmLeave is enabled.
+    location.reload()
+  }
   return (
     <div className="lazy-failed" role="alert">
       <p>{t('app.partFailed')}</p>
-      <button type="button" className="btn" onClick={() => reloadPage()}>
+      <button type="button" className="btn" onClick={requestReload}>
         {t('app.reload')}
       </button>
+      {confirmReload && (
+        <Confirm
+          title={t('settings.unsavedTitle')}
+          body={t('settings.unsavedBody')}
+          confirm={t('app.reload')}
+          danger
+          onClose={() => setConfirmReload(false)}
+          onConfirm={() => {
+            setConfirmReload(false)
+            reloadPage()
+          }}
+        />
+      )}
     </div>
   )
 }
@@ -141,11 +166,19 @@ export function SettingsPage() {
 
 export function SettingsDialog(props: ComponentProps<SettingsModule['SettingsDialog']>) {
   const { mod: m, failed } = useModule(settingsLoader.get(), settingsLoader.load)
+  const seenCloseNonce = useRef(props.closeRequestNonce ?? 0)
+  const onCloseRef = useRef(props.onClose)
+  onCloseRef.current = props.onClose
+  useEffect(() => {
+    const next = props.closeRequestNonce ?? 0
+    if (next === seenCloseNonce.current) return
+    seenCloseNonce.current = next
+    if (!m) onCloseRef.current()
+  }, [props.closeRequestNonce, m])
   if (m) return <m.SettingsDialog {...props} />
-  if (!failed) return null
   return (
     <Dialog title={t('nav.settings')} onClose={props.onClose}>
-      <LoadFailed />
+      {failed ? <LoadFailed /> : <p className="loading">{t('common.loading')}</p>}
     </Dialog>
   )
 }

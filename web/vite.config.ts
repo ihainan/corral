@@ -45,8 +45,22 @@ function speechWorkletAsset(): Plugin {
 // offline error screens render in English on the very first frame.
 const I18N_EN_VIRTUAL = 'virtual:corral-i18n-en'
 const I18N_EN_RESOLVED = '\0i18n-en.js'
-const I18N_EN_SYNC_PREFIXES = ['app.', 'boot.', 'common.', 'error.', 'reason.', 'login.', 'nav.', 'toast.']
-const I18N_LOADER_MARKER = 'let enFullLoaded = true\nlet enLoader: LocaleTableLoader | null = null'
+const I18N_EN_SYNC_PREFIXES = [
+  'app.',
+  'boot.',
+  'common.',
+  'error.',
+  'reason.',
+  'login.',
+  'setup.',
+  'invite.',
+  'newpw.',
+  'sso.',
+  'totp.',
+  'nav.',
+  'toast.',
+]
+const I18N_LOADER_MARKER_RE = /let enFullLoaded = true\r?\nlet enLoader: LocaleTableLoader \| null = null/
 const I18N_LOADER_BUILD =
   `let enFullLoaded = false\n` +
   `let enLoader: LocaleTableLoader | null = () => import(${JSON.stringify(I18N_EN_VIRTUAL)}) as Promise<{ default: Partial<Record<Key, string>> }>`
@@ -110,11 +124,11 @@ function splitI18nEn(): Plugin {
       const start = enStmt.getStart(sf)
       const end = enStmt.getEnd()
       const replaced = code.slice(0, start) + `const en: Partial<Record<Key, string>> = ${JSON.stringify(enSync)}` + code.slice(end)
-      if (!replaced.includes(I18N_LOADER_MARKER)) {
+      if (!I18N_LOADER_MARKER_RE.test(replaced)) {
         this.error('split-i18n-en: failed to locate async loader hook marker in src/i18n.ts')
       }
       return {
-        code: replaced.replace(I18N_LOADER_MARKER, I18N_LOADER_BUILD),
+        code: replaced.replace(I18N_LOADER_MARKER_RE, I18N_LOADER_BUILD),
         map: null,
       }
     },

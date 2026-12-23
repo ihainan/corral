@@ -366,7 +366,7 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
       }
     } finally {
       a.pumping = false
-      if (a.alive) setPumping(false)
+      setPumping(false)
     }
   }, [sid, read, sayKey])
 
@@ -395,7 +395,11 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
   const canPty = allowPty && !!paneId
   const loadedPane = paneComp ?? getLoadedPaneTerminal()
   const wantPty = canPty && !ptyFailed && (!needNoticeCheck || rawView || (loaded && !notice) || (lookGaveUp && !loaded))
-  const usePty = wantPty && !!loadedPane
+  const hasPendingKeys = pumping || at.current.pumping || at.current.queue.length > 0
+  // Wait for any in-flight ANSI key press queue to drain before handing over to
+  // PaneTerminal so queued keys are never dropped and cannot strand ANSI polling
+  // if the live PTY later falls back.
+  const usePty = wantPty && !!loadedPane && !hasPendingKeys
   useEffect(() => {
     if (!canPty || ptyFailed || loadedPane) return
     let live = true
@@ -425,6 +429,9 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
     if (usePty) return
     const a = at.current
     a.alive = true
+    if (!a.pumping && a.queue.length > 0) {
+      a.queue.length = 0
+    }
     kept.back()
     let timer: ReturnType<typeof setTimeout>
     const run = a.looks
