@@ -1,6 +1,6 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
 import { memo, useCallback, useContext, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Unlink } from 'lucide-react'
+import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink } from 'lucide-react'
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
 import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
@@ -79,6 +79,7 @@ import { questionText, waitKindLabel } from '../terminal/askText'
 import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { BEGUN_REFRESH_MAX_MS, isBegunRefreshActive, resolveComposerBlockState, type BegunRefreshState } from '../terminal/composerBlockState'
+import { pickLiveMuxSessionForRevive, resolveExitedRevivePlan } from '../terminal/reviveExited'
 import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled, isExitedAgentsLoading, isExitedAgentsSettled, noteCachedHosts, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readCachedHosts, readPersistedAgentTitle, readSessionsNow, readsLog, refreshExitedAgents, setScopedLocationTitle, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { buildStatusFilterChips, isUnseenDoneRow, isWaitingForUserRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type PhoneStatusFilter, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { applyActivePaneLiveStatus, canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type ActivePaneLiveStatus, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
@@ -1854,6 +1855,174 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   const started = (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) =>
     startedRef.current(s, pane, first, parent, meta)
+  const [revivingKeys, setRevivingKeys] = useState<Set<string>>(() => new Set())
+  const revivingKeysRef = useRef<Set<string>>(new Set())
+  const reviveEntry = async (
+    e: Entry,
+    opts?: { boundAgent?: string; boundSession?: string; targetGroupId?: string },
+  ) => {
+    if (revivingKeysRef.current.has(e.key)) return
+    const plan = resolveExitedRevivePlan({
+      exited: !!e.row?.a.exited,
+      standaloneExited: !!e.s.standalone_exited,
+      rawAgent: e.row?.a.agent,
+      boundAgent: opts?.boundAgent,
+      rowSession: e.row?.a.session,
+      boundSession: opts?.boundSession,
+      cwd: e.row?.a.cwd,
+      wsLabel: e.row?.ws,
+      paneLabel: e.row?.a.label,
+      tabLabel: e.row?.a.tab_label,
+      noSessionSentinel: NO_SESSION,
+    })
+    if (!plan) return
+    const liveSess = pickLiveMuxSessionForRevive(e.s, sessions ?? [])
+    if (!plan.canDirectLaunch || !liveSess) {
+      setNewAgent({
+        hostId: e.s.host_id,
+        hostName: e.s.host_name,
+        sessionId: !e.s.standalone_exited ? e.s.id : undefined,
+        dir: plan.dir || undefined,
+        kind: plan.kind,
+        initialTab: plan.resumeId ? 'resume' : 'new',
+        initialResumeQuery: plan.resumeId || undefined,
+      })
+      return
+    }
+    const startAuthGen = authGen()
+    const originFocusedKey = stack
+      ? (pickKey.current?.key ?? pick?.key ?? cur?.key ?? null)
+      : (getFocusedTab(workspaceRef.current)?.key ?? cur?.key ?? null)
+    const originOnPhoneList = stack && screenRef.current === 'list'
+    revivingKeysRef.current.add(e.key)
+    setRevivingKeys((prev) => new Set(prev).add(e.key))
+    try {
+      const makeKey = () =>
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `revive-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+      const baseBody = {
+        kind: plan.kind,
+        dir: plan.dir,
+        ...(plan.label ? { label: plan.label } : {}),
+        resume: plan.resumeId,
+      }
+      type ReviveResp = {
+        workspace?: string
+        pane?: string
+        tmux?: string
+        tmux_session_id?: string
+        tmux_socket?: string
+        in_session?: boolean
+        exited?: boolean
+        exit_abnormal?: boolean
+        exit_code?: number
+      }
+      const launchOnce = (confirmDuplicate: boolean) =>
+        api<ReviveResp>(
+          'POST',
+          `/api/sessions/${encodeURIComponent(liveSess.id)}/agents`,
+          { ...baseBody, ...(confirmDuplicate ? { confirm_duplicate: true } : {}), key: makeKey() },
+          { timeoutMs: 90000 },
+        )
+      let res: ReviveResp
+      try {
+        res = await launchOnce(false)
+      } catch (err) {
+        if (err instanceof ApiError && err.code === 'recent_uncertain') {
+          res = await launchOnce(true)
+        } else {
+          throw err
+        }
+      }
+      if (authGen() !== startAuthGen) return
+      if (res.exited) {
+        if (res.exit_abnormal && typeof res.exit_code === 'number') {
+          toast(t('newAgent.exitedAbnormal', { code: res.exit_code }), true)
+        } else {
+          toast(t('newAgent.exitedFast'), true)
+        }
+        readSessionsNow()
+        refreshExitedAgents()
+        return
+      }
+      let targetSess = liveSess
+      let targetPane = res.pane || ''
+      if (res.tmux && !res.in_session) {
+        targetSess = await api<SessionInfo>('POST', '/api/sessions', {
+          host_id: liveSess.host_id,
+          cols: 160,
+          rows: 50,
+          open: {
+            kind: 'tmux',
+            name: res.tmux,
+            ...(res.tmux_session_id ? { session_id: res.tmux_session_id } : {}),
+            ...(res.tmux_socket !== undefined ? { tmux_socket: res.tmux_socket } : {}),
+          },
+        })
+        if (authGen() !== startAuthGen) return
+        targetPane = ''
+      }
+      const newKey = targetSess.persistence === 'tmux' && !targetPane ? tmuxKey(targetSess) : agentKey(targetSess, targetPane)
+      started(targetSess, targetPane, '', undefined, {
+        kind: plan.kind,
+        dir: plan.dir,
+        label: plan.label || undefined,
+        originFocusedKey,
+        originOnPhoneList,
+      })
+      if (e.key !== newKey) {
+        const closed = closeAgentInWorkspace(workspaceRef.current, e.key)
+        if (closed.changed) putWorkspace(closed.state)
+        setGone((g) => new Set(g).add(e.key))
+        const instId = e.row?.a.instance_id
+        if (instId) {
+          void api<{ dismissed?: boolean }>('POST', '/api/exited-agents/dismiss', {
+            instance_id: instId,
+            host_id: e.s.host_id,
+            session: e.row?.a.session || '',
+          })
+            .catch(() => {})
+            .finally(() => {
+              refreshExitedAgents()
+              readSessionsNow()
+            })
+        }
+      }
+      toast(t('agents.revived'))
+    } catch (err) {
+      if (authGen() === startAuthGen) toast(errorText(err), true)
+    } finally {
+      revivingKeysRef.current.delete(e.key)
+      setRevivingKeys((prev) => {
+        if (!prev.has(e.key)) return prev
+        const next = new Set(prev)
+        next.delete(e.key)
+        return next
+      })
+    }
+  }
+  const dismissExitedEntry = async (e: Entry) => {
+    const instId = e.row?.a.instance_id
+    if (!instId) return
+    try {
+      const res = await api<{ dismissed?: boolean }>('POST', '/api/exited-agents/dismiss', {
+        instance_id: instId,
+        host_id: e.s.host_id,
+        session: e.row?.a.session || '',
+      })
+      if (!res?.dismissed) {
+        refreshExitedAgents()
+        readSessionsNow()
+        return
+      }
+      handleAgentClosed(e.key)
+      refreshExitedAgents()
+      toast(t('agents.exitedDismissed'))
+    } catch (err) {
+      toast(errorText(err), true)
+    }
+  }
   useEffect(() => {
     if (arriving.size === 0) return
     const matched: { reqId: string; item: ArrivingAgentState<SessionInfo>; entry: Entry }[] = []
@@ -2852,9 +3021,24 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const pinPos = visiblePins.indexOf(e.key)
     const r = e.row
     const isStandaloneExited = !!e.s.standalone_exited
-    const isHerdrLive = e.s.persistence === 'herdr' && !!r && !r.lost && !isStandaloneExited
+    const isExited = !!(r?.a.exited || isStandaloneExited)
+    const isHerdrLive = e.s.persistence === 'herdr' && !!r && !r.lost && !r.a.exited && !isStandaloneExited
     const canClose = isHerdrLive && !r?.a.exited
     const sess = r?.a.session || ''
+    const revivePlan = isExited
+      ? resolveExitedRevivePlan({
+          exited: !!r?.a.exited,
+          standaloneExited: isStandaloneExited,
+          rawAgent: r?.a.agent,
+          rowSession: r?.a.session,
+          cwd: r?.a.cwd,
+          wsLabel: r?.ws,
+          paneLabel: r?.a.label,
+          tabLabel: r?.a.tab_label,
+          noSessionSentinel: NO_SESSION,
+        })
+      : null
+    const isReviving = revivingKeys.has(e.key)
     const movePin = (dir: 'top' | 'up' | 'down') => () => {
       const next = reorderPinned(pins, e.key, here, dir)
       if (!next) return
@@ -2865,6 +3049,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return [
       !stack && previewTabKey !== e.key
         ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') }
+        : null,
+      revivePlan
+        ? {
+            label: t(isReviving ? 'agents.reviving' : 'agents.revive'),
+            icon: <RotateCcw size={16} />,
+            disabled: isReviving,
+            onSelect: () => void reviveEntry(e),
+          }
         : null,
       (e.s.persistence === 'herdr' || e.s.persistence === 'tmux') && !!r && !r.lost && r.status === 'idle' && (!!e.pane || (isStandaloneExited && !!r.a.instance_id))
         ? {
@@ -2965,6 +3157,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           }
         : null,
       canClose ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, separator: true, onSelect: () => setFallbackClosing(e) } : null,
+      isExited && r?.a.instance_id
+        ? { label: t('agents.dismissExited'), icon: <Trash2 size={16} />, separator: true, onSelect: () => void dismissExitedEntry(e) }
+        : null,
     ]
   }
   const chooseFromListRef = useRef(chooseFromList)
@@ -3743,6 +3938,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           else showConvoSidebar()
         }}
         onClosed={handleAgentClosed}
+        revivingKeys={revivingKeys}
+        onReviveEntry={reviveEntry}
+        onDismissExited={dismissExitedEntry}
         liveAgentsRef={liveAgentsRef}
         starting={[...arriving.values()].find((a) => a.key === gEntry.key)}
         lead={
@@ -4185,6 +4383,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           terminalSessionId={typeof newAgent === 'object' && 'terminalSessionId' in newAgent ? newAgent.terminalSessionId : undefined}
           initialDir={typeof newAgent === 'object' && 'dir' in newAgent ? newAgent.dir : undefined}
           initialKind={typeof newAgent === 'object' && 'kind' in newAgent ? newAgent.kind : undefined}
+          initialTab={typeof newAgent === 'object' && 'initialTab' in newAgent ? newAgent.initialTab : undefined}
+          initialResumeQuery={typeof newAgent === 'object' && 'initialResumeQuery' in newAgent ? newAgent.initialResumeQuery : undefined}
           lockHost={typeof newAgent === 'object' && 'lockHost' in newAgent ? newAgent.lockHost : undefined}
           onDone={started}
           onOpen={(s, pane) => (setNewAgent(false), choose({ s, pane, key: agentKey(s, pane) }, 'tab'))}
@@ -4822,7 +5022,7 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onStarted, onViewList, liveAgentsRef, starting, query, onQuery }: {
+function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onStarted, onViewList, revivingKeys, onReviveEntry, onDismissExited, liveAgentsRef, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
@@ -4842,6 +5042,9 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   onClosed: (key: string) => void // (a pane closed from here: this one's, or another's from its row's menu)
   onStarted: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void // (a copy of one started: gone to, its first message in its composer)
   onViewList?: () => void
+  revivingKeys?: ReadonlySet<string>
+  onReviveEntry?: (e: Entry, opts?: { boundAgent?: string; boundSession?: string; targetGroupId?: string }) => void | Promise<void>
+  onDismissExited?: (e: Entry) => void | Promise<void>
   liveAgentsRef?: { current: Map<string, LiveAgentHandle> }
   starting?: ArrivingAgentState<SessionInfo>
   query: string // the side list's search
@@ -8143,6 +8346,41 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       }),
     )
   const openTerminal = terminalOf(cur)
+  const curRevivePlan = useMemo(
+    () =>
+      resolveExitedRevivePlan({
+        exited: isExitedRow || !!cur.row?.a.exited,
+        standaloneExited: isStandaloneExited,
+        rawAgent: cur.row?.a.agent ?? agent?.program,
+        boundAgent: convo.bind?.agent,
+        rowSession: cur.row?.a.session,
+        boundSession: convo.bind?.session,
+        cwd: cur.row?.a.cwd,
+        wsLabel: cur.row?.ws,
+        paneLabel: cur.row?.a.label,
+        tabLabel: cur.row?.a.tab_label,
+        noSessionSentinel: NO_SESSION,
+      }),
+    [
+      isExitedRow,
+      cur.row?.a.exited,
+      isStandaloneExited,
+      cur.row?.a.agent,
+      agent?.program,
+      convo.bind?.agent,
+      cur.row?.a.session,
+      convo.bind?.session,
+      cur.row?.a.cwd,
+      cur.row?.ws,
+      cur.row?.a.label,
+      cur.row?.a.tab_label,
+    ],
+  )
+  const curReviving = !!revivingKeys?.has(cur.key)
+  const handleReviveCur = useCallback(() => {
+    if (!onReviveEntry) return
+    void onReviveEntry(cur, { boundAgent: convo.bind?.agent, boundSession: convo.bind?.session })
+  }, [onReviveEntry, cur, convo.bind?.agent, convo.bind?.session])
   const composer = pi ? (
     <div className="composer is-readonly">
       <div className="composer-readonly" role="note">
@@ -8187,6 +8425,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       blockedBannerActions={blockedBannerActions}
       shutting={shutting}
       standaloneExited={!!cur.s.standalone_exited}
+      onReviveExited={curRevivePlan && onReviveEntry ? handleReviveCur : undefined}
+      revivingExited={curReviving}
       canPress={canPress}
       sending={sending}
       sentAt={sentAt}
@@ -8405,7 +8645,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const [renaming, setRenaming] = useState<RenameTarget | null>(null)
   const renameItem = (e: Entry): MenuItem | null => {
     const r = e.row
-    if (e.s.persistence !== 'herdr' || !r || r.lost || !r.wsId) return null
+    if (e.s.persistence !== 'herdr' || !r || r.lost || r.a.exited || e.s.standalone_exited || !r.wsId) return null
     return {
       label: t('rename.item'),
       hint: t('rename.menuHint'),
@@ -8482,7 +8722,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   }, [rows, query, prefsNow.sidebarGroup, prefsNow.sidebarSort, prefsNow.pinFixedOrder, prefsNow.sidebarNestChildren])
   const unlinkItem = (e: Entry): MenuItem | null => {
     const r = e.row
-    if (e.s.persistence !== 'herdr' || !r || r.lost || !r.a.parent_pane || !nestedChildKeys.has(e.key)) return null
+    if (e.s.persistence !== 'herdr' || !r || r.lost || r.a.exited || e.s.standalone_exited || !r.a.parent_pane || !nestedChildKeys.has(e.key)) return null
     return {
       label: t('convo.lineage.unlink'),
       icon: <Unlink size={16} />,
@@ -8525,7 +8765,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     // machine while a connection to the old one is open is two servers alike here, as in the list itself; one
     // picked from the other is refused as gone — the gateway looks for it on this connection's server.)
     const herdrOf = (s: SessionInfo) => `${s.host_id}|${!s.mux_session || s.mux_session === 'default' ? '' : s.mux_session}`
-    const same = entries.filter((x) => herdrOf(x.s) === herdrOf(e.s) && x.row && !x.row.lost)
+    const same = entries.filter((x) => herdrOf(x.s) === herdrOf(e.s) && x.row && !x.row.lost && !x.row.a.exited && !x.s.standalone_exited)
     const byPane = new Map(same.map((x) => [x.row!.a.pane_id, x]))
     const under = (x: Entry) => {
       const seen = new Set<string>()
@@ -8543,7 +8783,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   }
   const linkItem = (e: Entry): MenuItem | null => {
     const r = e.row
-    if (e.s.persistence !== 'herdr' || !r || r.lost || r.a.parent_pane || linkParentsOf(e).length === 0) return null
+    if (e.s.persistence !== 'herdr' || !r || r.lost || r.a.exited || e.s.standalone_exited || r.a.parent_pane || linkParentsOf(e).length === 0) return null
     return { label: t('convo.lineage.link'), icon: <Link2 size={16} />, onSelect: () => setLinking(e) }
   }
   const subagentParentOf = (e: Entry): NewSubagentParent | null => {
@@ -8611,6 +8851,44 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       },
     }
   }
+  const reviveItem = (e: Entry): MenuItem | null => {
+    if (!onReviveEntry) return null
+    const r = e.row
+    if (!r?.a.exited && !e.s.standalone_exited) return null
+    const shown = e.key === cur.key && e.s.id === cur.s.id
+    const plan = resolveExitedRevivePlan({
+      exited: !!r?.a.exited,
+      standaloneExited: !!e.s.standalone_exited,
+      rawAgent: r?.a.agent ?? (shown ? agent?.program : undefined),
+      boundAgent: shown ? convo.bind?.agent : undefined,
+      rowSession: r?.a.session,
+      boundSession: shown ? convo.bind?.session : undefined,
+      cwd: r?.a.cwd,
+      wsLabel: r?.ws,
+      paneLabel: r?.a.label,
+      tabLabel: r?.a.tab_label,
+      noSessionSentinel: NO_SESSION,
+    })
+    if (!plan) return null
+    const isReviving = !!revivingKeys?.has(e.key)
+    return {
+      label: t(isReviving ? 'agents.reviving' : 'agents.revive'),
+      icon: <RotateCcw size={16} />,
+      disabled: isReviving,
+      onSelect: () => void onReviveEntry(e, shown ? { boundAgent: convo.bind?.agent, boundSession: convo.bind?.session } : undefined),
+    }
+  }
+  const dismissExitedItem = (e: Entry): MenuItem | null => {
+    if (!onDismissExited) return null
+    const r = e.row
+    if (!(r?.a.exited || e.s.standalone_exited) || !r?.a.instance_id) return null
+    return {
+      label: t('agents.dismissExited'),
+      icon: <Trash2 size={16} />,
+      separator: true,
+      onSelect: () => void onDismissExited(e),
+    }
+  }
   // (Claude Code's own commands on it are not there: they are of the one
   // shown, its process known.)
   rowMenu.current = (e) => {
@@ -8627,6 +8905,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       onOpenTab && e.key !== cur.key && previewTabKey !== e.key
         ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => onOpenTab(e) }
         : null,
+      reviveItem(e),
       markUnreadItem(e),
       !e.s.standalone_exited ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: terminalOf(e) } : null,
       splitRowItem(e),
@@ -8639,6 +8918,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       linkItem(e),
       unlinkItem(e),
       closable(e) ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, separator: true, onSelect: () => setClosing(e) } : null,
+      dismissExitedItem(e),
     ]
   }
   const rowMenuBridge = useCallback((e: Entry) => rowMenu.current(e), [])
@@ -8702,7 +8982,10 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           onSplitExpand ? { label: t('agentTabs.mergeGroups'), icon: <Maximize2 size={16} />, onSelect: onSplitExpand } : null,
         ]
       : []),
-    { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, group: t('menu.group.agent'), separator: !!isInSplit && (!!onSplitSwap || !!onSplitExpand), onSelect: openTerminal },
+    reviveItem(cur),
+    !isStandaloneExited
+      ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, group: t('menu.group.agent'), separator: !!isInSplit && (!!onSplitSwap || !!onSplitExpand), onSelect: openTerminal }
+      : null,
     stopPlacement.inHeaderMenu
       ? {
           label: t('convo.stop'),
@@ -8800,6 +9083,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         }
       : null,
     canClose ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, separator: workingChildEntries.length < 2, onSelect: () => setClosing(cur) } : null,
+    dismissExitedItem(cur),
   ]
   // Infrequent conversation / host actions grouped into the "More" submenu so the root ⋮ menu stays compact.
   const moreSub = (): (MenuItem | null)[] => [
@@ -9390,6 +9674,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       onCopied={stableCopied}
       composer={composer}
       readOnly={pi}
+      onRevive={curRevivePlan && onReviveEntry ? handleReviveCur : undefined}
+      reviving={curReviving}
       sendError={sendErr?.bind === bindKey ? sendErr.text : undefined}
       sendErrorAction={sendErr?.bind === bindKey ? sendErr.action : undefined}
       onClearSendError={() => setSendErr(null)}
@@ -9707,6 +9993,8 @@ interface ComposerBoxProps {
   blockedBannerActions: ReturnType<typeof resolveBlockedBannerActions>
   shutting: boolean
   standaloneExited: boolean
+  onReviveExited?: () => void
+  revivingExited?: boolean
   canPress: boolean
   sending: boolean
   sentAt: number
@@ -9800,6 +10088,8 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     blockedBannerActions,
     shutting,
     standaloneExited,
+    onReviveExited,
+    revivingExited,
     canPress,
     sending,
     sentAt,
@@ -10502,6 +10792,16 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
             {blockedBannerActions.reloginInlineAction && (
               <button type="button" className="btn btn-ghost btn-sm composer-blocked-act" onClick={onOpenLive}>
                 {t('agents.blockedAction.auth')}
+              </button>
+            )}
+            {composerBlock.reasonCode === 'exited' && onReviveExited && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm composer-blocked-act"
+                disabled={revivingExited}
+                onClick={onReviveExited}
+              >
+                {t(revivingExited ? 'agents.reviving' : 'agents.revive')}
               </button>
             )}
             {composerBlock.showTerminalAction && !standaloneExited && (

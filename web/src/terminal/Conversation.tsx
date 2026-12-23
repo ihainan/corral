@@ -711,6 +711,8 @@ export function ConversationView({
   openRunsRequest,
   review,
   readOnly,
+  onRevive,
+  reviving,
 }: {
   convo: Convo
   agent: ConvoAgent | null
@@ -790,6 +792,8 @@ export function ConversationView({
   review?: ChangesReviewSend
   readOnly?: boolean
   openRunsRequest?: { seq: number; kind: 'ctx' | 'model' | 'effort' | 'mode' | 'side' } | null
+  onRevive?: () => void
+  reviving?: boolean
 }) {
   const kActive = keysActive ?? active
   const { working, waits } = resolveWorkRunningState(agent?.status, Boolean(awaitingApproval))
@@ -3345,6 +3349,16 @@ export function ConversationView({
           icon={<AgentIcon program={stateProgram} size={40} />}
           title={t(exitedUnknown ? 'convo.status.exitedUnknown' : 'convo.status.exited')}
           body={exitedBody}
+          primaryAction={
+            onRevive
+              ? {
+                  label: t(reviving ? 'agents.reviving' : 'agents.revive'),
+                  onClick: onRevive,
+                  disabled: reviving,
+                  icon: <RotateCcw size={15} strokeWidth={1.75} aria-hidden="true" />,
+                }
+              : undefined
+          }
           action={selfKey?.startsWith('exited-inst|') ? undefined : terminalAction}
         />
       )
@@ -12138,6 +12152,7 @@ function ConvoEmptyState({
   body,
   statusRole,
   extra,
+  primaryAction,
   action,
   pending,
 }: {
@@ -12146,6 +12161,7 @@ function ConvoEmptyState({
   body?: string
   statusRole?: boolean
   extra?: ReactNode
+  primaryAction?: { label: string; onClick: () => void; disabled?: boolean; icon?: ReactNode }
   action?: { label: string; onClick: () => void }
   pending?: ReactNode
 }) {
@@ -12164,11 +12180,26 @@ function ConvoEmptyState({
           </p>
         )}
         {extra}
-        {action && (
-          <button type="button" className="btn convo-state-action" onClick={action.onClick}>
-            <SquareTerminal size={15} strokeWidth={1.75} aria-hidden="true" />
-            <span>{action.label}</span>
-          </button>
+        {(primaryAction || action) && (
+          <div className="convo-state-actions">
+            {primaryAction && (
+              <button
+                type="button"
+                className="btn btn-primary convo-state-action"
+                disabled={primaryAction.disabled}
+                onClick={primaryAction.onClick}
+              >
+                {primaryAction.icon}
+                <span>{primaryAction.label}</span>
+              </button>
+            )}
+            {action && (
+              <button type="button" className="btn convo-state-action" onClick={action.onClick}>
+                <SquareTerminal size={15} strokeWidth={1.75} aria-hidden="true" />
+                <span>{action.label}</span>
+              </button>
+            )}
+          </div>
         )}
       </div>
       {pending && <div className="convo-state-pending">{pending}</div>}

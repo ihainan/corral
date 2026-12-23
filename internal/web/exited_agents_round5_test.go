@@ -292,11 +292,12 @@ echo started`
 				if gotSeen || gotStatus != herdr.StatusDone {
 					t.Fatalf("F3 Flag-OFF must reject empty session when st.sid=\"current\": got seen=%v status=%q", gotSeen, gotStatus)
 				}
-				// Verify all 3 exited-agent endpoints are unregistered (404) when OFF.
+				// Verify all 4 exited-agent endpoints are unregistered (404) when OFF.
 				for _, ep := range []struct{ m, p string }{
 					{"GET", "/api/exited-agents"},
 					{"POST", "/api/exited-agents/seen"},
 					{"POST", "/api/exited-agents/unread"},
+					{"POST", "/api/exited-agents/dismiss"},
 				} {
 					resp := me.do(ep.m, ep.p, nil)
 					if resp.Status != http.StatusNotFound {

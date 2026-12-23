@@ -1375,6 +1375,74 @@ func (m *exitedAgentManager) markUnread(ctx context.Context, ownerID, hostID int
 	return false, nil, nil
 }
 
+// dismiss explicitly removes a retained exited-agent record for (ownerID, hostID
+// when > 0, instID) from memory, SQLite, and live watchers (tombstoning dead-pane
+// snapshots so they do not resurrect) without closing any interactive shell.
+func (m *exitedAgentManager) dismiss(ctx context.Context, ownerID, hostID int64, instID, session string) (bool, int64, error) {
+	if m == nil || instID == "" {
+		return false, 0, nil
+	}
+	nowMs := exitedNow().UnixMilli()
+	m.writeMu.Lock()
+
+	m.mu.Lock()
+	m.ensureLoadedLocked(ctx, ownerID, nowMs)
+	var target *store.ExitedAgent
+	resolvedHostID := hostID
+	if hostID > 0 {
+		if hm := m.records[ownerID][hostID]; hm != nil {
+			if r, ok := hm[instID]; ok {
+				target = r
+			}
+		}
+	} else {
+		for hid, hm := range m.records[ownerID] {
+			if r, ok := hm[instID]; ok {
+				target = r
+				resolvedHostID = hid
+				break
+			}
+		}
+	}
+	if target == nil {
+		m.mu.Unlock()
+		m.writeMu.Unlock()
+		return false, 0, nil
+	}
+	if session != "" && target.AgentSession != "" && target.AgentSession != session {
+		m.mu.Unlock()
+		m.writeMu.Unlock()
+		return false, 0, nil
+	}
+	st := (*store.Store)(nil)
+	if m.s != nil {
+		st = m.s.store
+	}
+	m.mu.Unlock()
+
+	if st != nil && ownerID > 0 && resolvedHostID > 0 {
+		baseCtx := context.Background()
+		if ctx != nil {
+			baseCtx = context.WithoutCancel(ctx)
+		}
+		ectx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
+		err := st.DeleteExitedAgents(ectx, ownerID, resolvedHostID, []string{instID})
+		cancel()
+		if err != nil {
+			m.writeMu.Unlock()
+			return false, 0, err
+		}
+	}
+
+	m.mu.Lock()
+	m.removeRecordLocked(ownerID, resolvedHostID, instID, nowMs)
+	m.mu.Unlock()
+	m.writeMu.Unlock()
+
+	m.notifyEvicted(ownerID, resolvedHostID, []string{instID})
+	return true, resolvedHostID, nil
+}
+
 func (m *exitedAgentManager) listForOwner(ctx context.Context, ownerID int64) []store.ExitedAgent {
 	if m == nil {
 		return nil
@@ -1899,6 +1967,37 @@ func (s *Server) apiExitedAgentUnread(w http.ResponseWriter, r *http.Request) {
 		s.events.NotifyAgentsChanged(u.ID, rec.HostID)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"unread": marked})
+}
+
+// POST /api/exited-agents/dismiss {"instance_id": "...", "host_id": H, "session": "..."}
+func (s *Server) apiExitedAgentDismiss(w http.ResponseWriter, r *http.Request) {
+	if !s.exitedAgentsEnabled() {
+		writeJSON(w, http.StatusOK, map[string]bool{"dismissed": false})
+		return
+	}
+	var b struct {
+		InstanceID string `json:"instance_id"`
+		HostID     int64  `json:"host_id"`
+		Session    string `json:"session"`
+	}
+	if err := readJSON(r, &b); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid request body")
+		return
+	}
+	if !validExitInstanceID(b.InstanceID) || len(b.Session) > 128 {
+		writeError(w, http.StatusBadRequest, "bad_request", "valid instance_id is required")
+		return
+	}
+	u := currentUser(r)
+	dismissed, resolvedHostID, err := s.exitedAgents.dismiss(r.Context(), u.ID, b.HostID, b.InstanceID, b.Session)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be dismissed")
+		return
+	}
+	if dismissed {
+		s.events.NotifyAgentsChanged(u.ID, resolvedHostID)
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"dismissed": dismissed})
 }
 
 // syncExitedRecordStateToWatchers updates any running herdr or tmux watcher's
