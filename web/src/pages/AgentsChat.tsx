@@ -5430,7 +5430,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           /* ignore */
         }
       }
-      const { entries: curEntries, all: curAll, onPick: curOnPick } = openPeerCtxRef.current
+      const { entries: curEntries, all: curAll, onPick: curOnPick } =
+        typeof openPeerCtxRef !== 'undefined' ? openPeerCtxRef.current : { entries, all, onPick }
       const target = resolveAgentDeepLink(curEntries, curAll, { s: sessionId, pane, stable }, { exitedAgentsOn: true, tmuxKey })
       if (target) {
         curOnPick(target, how)
