@@ -458,13 +458,77 @@ func (s *Server) populateHerdrScreenV2(
 			resp["own_draft_corrald_sem_outdated"] = true
 		}
 	}
+	if agentKind == "agy" {
+		agySID, _, _, agyPID, agyStart, _ := s.resolveAgyHerdrBinding(sess, pane, hp)
+		if agySID == "" && sess != nil && sess.Client() != nil {
+			s.refreshAgyPaneBinding(ctx, sess, pane)
+			agySID, _, _, agyPID, agyStart, _ = s.resolveAgyHerdrBinding(sess, pane, hp)
+		}
+		if (agySID == "" || agyPID <= 0 || agyStart <= 0) && sess != nil {
+			if loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane); hasLoc && loc.agent == "agy" {
+				if agySID == "" {
+					agySID = normalizeRealSID(loc.sid)
+				}
+				if agyPID <= 0 && loc.pid > 0 {
+					agyPID = loc.pid
+				}
+				if agyStart <= 0 && loc.start > 0 {
+					agyStart = loc.start
+				}
+			}
+		}
+		if (agyPID <= 0 || agyStart <= 0) && sess != nil && sess.Client() != nil && socket != "" {
+			if probe, probed := s.runHerdrClaudeProbe(ctx, sess, socket, pane, "", 64); probed && !probe.noProc && canonicalAgentKind(probe.otherFGAgent) == "agy" {
+				if probe.otherFGPID > 0 {
+					agyPID = probe.otherFGPID
+				}
+				if probe.otherFGStart > 0 {
+					agyStart = probe.otherFGStart
+				}
+			}
+		}
+		if agyPID <= 0 && sess != nil && socket != "" {
+			if pi := s.herdrPaneProcessInfo(ctx, sess, socket, pane); pi != nil {
+				for _, pe := range pi.ForegroundProcesses {
+					if isAgyProcessEntry(pe) && pe.PID > 0 {
+						agyPID = int64(pe.PID)
+						break
+					}
+				}
+			}
+		}
+		if agySID != "" {
+			resp["session"] = agySID
+		} else {
+			resp["session"] = convoNoSession
+		}
+		if agyPID > 0 {
+			resp["pid"] = agyPID
+		}
+		if agyStart > 0 {
+			resp["start"] = agyStart
+		}
+	}
 	rd := convo.CheckDialogReady(agentKind, full)
 	if !rd.Ready {
-		if agentKind == "agy" && rd.Reason == "agy_subagent_view" {
-			resp["approval_readonly"] = true
-			resp["approval_readonly_reason"] = "subagent_view"
-			resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
-			return
+		if agentKind == "agy" {
+			paneCols := s.agyPaneCols(sess, pane)
+			plainFull := sgr.ReplaceAllString(full, "")
+			topView := ""
+			if rd.Reason == "agy_subagent_view" {
+				topView = agySubagentBlockerCode(plainFull)
+			} else if tv := agyTopLevelBlocker(plainFull); tv == "subagent_detail" || tv == "transcript_view" {
+				topView = tv
+			}
+			if topView != "" {
+				resp["approval_readonly"] = true
+				resp["approval_readonly_reason"] = topView
+				resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
+				if (topView == "subagent_detail" || topView == "transcript_view") && agyEscPanelSafe([]byte(full), paneCols) {
+					resp["screen_digest"] = agyScreenDigest16([]byte(full))
+				}
+				return
+			}
 		}
 		if agentKind == "agy" && (rd.Reason == "agy_amend_active" || rd.Reason == "agy_expanded_view") {
 			roReason := strings.TrimPrefix(rd.Reason, "agy_")
@@ -512,6 +576,14 @@ func (s *Server) populateHerdrScreenV2(
 			s.recordV2ScreenFallback(sess.OwnerID, sess.HostID, sess.HostName, agentKind, roReason, full)
 			return
 		}
+		if agentKind == "agy" {
+			if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw([]byte(full), s.agyPaneCols(sess, pane)); okSurvey {
+				resp["waiting"] = false
+				resp["proactive_feedback"] = true
+				resp["survey_digest"] = sd
+				return
+			}
+		}
 		resp["screen_not_ready"] = true
 		if rd.Reason != "" {
 			resp["screen_not_ready_reason"] = rd.Reason
@@ -531,6 +603,14 @@ func (s *Server) populateHerdrScreenV2(
 
 	if agentKind == "agy" {
 		if convo.IsAgyWorkspaceTrustDialog(rd) {
+			if trustInfo, ok := convo.ParseAgyWorkspaceTrust(full); ok {
+				resp["waiting"] = true
+				resp["prompt_kind"] = "agy_workspace_trust"
+				resp["workspace_path"] = trustInfo.WorkspacePath
+				resp["trust_digest"] = trustInfo.Digest
+				resp["approval_readonly"] = false
+				return
+			}
 			resp["approval_readonly"] = true
 			resp["approval_readonly_reason"] = "workspace_trust"
 			resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}

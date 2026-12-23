@@ -150,7 +150,8 @@ func TestPaneSendNoIDPhaseARejectsApprovalAllowsChatAndMode(t *testing.T) {
 		if resChat.Exit != 0 || len(sentText) != 1 || !strings.Contains(sentText[0], "hello") {
 			t.Fatalf("agy afree chat = (exit=%d, text=%q), want exit 0 and hello", resChat.Exit, sentText)
 		}
-		resMode := ps.Send(context.Background(), proto.PaneSendParams{
+		// Legacy bare amode ("present" skip) MUST be rejected with exit 4 (bad_gate).
+		resModeBare := ps.Send(context.Background(), proto.PaneSendParams{
 			OpID:    proto.NewOpID(time.Now()),
 			Mode:    "herdr",
 			Socket:  sock,
@@ -162,8 +163,41 @@ func TestPaneSendNoIDPhaseARejectsApprovalAllowsChatAndMode(t *testing.T) {
 			Keys:    []string{"shift+tab"},
 			Gate:    "amode",
 		})
+		if resModeBare.Exit != 4 {
+			t.Fatalf("legacy bare agy amode = (exit=%d, reason=%q), want exit 4", resModeBare.Exit, resModeBare.Reason)
+		}
+		// Stale box digest (curScreen now holds pasted "hello") MUST refuse with exit 10.
+		resModeStale := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Socket:  sock,
+			Pane:    "w1:p1",
+			PID:     pid,
+			Start:   start,
+			SID:     agySID,
+			LenSpec: "keys",
+			Keys:    []string{"shift+tab"},
+			Gate:    "amode:" + agyBoxDig,
+		})
+		if resModeStale.Exit != 10 {
+			t.Fatalf("agy amode:<stale_digest> = (exit=%d, reason=%q), want exit 10", resModeStale.Exit, resModeStale.Reason)
+		}
+		// New amode:<box_digest> MUST succeed when screen matches real box digest.
+		curScreen = agyIdle
+		resMode := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Socket:  sock,
+			Pane:    "w1:p1",
+			PID:     pid,
+			Start:   start,
+			SID:     agySID,
+			LenSpec: "keys",
+			Keys:    []string{"shift+tab"},
+			Gate:    "amode:" + agyBoxDig,
+		})
 		if resMode.Exit != 0 {
-			t.Fatalf("agy amode = (exit=%d, reason=%q), want exit 0", resMode.Exit, resMode.Reason)
+			t.Fatalf("agy amode:<digest> = (exit=%d, reason=%q), want exit 0", resMode.Exit, resMode.Reason)
 		}
 	})
 
@@ -295,7 +329,7 @@ func TestPaneSendAgyClassfixV3GatesAndAltMFallback(t *testing.T) {
 	val := NewPathValidator(home, uid, procRoot)
 
 	rule := strings.Repeat("─", 48)
-	workingScr := "● Running build...\nesc to cancel   auto · Gemini Carbon · high\n"
+	workingScr := "⠋ Running build...\nesc to cancel   auto · Gemini Carbon · high\n"
 	approvalScr := "Allow calling this tool?\n  mcp__docs\n> 1. Allow once\n  2. Deny\n"
 	pickerScr := "Quota limit reached\n> 1. Switch model\n  2. Dismiss\nEsc to close\n"
 	idleBoxScr := rule + "\n> \n" + rule + "\n? for shortcuts   auto · Gemini Carbon · high\n"
@@ -385,10 +419,11 @@ func TestPaneSendAgyClassfixV3GatesAndAltMFallback(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, scr string
-	}{{"working", workingScr}, {"idle_box", idleBoxScr}, {"approval", approvalScr}} {
+		wantExit  int
+	}{{"working", workingScr, 10}, {"idle_box", idleBoxScr, 10}, {"approval", approvalScr, 9}} {
 		curScreen = tc.scr
-		if res := send("aescp", "keys", []string{"esc"}, ""); res.Exit != 10 || len(sentKeys) != 0 {
-			t.Fatalf("aescp(%s) = %+v keys=%v, want exit 10 + 0 keys", tc.name, res, sentKeys)
+		if res := send("aescp", "keys", []string{"esc"}, ""); res.Exit != tc.wantExit || len(sentKeys) != 0 {
+			t.Fatalf("aescp(%s) = %+v keys=%v, want exit %d + 0 keys", tc.name, res, sentKeys, tc.wantExit)
 		}
 	}
 
@@ -939,8 +974,8 @@ func TestPaneSendAgyRound2PostPasteClearRaceAndSendNowGates(t *testing.T) {
 			onSendText = nil
 			dig := lookDigest([]byte(tc.scr))
 			res := runSend("aescp:"+dig, "keys", []string{"esc"}, "")
-			if res.Exit != 10 || len(sentKeys) != 0 {
-				t.Fatalf("P1-2 aescp must refuse Esc on %s with Exit=10: res=%+v keys=%v", tc.name, res, sentKeys)
+			if res.Exit != 9 || res.Reason != "approval_protected" || len(sentKeys) != 0 {
+				t.Fatalf("P1-2 aescp must refuse Esc on %s with Exit=9 approval_protected: res=%+v keys=%v", tc.name, res, sentKeys)
 			}
 		})
 	}

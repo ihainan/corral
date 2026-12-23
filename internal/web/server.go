@@ -542,6 +542,8 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /api/sessions/{id}/conversation/sent-enter", SignedIn, s.apiConversationSentEnter)
 	s.handle("POST /api/sessions/{id}/conversation/card", SignedIn, s.apiConversationCard)
 	s.handle("POST /api/sessions/{id}/conversation/box-draft", SignedIn, s.apiConversationBoxDraft)
+	s.handle("POST /api/sessions/{id}/conversation/agy-dismiss-survey", SignedIn, s.apiConversationAgyDismissSurvey)
+	s.handle("POST /api/sessions/{id}/conversation/agy-trust", SignedIn, s.apiConversationAgyTrust)
 	s.handle("POST /api/sessions/{id}/conversation/suggestion", SignedIn, s.apiConversationSuggestion)
 	s.handle("POST /api/sessions/{id}/conversation/screen", SignedIn, s.apiConversationScreen)
 	s.handle("POST /api/sessions/{id}/conversation/reply", SignedIn, s.apiConversationReply)

@@ -178,11 +178,31 @@ const (
 	// areplyv2: approval/question send gates with ActiveItemsModel footer
 	// stripping and fail-closed Amend/Write-in checks.
 	FeatureAgyPhase2 = "agy_phase2"
-	// FeatureAgySurveyRecover indicates the daemon detects agy 1.6.1's post-turn
-	// ProactiveFeedbackModel survey ("How's the CLI experience so far? ... [0] Skip")
-	// as the canonical "?" virtual box and atomically dismisses it with '0'
-	// before pasting or switching mode.
+	// FeatureAgySurveyRecover is retired (replaced by FeatureAgySurveyGateV1);
+	// kept as a constant for protocol compatibility checks with older daemons.
 	FeatureAgySurveyRecover = "agy_survey_recover"
+	// FeatureAgySurveyGateV1 indicates the daemon supports explicit
+	// asurvey:<16-hex> dismissal for ProactiveFeedbackModel (sending only '0'
+	// after double-read + upward anti-quote + non-approval verification) and has
+	// retired implicit '?' -> '0' auto-recovery on afree:/amode.
+	FeatureAgySurveyGateV1 = "agy_survey_gate_v1"
+	// FeatureAgyTrustGateV1 indicates the daemon supports explicit
+	// atrust:<16-hex>:<trust|exit> startup confirmation gates for
+	// WorkspaceTrustModel using Up/Enter/Esc (never digits '1'/'2').
+	FeatureAgyTrustGateV1 = "agy_trust_gate_v1"
+	// FeatureAgyModeDigestV1 indicates the daemon enforces amode:<box_digest>
+	// real-box digest verification and has retired the legacy bare amode
+	// ("present") digest-skip bypass.
+	FeatureAgyModeDigestV1 = "agy_mode_digest_v1"
+	// FeatureAgyStopStrictV1 indicates the daemon enforces strict positive
+	// running-evidence verification on astop while explicitly excluding
+	// ProactiveFeedbackModel, autocomplete suggestions, in-file search,
+	// subagentApprovalCard, and all approval/modal panels.
+	FeatureAgyStopStrictV1 = "agy_stop_strict_v1"
+	// FeatureAgyPanelGuardV1 indicates the daemon enforces highest-priority
+	// subagentApprovalCard and unbound tool-approval rejection across aescp:,
+	// look:, and all non-tool agy gates.
+	FeatureAgyPanelGuardV1 = "agy_panel_guard_v1"
 	// FeatureAgyClassfixV3 indicates the daemon implements the agy 1.6.1
 	// class-level fixes: 36–58 col wrapped auxiliary header and expanded
 	// attachment parsing, non-empty folded-draft/attachment box semantics,
@@ -203,7 +223,7 @@ const (
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2, FeatureAgySurveyRecover, FeatureAgyClassfixV3, FeatureAgyClassfixV4, FeatureRawBoxGate}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2, FeatureAgySurveyGateV1, FeatureAgyTrustGateV1, FeatureAgyModeDigestV1, FeatureAgyStopStrictV1, FeatureAgyPanelGuardV1, FeatureAgyClassfixV3, FeatureAgyClassfixV4, FeatureRawBoxGate}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

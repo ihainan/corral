@@ -281,6 +281,8 @@ type parsedGate struct {
 	agyreply         bool
 	agy              string
 	agyQueue         string
+	agyTrustAction   string
+	agyBad           bool
 	dv               string
 	menuWant         string
 	menuWantBad      bool
@@ -320,8 +322,41 @@ func parseGate(raw string) parsedGate {
 		g.agy = strings.TrimPrefix(g.gate, "abox:")
 		g.gate = "abox"
 	case g.gate == "amode":
-		g.agy = "present"
-		g.gate = "free"
+		// Legacy bare amode ("present" digest-skip) is retired.
+		g.agyBad = true
+		return g
+	case strings.HasPrefix(g.gate, "amode:"):
+		dig := strings.TrimPrefix(g.gate, "amode:")
+		if !isLowerHex64(dig) {
+			g.agyBad = true
+			return g
+		}
+		g.agy = dig
+		g.gate = "amode"
+	case strings.HasPrefix(g.gate, "asurvey:"):
+		dig := strings.TrimPrefix(g.gate, "asurvey:")
+		if !isLowerHex16(dig) {
+			g.agyBad = true
+			return g
+		}
+		g.agy = dig
+		g.gate = "asurvey"
+	case strings.HasPrefix(g.gate, "atrust:"):
+		rest := strings.TrimPrefix(g.gate, "atrust:")
+		idx := strings.IndexByte(rest, ':')
+		if idx <= 0 || idx+1 >= len(rest) {
+			g.agyBad = true
+			return g
+		}
+		dig := rest[:idx]
+		act := rest[idx+1:]
+		if !isLowerHex16(dig) || (act != "trust" && act != "exit") {
+			g.agyBad = true
+			return g
+		}
+		g.agy = dig
+		g.agyTrustAction = act
+		g.gate = "atrust"
 	case g.gate == "astop":
 		g.agy = "stop"
 		g.gate = "astop"
@@ -329,7 +364,12 @@ func parseGate(raw string) parsedGate {
 		g.agy = "escp"
 		g.gate = "aescp"
 	case strings.HasPrefix(g.gate, "aescp:"):
-		g.agy = strings.TrimPrefix(g.gate, "aescp:")
+		dig := strings.TrimPrefix(g.gate, "aescp:")
+		if !isLowerHex16(dig) && !isLowerHex64(dig) {
+			g.agyBad = true
+			return g
+		}
+		g.agy = dig
 		g.gate = "aescp"
 	case strings.HasPrefix(g.gate, "asendnow:"):
 		rest := strings.TrimPrefix(g.gate, "asendnow:")
@@ -381,6 +421,19 @@ func parseGate(raw string) parsedGate {
 		parseCallGate(g.gate, &g)
 	}
 	return g
+}
+
+func isLowerHex16(s string) bool {
+	if len(s) != 16 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func isLowerHex64(s string) bool {
@@ -633,7 +686,7 @@ func (ps *PaneSender) Send(ctx context.Context, p proto.PaneSendParams) proto.Pa
 	if pg.approvalDisabled {
 		return proto.PaneSendResult{Exit: exitApprovalTerminalOnly, Stage: "pre_submit", Reason: "approval_terminal_only", ParserVersion: convo.PromptSemanticVersion}
 	}
-	if pg.menuWantBad || pg.callBad {
+	if pg.menuWantBad || pg.callBad || pg.agyBad {
 		return proto.PaneSendResult{Exit: 4, Stage: "pre_submit", Reason: "bad_gate", ParserVersion: convo.PromptSemanticVersion}
 	}
 	rd := p.Read
@@ -715,6 +768,13 @@ func (ps *PaneSender) Send(ctx context.Context, p proto.PaneSendParams) proto.Pa
 
 	if fc := r.checkFront(); fc.outcome != frontSame {
 		return r.frontRefusalResult(fc, "pre_submit", 0, 0, nil)
+	}
+
+	if pg.gate == "asurvey" {
+		return r.runAgySurveyGate()
+	}
+	if pg.gate == "atrust" {
+		return r.runAgyTrustGate()
 	}
 
 	if pg.gate != "" {
@@ -1387,17 +1447,28 @@ func (r *gatedRun) waiting() {
 		r.agyCols = cols
 		if r.pg.gate == "astop" {
 			switch agyStopGateState(ags, cols) {
+			case "running":
+				r.st = "idle"
 			case "waiting":
 				r.st = "waiting"
-			case "dialog":
-				r.st = "dialog"
+			case "survey":
+				r.st = "survey"
 			default:
-				r.st = "idle"
+				r.st = "dialog"
 			}
 			return
 		}
 		if r.pg.gate == "aescp" {
-			if r.pg.agy != "escp" && lookDigest(raw) != r.pg.agy {
+			if agyHasSubagentApprovalOrUnboundApproval(raw, cols) {
+				r.st = "waiting"
+				return
+			}
+			if len(r.pg.agy) == 16 {
+				if agyScreenDigest16(raw) != r.pg.agy {
+					r.st = "draft"
+					return
+				}
+			} else if r.pg.agy != "escp" && lookDigest(raw) != r.pg.agy {
 				r.st = "draft"
 				return
 			}
@@ -1406,6 +1477,10 @@ func (r *gatedRun) waiting() {
 			} else {
 				r.st = "draft"
 			}
+			return
+		}
+		if agyHasSubagentApprovalOrUnboundApproval(raw, cols) {
+			r.st = "waiting"
 			return
 		}
 		box, hasBox := agyBoxWithCols(ags, cols)
@@ -1432,10 +1507,6 @@ func (r *gatedRun) waiting() {
 				r.st = "draft"
 				return
 			}
-			r.st = "idle"
-			return
-		}
-		if r.pg.agy == "present" {
 			r.st = "idle"
 			return
 		}
@@ -1576,7 +1647,7 @@ func (r *gatedRun) checkInitialGate() int {
 		if r.st == "draft" {
 			return 17
 		}
-	case g == "abox":
+	case g == "abox" || g == "amode":
 		if r.st == "waiting" {
 			return 9
 		}
@@ -1590,14 +1661,22 @@ func (r *gatedRun) checkInitialGate() int {
 		if r.st == "waiting" {
 			return 9
 		}
-		if r.st == "dialog" {
-			r.refusalReason = "dialog_open"
+		if r.st == "survey" {
+			r.refusalReason = "proactive_feedback"
 			return 10
 		}
 		if r.st == "title-unread" {
 			return 11
 		}
+		if r.st != "idle" {
+			r.refusalReason = "dialog_open"
+			return 10
+		}
 	case g == "aescp":
+		if r.st == "waiting" {
+			r.refusalReason = "approval_protected"
+			return 9
+		}
 		if r.st == "title-unread" {
 			return 11
 		}
@@ -1674,11 +1753,24 @@ func (r *gatedRun) checkInitialGate() int {
 			}
 		}
 	case g == "look":
-		// Any state.
+		if r.kind == "agy" {
+			raw, ok := r.readANSIScreen(true)
+			if !ok || len(raw) == 0 {
+				return 11
+			}
+			if agyHasSubagentApprovalOrUnboundApproval(raw, r.agyPaneCols()) {
+				r.refusalReason = "approval_protected"
+				return 9
+			}
+		}
 	case strings.HasPrefix(g, "look:"):
 		raw, ok := r.readANSIScreen(r.kind == "agy")
 		if !ok || len(raw) == 0 {
 			return 10
+		}
+		if r.kind == "agy" && agyHasSubagentApprovalOrUnboundApproval(raw, r.agyPaneCols()) {
+			r.refusalReason = "approval_protected"
+			return 9
 		}
 		if lookDigest(raw) != strings.TrimPrefix(g, "look:") {
 			return 10
@@ -1795,22 +1887,17 @@ func (r *gatedRun) agyPaneCols() int {
 	return 0
 }
 
-// agyRecoverMode auto-recovers an empty "!" Bash-mode, ":" search-mode, or
-// "?" ProactiveFeedbackModel survey back to empty ">" before bracketed pasting
-// a message under afree:<digest> or switching mode under amode.
+// agyRecoverMode auto-recovers an empty "!" Bash-mode or ":" search-mode
+// back to empty ">" before bracketed pasting a message under afree:<digest>.
+// ProactiveFeedbackModel ('?') is NEVER implicitly dismissed here; it requires
+// explicit user confirmation through asurvey:<16-hex>.
 // Returns 0 on success (or no-op), or a non-zero exit code on failure.
 func (r *gatedRun) agyRecoverMode() int {
-	if r.pg.agy == "" || r.pg.gate != "free" {
+	if r.pg.agy == "" || r.pg.gate != "free" || r.ls.isKeys {
 		return 0
 	}
-	isSurvey := r.agyChev == '?'
-	if !isSurvey {
-		if r.pg.agy == "present" || r.ls.isKeys {
-			return 0
-		}
-		if r.agyChev != '!' && r.agyChev != ':' {
-			return 0
-		}
+	if r.agyChev != '!' && r.agyChev != ':' {
+		return 0
 	}
 	if fc := r.checkFront(); fc.outcome != frontSame {
 		if fc.paneMoved {
@@ -1831,18 +1918,12 @@ func (r *gatedRun) agyRecoverMode() int {
 		key := "BSpace"
 		if r.agyChev == ':' {
 			key = "Escape"
-		} else if isSurvey {
-			key = "0"
 		}
 		if err := r.tmuxSendKey(r.ctx, key); err != nil {
 			return 6
 		}
 	} else {
-		if isSurvey {
-			if err := r.herdrSendText(r.ctx, "0"); err != nil {
-				return 6
-			}
-		} else if r.agyChev == '!' {
+		if r.agyChev == '!' {
 			if err := r.herdrSendKeys(r.ctx, []string{"backspace"}); err != nil {
 				if !isHerdrUnsupportedKeyErr(err) {
 					return 6
@@ -1857,32 +1938,251 @@ func (r *gatedRun) agyRecoverMode() int {
 			}
 		}
 	}
-	failCode := exitCheckFailedTyped
-	if isSurvey {
-		failCode = 5
-	}
 	if !r.sleep(150 * time.Millisecond) {
-		return failCode
+		return exitCheckFailedTyped
 	}
 	if fc := r.checkFront(); fc.outcome != frontSame {
 		if fc.paneMoved {
 			return exitTmuxPaneMoved
 		}
-		return failCode
+		return exitCheckFailedTyped
 	}
 	raw, ok := r.readANSIScreen(true)
 	if !ok {
 		if r.paneMoved {
 			return exitTmuxPaneMoved
 		}
-		return failCode
+		return exitCheckFailedTyped
 	}
 	box, hasBox := agyBoxWithCols(strings.TrimRight(string(raw), "\n"), r.agyPaneCols())
 	if !hasBox || agyBoxChevron(box) != '>' || agyBoxHasText(box) {
-		return failCode
+		return exitCheckFailedTyped
 	}
 	r.agyChev = '>'
 	return 0
+}
+
+func (r *gatedRun) agyVerifySurveyScreen(wantDigest string) (int, string) {
+	if r.kind != "agy" {
+		return 3, "agent_changed"
+	}
+	raw, ok := r.readANSIScreen(true)
+	if !ok {
+		if r.paneMoved {
+			return exitTmuxPaneMoved, "pane_moved"
+		}
+		return 11, "cannot_verify"
+	}
+	ags := strings.TrimRight(string(raw), "\n")
+	if ags == "" {
+		return 11, "cannot_verify"
+	}
+	cols := r.agyPaneCols()
+	clean := strings.TrimRight(strings.NewReplacer("\x00", "", "\r", "").Replace(ags), "\n")
+	rawLines := strings.Split(clean, "\n")
+	plainLines := make([]string, len(rawLines))
+	for i, l := range rawLines {
+		plainLines[i] = trimRightAgyASCIISpace(panelSGRRe.ReplaceAllString(l, ""))
+	}
+	if agyHasSubagentApprovalCard(plainLines) {
+		return 9, "approval_protected"
+	}
+	if _, hasBox := agyPromptBoxWithCols(rawLines, plainLines, cols); hasBox {
+		return 10, "screen_changed"
+	}
+	if _, isSurvey := agyDetectFeedbackSurvey(plainLines); !isSurvey {
+		return 10, "screen_changed"
+	}
+	if agyScreenDigest16(raw) != wantDigest {
+		return 10, "screen_changed"
+	}
+	return 0, ""
+}
+
+// runAgySurveyGate implements asurvey:<16-hex>: under the host pane lock,
+// verifies foreground (pid, start) is still agy, enforces keys == ["0"] (never
+// '1'/'2'/'3'), performs a short-interval double-read digest & anti-quote &
+// non-approval check, sends a single '0', and polls up to ~600ms until the
+// survey disappears.
+func (r *gatedRun) runAgySurveyGate() proto.PaneSendResult {
+	if !r.ls.isKeys || len(r.p.Keys) != 1 || r.p.Keys[0] != "0" {
+		return r.refusalResult(4, "pre_submit", 0, 0, "bad_gate", nil)
+	}
+	if code, reason := r.agyVerifySurveyScreen(r.pg.agy); code != 0 {
+		return r.refusalResult(code, "pre_submit", 0, 0, reason, nil)
+	}
+	if !r.sleep(80 * time.Millisecond) {
+		return r.refusalResult(11, "pre_submit", 0, 0, "canceled", nil)
+	}
+	if fc := r.checkFront(); fc.outcome != frontSame {
+		return r.frontRefusalResult(fc, "pre_submit", 0, 0, nil)
+	}
+	if r.p.Mode == "tmux" {
+		if _, fc := r.verifyTmuxOwnership(); fc.outcome != frontSame {
+			return r.frontRefusalResult(fc, "pre_submit", 0, 0, nil)
+		}
+	}
+	if code, reason := r.agyVerifySurveyScreen(r.pg.agy); code != 0 {
+		return r.refusalResult(code, "pre_submit", 0, 0, reason, nil)
+	}
+	var serr error
+	if r.p.Mode == "tmux" {
+		serr = r.tmuxSendKey(r.ctx, "0")
+	} else {
+		serr = r.herdrSendText(r.ctx, "0")
+	}
+	if serr != nil {
+		return r.refusalResult(6, "before_key", 1, 0, "send_failed", nil)
+	}
+	for i := 0; i < 6; i++ {
+		if !r.sleep(100 * time.Millisecond) {
+			break
+		}
+		raw, ok := r.readANSIScreen(true)
+		if !ok {
+			if r.paneMoved {
+				return r.refusalResult(exitTmuxPaneMoved, "after_key", 1, 1, "pane_moved", nil)
+			}
+			continue
+		}
+		clean := strings.TrimRight(strings.NewReplacer("\x00", "", "\r", "").Replace(string(raw)), "\n")
+		plainLines := strings.Split(clean, "\n")
+		for j, l := range plainLines {
+			plainLines[j] = trimRightAgyASCIISpace(panelSGRRe.ReplaceAllString(l, ""))
+		}
+		if _, stillSurvey := agyDetectFeedbackSurvey(plainLines); !stillSurvey {
+			return proto.PaneSendResult{Exit: 0, KeysSent: 1}
+		}
+	}
+	return r.refusalResult(5, "after_key", 1, 1, "cannot_verify", nil)
+}
+
+func (r *gatedRun) agySendSpecialKey(tmuxKey, herdrKey string) error {
+	if r.p.Mode == "tmux" {
+		if _, fc := r.verifyTmuxOwnership(); fc.outcome != frontSame {
+			if fc.paneMoved {
+				r.paneMoved = true
+			}
+			return errors.New("tmux ownership changed")
+		}
+		return r.tmuxSendKey(r.ctx, tmuxKey)
+	}
+	return r.herdrSendKeys(r.ctx, []string{herdrKey})
+}
+
+// runAgyTrustGate implements atrust:<16-hex>:<trust|exit>: under the host pane
+// lock, verifies foreground (pid, start) is agy, parses WorkspaceTrustModel,
+// matches Digest, and strictly uses Esc (exit) or Up/Enter (trust) — never
+// digits '1'/'2' — then polls up to ~800ms until the trust prompt exits.
+func (r *gatedRun) runAgyTrustGate() proto.PaneSendResult {
+	if !r.ls.isKeys || len(r.p.Keys) != 0 {
+		return r.refusalResult(4, "pre_submit", 0, 0, "bad_gate", nil)
+	}
+	if r.kind != "agy" {
+		return r.refusalResult(3, "pre_submit", 0, 0, "agent_changed", nil)
+	}
+	readTrust := func() (convo.AgyWorkspaceTrustInfo, bool, int, string) {
+		raw, ok := r.readANSIScreen(true)
+		if !ok {
+			if r.paneMoved {
+				return convo.AgyWorkspaceTrustInfo{}, false, exitTmuxPaneMoved, "pane_moved"
+			}
+			return convo.AgyWorkspaceTrustInfo{}, false, 11, "cannot_verify"
+		}
+		clean := strings.TrimRight(strings.NewReplacer("\x00", "", "\r", "").Replace(string(raw)), "\n")
+		plainLines := strings.Split(clean, "\n")
+		for j, l := range plainLines {
+			plainLines[j] = trimRightAgyASCIISpace(panelSGRRe.ReplaceAllString(l, ""))
+		}
+		if agyHasSubagentApprovalCard(plainLines) {
+			return convo.AgyWorkspaceTrustInfo{}, false, 9, "approval_protected"
+		}
+		info, pok := convo.ParseAgyWorkspaceTrust(string(raw))
+		if !pok {
+			return convo.AgyWorkspaceTrustInfo{}, false, 10, "screen_changed"
+		}
+		if info.Digest != r.pg.agy {
+			return convo.AgyWorkspaceTrustInfo{}, false, 10, "screen_changed"
+		}
+		return info, true, 0, ""
+	}
+
+	info, ok, code, reason := readTrust()
+	if !ok {
+		return r.refusalResult(code, "pre_submit", 0, 0, reason, nil)
+	}
+
+	keysSent := 0
+	if r.pg.agyTrustAction == "exit" {
+		if err := r.agySendSpecialKey("Escape", "esc"); err != nil {
+			if r.paneMoved {
+				return r.refusalResult(exitTmuxPaneMoved, "before_key", 1, 0, "pane_moved", nil)
+			}
+			return r.refusalResult(6, "before_key", 1, 0, "send_failed", nil)
+		}
+		keysSent++
+	} else {
+		if info.SelectedIndex == 1 {
+			if err := r.agySendSpecialKey("Up", "up"); err != nil {
+				if r.paneMoved {
+					return r.refusalResult(exitTmuxPaneMoved, "before_key", 1, 0, "pane_moved", nil)
+				}
+				return r.refusalResult(6, "before_key", 1, 0, "send_failed", nil)
+			}
+			keysSent++
+			moved := false
+			for i := 0; i < 4; i++ {
+				if !r.sleep(100 * time.Millisecond) {
+					break
+				}
+				if fc := r.checkFront(); fc.outcome != frontSame {
+					return r.frontRefusalResult(fc, "before_key", 2, keysSent, nil)
+				}
+				info2, ok2, _, _ := readTrust()
+				if ok2 && info2.WorkspacePath == info.WorkspacePath && info2.SelectedIndex == 0 {
+					moved = true
+					break
+				}
+			}
+			if !moved {
+				return r.refusalResult(exitPartialSent, "before_key", 2, keysSent, "screen_changed", nil)
+			}
+		}
+		if fc := r.checkFront(); fc.outcome != frontSame {
+			return r.frontRefusalResult(fc, "before_key", keysSent+1, keysSent, nil)
+		}
+		if err := r.agySendSpecialKey("Enter", "enter"); err != nil {
+			if r.paneMoved {
+				return r.refusalResult(exitTmuxPaneMoved, "before_key", keysSent+1, keysSent, "pane_moved", nil)
+			}
+			return r.refusalResult(6, "before_key", keysSent+1, keysSent, "send_failed", nil)
+		}
+		keysSent++
+	}
+
+	for i := 0; i < 8; i++ {
+		if !r.sleep(100 * time.Millisecond) {
+			break
+		}
+		if r.pg.agyTrustAction == "exit" {
+			if fc := r.checkFront(); fc.outcome == frontChanged {
+				return proto.PaneSendResult{Exit: 0, KeysSent: keysSent}
+			}
+		}
+		raw, rok := r.readANSIScreen(true)
+		if !rok {
+			if r.paneMoved {
+				return r.refusalResult(exitTmuxPaneMoved, "after_key", keysSent, keysSent, "pane_moved", nil)
+			}
+			// P2-1: Do NOT treat a transient read error on exit as confirmed
+			// exit unless foreground (pid, start) is proven gone/changed above.
+			continue
+		}
+		if _, stillTrust := convo.ParseAgyWorkspaceTrust(string(raw)); !stillTrust {
+			return proto.PaneSendResult{Exit: 0, KeysSent: keysSent}
+		}
+	}
+	return r.refusalResult(5, "after_key", keysSent, keysSent, "cannot_verify", nil)
 }
 
 // agyClearDraft executes the non-interrupting, non-exiting multi-line draft
@@ -2863,7 +3163,7 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 		if len(r.p.Keys) == 1 && r.p.Keys[0] == "agy_clear_draft" {
 			return r.agyClearDraft()
 		}
-		if (r.pg.agy == "present" || r.pg.gate == "abox") && agyKeysHasEnter(r.p.Keys) && r.agyChev != '>' {
+		if (r.pg.gate == "amode" || r.pg.gate == "abox") && agyKeysHasEnter(r.p.Keys) && r.agyChev != '>' {
 			return proto.PaneSendResult{Exit: 11}
 		}
 		if r.pg.callGate {
@@ -2878,14 +3178,6 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 		}
 		if fc := r.checkFront(); fc.outcome != frontSame {
 			return r.frontRefusalResult(fc, "pre_submit", 0, 0, nil)
-		}
-		if r.pg.agy == "present" && r.agyChev == '?' {
-			if code := r.agyRecoverMode(); code != 0 {
-				if code == exitTmuxPaneMoved {
-					return r.refusalResult(exitTmuxPaneMoved, "pre_submit", 0, 0, "pane_moved", nil)
-				}
-				return proto.PaneSendResult{Exit: code}
-			}
 		}
 		keysSent := 0
 		enterSent := false
@@ -3110,7 +3402,7 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 		if len(r.p.Keys) == 1 && r.p.Keys[0] == "agy_clear_draft" {
 			return r.agyClearDraft()
 		}
-		if (r.pg.agy == "present" || r.pg.gate == "abox") && agyKeysHasEnter(r.p.Keys) && r.agyChev != '>' {
+		if (r.pg.gate == "amode" || r.pg.gate == "abox") && agyKeysHasEnter(r.p.Keys) && r.agyChev != '>' {
 			return proto.PaneSendResult{Exit: 11}
 		}
 		if r.pg.callGate {
@@ -3131,11 +3423,6 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 		}
 		if fc := r.checkFront(); fc.outcome != frontSame {
 			return r.frontRefusalResult(fc, "pre_submit", 0, 0, nil)
-		}
-		if r.pg.agy == "present" && r.agyChev == '?' {
-			if code := r.agyRecoverMode(); code != 0 {
-				return proto.PaneSendResult{Exit: code}
-			}
 		}
 		keysSent := 0
 		enterSent := false
