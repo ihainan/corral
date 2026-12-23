@@ -136,6 +136,14 @@ export const dropPickInTab = () => {
   pickInTabGroup = undefined
 }
 export const OPEN_PICKER = 'corral-open-picker'
+export type OpenPickerDetail = { groupId?: string; anchorEl?: HTMLElement | null }
+export const dispatchOpenPicker = (detail?: OpenPickerDetail) => {
+  if (typeof CustomEvent === 'function' && detail) {
+    window.dispatchEvent(new CustomEvent<OpenPickerDetail>(OPEN_PICKER, { detail }))
+  } else {
+    window.dispatchEvent(new Event(OPEN_PICKER))
+  }
+}
 
 // How a pick from a list opens: in the preview tab (none said), a new pinned tab, pinned in place, or beside it.
 export type PickHow = 'tab' | 'split' | 'pin'
@@ -186,7 +194,7 @@ export function AgentTabBar(p: {
   onExternalDragMove?: (info: { id: string; clientX: number; clientY: number; outsideBar: boolean }) => boolean
   onExternalDragEnd?: (info: { id: string; commit: boolean }) => boolean
   dropInsertIndex?: number | null
-  onNew: () => void
+  onNew: (anchor?: HTMLElement) => void
   newKey?: string
   endExtra?: ReactNode
 }) {
@@ -396,7 +404,7 @@ export function AgentTabBar(p: {
           <ChevronDown size={17} />
         </button>
       )}
-      <button type="button" className="icon-btn term-tab-new" onClick={p.onNew} aria-label={t('agentTabs.new')} title={p.newKey ? `${t('agentTabs.new')} (${p.newKey})` : t('agentTabs.new')}>
+      <button type="button" className="icon-btn term-tab-new" onClick={(e) => p.onNew(e.currentTarget)} aria-label={t('agentTabs.new')} title={p.newKey ? `${t('agentTabs.new')} (${p.newKey})` : t('agentTabs.new')}>
         <ListPlus size={17} />
       </button>
       {p.endExtra}

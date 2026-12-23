@@ -4100,10 +4100,10 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 .convo-nudge:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; }
 .convo-nudge-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.convo-picker-back { position: absolute; inset: 0; z-index: 6; background: rgba(0, 0, 0, 0.28); }
+.convo-picker-back { position: absolute; inset: 0; z-index: 20; background: rgba(0, 0, 0, 0.28); }
 .agents-chat.is-stack.is-chat .convo-picker-back { top: env(safe-area-inset-top, 0px); }
 .convo-picker {
-  position: absolute; z-index: 7; top: 40px; left: 12px; width: min(360px, calc(100% - 24px)); max-height: 72%;
+  position: absolute; z-index: 21; top: 40px; left: 12px; width: min(360px, calc(100% - 24px)); max-height: 72%;
   display: flex; flex-direction: column; overflow: hidden;
   padding: 8px; border: 1px solid var(--term-line); border-radius: var(--r-lg); background: var(--term-bg);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22); font-family: var(--font-ui);
@@ -4415,7 +4415,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   background: color-mix(in srgb, var(--term-fg) 3%, var(--term-bg));
   min-width: 0;
 }
-.convo-ask-q {
+.convo-ask-item > .convo-ask-q {
   display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px;
   color: var(--term-fg); font-weight: 500;
 }
@@ -4432,14 +4432,16 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--term-fg-3);
 }
 .convo-ask-q-text { min-width: 0; flex: 1 1 180px; overflow-wrap: anywhere; }
-.convo-ask-opts {
-  list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px;
+.convo-ask-item .convo-ask-opts {
+  list-style: none; margin: 0; padding: 0; border-top: 0; display: flex; flex-direction: column; gap: 4px;
 }
-.convo-ask-opt {
-  display: flex; align-items: baseline; gap: 8px; min-width: 0;
+.convo-ask-item .convo-ask-opt {
+  display: flex; align-items: baseline; gap: 8px; min-width: 0; min-height: 0; width: auto; cursor: default;
   padding: 5px 8px; border: 1px solid var(--term-line); border-radius: var(--r-sm);
   background: var(--term-chrome); font-size: var(--fs-note); line-height: var(--lh-note);
 }
+.convo-ask-item .convo-ask-opt:hover { background: var(--term-chrome); }
+.convo-ask-item .convo-ask-opts:last-child > :last-child { border-bottom: 1px solid var(--term-line); }
 .convo-ask-opt-num {
   flex: none; min-width: 16px; text-align: center; font-weight: 600;
   color: var(--term-fg-3); font-variant-numeric: tabular-nums;
@@ -4455,7 +4457,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--term-accent-text);
   white-space: nowrap;
 }
-.convo-ask-desc { color: var(--term-fg-3); overflow-wrap: anywhere; }
+.convo-ask-item .convo-ask-desc { color: var(--term-fg-3); overflow-wrap: anywhere; }
 .convo-ask-ans {
   padding: 6px 10px; border: 1px solid var(--term-line); border-radius: var(--r-sm);
   background: var(--term-chrome); color: var(--term-fg);
@@ -7667,6 +7669,9 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 }
 .convo-ask-sending-tag {
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
   margin-left: auto;
   padding-left: 8px;
   font-size: var(--fs-note);

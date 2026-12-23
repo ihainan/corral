@@ -2057,9 +2057,144 @@ function fallbackRuleLabel(rule: string): string {
   return t('admin.fallbacks.rule.other')
 }
 
-function formatFallbackAgent(r: Pick<ScreenFallbackSummary, 'agent' | 'agent_version'>): string {
+export function formatDiagnosticAgentName(agent?: string): string {
+  const raw = (agent ?? '').trim()
+  if (!raw) return '—'
+  switch (raw.toLowerCase()) {
+    case 'claude':
+    case 'claude-code':
+    case 'claude_code':
+      return 'Claude Code'
+    case 'codex':
+      return 'Codex'
+    case 'agy':
+    case 'antigravity':
+      return 'Antigravity'
+    case 'devin':
+      return 'Devin'
+    case 'opencode':
+      return 'OpenCode'
+    case 'gemini':
+      return 'Gemini'
+    case 'pi':
+      return 'pi'
+    default:
+      return raw
+  }
+}
+
+function formatFallbackAgent(r: Pick<ScreenFallbackSummary, 'agent' | 'agent_version'>, includeVersion = true): string {
   if (!r.agent) return '—'
-  return r.agent_version ? `${r.agent} ${r.agent_version}` : r.agent
+  const name = formatDiagnosticAgentName(r.agent)
+  return includeVersion && r.agent_version ? `${name} ${r.agent_version}` : name
+}
+
+function formatDiagnosticTime(iso?: string): string {
+  if (!iso) return '—'
+  const ms = Date.parse(iso)
+  if (!Number.isFinite(ms)) return '—'
+  return shortDateTime(Math.floor(ms / 1000))
+}
+
+const REFUSAL_REASON_ALIAS: Record<string, string> = {
+  missing_instance_id: 'missing_call_id',
+  instance_ambiguous: 'ambiguous_call_id',
+  multiple_candidates: 'ambiguous_call_id',
+  pane_not_in_session: 'pane_moved',
+  pane_gone: 'pane_moved',
+  no_claude_process: 'agent_changed',
+  not_in_front: 'agent_changed',
+  occupant_changed: 'agent_changed',
+  session_changed: 'agent_changed',
+  not_claude: 'agent_changed',
+  no_dialog: 'not_waiting',
+  alert_gone: 'not_waiting',
+  typed_check_failed: 'typed_not_sent',
+  herdr_busy: 'busy',
+  ssh_channels_busy: 'busy',
+  agent_busy: 'busy',
+  restarting: 'busy',
+  herdr_error: 'herdr_unavailable',
+  not_allowed: 'approval_terminal_only',
+  check_failed: 'cannot_verify',
+  prompt_unverifiable: 'cannot_verify',
+  log_unavailable: 'log_unreadable',
+  log_rotated: 'log_unreadable',
+  too_many_logs: 'log_unreadable',
+  instance_not_found: 'log_unreadable',
+  subagent_instance_not_found: 'log_unreadable',
+  semantic_unavailable: 'agent_unverified',
+  locate_unreadable: 'agent_unverified',
+  not_located: 'agent_unverified',
+  enter_not_taken: 'send_failed',
+  host_error: 'send_failed',
+  dialog_open: 'terminal_state_busy',
+  draft: 'terminal_state_busy',
+  box_draft: 'terminal_state_busy',
+  agent_waiting: 'terminal_state_busy',
+  own_draft_corrald_outdated: 'terminal_state_busy',
+  refused: 'unsupported',
+}
+
+function canonicalRefusalReason(reason?: string): string {
+  const raw = (reason ?? '').trim().toLowerCase()
+  if (!raw) return ''
+  return REFUSAL_REASON_ALIAS[raw] ?? raw
+}
+
+function humanizeUnknownCode(code: string): string {
+  const words = code.trim().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ')
+  if (!words) return ''
+  return words.charAt(0).toUpperCase() + words.slice(1)
+}
+
+export function refusalReasonLabel(reason?: string): string {
+  const canonical = canonicalRefusalReason(reason)
+  if (!canonical) return t('admin.refusals.reason.other')
+  const key = `admin.refusals.reason.${canonical}`
+  if (hasKey(key)) return t(key as Parameters<typeof t>[0])
+  const humanized = humanizeUnknownCode(reason ?? '')
+  return humanized ? t('admin.refusals.reason.unknown', { label: humanized }) : t('admin.refusals.reason.other')
+}
+
+export function buildRefusalReasonDisplayMap(reasons: string[]): Record<string, string> {
+  const labels = new Map<string, string>()
+  const counts = new Map<string, number>()
+  for (const r of reasons) {
+    if (labels.has(r)) continue
+    const lbl = refusalReasonLabel(r)
+    labels.set(r, lbl)
+    counts.set(lbl, (counts.get(lbl) ?? 0) + 1)
+  }
+  const out: Record<string, string> = {}
+  for (const [r, lbl] of labels) {
+    out[r] = (counts.get(lbl) ?? 0) > 1 ? `${lbl} (${r})` : lbl
+  }
+  return out
+}
+
+export function refusalReasonDesc(reason?: string): string {
+  const canonical = canonicalRefusalReason(reason)
+  if (canonical) {
+    const key = `admin.refusals.reasonDesc.${canonical}`
+    if (hasKey(key)) return t(key as Parameters<typeof t>[0])
+  }
+  return t('admin.refusals.reasonDesc.other')
+}
+
+export function formatRefusalKeysSent(keysSent?: number, reason?: string): string {
+  const n = keysSent ?? 0
+  if (n <= 0 && canonicalRefusalReason(reason) === 'corrald_unknown_result') {
+    return t('admin.refusals.keysSentUnknown')
+  }
+  if (n <= 0) return t('admin.refusals.keysSentZero')
+  return t('admin.refusals.keysSentPartial', { n })
+}
+
+export function formatRefusalKeysCell(keysSent?: number, reason?: string): string {
+  const n = keysSent ?? 0
+  if (n <= 0 && canonicalRefusalReason(reason) === 'corrald_unknown_result') return '?'
+  return String(n)
 }
 
 function sortFallbackCounts(counts: Record<string, number> | undefined): [string, number][] {
@@ -2097,9 +2232,10 @@ function refusalQueryParams(f: RefusalFilter): URLSearchParams {
   return q
 }
 
-function formatRefusalAgent(r: ReplyRefusalRecord): string {
+function formatRefusalAgent(r: ReplyRefusalRecord, includeVersion = true): string {
   if (!r.agent) return '—'
-  return r.agent_version ? `${r.agent} ${r.agent_version}` : r.agent
+  const name = formatDiagnosticAgentName(r.agent)
+  return includeVersion && r.agent_version ? `${name} ${r.agent_version}` : name
 }
 
 function formatRefusalSize(r: ReplyRefusalRecord): string {
@@ -2726,23 +2862,31 @@ export function AdminAuditPage() {
   const refusalMetaList = (r: ReplyRefusalRecord): [string, string][] => {
     const items: [string, string][] = [
       [t('audit.time'), formatDateTime(Date.parse(r.at))],
-      [t('admin.refusals.user'), refusalUserLabel(r)],
+      [t('admin.refusals.agent'), formatRefusalAgent(r, true)],
       [t('admin.refusals.host'), r.host_name || (r.host_id ? `#${r.host_id}` : '—')],
-      [t('admin.refusals.pane'), r.pane || '—'],
-      [t('admin.refusals.agent'), formatRefusalAgent(r)],
-      [t('admin.refusals.terminalSize'), formatRefusalSize(r)],
-      [t('admin.refusals.gate'), r.gate_type || '—'],
+      [t('admin.refusals.user'), refusalUserLabel(r)],
       [t('admin.refusals.stage'), formatRefusalStage(r)],
-      [t('admin.refusals.reason'), r.reason || '—'],
-      [t('admin.refusals.errorResponse'), refusalErrorLabel(r)],
-      [t('admin.refusals.keysSent'), String(r.keys_sent ?? 0)],
-      [t('admin.refusals.parserVersion'), `v${r.parser_version || 1}`],
+      [t('admin.refusals.keysSent'), formatRefusalKeysSent(r.keys_sent, r.reason)],
     ]
     if (r.screen_source === 'gateway_cache') {
       items.push([t('admin.refusals.screenSource'), t('admin.refusals.screenFromCache')])
     }
     return items
   }
+  const refusalTechMetaList = (r: ReplyRefusalRecord): [string, string, boolean?][] => [
+    [t('admin.refusals.reasonCode'), r.reason || '—', true],
+    [t('admin.refusals.errorResponse'), refusalErrorLabel(r), true],
+    [t('admin.refusals.pane'), r.pane || '—', true],
+    [t('admin.refusals.gate'), r.gate_type || '—', true],
+    [t('admin.refusals.terminalSize'), formatRefusalSize(r), false],
+    [t('admin.refusals.parserVersion'), `v${r.parser_version || 1}`, true],
+  ]
+  const refusalSummaryBox = (r: ReplyRefusalRecord) => (
+    <div className="refusal-summary-box">
+      <p className="refusal-summary-title">{refusalReasonLabel(r.reason)}</p>
+      <p className="refusal-summary-desc">{refusalReasonDesc(r.reason)}</p>
+    </div>
+  )
   const refusalDetails = (r: ReplyRefusalRecord) => (
     <>
       <div className="refusal-actions">
@@ -2756,6 +2900,17 @@ export function AdminAuditPage() {
           {exportingRefusalId === r.id ? t('admin.refusals.downloading') : t('admin.refusals.downloadFixture')}
         </button>
       </div>
+      <details className="audit-raw refusal-tech">
+        <summary>{t('admin.refusals.techDetails')}</summary>
+        <dl className="refusal-tech-dl">
+          {refusalTechMetaList(r).map(([k, v, isMono]) => (
+            <div key={k}>
+              <dt>{k}</dt>
+              <dd className={isMono ? 'mono' : undefined}>{v}</dd>
+            </div>
+          ))}
+        </dl>
+      </details>
       {r.screen_text && (
         <details className="audit-raw">
           <summary>{t('admin.refusals.screenText')}</summary>
@@ -2784,11 +2939,12 @@ export function AdminAuditPage() {
   )
   const refusalReasons = useMemo(
     () =>
-      Object.entries(refusals?.by_reason ?? {})
+      Object.entries(refusals?.by_reason ?? refusalFilterMeta.by_reason)
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .map(([k]) => k),
-    [refusals],
+    [refusals, refusalFilterMeta],
   )
+  const refusalReasonDisplay = useMemo(() => buildRefusalReasonDisplayMap(refusalReasons), [refusalReasons])
   const refusalFilterControls = (
     <>
       <select
@@ -2800,7 +2956,7 @@ export function AdminAuditPage() {
         <option value="">{t('admin.refusals.allReasons')}</option>
         {refusalReasons.map((k) => (
           <option key={k} value={k}>
-            {k}
+            {refusalReasonDisplay[k] ?? refusalReasonLabel(k)}
           </option>
         ))}
       </select>
@@ -2826,7 +2982,7 @@ export function AdminAuditPage() {
         <option value="">{t('admin.refusals.allAgents')}</option>
         {(refusals?.agents ?? refusalFilterMeta.agents).map((a) => (
           <option key={a} value={a}>
-            {a}
+            {formatDiagnosticAgentName(a)}
           </option>
         ))}
       </select>
@@ -2839,15 +2995,18 @@ export function AdminAuditPage() {
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .map(([k, n]) => {
           const active = refusalFilter.reason === k
+          const label = refusalReasonDisplay[k] ?? refusalReasonLabel(k)
           return (
             <button
               key={k}
               type="button"
+              data-reason={k}
               className={'admin-sys-badge tnum refusal-chip fallback-chip' + (active ? ' is-active' : '')}
               aria-pressed={active}
+              title={`${refusalReasonLabel(k)} (${k})`}
               onClick={() => narrowRefusals({ ...refusalFilter, reason: active ? '' : k })}
             >
-              {k}: {n}
+              {label} · {n}
             </button>
           )
         })}
@@ -2891,18 +3050,33 @@ export function AdminAuditPage() {
     return u ? formatParen(`#${r.last_user_id}`, u.username) : `#${r.last_user_id}`
   }
   const fallbackMetaList = (r: ScreenFallbackSummary): [string, string, boolean?, boolean?][] => [
-    [t('admin.fallbacks.agent'), formatFallbackAgent(r)],
-    [t('admin.fallbacks.ruleCode'), r.rule || '—', true],
+    [t('admin.fallbacks.agent'), formatFallbackAgent(r, true)],
     [t('admin.fallbacks.hits'), String(r.hit_count)],
     [t('admin.fallbacks.users'), r.user_count > 0 ? String(r.user_count) : '—'],
-    [t('admin.fallbacks.lines'), r.lines > 0 ? String(r.lines) : '—'],
-    [t('admin.fallbacks.failLine'), r.fail_line >= 0 ? `#${r.fail_line + 1}` : '—'],
-    [t('admin.fallbacks.shapeHash'), r.shape_hash, true, true],
     [t('admin.fallbacks.lastUser'), fallbackUserLabel(r), false, true],
     [t('admin.fallbacks.lastHost'), r.last_host_name || (r.last_host_id ? `#${r.last_host_id}` : '—'), false, true],
     [t('admin.fallbacks.firstSeen'), formatDateTime(Date.parse(r.first_seen_at)), false, true],
     [t('admin.fallbacks.lastSeen'), formatDateTime(Date.parse(r.last_seen_at)), false, true],
   ]
+  const fallbackTechMetaList = (r: ScreenFallbackSummary): [string, string, boolean?][] => [
+    [t('admin.fallbacks.ruleCode'), r.rule || '—', true],
+    [t('admin.fallbacks.shapeHash'), r.shape_hash, true],
+    [t('admin.fallbacks.lines'), r.lines > 0 ? String(r.lines) : '—', false],
+    [t('admin.fallbacks.failLine'), r.fail_line >= 0 ? `#${r.fail_line + 1}` : '—', false],
+  ]
+  const fallbackTechDetails = (r: ScreenFallbackSummary) => (
+    <details className="audit-raw refusal-tech">
+      <summary>{t('admin.refusals.techDetails')}</summary>
+      <dl className="refusal-tech-dl">
+        {fallbackTechMetaList(r).map(([k, v, isMono]) => (
+          <div key={k}>
+            <dt>{k}</dt>
+            <dd className={isMono ? 'mono' : undefined}>{v}</dd>
+          </div>
+        ))}
+      </dl>
+    </details>
+  )
   const fallbackDetailSections = (summary: ScreenFallbackSummary) => {
     const hash = summary.shape_hash
     const det = fallbackDetailsMap[hash]
@@ -3021,7 +3195,7 @@ export function AdminAuditPage() {
         <option value="">{t('admin.fallbacks.allAgents')}</option>
         {fallbackAgentOptions.map((a) => (
           <option key={a} value={a}>
-            {a}
+            {formatDiagnosticAgentName(a)}
           </option>
         ))}
       </select>
@@ -3112,8 +3286,15 @@ export function AdminAuditPage() {
   if (desk) {
     if (auditTab === 'refusals') {
       const recs = refusals?.records ?? []
-      const chosenRef = recs.find((x) => x.id === selRefusal) ?? null
+      const atRef = recs.findIndex((x) => x.id === selRefusal)
+      const chosenRef = atRef >= 0 ? recs[atRef] : null
       const days = refusals?.retention_days ?? Math.max(1, Math.round((refusals?.retention_hours ?? 336) / 24))
+      const goRef = (i: number) => {
+        const rec = recs[Math.max(0, Math.min(recs.length - 1, i))]
+        if (!rec) return
+        setSelRefusal(rec.id)
+        pageEl.current?.querySelector<HTMLElement>(`tr[data-refusal="${rec.id}"]`)?.focus()
+      }
       return (
         <main className="page page-desk" ref={pageEl}>
           <div className="desk-bar audit-desk-bar">
@@ -3137,6 +3318,7 @@ export function AdminAuditPage() {
           </div>
           {auditTabsBar(true)}
           <div className="desk-body">
+            <p className="refusal-intro">{t('admin.refusals.purpose')}</p>
             {refusals && (
               <p className="hint">
                 {t('admin.refusals.hint', { max: refusals.max_records, days })}
@@ -3156,7 +3338,7 @@ export function AdminAuditPage() {
                 </button>
               </p>
             ) : recs.length === 0 ? (
-              <EmptyState icon={<ScrollText size={20} strokeWidth={1.75} />} title={t('admin.refusals.empty')} />
+              <EmptyState icon={<ScrollText size={20} strokeWidth={1.75} />} title={t('admin.refusals.empty')} body={t('admin.refusals.emptyBody')} />
             ) : null}
           </div>
           {recs.length > 0 && (
@@ -3168,24 +3350,51 @@ export function AdminAuditPage() {
                       <th className="desk-col-ref-time">{t('audit.time')}</th>
                       <th className="desk-col-ref-host">{t('admin.refusals.host')}</th>
                       <th className="desk-col-ref-agent">{t('admin.refusals.agent')}</th>
-                      <th className="desk-col-ref-size">{t('admin.refusals.terminalSize')}</th>
                       <th className="desk-col-ref-stage">{t('admin.refusals.stage')}</th>
                       <th className="desk-col-ref-reason">{t('admin.refusals.reason')}</th>
                       <th className="desk-col-ref-keys">{t('admin.refusals.keysSent')}</th>
                     </tr>
                   </thead>
-                  <tbody>
+                  <tbody
+                    onKeyDown={(ev) => {
+                      if ((ev.target as HTMLElement).tagName !== 'TR') return
+                      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+                        ev.preventDefault()
+                        const from = atRef >= 0 ? atRef : recs.findIndex((x) => String(x.id) === (ev.target as HTMLElement).closest('tr')?.dataset.refusal)
+                        goRef(from < 0 ? 0 : from + (ev.key === 'ArrowDown' ? 1 : -1))
+                      } else if (ev.key === 'Escape' && selRefusal !== null) {
+                        ev.preventDefault()
+                        setSelRefusal(null)
+                      }
+                    }}
+                  >
                     {recs.map((r) => {
                       const on = r.id === selRefusal
                       const hostText = r.host_name || `#${r.host_id}`
-                      const agentText = formatRefusalAgent(r)
-                      const sizeText = formatRefusalSize(r)
+                      const agentShort = formatRefusalAgent(r, false)
+                      const agentFull = formatRefusalAgent(r, true)
                       const stageText = formatRefusalStage(r)
+                      const reasonText = refusalReasonLabel(r.reason)
+                      const fullTime = formatDateTime(Date.parse(r.at))
+                      const compactTime = formatDiagnosticTime(r.at)
                       return (
-                        <tr key={r.id} className={on ? 'is-sel' : undefined} aria-selected={on} tabIndex={0} onClick={() => setSelRefusal(r.id)}>
+                        <tr
+                          key={r.id}
+                          data-refusal={r.id}
+                          className={on ? 'is-sel' : undefined}
+                          aria-selected={on}
+                          tabIndex={on || (atRef < 0 && r.id === recs[0].id) ? 0 : -1}
+                          onClick={() => setSelRefusal(r.id)}
+                          onKeyDown={(ev) => {
+                            if (ev.key === 'Enter' || ev.key === ' ') {
+                              ev.preventDefault()
+                              setSelRefusal(r.id)
+                            }
+                          }}
+                        >
                           <td className="tnum desk-dim">
-                            <span className="desk-ellipsis" title={formatDateTime(Date.parse(r.at))}>
-                              {formatDateTime(Date.parse(r.at))}
+                            <span className="desk-ellipsis" title={fullTime}>
+                              {compactTime}
                             </span>
                           </td>
                           <td>
@@ -3194,13 +3403,8 @@ export function AdminAuditPage() {
                             </span>
                           </td>
                           <td>
-                            <span className="desk-ellipsis" title={agentText}>
-                              {agentText}
-                            </span>
-                          </td>
-                          <td className="tnum desk-dim">
-                            <span className="desk-ellipsis" title={sizeText}>
-                              {sizeText}
+                            <span className="desk-ellipsis" title={agentFull}>
+                              {agentShort}
                             </span>
                           </td>
                           <td>
@@ -3208,12 +3412,14 @@ export function AdminAuditPage() {
                               {stageText}
                             </span>
                           </td>
-                          <td className="mono">
-                            <span className="desk-ellipsis" title={r.reason}>
-                              {r.reason}
+                          <td>
+                            <span className="desk-ellipsis" title={r.reason ? `${reasonText} (${r.reason})` : reasonText}>
+                              {reasonText}
                             </span>
                           </td>
-                          <td className="tnum">{r.keys_sent}</td>
+                          <td className="tnum desk-col-ref-keys" title={formatRefusalKeysSent(r.keys_sent, r.reason)}>
+                            {formatRefusalKeysCell(r.keys_sent, r.reason)}
+                          </td>
                         </tr>
                       )
                     })}
@@ -3221,13 +3427,23 @@ export function AdminAuditPage() {
                 </table>
               </div>
               {chosenRef && (
-                <aside className="desk-aside" aria-label={t('admin.refusals.entry')}>
+                <aside className="desk-aside refusal-aside" aria-label={t('admin.refusals.entry')}>
                   <div className="desk-aside-head">
-                    <h2>{chosenRef.reason}</h2>
-                    <button type="button" className="icon-btn" onClick={() => setSelRefusal(null)} aria-label={t('common.close')} title={t('common.close')}>
+                    <h2 title={refusalReasonLabel(chosenRef.reason)}>{refusalReasonLabel(chosenRef.reason)}</h2>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => {
+                        pageEl.current?.querySelector<HTMLElement>(`tr[data-refusal="${chosenRef.id}"]`)?.focus()
+                        setSelRefusal(null)
+                      }}
+                      aria-label={t('common.close')}
+                      title={t('common.close')}
+                    >
                       <X size={16} />
                     </button>
                   </div>
+                  {refusalSummaryBox(chosenRef)}
                   <dl className="desk-aside-list">
                     {refusalMetaList(chosenRef).map(([k, v]) => (
                       <div key={k}>
@@ -3279,6 +3495,7 @@ export function AdminAuditPage() {
           </div>
           {auditTabsBar(true)}
           <div className="desk-body">
+            <p className="refusal-intro">{t('admin.fallbacks.purpose')}</p>
             {fallbacks && (
               <p className="hint">
                 {t('admin.fallbacks.hint', { max: fallbacks.max_records, days })}
@@ -3331,10 +3548,12 @@ export function AdminAuditPage() {
                   >
                     {recs.map((r) => {
                       const on = r.shape_hash === selFallback
-                      const agentText = formatFallbackAgent(r)
+                      const agentFull = formatFallbackAgent(r, true)
                       const reasonText = fallbackRuleLabel(r.rule)
-                      const firstText = formatDateTime(Date.parse(r.first_seen_at))
-                      const lastText = formatDateTime(Date.parse(r.last_seen_at))
+                      const firstFull = formatDateTime(Date.parse(r.first_seen_at))
+                      const lastFull = formatDateTime(Date.parse(r.last_seen_at))
+                      const firstShort = formatDiagnosticTime(r.first_seen_at)
+                      const lastShort = formatDiagnosticTime(r.last_seen_at)
                       return (
                         <tr
                           key={r.shape_hash}
@@ -3350,25 +3569,30 @@ export function AdminAuditPage() {
                             }
                           }}
                         >
-                          <td>
-                            <span className="desk-ellipsis" title={agentText}>
-                              {agentText}
+                          <td className="fallback-agent-cell">
+                            <span className="desk-ellipsis" title={agentFull}>
+                              {formatDiagnosticAgentName(r.agent)}
                             </span>
+                            {r.agent_version && (
+                              <span className="fallback-agent-ver mono" title={r.agent_version}>
+                                {r.agent_version}
+                              </span>
+                            )}
                           </td>
                           <td>
                             <span className="desk-ellipsis" title={`${reasonText} (${r.rule})`}>
                               {reasonText}
                             </span>
                           </td>
-                          <td className="tnum">{r.hit_count}</td>
+                          <td className="tnum desk-col-fb-hits">{r.hit_count}</td>
                           <td className="tnum desk-dim">
-                            <span className="desk-ellipsis" title={firstText}>
-                              {firstText}
+                            <span className="desk-ellipsis" title={firstFull}>
+                              {firstShort}
                             </span>
                           </td>
                           <td className="tnum desk-dim">
-                            <span className="desk-ellipsis" title={lastText}>
-                              {lastText}
+                            <span className="desk-ellipsis" title={lastFull}>
+                              {lastShort}
                             </span>
                           </td>
                         </tr>
@@ -3403,6 +3627,7 @@ export function AdminAuditPage() {
                       </div>
                     ))}
                   </dl>
+                  {fallbackTechDetails(chosenFb)}
                 </aside>
               )}
             </div>
@@ -3578,6 +3803,7 @@ export function AdminAuditPage() {
         </div>
         {auditTabsBar(false)}
         <div className="page-tools audit-tools">{refusalFilterControls}</div>
+        <p className="refusal-intro">{t('admin.refusals.purpose')}</p>
         {refusals && (
           <p className="hint">
             {t('admin.refusals.hint', { max: refusals.max_records, days })}
@@ -3597,22 +3823,23 @@ export function AdminAuditPage() {
             </button>
           </p>
         ) : recs.length === 0 ? (
-          <EmptyState icon={<ScrollText size={20} strokeWidth={1.75} />} title={t('admin.refusals.empty')} />
+          <EmptyState icon={<ScrollText size={20} strokeWidth={1.75} />} title={t('admin.refusals.empty')} body={t('admin.refusals.emptyBody')} />
         ) : (
           <div className="audit-list refusal-list">
             {recs.map((r) => (
-              <details className="audit-item" key={r.id}>
+              <details className="audit-item refusal-item" key={r.id} data-refusal={r.id}>
                 <summary>
                   <span className="top">
-                    <span className="action">{r.reason}</span>
-                    <span className="row-meta tnum">{formatDateTime(Date.parse(r.at))}</span>
+                    <span className="action">{refusalReasonLabel(r.reason)}</span>
+                    <span className="row-meta tnum">{formatDiagnosticTime(r.at)}</span>
                     <ChevronRight className="audit-chev" size={16} aria-hidden="true" />
                   </span>
                   <span className="hint">
-                    {(r.host_name || `#${r.host_id}`) + ' · ' + formatRefusalAgent(r) + ' · ' + formatRefusalSize(r) + ' · ' + formatRefusalStage(r)}
+                    {(r.host_name || `#${r.host_id}`) + ' · ' + formatRefusalAgent(r, false) + ' · ' + formatRefusalStage(r)}
                   </span>
                 </summary>
                 <div className="audit-item-body">
+                  {refusalSummaryBox(r)}
                   <dl className="audit-mobile-dl">
                     {refusalMetaList(r).map(([k, v]) => (
                       <div key={k}>
@@ -3667,6 +3894,7 @@ export function AdminAuditPage() {
         </div>
         {auditTabsBar(false)}
         <div className="page-tools audit-tools">{fallbackFilterControls}</div>
+        <p className="refusal-intro">{t('admin.fallbacks.purpose')}</p>
         {fallbacks && (
           <p className="hint">
             {t('admin.fallbacks.hint', { max: fallbacks.max_records, days })}
@@ -3721,6 +3949,7 @@ export function AdminAuditPage() {
                       </div>
                     ))}
                   </dl>
+                  {fallbackTechDetails(r)}
                 </div>
               </details>
             ))}
