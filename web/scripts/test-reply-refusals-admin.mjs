@@ -693,6 +693,7 @@ async function runBrowserChecks(bin) {
           // cols: [0]=Time, [1]=Host, [2]=Agent, [3]=Stage, [4]=Reason
           assert.equal(cols.length, 5, `row ${idx} should have 5 ellipsis spans`)
           if (/^\d{4}-12-31 /.test(cols[0].text)) sawCrossYear = true
+          assert.ok(cols[0].cw >= 126, `${lang} ${vp.w} row ${idx}: Time cell too narrow for cross-platform year timestamps (cw=${cols[0].cw})`)
           assert.ok(cols[0].sw <= cols[0].cw + 1, `${lang} ${vp.w} row ${idx}: Time truncated "${cols[0].text}" sw=${cols[0].sw} cw=${cols[0].cw}`)
           assert.ok(cols[2].sw <= cols[2].cw + 1, `${lang} ${vp.w} row ${idx}: Agent truncated "${cols[2].text}" sw=${cols[2].sw} cw=${cols[2].cw}`)
           assert.ok(cols[3].sw <= cols[3].cw + 1, `${lang} ${vp.w} row ${idx}: Stage truncated "${cols[3].text}" sw=${cols[3].sw} cw=${cols[3].cw}`)
@@ -766,6 +767,7 @@ async function runBrowserChecks(bin) {
             assert.ok(row.ver.sw <= row.ver.cw + 1, `fallbacks ${lang} ${vp.w} row ${idx} version overflowed "${row.ver.text}" sw=${row.ver.sw} cw=${row.ver.cw}`)
           }
           if (/^\d{4}-12-31 /.test(cols[2].text)) fbSawCrossYear = true
+          assert.ok(cols[2].cw >= 126 && cols[3].cw >= 126, `fallbacks ${lang} ${vp.w} row ${idx}: Time cells too narrow (first=${cols[2].cw}, last=${cols[3].cw})`)
           for (const [cIdx, col] of cols.entries()) {
             assert.ok(col.sw <= col.cw + 1, `fallbacks ${lang} ${vp.w} row ${idx} col ${cIdx} truncated "${col.text}" sw=${col.sw} cw=${col.cw}`)
           }
