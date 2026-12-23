@@ -7485,12 +7485,6 @@ onAuthChange(() => {
   agyWatchedLiveAskedAt.clear()
   agyChipCacheCheckedAt.clear()
   clearLatestSyncedQuota()
-  clearSharedItemsCachePool()
-  clearAllSwrCaches()
-})
-onForgetConversations(() => {
-  clearSharedItemsCachePool()
-  clearAllSwrCaches()
 })
 function askQuota(sid: string, session: string, key: string, agent?: 'agy', cachedOnly = false): Promise<QuotaSeen> {
   if (agent === 'agy' && !cachedOnly) {
@@ -7969,6 +7963,17 @@ export const failedWhy = (kind: string) => {
   return t(Object.hasOwn(FAILED_KINDS, kind) ? FAILED_KINDS[kind] : 'convo.failed.unknown')
 }
 
+// Clear Step 5 SWR & ItemsCache pools on auth changes and forgetConversations()
+// (registered outside the `quotaSeen..askQuota` slice extracted by test-quota-polling.mjs).
+onAuthChange(() => {
+  clearSharedItemsCachePool()
+  clearAllSwrCaches()
+})
+onForgetConversations(() => {
+  clearSharedItemsCachePool()
+  clearAllSwrCaches()
+})
+
 // WeakMap cache for computeFolds keyed by the exact Item[] reference returned
 // by the per-session ItemsCache LRU, so remounting a cached conversation skips
 // both items() and computeFolds() work.
@@ -8005,10 +8010,11 @@ function useUpstream(
   gen = 0,
   agentStatus?: string,
 ): Upstream | null {
+  const hasOf = Boolean(of)
   const [sid, ofPane] = of ? of.split(' ') : ['', '']
   const effectivePane = ofPane || bind?.pane || ''
   const swrKey =
-    of && branch
+    hasOf && branch
       ? formatSwrKey({
           accountGen: authGen(),
           sessionId: sid,
@@ -8030,9 +8036,10 @@ function useUpstream(
     return cached.hit ? { key: swrKey, up: cached.up } : null
   })
   const refreshRef = useRef<((force: boolean) => void) | null>(null)
-  // Identity / scope / branch effect: never aborts on streaming message `rev` updates.
+  // Identity / scope / branch effect: depends on normalized identity (never raw `of` or streaming `rev`),
+  // so upgrading `of` from paneless to the same `effectivePane` or streaming messages never aborts in-flight /git.
   useEffect(() => {
-    if (!swrKey || !of) {
+    if (!swrKey || !hasOf) {
       refreshRef.current = null
       return
     }
@@ -8052,7 +8059,11 @@ function useUpstream(
     let pendingRefresh = false
     let ctl: AbortController | null = null
     const read = (force = false) => {
-      if (!alive || document.hidden) return
+      if (!alive) return
+      if (document.hidden) {
+        if (force) pendingRefresh = true
+        return
+      }
       if (inFlight) {
         if (force) pendingRefresh = true
         return
@@ -8061,6 +8072,7 @@ function useUpstream(
         const snap = gitSwrCache.read(swrKey, Date.now(), { freshMs: GIT_SWR_FRESH_MS, revSig: branch ?? '' })
         if (snap.hit && snap.fresh) return
       }
+      pendingRefresh = false
       inFlight = true
       const c = (ctl = new AbortController())
       const reqAccount = authGen()
@@ -8074,7 +8086,7 @@ function useUpstream(
         .then(
           (g) => {
             if (!alive || c.signal.aborted || authGen() !== reqAccount) return
-            gitSwrCache.commit(writeToken, g, Date.now(), branch ?? '')
+            if (!gitSwrCache.commit(writeToken, g, Date.now(), branch ?? '')) return
             setGot({ key: swrKey, up: upstreamFromGit(g, branch) })
           },
           () => {},
@@ -8082,8 +8094,7 @@ function useUpstream(
         .finally(() => {
           if (ctl === c) ctl = null
           inFlight = false
-          if (alive && pendingRefresh) {
-            pendingRefresh = false
+          if (alive && pendingRefresh && !document.hidden) {
             read(true)
           }
         })
@@ -8091,7 +8102,10 @@ function useUpstream(
     refreshRef.current = read
     if (!cached.hit || !cached.fresh) read(false)
     const timer = window.setInterval(() => read(true), UPSTREAM_EVERY)
-    const onVis = () => read(false)
+    const onVis = () => {
+      if (document.hidden) return
+      read(pendingRefresh)
+    }
     document.addEventListener('visibilitychange', onVis)
     return () => {
       alive = false
@@ -8100,7 +8114,7 @@ function useUpstream(
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', onVis)
     }
-  }, [swrKey, of, sid, effectivePane, branch])
+  }, [hasOf, swrKey, sid, effectivePane, branch])
   // Coalesced refresh when a working turn finishes (working -> idle/done), without aborting in-flight reads.
   const prevStatusRef = useRef<{ key: string; status?: string }>({ key: swrKey, status: agentStatus })
   useEffect(() => {

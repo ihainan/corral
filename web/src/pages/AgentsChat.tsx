@@ -4048,6 +4048,18 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     </div>
   ) : null
 
+  // Place visible slots FIRST in DOM order (slotIndex 0 -> 1) and hidden warm-pool
+  // / background tabs AFTER, keeping stable `key={slotId}` so React moves DOM nodes
+  // without unmounting while document.querySelector always hits the active visible pane.
+  const orderedDrawnEntries = [...next.entries()].sort(([idA], [idB]) => {
+    const sa = visibleSlotBySlotId.get(idA)
+    const sb = visibleSlotBySlotId.get(idB)
+    if (sa && sb) return sa.slotIndex - sb.slotIndex
+    if (sa) return -1
+    if (sb) return 1
+    return 0
+  })
+
   const groupsContent = (
     <div
       className={'agent-groups' + (isSplitVisible ? ' is-split' : '') + (isSplitVisible && splitIsCol ? ' is-split-col' : '')}
@@ -4057,7 +4069,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       {renderGroupHeader(visibleGroups[0], 0)}
       {isSplitVisible && visibleGroups[1] && renderGroupHeader(visibleGroups[1], 1)}
       {splitGrip}
-      {[...next].map(([slotId, v]) => {
+      {orderedDrawnEntries.map(([slotId, v]) => {
         const slot = visibleSlotBySlotId.get(slotId)
         const isVis = !!slot
         const slotCls = slot
@@ -9940,21 +9952,31 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     setHistoryDraft(null)
     const hadSlash = slashPut.current
     slashPut.current = false
-    upAbort.current?.abort() // (what goes up has its path for the agent before)
-    setUps([])
+    const allowBaseKeyUpgrade = canUpgradePaneLessDraftKey({
+      prevSid: wasSid,
+      nextSid: sid,
+      prevPane: wasPane,
+      nextPane: curPane,
+      prevBoundPane: wasBoundPane,
+    })
+    const migrateUploads =
+      allowBaseKeyUpgrade ||
+      (wasSid === sid && wasBase === baseKey && was === wasBase && draftKey !== baseKey)
+    if (migrateUploads) {
+      // Same mounted agent upgraded from pane-less -> concrete pane (convoCarry) or
+      // resolved its initial bind pane: preserve in-flight uploads and re-home `forKey`.
+      setUps((l) => (l.length ? l.map((x) => (x.forKey === was || x.forKey === wasBase ? { ...x, forKey: draftKey } : x)) : l))
+    } else {
+      upAbort.current?.abort() // (what goes up has its path for the agent before)
+      setUps([])
+    }
     // (Its pane first known: what was typed before was for it.)
     migrateDraftOnKeyChange({
       prevKey: was,
       nextKey: draftKey,
       baseKey,
       prevBaseKey: wasBase,
-      allowBaseKeyUpgrade: canUpgradePaneLessDraftKey({
-        prevSid: wasSid,
-        nextSid: sid,
-        prevPane: wasPane,
-        nextPane: curPane,
-        prevBoundPane: wasBoundPane,
-      }),
+      allowBaseKeyUpgrade,
       read: getDraft,
       write: keepDraft,
       clearSlash: unslash,
@@ -9994,12 +10016,13 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     uploadFile(uploadSid, u.file, (p) => mine((x) => ({ ...x, p })), abort.signal).then(
       (r) => {
         if (!composerAlive.current) return
+        const effectiveForKey = upsRef.current.find((x) => x.id === u.id)?.forKey ?? u.forKey
         mine(() => null)
         const quoted = r.prefix === '@' ? geminiPath(r.path) : shellPath(r.path)
-        if (lastKey.current === u.forKey) {
+        if (lastKey.current === effectiveForKey) {
           // (In the draft as a label, a chip over the box; sent as the path.)
           const into = insertNow.current
-          if (into && into.key === u.forKey) {
+          if (into && into.key === effectiveForKey) {
             if (quoted) into.insert(attach(u.file, r.path, quoted, uploadHostId) + ' ')
             else onToastRef.current(r.path)
           }

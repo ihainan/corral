@@ -8,8 +8,9 @@ import type { ClaudeCard } from './cardState'
 // 1. Key includes (accountGen, sessionId, pane, pid, start, agentSession, gen),
 //    and all entries are synchronously cleared on auth changes and
 //    forgetConversations(), guaranteeing zero cross-account or cross-process leak.
-// 2. Write-token / invalidation epoch guards prevent any out-of-order or
-//    pre-invalidation in-flight response from backfilling a newer or cleared entry.
+// 2. Write-token invalidation epoch (`globalGen`, `keyGen`) AND per-key monotonic
+//    request ordering (`reqSeq`) prevent both pre-invalidation and concurrent
+//    out-of-order responses from overwriting newer or cleared entries.
 // 3. Approval / question / card press interactions never rely on cached values
 //    and immediately invalidate the corresponding cache entry synchronously.
 // 4. Server unread clearing (`doneHere` / `/seen`) is completely independent of
@@ -58,11 +59,13 @@ export interface SwrWriteToken {
   key: string
   globalGen: number
   keyGen: number
+  reqSeq: number
 }
 
 export interface BoundedSwrCache<T> {
   read: (key: string, now: number, opts?: { freshMs?: number; revSig?: string }) => SwrReadResult<T>
   beginRequest: (key: string) => SwrWriteToken
+  isTokenValid: (token: SwrWriteToken) => boolean
   commit: (token: SwrWriteToken, value: T, now: number, revSig?: string) => boolean
   write: (key: string, value: T, now: number, revSig?: string) => void
   invalidate: (key: string) => boolean
@@ -75,7 +78,9 @@ export function createBoundedSwrCache<T>(maxEntries = SWR_CACHE_MAX_ENTRIES): Bo
   const cap = Math.max(1, maxEntries)
   const store = new Map<string, SwrEntry<T>>()
   let globalGen = 0
+  let nextReqSeq = 0
   const keyGens = new Map<string, number>()
+  const lastCommittedSeq = new Map<string, number>()
 
   const currentKeyGen = (key: string): number => keyGens.get(key) ?? 0
   const bumpKeyGen = (key: string) => {
@@ -83,9 +88,13 @@ export function createBoundedSwrCache<T>(maxEntries = SWR_CACHE_MAX_ENTRIES): Bo
     const next = currentKeyGen(key) + 1
     keyGens.delete(key)
     keyGens.set(key, next)
-    // Keep epoch map bounded; if trimmed, bump globalGen so no dropped key epoch can be reused.
-    if (keyGens.size > cap * 4) {
+    const seq = ++nextReqSeq
+    lastCommittedSeq.delete(key)
+    lastCommittedSeq.set(key, seq)
+    // Keep epoch maps bounded; if trimmed, bump globalGen so no dropped key epoch can be reused.
+    if (keyGens.size > cap * 4 || lastCommittedSeq.size > cap * 4) {
       keyGens.clear()
+      lastCommittedSeq.clear()
       globalGen++
     }
   }
@@ -99,6 +108,14 @@ export function createBoundedSwrCache<T>(maxEntries = SWR_CACHE_MAX_ENTRIES): Bo
       if (oldest === undefined) break
       store.delete(oldest)
     }
+  }
+
+  const tokenValid = (token: SwrWriteToken): boolean => {
+    if (!token.key) return false
+    if (token.globalGen !== globalGen) return false
+    if (token.keyGen !== currentKeyGen(token.key)) return false
+    if (token.reqSeq <= (lastCommittedSeq.get(token.key) ?? 0)) return false
+    return true
   }
 
   return {
@@ -119,16 +136,28 @@ export function createBoundedSwrCache<T>(maxEntries = SWR_CACHE_MAX_ENTRIES): Bo
         key,
         globalGen,
         keyGen: currentKeyGen(key),
+        reqSeq: ++nextReqSeq,
       }
     },
+    isTokenValid(token) {
+      return tokenValid(token)
+    },
     commit(token, value, now, revSig) {
-      if (!token.key) return false
-      if (token.globalGen !== globalGen) return false
-      if (token.keyGen !== currentKeyGen(token.key)) return false
+      if (!tokenValid(token)) return false
+      lastCommittedSeq.delete(token.key)
+      lastCommittedSeq.set(token.key, token.reqSeq)
+      if (lastCommittedSeq.size > cap * 4) {
+        const oldest = lastCommittedSeq.keys().next().value
+        if (oldest !== undefined && oldest !== token.key) lastCommittedSeq.delete(oldest)
+      }
       writeInternal(token.key, value, now, revSig)
       return true
     },
     write(key, value, now, revSig) {
+      if (!key) return
+      const seq = ++nextReqSeq
+      lastCommittedSeq.delete(key)
+      lastCommittedSeq.set(key, seq)
       writeInternal(key, value, now, revSig)
     },
     invalidate(key) {
@@ -138,6 +167,8 @@ export function createBoundedSwrCache<T>(maxEntries = SWR_CACHE_MAX_ENTRIES): Bo
     invalidatePrefix(prefix) {
       if (!prefix) return 0
       globalGen++
+      keyGens.clear()
+      lastCommittedSeq.clear()
       let removed = 0
       for (const k of [...store.keys()]) {
         if (k.startsWith(prefix)) {
@@ -150,6 +181,7 @@ export function createBoundedSwrCache<T>(maxEntries = SWR_CACHE_MAX_ENTRIES): Bo
     clear() {
       globalGen++
       keyGens.clear()
+      lastCommittedSeq.clear()
       store.clear()
     },
     size() {

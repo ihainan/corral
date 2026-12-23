@@ -198,7 +198,7 @@ function useGit(
     api<GitInfo>('GET', `/api/sessions/${sid}/git${q}`, undefined, { signal: ctl.signal, timeoutMs: 20000 }).then(
       (g) => {
         if (ctl.signal.aborted || authGen() !== reqAccount) return
-        if (swrKey) gitSwrCache.commit(writeToken, g, Date.now())
+        if (swrKey && !gitSwrCache.commit(writeToken, g, Date.now())) return
         setGitState({ key: swrKey, git: g })
         recordGitInfoWorktree(hostId, g)
         fetchPR(g)

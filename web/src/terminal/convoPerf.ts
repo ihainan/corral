@@ -486,9 +486,14 @@ export function reconcileDrawnViewPool<TEl, TBox>(
   for (const [slotId, slot] of [...next.entries()]) {
     if (visibleSlotIds.has(slotId)) continue
 
-    // If an entry is already mounted in a visible slot, never keep a duplicate hidden slot.
+    // If an entry is already mounted in a visible slot, dispose ONLY unprotected
+    // pure warm-pool duplicates (warmPooled && tabId === null). Never destroy a
+    // protected slot (active upload / dictation) or a slot still owned by a
+    // workspace tab when another split group upgrades to the same entryKey.
     if (activeEntryKeys.has(slot.entryKey)) {
-      disposeSlot(slotId)
+      if (slot.warmPooled && slot.tabId === null && !protectedSlotIds.has(slotId)) {
+        disposeSlot(slotId)
+      }
       continue
     }
 

@@ -162,12 +162,15 @@ export function useClaudeCard(
         found: (c, meta) => {
           const tsNow = Date.now()
           if (meta) {
-            // Only commit to the exact scope captured at request start, and only if
-            // account generation and SWR invalidation epoch have not moved since.
-            if (authGen() === meta.reqAccount && meta.cacheKey) {
-              claudeCardSwrCache.commit(meta.writeToken, c, tsNow, meta.reqRev)
+            // Invalidation epoch & request-order guard applies to BOTH cache and UI:
+            // a response rejected by commit() (e.g. invalidated by approval/clear/press or
+            // overtaken by a newer request) must NEVER revive a stale card in the UI.
+            if (authGen() !== meta.reqAccount) return
+            if (meta.cacheKey) {
+              const committed = claudeCardSwrCache.commit(meta.writeToken, c, tsNow, meta.reqRev)
+              if (!committed) return
             }
-            if (authGen() !== meta.reqAccount || now.current.key !== meta.reqKey) return
+            if (now.current.key !== meta.reqKey) return
           }
           update((s) => pollCardFound(s, c, tsNow))
         },
@@ -198,7 +201,13 @@ export function useClaudeCard(
     if (cached.hit) {
       commit(hydrateCachedCard(viewRef.current, cached.value ?? null, cached.fresh, cached.fetchedAt))
     } else if (viewRef.current.card !== null) {
-      commit(resetCardState(viewRef.current))
+      // Preserve an in-flight card press (`pending`) on the same bound conversation so
+      // hiding/re-showing <Activity> before press resolves does not drop its opId or error.
+      if (viewRef.current.pending) {
+        commit({ ...viewRef.current, stale: true })
+      } else {
+        commit(resetCardState(viewRef.current))
+      }
     }
   }, [key, commit])
   useEffect(() => {

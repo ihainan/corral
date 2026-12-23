@@ -1404,17 +1404,61 @@ export const {
     flushSync(() => r2.render(React.createElement(CardHarness, { activeKey: 's1:%1 1', revSig: '10:0:idle' })))
     assert.equal(latestHook.card, null, 'P1-1: remount within 4s must NOT revive late old card')
 
-    // Pre-invalidation / approval synchronous invalidation blocks in-flight response from backfilling cache
+    // Pre-invalidation / approval synchronous invalidation blocks in-flight response from BOTH cache AND UI!
     pendingRequests = []
+    cardPressCalls = 0
     flushSync(() => latestHook.refresh())
     assert.equal(pendingRequests.length, 1)
     const reqBeforeApprove = pendingRequests[0]
     // Simulate synchronous approval invalidation (P2-4) BEFORE reqBeforeApprove resolves
     invalidateClaudeCardScope('s1', bodyObj, 1, 1)
     reqBeforeApprove.resolve({ card: oldCard })
-    await Promise.resolve()
-    await Promise.resolve()
+    await new Promise((res) => setTimeout(res, 10))
     assert.equal(claudeCardSwrCache.read(scopeKey, Date.now()).hit, false, 'P1-1/P2-4: in-flight request started before invalidation must NOT backfill cache')
+    assert.equal(latestHook.card, null, 'R2 P1-1: invalidated in-flight normal query must NOT restore card into UI')
+    await latestHook.press('1', 'Dismiss')
+    assert.equal(cardPressCalls, 0, 'R2 P1-1: invalidated card must not be pressable')
+
+    // R2 P1-1 (shared() path + clear() path): in-flight shared look & clear() must also block late UI revival!
+    const sharedHandle = latestHook.shared()
+    assert.ok(sharedHandle)
+    flushSync(() => latestHook.clear())
+    sharedHandle.took(oldCard)
+    await new Promise((res) => setTimeout(res, 10))
+    assert.equal(claudeCardSwrCache.read(scopeKey, Date.now()).hit, false, 'R2 P1-1: shared() late response after clear() must NOT backfill cache')
+    assert.equal(latestHook.card, null, 'R2 P1-1: shared() late response after clear() must NOT restore card into UI')
+
+    // R2 P2-A: in-flight card press (`pending`) survives <Activity> hide -> reveal and surfaces failure error!
+    pendingRequests = []
+    let failPressReject = null
+    const origCardApi = globalThis.__STEP5_CARD_API__.api
+    globalThis.__STEP5_CARD_API__.api = (method, url, body) => {
+      if (url.includes('/conversation/card')) {
+        cardPressCalls++
+        return new Promise((_resolve, reject) => {
+          failPressReject = reject
+        })
+      }
+      return origCardApi(method, url, body)
+    }
+    flushSync(() => latestHook.refresh())
+    pendingRequests[0].resolve({ card: oldCard })
+    await new Promise((res) => setTimeout(res, 10))
+    assert.equal(latestHook.card?.text, 'Stale Old Card')
+    // Start press (invalidates cache + enters pending.phase='sending')
+    const pressPromise = latestHook.press('1', 'Dismiss')
+    await new Promise((res) => setTimeout(res, 5))
+    assert.ok(failPressReject, 'POST /conversation/card is in flight')
+    // Hide <Activity> and immediately reveal BEFORE POST finishes!
+    flushSync(() => r2.render(React.createElement(CardHarness, { activeKey: 's1:%1 1', revSig: '10:0:idle', hidden: true })))
+    flushSync(() => r2.render(React.createElement(CardHarness, { activeKey: 's1:%1 1', revSig: '10:0:idle', hidden: false })))
+    // Now POST fails -> failCardPress MUST match preserved pending.id and surface error + errorSeq!
+    failPressReject(new globalThis.__STEP5_CARD_API__.ApiError('card_unreadable', 'request failed'))
+    await pressPromise
+    await new Promise((res) => setTimeout(res, 10))
+    assert.equal(latestHook.errorSeq, 1, 'R2 P2-A: in-flight press errorSeq must survive <Activity> hide/reveal')
+    assert.ok(latestHook.error.length > 0, 'R2 P2-A: in-flight press error message must survive <Activity> hide/reveal')
+    globalThis.__STEP5_CARD_API__.api = origCardApi
 
     // P2-3: Expired cached card (10 minutes old) renders display-only with stale=true and rejects press()!
     flushSync(() => r2.unmount())
@@ -1534,9 +1578,40 @@ export const {
     await new Promise((res) => setTimeout(res, 10))
     assert.deepEqual(latestUp, { upstream: 'origin/main', ahead: 2, behind: 0 })
 
-    // P2-2: Upgrading `of` from `'s1'` to `'s1 %1'` hits the exact same SWR key within 4s (0 extra requests!)
+    // P2-2 + R2 P2-B: Upgrading `of` from `'s1'` to `'s1 %1'` with same effectivePane does NOT recreate effect or abort in-flight /git!
     flushSync(() => r.render(React.createElement(UpHarness, { of: 's1 %1', branch: 'main', bind: bind1, gen: 1, agentStatus: 'idle', tick: 9 })))
     assert.equal(gitReqs.length, 2, 'P2-2: unified effectivePane shares cache between paneless and paned of')
+    assert.equal(gitAborts, 0, 'R2 P2-B: upgrading of with identical effectivePane must NOT abort')
+
+    // R2 P2-B: Page hides while in-flight /git finishes after working -> idle -> pendingRefresh MUST survive and fire on visibility restore!
+    flushSync(() => r.render(React.createElement(UpHarness, { of: 's1 %1', branch: 'feat', bind: bind1, gen: 1, agentStatus: 'working', tick: 10 })))
+    assert.equal(gitReqs.length, 3, 'branch change triggers new /git request')
+    const reqBeforeHide = gitReqs[2]
+    // Trigger working -> idle while reqBeforeHide is in flight -> sets pendingRefresh = true
+    flushSync(() => r.render(React.createElement(UpHarness, { of: 's1 %1', branch: 'feat', bind: bind1, gen: 1, agentStatus: 'idle', tick: 11 })))
+    assert.equal(gitReqs.length, 3)
+    // Hide page BEFORE reqBeforeHide settles
+    dom.document.hidden = true
+    reqBeforeHide.resolve({ repo: true, branch: 'feat', upstream: 'origin/feat', ahead: 3, behind: 0 })
+    await new Promise((res) => setTimeout(res, 10))
+    assert.equal(gitReqs.length, 3, 'R2 P2-B: must not fire refresh while document.hidden')
+    // Restore visibility within 4s -> preserved pendingRefresh MUST fire forced verification refresh!
+    dom.document.hidden = false
+    dom.document.dispatchEvent(new dom.MiniEvent('visibilitychange'))
+    await new Promise((res) => setTimeout(res, 10))
+    assert.equal(gitReqs.length, 4, 'R2 P2-B: restoring visibility must execute preserved pendingRefresh even within 4s fresh window')
+    gitReqs[3].resolve({ repo: true, branch: 'feat', upstream: 'origin/feat', ahead: 4, behind: 0 })
+    await new Promise((res) => setTimeout(res, 10))
+    assert.deepEqual(latestUp, { upstream: 'origin/feat', ahead: 4, behind: 0 })
+
+    // R2 P2-C: Concurrent same-key out-of-order /git responses cannot let older request overwrite newer committed value
+    const swrGitMod = await import(swrGitUrl)
+    const testGitCache = swrGitMod.createBoundedSwrCache(8)
+    const tokOld = testGitCache.beginRequest('k-same')
+    const tokNew = testGitCache.beginRequest('k-same')
+    assert.equal(testGitCache.commit(tokNew, { repo: true, branch: 'dev' }, 50_000), true)
+    assert.equal(testGitCache.commit(tokOld, { repo: true, branch: 'main' }, 50_010), false, 'R2 P2-C: older concurrent token must be rejected after newer commit')
+    assert.equal(testGitCache.read('k-same', 50_020).value?.branch, 'dev', 'R2 P2-C: newer committed branch must remain intact')
 
     flushSync(() => r.unmount())
     c.parentNode?.removeChild(c)
@@ -1610,6 +1685,186 @@ export const {
   }
 
   console.log('5/5 Review R1 regressions (P1-1..P1-4, P2-1..P2-6): passed')
+}
+
+// =============================================================================
+// 6. Review R2 regressions: cross-split protected slot preservation,
+//    convoCarry upload migration, and visible-first <Activity> DOM order
+// =============================================================================
+{
+  // 6a (R2 P1-2 part 1): Cross-split pane upgrade must NEVER dispose a background protected formal tab slot!
+  {
+    const convoPerf = await import(transpileFile('src/terminal/convoPerf.ts'))
+    const { reconcileDrawnViewPool } = convoPerf
+    let seq = 0
+    const mkId = () => `s-${++seq}`
+    const mkBox = (label) => ({ label })
+    let pool = new Map()
+
+    // 1. Left split formal tab t1 opens S/%1 (slot-1) and starts an upload (protected!)
+    let res = reconcileDrawnViewPool({
+      prev: pool,
+      visible: [{ tabId: 't1', entryKey: 'S:%1', sid: 'S', pane: '%1', isPreview: false, renderEl: (id) => id }],
+      workspaceTabs: new Map([['t1', { key: 'S:%1', preview: false }]]),
+      waitingEntryKeys: new Set(),
+      protectedSlotIds: new Set(),
+      now: 100,
+      makeSlotId: mkId,
+      makeBox: () => mkBox('left-upload-slot1'),
+    })
+    pool = res.next
+    const slot1 = res.visibleSlotByTabId.get('t1')
+
+    // 2. Left split switches to B (tB); t1 stays in workspaceTabs (hidden) with active upload protection!
+    res = reconcileDrawnViewPool({
+      prev: pool,
+      visible: [{ tabId: 'tB', entryKey: 'B', sid: 'B', pane: '%2', isPreview: false, renderEl: (id) => id }],
+      workspaceTabs: new Map([
+        ['t1', { key: 'S:%1', preview: false }],
+        ['tB', { key: 'B', preview: false }],
+      ]),
+      waitingEntryKeys: new Set(),
+      protectedSlotIds: new Set([slot1]),
+      now: 200,
+      makeSlotId: mkId,
+      makeBox: () => mkBox('left-B'),
+    })
+    pool = res.next
+    assert.equal(pool.has(slot1), true)
+    assert.equal(pool.get(slot1)?.tabId, 't1')
+
+    // 3. Right split opens pane-less S (t2 -> slot-3)
+    res = reconcileDrawnViewPool({
+      prev: pool,
+      visible: [
+        { tabId: 'tB', entryKey: 'B', sid: 'B', pane: '%2', isPreview: false, renderEl: (id) => id },
+        { tabId: 't2', entryKey: 'S', sid: 'S', pane: undefined, isPreview: false, renderEl: (id) => id },
+      ],
+      workspaceTabs: new Map([
+        ['t1', { key: 'S:%1', preview: false }],
+        ['tB', { key: 'B', preview: false }],
+        ['t2', { key: 'S', preview: false }],
+      ]),
+      waitingEntryKeys: new Set(),
+      protectedSlotIds: new Set([slot1]),
+      now: 300,
+      makeSlotId: mkId,
+      makeBox: () => mkBox('right-paneless'),
+    })
+    pool = res.next
+
+    // 4. Next poll recovers %1 on right split t2 -> slot-3 upgrades to S:%1; slot-1 (protected formal tab t1) MUST NOT be disposed!
+    res = reconcileDrawnViewPool({
+      prev: pool,
+      visible: [
+        { tabId: 'tB', entryKey: 'B', sid: 'B', pane: '%2', isPreview: false, renderEl: (id) => id },
+        { tabId: 't2', entryKey: 'S:%1', sid: 'S', pane: '%1', isPreview: false, renderEl: (id) => id },
+      ],
+      workspaceTabs: new Map([
+        ['t1', { key: 'S:%1', preview: false }],
+        ['tB', { key: 'B', preview: false }],
+        ['t2', { key: 'S:%1', preview: false }],
+      ]),
+      waitingEntryKeys: new Set(),
+      protectedSlotIds: new Set([slot1]),
+      now: 400,
+      makeSlotId: mkId,
+      makeBox: () => mkBox('unused'),
+    })
+    pool = res.next
+    assert.equal(pool.has(slot1), true, 'R2 P1-2: background protected formal tab slot must NOT be deleted when another split upgrades to same key')
+    assert.equal(res.removedSlotIds.includes(slot1), false, 'R2 P1-2: protected slot must not appear in removedSlotIds')
+    assert.equal(res.goneBoxes.some((b) => b.label === 'left-upload-slot1'), false, 'R2 P1-2: protected slot KeptBox must NOT trigger letGoBox')
+  }
+
+  // 6b (R2 P1-2 part 2): Single-pane convoCarry upgrade preserves in-flight upload queue & migrates forKey
+  {
+    const agentsChatSrc = readSrc('src/pages/AgentsChat.tsx')
+    assert.match(
+      agentsChatSrc,
+      /const migrateUploads =\s*allowBaseKeyUpgrade \|\|\s*\(wasSid === sid && wasBase === baseKey && was === wasBase && draftKey !== baseKey\)[\s\S]*?if \(migrateUploads\) \{\s*\/\/ Same mounted agent upgraded[\s\S]*?setUps\(\(l\) => \(l\.length \? l\.map\(\(x\) => \(x\.forKey === was \|\| x\.forKey === wasBase \? \{ \.\.\.x, forKey: draftKey \} : x\)\) : l\)\)\s*\} else \{\s*upAbort\.current\?\.abort\(\)/,
+      'R2 P1-2: ComposerBox draftKey effect must migrate uploads instead of aborting on convoCarry upgrade',
+    )
+    assert.match(
+      agentsChatSrc,
+      /const effectiveForKey = upsRef\.current\.find\(\(x\) => x\.id === u\.id\)\?\.forKey \?\? u\.forKey/,
+      'R2 P1-2: in-flight upload completion must read migrated effectiveForKey from upsRef',
+    )
+
+    // Behavioral check with real canUpgradePaneLessDraftKey: pane-less -> %1 migrates queue without aborting; %1 -> %2 aborts!
+    const ccMod = await import(
+      transpileFile('src/terminal/composerController.ts', {
+        './drafts': transpileToDataUrl(`export const getDraft = () => ''`),
+      }),
+    )
+    const { canUpgradePaneLessDraftKey } = ccMod
+    let aborted = false
+    let ups = [
+      { id: 1, state: 'going', forKey: 'agents 1|tmux|sock|$0 %1' },
+      { id: 2, state: 'wait', forKey: 'agents 1|tmux|sock|$0 %1' },
+    ]
+    const applyDraftKeyChange = ({ was, draftKey, wasBase, baseKey, wasSid, sid, wasPane, curPane, wasBoundPane }) => {
+      const allowBaseKeyUpgrade = canUpgradePaneLessDraftKey({
+        prevSid: wasSid,
+        nextSid: sid,
+        prevPane: wasPane,
+        nextPane: curPane,
+        prevBoundPane: wasBoundPane,
+      })
+      const migrateUploads =
+        allowBaseKeyUpgrade || (wasSid === sid && wasBase === baseKey && was === wasBase && draftKey !== baseKey)
+      if (migrateUploads) {
+        ups = ups.map((x) => (x.forKey === was || x.forKey === wasBase ? { ...x, forKey: draftKey } : x))
+      } else {
+        aborted = true
+        ups = []
+      }
+    }
+    applyDraftKeyChange({
+      was: 'agents 1|tmux|sock|$0 %1',
+      draftKey: 'agents 1|tmux|sock|$0|%1 %1',
+      wasBase: 'agents 1|tmux|sock|$0',
+      baseKey: 'agents 1|tmux|sock|$0|%1',
+      wasSid: 's1',
+      sid: 's1',
+      wasPane: undefined,
+      curPane: '%1',
+      wasBoundPane: '%1',
+    })
+    assert.equal(aborted, false, 'R2 P1-2: convoCarry pane-less -> %1 must NOT abort in-flight upload')
+    assert.equal(ups.length, 2, 'R2 P1-2: upload queue must remain intact across convoCarry')
+    assert.deepEqual(
+      ups.map((u) => u.forKey),
+      ['agents 1|tmux|sock|$0|%1 %1', 'agents 1|tmux|sock|$0|%1 %1'],
+      'R2 P1-2: all queued/in-flight uploads must re-home to upgraded draftKey',
+    )
+    // Switching to a different pane (%1 -> %2) MUST still abort and clear!
+    applyDraftKeyChange({
+      was: 'agents 1|tmux|sock|$0|%1 %1',
+      draftKey: 'agents 1|tmux|sock|$0|%2 %2',
+      wasBase: 'agents 1|tmux|sock|$0|%1',
+      baseKey: 'agents 1|tmux|sock|$0|%2',
+      wasSid: 's1',
+      sid: 's1',
+      wasPane: '%1',
+      curPane: '%2',
+      wasBoundPane: '%1',
+    })
+    assert.equal(aborted, true, 'switching to a different pane must abort previous pane uploads')
+    assert.equal(ups.length, 0)
+  }
+
+  // 6c (DOM ordering): AgentsChat renders visible <Activity> slots ahead of hidden warm-pool slots
+  {
+    const agentsChatSrc = readSrc('src/pages/AgentsChat.tsx')
+    assert.match(
+      agentsChatSrc,
+      /const orderedDrawnEntries = \[\.\.\.next\.entries\(\)\]\.sort\([\s\S]*?sa\.slotIndex - sb\.slotIndex[\s\S]*?\{orderedDrawnEntries\.map\(\(\[slotId, v\]\)/,
+      'AgentsChat must render visible <Activity> slots before hidden warm-pool slots in DOM order',
+    )
+  }
+
+  console.log('6/6 Review R2 regressions (P1-1, P1-2, P2-A..C, DOM order): passed')
 }
 
 console.log('test-perf-step5: all checks passed')
