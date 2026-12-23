@@ -713,6 +713,13 @@ assert.equal(picked?.window.used, 82)
   assert.equal(stInactive.pending, true, 'inactive thought that needs translation must expose pending=true to suppress raw-English flash')
   assert.equal(apiCalls.filter((c) => c.path === '/api/translate/thoughts').length, 0, 'inactive thought must not enqueue API requests')
 
+  // Same-language summarize threshold lowered to 90 chars to match backend needsThoughtProcessing.
+  const zhMonologue105 = '我先看看为什么分屏模式下侧栏没有自动折叠，再核对一下外层工作台宽度判断逻辑和子窗格布局边界，确认是不是按单窗格宽度算错了，接着检查对应测试有没有覆盖平板横屏尺寸，如果缺了就一并补上验证并看看有没有残留边界情况。'
+  const stZhLong = tt.useThoughtTranslation(zhMonologue105, { active: false, priority: false })
+  assert.equal(stZhLong.pending, true, '105-char Chinese monologue must be eligible for summarize mode (>= 90 chars)')
+  const stZhShort = tt.useThoughtTranslation('先看下日志报错原因。', { active: false, priority: false })
+  assert.equal(stZhShort.status, 'skipped', 'short Chinese note must still be skipped in summarize mode')
+
   // When config is marked stale, pending must be false until refreshed.
   tt.markTranslateConfigStale()
   const stStale = tt.useThoughtTranslation(englishThought, { active: false, priority: false })
@@ -841,7 +848,7 @@ assert.equal(picked?.window.used, 82)
     ${toolRowSrc}
     ${workSrc}
 
-    export { OpenAllOf, Thinking, ToolRow, Work };
+    export { OpenAllOf, Thinking, ToolRow, Work, thoughtTitle };
   `
   const { outputText: uiOut } = ts.transpileModule(uiHarnessSrc, {
     compilerOptions: {
@@ -851,6 +858,15 @@ assert.equal(picked?.window.used, 82)
     },
   })
   const ui = await import(`data:text/javascript;base64,${Buffer.from(uiOut).toString('base64')}`)
+
+  // thoughtTitle strips leading bullet and single-digit list markers without corrupting status codes or multi-digit numbers.
+  assert.equal(ui.thoughtTitle('- 排查协议隔离\n- 核对独立端点'), '排查协议隔离')
+  assert.equal(ui.thoughtTitle('* 检查读取屏幕接口'), '检查读取屏幕接口')
+  assert.equal(ui.thoughtTitle('• 核对缓存隔离'), '核对缓存隔离')
+  assert.equal(ui.thoughtTitle('1. 定位宽度计算缺陷'), '定位宽度计算缺陷')
+  assert.equal(ui.thoughtTitle('2) 补齐回归测试'), '补齐回归测试')
+  assert.equal(ui.thoughtTitle('401、403 均需重试。'), '401、403 均需重试。')
+  assert.equal(ui.thoughtTitle('401. Unauthorized 需要重新登录'), '401. Unauthorized 需要重新登录')
 
   // P2-C: ToolRow asks in unfinished / queued states must NOT render convo-ask-ans is-pending ("waiting").
   const askTool = {
