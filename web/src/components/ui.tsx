@@ -80,6 +80,22 @@ function isFocusableVisible(el: HTMLElement | null): el is HTMLElement {
   return true
 }
 
+function isSupersededByOtherFocusedSplitGroup(el: HTMLElement | null): boolean {
+  if (!el || typeof el.closest !== 'function') return false
+  const splitOwner = el.closest<HTMLElement>('.agent-pane-view, .agent-group-bar, .agent-group-slot')
+  if (!splitOwner || splitOwner.classList.contains('is-focused')) return false
+  const termRoot = splitOwner.closest<HTMLElement>('.term-root:not(.inactive)')
+  if (!termRoot) return false
+  const focused =
+    termRoot.querySelectorAll?.<HTMLElement>(
+      '.agent-pane-view.is-focused, .agent-group-bar.is-focused, .agent-group-slot.is-focused',
+    ) ?? []
+  for (const node of focused) {
+    if (isFocusableVisible(node)) return true
+  }
+  return false
+}
+
 export function restoreFocus(
   prev: HTMLElement | null,
   root: HTMLElement | null,
@@ -103,7 +119,7 @@ export function restoreFocus(
     }
     return document.activeElement === el
   }
-  if (tryFocus(prev)) return
+  if (!isSupersededByOtherFocusedSplitGroup(prev) && tryFocus(prev)) return
   const fb = fallback?.() ?? null
   if (tryFocus(fb)) return
   const main =
@@ -143,7 +159,7 @@ export function restoreFocus(
         if (
           tryFocus(
             focusedBar.querySelector<HTMLElement>(
-              '[role="tab"][aria-selected="true"], .term-tab[aria-current="page"]',
+              '[role="tab"][aria-selected="true"], .term-tab-main[aria-current="page"], button.term-tab[aria-current="page"]',
             ),
           )
         ) {

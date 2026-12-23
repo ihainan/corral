@@ -96,8 +96,13 @@ async function runUnitChecks() {
   )
   assert.match(
     uiSrc,
-    /const focusedPane = termRoot\.querySelector<HTMLElement>\('\.agent-pane-view\.is-focused'\)[\s\S]*?focusedPane\.querySelector<HTMLElement>\('\.convo-dock \.composer-input'\)/,
-    'ui.tsx restoreFocus() must scope fallback focus to .agent-pane-view.is-focused / .agent-group-bar.is-focused first',
+    /function isSupersededByOtherFocusedSplitGroup\(el: HTMLElement \| null\): boolean[\s\S]*?if \(!isSupersededByOtherFocusedSplitGroup\(prev\) && tryFocus\(prev\)\) return/,
+    'ui.tsx restoreFocus() must skip prev when superseded by another visible focused split group',
+  )
+  assert.match(
+    uiSrc,
+    /const focusedPane = termRoot\.querySelector<HTMLElement>\('\.agent-pane-view\.is-focused'\)[\s\S]*?focusedPane\.querySelector<HTMLElement>\('\.convo-dock \.composer-input'\)[\s\S]*?\.term-tab-main\[aria-current="page"\]/,
+    'ui.tsx restoreFocus() must scope fallback focus to .agent-pane-view.is-focused / .agent-group-bar.is-focused (.term-tab-main) first',
   )
 
   const { orderDrawnSlotEntries, reconcileDrawnViewPool } = await import(toDataUrl(transpileEsm(convoPerfSrc)))
@@ -516,6 +521,7 @@ function PaneConvo({ slotId, label, disabledComposer, tracker }) {
 function SplitHarness({ mode, state, tracker }) {
   const committedOrderRef = useRef([])
   const focusedSlot = state.focusedSlot ?? 0
+  tracker.focusedSlot = focusedSlot
   const disabledSet = new Set(state.disabledComposers ?? [])
   const visibleMap = new Map()
   for (let i = 0; i < state.visible.length; i++) {
@@ -551,12 +557,28 @@ function SplitHarness({ mode, state, tracker }) {
         'header',
         { className: 'term-bar agent-group-bar is-slot-0' + (focusedSlot === 0 ? ' is-focused' : '') },
         React.createElement('button', { type: 'button', className: 'icon-btn', 'data-bar-extra': 'left' }, 'Menu'),
-        React.createElement('button', { type: 'button', className: 'term-tab', 'aria-current': 'page', 'data-bar-tab': 'left' }, 'Left Group'),
+        React.createElement(
+          'div',
+          { className: 'term-tab', 'aria-current': 'page' },
+          React.createElement(
+            'button',
+            { type: 'button', className: 'term-tab-main', 'aria-current': 'page', 'data-bar-tab': 'left' },
+            'Left Group',
+          ),
+        ),
       ),
       React.createElement(
         'header',
         { className: 'term-bar agent-group-bar is-slot-1' + (focusedSlot === 1 ? ' is-focused' : '') },
-        React.createElement('button', { type: 'button', className: 'term-tab', 'aria-current': 'page', 'data-bar-tab': 'right' }, 'Right Group'),
+        React.createElement(
+          'div',
+          { className: 'term-tab', 'aria-current': 'page' },
+          React.createElement(
+            'button',
+            { type: 'button', className: 'term-tab-main', 'aria-current': 'page', 'data-bar-tab': 'right' },
+            'Right Group',
+          ),
+        ),
       ),
       React.createElement('div', { className: 'convo-split-grip agent-split-grip' + (state.splitCol ? ' is-col' : '') }),
       ordered.map(([slotId]) => {
@@ -575,6 +597,7 @@ function SplitHarness({ mode, state, tracker }) {
               'data-vis': isVis ? '1' : '0',
               onFocusCapture: () => {
                 tracker.focusCaptured.push(slotId)
+                if (slot) tracker.focusedSlot = slot.slotIndex
               },
             },
             React.createElement(PaneConvo, {
@@ -681,11 +704,13 @@ window.__closeMockPaletteAndRestoreFocus = () => {
   const active = document.activeElement
   return {
     activeTag: active?.tagName ?? null,
+    activeClass: active?.className ?? null,
     activeComposerId: active?.getAttribute?.('data-composer-id') ?? null,
     activeBarTab: active?.getAttribute?.('data-bar-tab') ?? null,
     activePaneBtn: active?.getAttribute?.('data-pane-btn') ?? null,
     inFocusedPane: !!active?.closest?.('.agent-pane-view.is-focused'),
     inFocusedBar: !!active?.closest?.('.agent-group-bar.is-focused'),
+    focusedSlot: tracker.focusedSlot,
     focusCaptured: [...tracker.focusCaptured],
   }
 }
@@ -1075,6 +1100,16 @@ async function runBrowserChecks(bin) {
       `P1-4b: restoreFocus with disabled composer in C must land on Left group active tab, got ${JSON.stringify(focusDisabled)}`,
     )
     assert.equal(
+      focusDisabled.activeTag,
+      'BUTTON',
+      `P1-4b: active tab focus target must be <button class="term-tab-main">, got ${JSON.stringify(focusDisabled)}`,
+    )
+    assert.equal(
+      focusDisabled.activeClass,
+      'term-tab-main',
+      `P1-4b: active tab focus target must have class term-tab-main, got ${JSON.stringify(focusDisabled)}`,
+    )
+    assert.equal(
       focusDisabled.inFocusedBar || focusDisabled.inFocusedPane,
       true,
       `P1-4b: focus must remain inside Left focused split group: ${JSON.stringify(focusDisabled)}`,
@@ -1101,6 +1136,59 @@ async function runBrowserChecks(bin) {
       focusRight.focusCaptured.includes('A'),
       false,
       `P1-4c: restoreFocus must NEVER jump into Left pane A: ${JSON.stringify(focusRight)}`,
+    )
+
+    //    4d) Cross-split focus switch via Command Palette ("Focus Other Split Pane"):
+    //        Left A is focused (prev = A's composer), Right B is visible. Palette switches focusedSlot: 0 -> 1
+    //        while A stays visible on Left and B becomes .is-focused on Right.
+    //        restoreFocus(prev, dialogEl) MUST NOT refocus A (which would snap focusedSlot back to 0 via onFocusCapture);
+    //        it must land on B's composer, keep focusedSlot === 1, fire 0 focus events on A, and preserve both scrollTops.
+    await evalJson(`window.__mountHarness('fixed', { pool: ['A', 'B'], visible: ['A', 'B'], focusedSlot: 0, splitCol: false, theme: 'light' })`)
+    await settleFrames()
+    await evalJson(`window.__setPaneScroll('A', 480, false)`)
+    await evalJson(`window.__setPaneScroll('B', 640, false)`)
+    await settleFrames()
+    await evalJson(`window.__resetScrollCounts()`)
+    await evalJson(`window.__openMockPaletteFromComposer('A')`)
+    await evalJson(`window.__updateHarness({ pool: ['A', 'B'], visible: ['A', 'B'], focusedSlot: 1, splitCol: false, theme: 'light' })`)
+    await settleFrames()
+    const focusCrossSplit = await evalJson(`window.__closeMockPaletteAndRestoreFocus()`)
+    await settleFrames()
+    const crossSplitSnap = await evalJson(`window.__measureHarness()`)
+    assert.equal(
+      focusCrossSplit.activeComposerId,
+      'B',
+      `P1-4d: cross-split palette switch must land focus on Right pane B composer, got ${JSON.stringify(focusCrossSplit)}`,
+    )
+    assert.equal(
+      focusCrossSplit.focusedSlot,
+      1,
+      `P1-4d: focusedSlot must stay 1 after restoreFocus, got ${JSON.stringify(focusCrossSplit)}`,
+    )
+    assert.equal(
+      focusCrossSplit.focusCaptured.includes('A'),
+      false,
+      `P1-4d: restoreFocus must fire 0 focus events on unfocused Left pane A: ${JSON.stringify(focusCrossSplit)}`,
+    )
+    assert.equal(
+      crossSplitSnap.states.A.scrollTop,
+      480,
+      `P1-4d: Left pane A scrollTop reset to ${crossSplitSnap.states.A.scrollTop}`,
+    )
+    assert.equal(
+      crossSplitSnap.states.B.scrollTop,
+      640,
+      `P1-4d: Right pane B scrollTop reset to ${crossSplitSnap.states.B.scrollTop}`,
+    )
+    assert.equal(
+      crossSplitSnap.states.A.scrollEvents,
+      0,
+      `P1-4d: Left pane A fired ${crossSplitSnap.states.A.scrollEvents} spurious scroll events`,
+    )
+    assert.equal(
+      crossSplitSnap.states.B.scrollEvents,
+      0,
+      `P1-4d: Right pane B fired ${crossSplitSnap.states.B.scrollEvents} spurious scroll events`,
     )
 
     console.log('notion-split-scroll: headless Chromium React 19 <Activity> scroll-preservation + restoreFocus checks (1280/1440/2560 + col split + swap + palette focus) passed')
