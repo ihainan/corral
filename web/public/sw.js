@@ -318,8 +318,8 @@ async function showSilentAndClose(title, body, tag, url) {
     tag: effectiveTag,
     renotify: false,
     silent: true,
-    icon: '/icons/icon-192.png?v=2',
-    badge: '/icons/icon-192.png?v=2',
+    icon: '/icons/icon-192.png?v=3',
+    badge: '/icons/icon-192.png?v=3',
     actions: [],
     data: { url, answer: null },
   })
@@ -516,8 +516,8 @@ async function showAlert(pushed) {
         tag: tag || undefined,
         renotify: false,
         silent: true,
-        icon: '/icons/icon-192.png?v=2',
-        badge: '/icons/icon-192.png?v=2',
+        icon: '/icons/icon-192.png?v=3',
+        badge: '/icons/icon-192.png?v=3',
         actions: [],
         data: notificationData,
       })
@@ -530,8 +530,8 @@ async function showAlert(pushed) {
     // A quiet one (an agent that stopped waiting) replaces without a sound.
     renotify: !!tag && !n.quiet,
     silent: !!n.quiet,
-    icon: '/icons/icon-192.png?v=2',
-    badge: '/icons/icon-192.png?v=2',
+    icon: '/icons/icon-192.png?v=3',
+    badge: '/icons/icon-192.png?v=3',
     actions,
     data: notificationData,
   })

@@ -283,16 +283,50 @@ for (const spec of expectedPngSpecs) {
   let whitePixels = 0
   let charcoalPixels = 0
   let brandBluePixels = 0
-  for (let i = 0; i < img.rgba.length; i += 4) {
-    const px = { r: img.rgba[i], g: img.rgba[i + 1], b: img.rgba[i + 2], a: img.rgba[i + 3] }
-    if (px.a < 250) continue
-    if (nearRgb(px, 255, 255, 255, 2)) whitePixels++
-    if (nearRgb(px, 22, 24, 29, 4)) charcoalPixels++
-    if (nearRgb(px, 59, 118, 246, 12)) brandBluePixels++
+  let charcoalMinX = img.width
+  let charcoalMaxX = -1
+  let charcoalMinY = img.height
+  let bottomRowCharcoal = 0
+  for (let y = 0; y < img.height; y++) {
+    for (let x = 0; x < img.width; x++) {
+      const i = (y * img.width + x) * 4
+      const px = { r: img.rgba[i], g: img.rgba[i + 1], b: img.rgba[i + 2], a: img.rgba[i + 3] }
+      if (px.a < 250) continue
+      if (nearRgb(px, 255, 255, 255, 2)) whitePixels++
+      if (nearRgb(px, 22, 24, 29, 4)) {
+        charcoalPixels++
+        if (x < charcoalMinX) charcoalMinX = x
+        if (x > charcoalMaxX) charcoalMaxX = x
+        if (y < charcoalMinY) charcoalMinY = y
+        if (y === img.height - 1) bottomRowCharcoal++
+      }
+      if (nearRgb(px, 59, 118, 246, 12)) brandBluePixels++
+    }
   }
   assert.ok(whitePixels > 0, `${spec.rel}: expected pure white (#FFFFFF) plate/muzzle pixels`)
   assert.ok(charcoalPixels > 0, `${spec.rel}: expected charcoal (#16181D) coat pixels`)
   assert.ok(brandBluePixels > 0, `${spec.rel}: expected brand blue (#3B76F6) collar pixels`)
+
+  if (spec.rel === '../public/icons/maskable-512.png') {
+    const charcoalSpanX = charcoalMaxX - charcoalMinX + 1
+    const rightMargin = img.width - 1 - charcoalMaxX
+    assert.ok(
+      bottomRowCharcoal >= 250,
+      `${spec.rel}: expected >= 250 charcoal pixels on bottom row y=${img.height - 1} for bottom-bleed chest, got ${bottomRowCharcoal}`,
+    )
+    assert.ok(
+      charcoalSpanX >= 365,
+      `${spec.rel}: expected charcoal horizontal span >= 365px (>= 71% width), got ${charcoalSpanX}px (x=${charcoalMinX}..${charcoalMaxX})`,
+    )
+    assert.ok(
+      charcoalMinY >= 52,
+      `${spec.rel}: expected top safe margin minY >= 52px (>= 10%), got ${charcoalMinY}px`,
+    )
+    assert.ok(
+      rightMargin >= 52,
+      `${spec.rel}: expected right muzzle safe margin >= 52px (>= 10%), got ${rightMargin}px (maxX=${charcoalMaxX})`,
+    )
+  }
 }
 
 // 4. Verify BrandMark virtual tree structure at size=22 / 32 / 48 and Alert inline BrandMark usage.
@@ -420,36 +454,50 @@ assert.ok(
   'index.html must keep /manifest.webmanifest without query parameters',
 )
 assert.ok(
-  indexHtml.includes('<link rel="icon" href="/icons/icon.svg?v=2" type="image/svg+xml" />'),
-  'index.html must reference /icons/icon.svg?v=2',
+  indexHtml.includes('<link rel="icon" href="/icons/icon.svg?v=3" type="image/svg+xml" />'),
+  'index.html must reference /icons/icon.svg?v=3',
 )
 assert.ok(
-  indexHtml.includes('<link rel="icon" href="/icons/favicon-32.png?v=2" sizes="32x32" type="image/png" />'),
-  'index.html must reference /icons/favicon-32.png?v=2 fallback',
+  indexHtml.includes('<link rel="icon" href="/icons/favicon-32.png?v=3" sizes="32x32" type="image/png" />'),
+  'index.html must reference /icons/favicon-32.png?v=3 fallback',
 )
 assert.ok(
-  indexHtml.includes('<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png?v=2" />'),
-  'index.html must reference /icons/apple-touch-icon.png?v=2',
+  indexHtml.includes('<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png?v=3" />'),
+  'index.html must reference /icons/apple-touch-icon.png?v=3',
+)
+assert.ok(!indexHtml.includes('?v=2'), 'index.html must not retain stale ?v=2 icon query parameters')
+assert.doesNotMatch(
+  indexHtml,
+  /['"]\/icons\/icon-192\.png['"]/,
+  'index.html must not retain unversioned /icons/icon-192.png references',
 )
 
-const manifest = JSON.parse(readText('../public/manifest.webmanifest'))
+const manifestRaw = readText('../public/manifest.webmanifest')
+assert.ok(!manifestRaw.includes('?v=2'), 'manifest.webmanifest must not retain stale ?v=2 icon query parameters')
+assert.doesNotMatch(
+  manifestRaw,
+  /['"]\/icons\/icon-192\.png['"]/,
+  'manifest.webmanifest must not retain unversioned /icons/icon-192.png references',
+)
+const manifest = JSON.parse(manifestRaw)
 assert.equal(manifest.background_color, '#ffffff', 'manifest background_color must match pure white icon plate #ffffff')
 assert.equal(manifest.theme_color, '#f6f7f9', 'manifest theme_color must remain #f6f7f9')
 const manifestIconSrcs = new Set((manifest.icons ?? []).map((i) => i.src))
-assert.ok(manifestIconSrcs.has('/icons/icon-192.png?v=2'))
-assert.ok(manifestIconSrcs.has('/icons/icon-512.png?v=2'))
-assert.ok(manifestIconSrcs.has('/icons/maskable-512.png?v=2'))
+assert.ok(manifestIconSrcs.has('/icons/icon-192.png?v=3'))
+assert.ok(manifestIconSrcs.has('/icons/icon-512.png?v=3'))
+assert.ok(manifestIconSrcs.has('/icons/maskable-512.png?v=3'))
 
 const swJs = readText('../public/sw.js')
+assert.ok(!swJs.includes('?v=2'), 'sw.js must not retain stale ?v=2 icon query parameters')
 assert.equal(
-  (swJs.match(/icon:\s*'\/icons\/icon-192\.png\?v=2'/g) ?? []).length,
+  (swJs.match(/icon:\s*'\/icons\/icon-192\.png\?v=3'/g) ?? []).length,
   3,
-  'sw.js must use /icons/icon-192.png?v=2 for all 3 notification icons',
+  'sw.js must use /icons/icon-192.png?v=3 for all 3 notification icons',
 )
 assert.equal(
-  (swJs.match(/badge:\s*'\/icons\/icon-192\.png\?v=2'/g) ?? []).length,
+  (swJs.match(/badge:\s*'\/icons\/icon-192\.png\?v=3'/g) ?? []).length,
   3,
-  'sw.js must use /icons/icon-192.png?v=2 for all 3 notification badges',
+  'sw.js must use /icons/icon-192.png?v=3 for all 3 notification badges',
 )
 assert.doesNotMatch(
   swJs,
