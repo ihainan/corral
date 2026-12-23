@@ -6,7 +6,7 @@ import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot,
 import { effortName, t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
 import { api, errorText, onAuthChange } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
-import { openSettingsModal } from '../pages/Settings'
+import { openSettingsModal } from '../pages/settingsModal'
 import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind } from './subscriptions'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { openPalette, PALETTE_CMD_KEY, PALETTE_KEY } from '../palette'

@@ -23,7 +23,7 @@ const typedIn = (t: EventTarget | null) =>
 const inTerminal = (t: EventTarget | null) => t instanceof Element && !!t.closest('.xterm')
 const isRailVisible = (nav: HTMLElement | null) =>
   !!nav && nav.getClientRects().length > 0 && !nav.closest('.inactive, [inert]') && getComputedStyle(nav).visibility !== 'hidden'
-import { isDesktopSettings, openSettingsModal } from './pages/Settings'
+import { isDesktopSettings, openSettingsModal } from './pages/settingsModal'
 
 // The workbench: one frame round every page on a desktop or tablet (760 and
 // up) — an icon rail on the left (where to go), a status bar along the

@@ -2550,7 +2550,8 @@ assert.match(convoSrc, /winAt <= 0 \|\| isSubscriptionStale\(winAt, now\)/, 'Quo
 assert.match(convoSrc, /subscriptionWindowForecast\(/, 'QuotaChip must apply forecast rules to status bar tone and tooltip')
 
 const settingsSrc = readFileSync(fileURLToPath(new URL('../src/pages/Settings.tsx', import.meta.url)), 'utf8')
-assert.match(settingsSrc, /\/subscriptions\?via=/, 'openSettingsModal must pass via query param on mobile /subscriptions navigation')
+const settingsModalSrc = readFileSync(fileURLToPath(new URL('../src/pages/settingsModal.ts', import.meta.url)), 'utf8')
+assert.match(settingsModalSrc, /\/subscriptions\?via=/, 'openSettingsModal must pass via query param on mobile /subscriptions navigation')
 assert.match(settingsSrc, /<SubscriptionsSection via=\{props\.subscriptionsVia\}/, 'Settings.tsx must forward subscriptionsVia to SubscriptionsSection')
 
 // 13. CSS & i18n checks: 2-column grid, forecast bar stripes, touch target ::after, neutral stale badge, bilingual copy.

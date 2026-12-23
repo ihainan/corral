@@ -40,7 +40,7 @@ import {
   type OnboardingPushInfo,
 } from '../terminal/onboardingLogic'
 import { PUSH_SUBSCRIPTION_CHANGE_EVENT, pushState } from '../push'
-import { isDesktopSettings, openSettingsModal } from './Settings'
+import { isDesktopSettings, openSettingsModal } from './settingsModal'
 import { useConnect } from '../connect'
 import { useFlip } from '../flip'
 import { useSession } from '../app'

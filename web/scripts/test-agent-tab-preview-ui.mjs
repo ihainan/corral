@@ -818,6 +818,8 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     runStyle: () => ({}),
     shouldIgnorePanelPollError: () => false,
     PaneTerminal: PaneTerminalStub,
+    getLoadedPaneTerminal: () => PaneTerminalStub,
+    preloadPaneTerminal: () => Promise.resolve(PaneTerminalStub),
     ApiError: class ApiError extends Error {},
     errorText: (e) => String(e),
     api: () => {

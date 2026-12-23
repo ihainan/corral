@@ -12623,9 +12623,75 @@ const en: Record<Key, string> = {
   'readiness.reason.legacy_probe': 'Cached probe data is from an older version; re-check for full readiness details.',
 }
 
-const tables: Record<string, Record<Key, string>> = { 'zh-CN': zh, en }
+const tables: Record<Lang, Partial<Record<Key, string>>> = { 'zh-CN': zh, en }
 
 export type Lang = 'zh-CN' | 'en'
+
+type LocaleTableLoader = () => Promise<Partial<Record<Key, string>> | { default: Partial<Record<Key, string>> }>
+
+// Vite build plugin (`splitI18nEn`) rewrites these two lines in production builds
+// so only boot/auth/error English strings stay in the main bundle and the full
+// English dictionary loads asynchronously from `i18n-en-*.js`.
+let enFullLoaded = true
+let enLoader: LocaleTableLoader | null = null
+let enLoading: Promise<void> | null = null
+let langLoadSeq = 0
+let enLoaderEpoch = 0
+
+function extractLocaleDict(raw: unknown): Partial<Record<Key, string>> | null {
+  if (!raw || typeof raw !== 'object') return null
+  const maybeDefault = (raw as { default?: unknown }).default
+  if (maybeDefault && typeof maybeDefault === 'object') {
+    return maybeDefault as Partial<Record<Key, string>>
+  }
+  return raw as Partial<Record<Key, string>>
+}
+
+function ensureLangLoaded(l: Lang): Promise<void> {
+  const seq = ++langLoadSeq
+  if (l !== 'en' || enFullLoaded || !enLoader) return Promise.resolve()
+  if (!enLoading) {
+    const loader = enLoader
+    const epoch = enLoaderEpoch
+    const load = loader()
+      .then((raw) => {
+        if (epoch !== enLoaderEpoch) return
+        const dict = extractLocaleDict(raw)
+        if (dict) Object.assign(tables.en, dict)
+        enFullLoaded = true
+      })
+      .catch(() => {
+        // Offline or chunk load error: retain sync English essentials + zh fallback
+        // and allow retry on the next language switch or online event.
+      })
+      .finally(() => {
+        if (enLoading === load) enLoading = null
+      })
+    enLoading = load
+  }
+  return enLoading.then(() => {
+    if (seq === langLoadSeq && current === 'en' && enFullLoaded) {
+      notifyLangListeners()
+    }
+  })
+}
+
+export function preloadLang(l: Lang = current): Promise<void> {
+  return ensureLangLoaded(l)
+}
+
+export function isLangLoaded(l: Lang = current): boolean {
+  return l !== 'en' || enFullLoaded
+}
+
+export function __setEnLoaderForTest(loader: LocaleTableLoader | null, syncSubset?: Partial<Record<Key, string>>) {
+  enLoaderEpoch++
+  langLoadSeq++
+  enLoader = loader
+  enLoading = null
+  enFullLoaded = !loader
+  tables.en = syncSubset ? { ...syncSubset } : { ...en }
+}
 
 let current: Lang = pickLanguage()
 let chosenInMemory = false
@@ -12677,6 +12743,7 @@ export function applyDefaultLanguage(def: string): boolean {
       current = saved
       setDocumentLang(saved)
       tellServiceWorker(saved)
+      void ensureLangLoaded(saved)
       notifyLangListeners()
     }
     return false
@@ -12687,6 +12754,7 @@ export function applyDefaultLanguage(def: string): boolean {
   current = l
   setDocumentLang(l)
   tellServiceWorker(l)
+  void ensureLangLoaded(l)
   notifyLangListeners()
   return true
 }
@@ -12706,6 +12774,7 @@ export function setLang(l: Lang) {
   }
   setDocumentLang(l)
   tellServiceWorker(l)
+  void ensureLangLoaded(l)
   if (changed) notifyLangListeners()
 }
 
@@ -12717,8 +12786,12 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
       current = saved
       setDocumentLang(saved)
       tellServiceWorker(saved)
+      void ensureLangLoaded(saved)
       notifyLangListeners()
     }
+  })
+  window.addEventListener('online', () => {
+    if (current === 'en' && !enFullLoaded) void ensureLangLoaded('en')
   })
 }
 
@@ -12733,6 +12806,7 @@ function tellServiceWorker(l: Lang) {
 }
 // Whatever language the app ends up in, notifications follow it.
 tellServiceWorker(current)
+if (current === 'en' && !enFullLoaded) void ensureLangLoaded('en')
 
 export function t(key: Key, params?: Record<string, string | number>): string {
   let s = tables[current][key] ?? zh[key] ?? key
