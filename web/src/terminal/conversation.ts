@@ -917,10 +917,19 @@ export function keptScreen(sessionId: string, pane: string | undefined, since?: 
   return item
 }
 
+const forgetListeners = new Set<() => void>()
+export function onForgetConversations(fn: () => void): () => void {
+  forgetListeners.add(fn)
+  return () => {
+    forgetListeners.delete(fn)
+  }
+}
+
 // (Another account signed in, or none: nothing of the one before stays.)
 export function forgetConversations() {
   pendingRenames.clear()
   clearDismissedPermissionOutcomes()
+  for (const fn of [...forgetListeners]) fn()
   const had = kept.size > 0 || keptScreens.size > 0
   kept.clear()
   keptScreens.clear()

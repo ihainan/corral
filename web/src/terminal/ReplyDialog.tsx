@@ -1301,6 +1301,7 @@ export function InlineReply({
   onLoaded,
   resizedAt,
   active = true,
+  visible,
   held,
   call,
   pending,
@@ -1323,6 +1324,7 @@ export function InlineReply({
   onLoaded?: () => void
   resizedAt?: number
   active?: boolean
+  visible?: boolean
   held?: () => boolean
   call?: ConvoTool
   pending?: ConvoTool
@@ -2264,6 +2266,7 @@ export function InlineReply({
           allowPty={target.live.allowPty}
           press={target.live.press}
           active={active}
+          visible={visible ?? active}
           onSettled={() => void load()}
           onInput={act}
           toast={toast}

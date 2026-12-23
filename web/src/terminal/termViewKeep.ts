@@ -83,6 +83,17 @@ export function shouldResizePty(lastSent: TermDims | null, next: TermDims | null
   return lastSent.cols !== next.cols || lastSent.rows !== next.rows
 }
 
+// Explicit layout visibility gates for PaneTerminal (decoupled from keyboard
+// focus `active` so an unfocused split side with `visible === true` still fits
+// smoothly on split drag while hidden terminals skip ResizeObserver work).
+export function shouldFitOnResize(visible: boolean): boolean {
+  return visible
+}
+
+export function shouldCompensateFitOnVisible(wasVisible: boolean, visible: boolean): boolean {
+  return !wasVisible && visible
+}
+
 export interface PaneFocusInput {
   active: boolean
   wasActive: boolean

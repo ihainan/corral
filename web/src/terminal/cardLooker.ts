@@ -30,7 +30,7 @@ export interface LookerEnv<C> {
 
 export interface CardLooker<C> {
   // Another conversation ('' none): nothing of the last one's, looked for now.
-  bind: (key: string) => void
+  bind: (key: string, opts?: { skipImmediateLook?: boolean }) => void
   // A turn ended (the suggestion's looks done): looked for later too.
   turnEnded: () => void
   // A key was pressed: followed while it takes effect.
@@ -85,12 +85,12 @@ export function cardLooker<C>(env: LookerEnv<C>): CardLooker<C> {
     press = []
   }
   return {
-    bind(k) {
+    bind(k, opts) {
       stop()
       key = k
       n++
       if (!k) return
-      look()
+      if (!opts?.skipImmediateLook) look()
       every = env.setInterval(lookUnlessRecent, EVERY)
     },
     turnEnded() {

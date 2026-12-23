@@ -14,11 +14,12 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { createPortal } from 'react-dom'
 import { AppLink } from '../components/AppLink'
 import { Activity, Bot, Check, ChevronDown, ChevronRight, Copy, Cpu, Eye, EyeOff, FolderOpen, Gauge, GitBranch, GitCommitHorizontal, GitFork, GitPullRequest, KeyRound, ListTodo, Maximize2, MessageSquareText, Search, SquareTerminal, Terminal, X } from 'lucide-react'
-import { api, ApiError } from '../api'
+import { api, ApiError, authGen } from '../api'
 import { t } from '../i18n'
 import { copyText, Dialog, DialogHead, useToast } from '../components/ui'
 import { placePopoverLeft, type PopoverSide } from '../components/popoverScroll'
 import { recordGitInfoWorktree } from './worktreeCache'
+import { formatSwrKey, GIT_SWR_FRESH_MS, gitSwrCache } from './swrCache'
 import { resolveCardSessionIdentity } from './sessionIdentity'
 import { formatCardWorktreeMeta, formatInspectWorktreeTag } from './worktreeLogic'
 import { duration } from './convoTime'
@@ -135,7 +136,12 @@ const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1)
 const FILES_SHOWN = 5
 
 function useGit(sid: string, pane: string, hostId?: number) {
-  const [git, setGit] = useState<GitInfo | null>(null)
+  const swrKey = sid ? formatSwrKey({ accountGen: authGen(), sessionId: sid, pane }) : ''
+  const [git, setGit] = useState<GitInfo | null>(() => {
+    if (!swrKey) return null
+    const cached = gitSwrCache.read(swrKey, Date.now(), { freshMs: GIT_SWR_FRESH_MS })
+    return cached.hit && cached.value ? (cached.value as GitInfo) : null
+  })
   const [pr, setPR] = useState<GitPR | null>(null)
   const [error, setError] = useState('')
   const [again, setAgain] = useState(0)
@@ -143,22 +149,35 @@ function useGit(sid: string, pane: string, hostId?: number) {
     const ctl = new AbortController()
     const q = pane ? '?pane=' + encodeURIComponent(pane) : ''
     setError('')
+    const reqAccount = authGen()
+    const cached = swrKey ? gitSwrCache.read(swrKey, Date.now(), { freshMs: GIT_SWR_FRESH_MS }) : { hit: false, value: undefined, fresh: false, fetchedAt: 0 }
+    if (cached.hit && cached.value) {
+      setGit(cached.value as GitInfo)
+    }
+    const fetchPR = (g: GitInfo) => {
+      // (Its pull request only of a branch of a repository: gh asked apart, a network call of the host's.)
+      if (g.repo && g.branch)
+        api<GitPR>('GET', `/api/sessions/${sid}/git/pr?` + new URLSearchParams({ pane, root: g.root ?? '', branch: g.branch }).toString(), undefined, { signal: ctl.signal, timeoutMs: 20000 }).then(
+          (p) => !ctl.signal.aborted && authGen() === reqAccount && setPR(p),
+          () => {},
+        )
+    }
+    if (again === 0 && cached.hit && cached.fresh && cached.value) {
+      fetchPR(cached.value as GitInfo)
+      return () => ctl.abort()
+    }
     api<GitInfo>('GET', `/api/sessions/${sid}/git${q}`, undefined, { signal: ctl.signal, timeoutMs: 20000 }).then(
       (g) => {
-        if (ctl.signal.aborted) return
+        if (ctl.signal.aborted || authGen() !== reqAccount) return
+        if (swrKey) gitSwrCache.write(swrKey, g, Date.now())
         setGit(g)
         recordGitInfoWorktree(hostId, g)
-        // (Its pull request only of a branch of a repository: gh asked apart, a network call of the host's.)
-        if (g.repo && g.branch)
-          api<GitPR>('GET', `/api/sessions/${sid}/git/pr?` + new URLSearchParams({ pane, root: g.root ?? '', branch: g.branch }).toString(), undefined, { signal: ctl.signal, timeoutMs: 20000 }).then(
-            (p) => !ctl.signal.aborted && setPR(p),
-            () => {},
-          )
+        fetchPR(g)
       },
       (e) => !ctl.signal.aborted && setError(e instanceof ApiError && e.code === 'busy' ? t('card.gitBusy') : t('card.gitFailed')),
     )
     return () => ctl.abort()
-  }, [sid, pane, hostId, again])
+  }, [sid, pane, hostId, again, swrKey])
   return { git, pr, error, retry: () => setAgain((n) => n + 1) }
 }
 

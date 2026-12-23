@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useEffectOnChange } from '../shown'
 import { ChevronDown, ChevronRight } from 'lucide-react'
-import { api, ApiError, errorText } from '../api'
+import { api, ApiError, authGen, errorText } from '../api'
 import { t, type I18nKey } from '../i18n'
 import { cardLooker } from './cardLooker'
 import { readSessionsNow } from './agents'
 import { isPaneOwnershipErrorCode } from './busyCode'
+import { CARD_SWR_FRESH_MS, claudeCardSwrCache, formatSwrKey } from './swrCache'
 import {
   activeBusyKey,
   expireCardSettle,
@@ -42,11 +43,60 @@ const REFUSED: Record<string, I18nKey> = {
   agent_waiting: 'card.waiting',
 }
 
+export function invalidateClaudeCardScope(
+  sid: string,
+  body: Body | null | undefined,
+  gen = 0,
+  accountGen = authGen(),
+): void {
+  if (!sid || !body) return
+  claudeCardSwrCache.invalidate(
+    formatSwrKey({
+      accountGen,
+      sessionId: sid,
+      pane: body.pane,
+      pid: body.pid,
+      start: body.start,
+      agentSession: body.session,
+      gen,
+    }),
+  )
+}
+
 // useClaudeCard: the card of the conversation in front (key: which one; ''
 // none), looked for on its own times (cardLooker.ts); shared: a look of the
 // suggestion's begun, the card in its answer to be taken in.
-export function useClaudeCard(sid: string, key: string, turnKey: string, body: () => Body | null) {
-  const [view, setView] = useState<CardViewState>(() => initialCardState())
+// Uses bounded account/bind/gen-isolated SWR caching for instant re-entry on
+// hot conversation switches; interactive presses, approvals, and manual
+// refreshes always invalidate cache and perform live requests.
+export function useClaudeCard(
+  sid: string,
+  key: string,
+  turnKey: string,
+  body: () => Body | null,
+  swrOpts?: { gen?: number; revSig?: string },
+) {
+  const gen = swrOpts?.gen ?? 0
+  const revSig = swrOpts?.revSig ?? turnKey
+  const swrKeyOf = (targetSid: string, b: Body | null, targetGen: number, account: number): string =>
+    targetSid && b
+      ? formatSwrKey({
+          accountGen: account,
+          sessionId: targetSid,
+          pane: b.pane,
+          pid: b.pid,
+          start: b.start,
+          agentSession: b.session,
+          gen: targetGen,
+        })
+      : ''
+
+  const [view, setView] = useState<CardViewState>(() => {
+    if (!key) return initialCardState()
+    const cacheKey = swrKeyOf(sid, body(), gen, authGen())
+    const cached = claudeCardSwrCache.read(cacheKey, Date.now(), { freshMs: CARD_SWR_FRESH_MS, revSig })
+    return cached.hit ? pollCardFound(initialCardState(), cached.value ?? null, cached.fetchedAt) : initialCardState()
+  })
   const viewRef = useRef(view)
   viewRef.current = view
   const commit = useCallback((next: CardViewState) => {
@@ -61,16 +111,29 @@ export function useClaudeCard(sid: string, key: string, turnKey: string, body: (
     }
     return next
   }, [])
-  const now = useRef({ sid, body })
-  now.current = { sid, body }
+  const now = useRef({ sid, body, gen, revSig, key })
+  now.current = { sid, body, gen, revSig, key }
   const looker = useMemo(
     () =>
       cardLooker<ClaudeCard>({
-        fetch: () =>
+        fetch: () => {
+          const reqAccount = authGen()
+          const reqSid = now.current.sid
+          const reqBody = now.current.body()
+          const reqGen = now.current.gen
+          const reqRev = now.current.revSig
+          const cacheKey = swrKeyOf(reqSid, reqBody, reqGen, reqAccount)
           // (for=card: said apart from the suggestion's own looks, in the gateway's log and the tests; not read.)
-          api<{ card?: ClaudeCard }>('POST', `/api/sessions/${now.current.sid}/conversation/suggestion?for=card`, now.current.body(), { timeoutMs: 20000 }).then(
-            (r) => r.card ?? null,
-          ),
+          return api<{ card?: ClaudeCard }>('POST', `/api/sessions/${reqSid}/conversation/suggestion?for=card`, reqBody, { timeoutMs: 20000 }).then(
+            (r) => {
+              const c = r.card ?? null
+              if (authGen() === reqAccount && cacheKey) {
+                claudeCardSwrCache.write(cacheKey, c, Date.now(), reqRev)
+              }
+              return c
+            },
+          )
+        },
         // (Not now: the page not in front, or nothing to look at.)
         away: () => document.hidden || !now.current.body(),
         setTimeout: (f, ms) => setTimeout(f, ms),
@@ -78,23 +141,51 @@ export function useClaudeCard(sid: string, key: string, turnKey: string, body: (
         setInterval: (f, ms) => setInterval(f, ms),
         clearInterval: (t) => clearInterval(t as ReturnType<typeof setInterval>),
         now: () => Date.now(),
-        found: (c) => update((s) => pollCardFound(s, c, Date.now())),
+        found: (c) => {
+          const reqAccount = authGen()
+          const cacheKey = swrKeyOf(now.current.sid, now.current.body(), now.current.gen, reqAccount)
+          if (cacheKey) {
+            claudeCardSwrCache.write(cacheKey, c, Date.now(), now.current.revSig)
+          }
+          update((s) => pollCardFound(s, c, Date.now()))
+        },
         failed: () => update((s) => pollCardFailed(s)),
       }),
     [update],
   )
   useEffect(() => () => looker.stop(), [looker])
-  // Another conversation: nothing of the last one's.
-  // (Another conversation's: none of the last one's — not as it is shown again from a tab behind, the card kept.)
+  // Another conversation: hydrate from SWR cache if available, else reset cleanly.
+  // (Not as it is shown again from a tab behind with the same key, the card kept.)
   useEffectOnChange(() => {
-    commit(resetCardState(viewRef.current))
+    if (!key) {
+      commit(resetCardState(viewRef.current))
+      return
+    }
+    const cacheKey = swrKeyOf(now.current.sid, now.current.body(), now.current.gen, authGen())
+    const cached = claudeCardSwrCache.read(cacheKey, Date.now(), { freshMs: CARD_SWR_FRESH_MS, revSig: now.current.revSig })
+    if (cached.hit) {
+      commit(pollCardFound(resetCardState(viewRef.current), cached.value ?? null, cached.fetchedAt))
+    } else {
+      commit(resetCardState(viewRef.current))
+    }
   }, [key])
   useEffect(() => {
-    looker.bind(key)
+    let skipImmediateLook = false
+    if (key) {
+      const cacheKey = swrKeyOf(now.current.sid, now.current.body(), now.current.gen, authGen())
+      const cached = claudeCardSwrCache.read(cacheKey, Date.now(), { freshMs: CARD_SWR_FRESH_MS, revSig: now.current.revSig })
+      if (cached.hit) {
+        if (!viewRef.current.card && cached.value) {
+          commit(pollCardFound(viewRef.current, cached.value, cached.fetchedAt))
+        }
+        skipImmediateLook = cached.fresh
+      }
+    }
+    looker.bind(key, { skipImmediateLook })
     const onSeen = () => looker.shown()
     document.addEventListener('visibilitychange', onSeen)
     return () => document.removeEventListener('visibilitychange', onSeen)
-  }, [key, looker])
+  }, [key, looker, commit])
   // After a turn's end.
   useEffect(() => {
     if (key && turnKey) looker.turnEnded()
@@ -109,8 +200,14 @@ export function useClaudeCard(sid: string, key: string, turnKey: string, body: (
   }, [settleUntil, update])
   // (A look of the suggestion's begun, the card in its answer: see cardLooker's shared.)
   const shared = useCallback(() => looker.shared(), [looker])
-  const refresh = useCallback(() => looker.look(), [looker])
-  const clear = useCallback(() => commit(resetCardState(viewRef.current)), [commit])
+  const refresh = useCallback(() => {
+    invalidateClaudeCardScope(now.current.sid, now.current.body(), now.current.gen)
+    looker.look()
+  }, [looker])
+  const clear = useCallback(() => {
+    invalidateClaudeCardScope(now.current.sid, now.current.body(), now.current.gen)
+    commit(resetCardState(viewRef.current))
+  }, [commit])
   const press = useCallback(
     async (k: string, label = ''): Promise<void> => {
       const b = now.current.body()
@@ -119,6 +216,8 @@ export function useClaudeCard(sid: string, key: string, turnKey: string, body: (
       const started = startCardPress(cur, k, label)
       if (!started.accepted || !cur.card) return
       const target = cur.card
+      // Redline: interactive card presses immediately invalidate SWR cache and execute live.
+      invalidateClaudeCardScope(now.current.sid, b, now.current.gen)
       commit(started.state)
       try {
         await api(

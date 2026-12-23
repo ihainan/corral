@@ -1053,7 +1053,18 @@ async function runR38BrowserChecks(bin) {
       await evalJson(`localStorage.clear(); sessionStorage.clear()`)
 
       await send('Page.navigate', { url: `${baseUrl}/agents` })
-      await waitFor(`(document.body?.innerText || '').includes('Old Crashed Run')`, `${label} r38a sole exited loaded`)
+      await waitFor(
+        `(document.body?.innerText || '').includes('Old Crashed Run') || !!document.querySelector('[data-group="convo.group.exited"]')`,
+        `${label} r38a sole exited loaded`,
+      )
+      // Exited group is collapsed by default; expand it if needed before clicking the sole exited row.
+      await evalJson(`(() => {
+        if (!(document.body?.innerText || '').includes('Old Crashed Run')) {
+          const head = document.querySelector('[data-group="convo.group.exited"] .convo-list-head.is-collapsed');
+          if (head) head.click();
+        }
+      })()`)
+      await waitFor(`(document.body?.innerText || '').includes('Old Crashed Run')`, `${label} r38a sole exited visible`)
       // Click the sole exited row in the sidebar to open it as a tab, then verify it shows the exited view.
       await evalJson(`(() => {
         const el = [...document.querySelectorAll('button, [role="button"], li, a')].find((n) => (n.textContent || '').includes('Old Crashed Run'));
@@ -1303,9 +1314,9 @@ async function main() {
   assert.equal(abnSeen.exitAbnormal, true)
 
   // 3. todoReasonOf & buildAgentGroups:
-  //    - normal exited agent -> idle group (NOT in Needs you)
+  //    - normal exited agent -> dedicated default-collapsed exited group (NOT in Needs you or idle)
   //    - unseen abnormal exited agent -> Needs you (todo) with Error tag
-  //    - seen abnormal exited agent -> idle group (leaves Needs you)
+  //    - seen abnormal exited agent -> dedicated default-collapsed exited group (leaves Needs you)
   const normalRow = {
     key: 's1:p1', title: 'Normal exit', where: 'proj', status: 'idle', liveStatus: 'idle',
     exited: true, exitAbnormal: false, since: 1000, current: false, onPick: () => {},
@@ -1326,8 +1337,12 @@ async function main() {
   const groups = buildAgentGroups([normalRow, abnUnseenRow, abnSeenRow], { group: 'status', sort: 'recent' })
   const todo = groups.find((g) => g.kind === 'todo')
   const idle = groups.find((g) => g.kind === 'idle')
+  const exited = groups.find((g) => g.kind === 'exited')
   assert.deepEqual(todo?.rows.map((r) => r.key), ['s1:p2'])
-  assert.deepEqual(idle?.rows.map((r) => r.key).sort(), ['s1:p1', 's1:p3'])
+  assert.equal(idle, undefined)
+  assert.equal(exited?.id, 'convo.group.exited')
+  assert.equal(exited?.defaultCollapsed, true)
+  assert.deepEqual(exited?.rows.map((r) => r.key).sort(), ['s1:p1', 's1:p3'])
 
   // 4. Review #3: Opening a backend abnormal exit MUST keep viewStatus='done'
   //    until POST .../seen transitions backend status to 'idle', so /seen is

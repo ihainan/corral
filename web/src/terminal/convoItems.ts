@@ -850,13 +850,21 @@ export interface ItemsCache {
   compute: (entriesIn: ConvoEntry[], live: boolean, moving: boolean, opts?: ItemsOpts) => Item[]
 }
 
+export const ITEMS_CACHE_POOL_MAX = 6
+
 const isTurnBoundaryEntry = (e: ConvoEntry): boolean =>
   !e.gone && ((e.role === 'user' && !e.mid) || (e.role === 'note' && e.parts[0]?.event?.kind === 'scheduled'))
 
 export function createItemsCache(): ItemsCache {
-  let prevEntries: ConvoEntry[] = []
+  let prevEntries: ConvoEntry[] | null = null
+  let prevLen = -1
+  let prevLastRev: number | undefined
+  let prevLive = false
+  let prevMoving = false
   let prevItems: Item[] = []
   let prevClaudeBang = false
+  let prevAgent: string | undefined
+  let prevWaitingToolName: string | undefined
   // Maps entry index (at a top-level non-mid user turn boundary) -> item index in prevItems.
   let turnEntryIdx: number[] = []
   let turnItemIdx: number[] = []
@@ -886,7 +894,26 @@ export function createItemsCache(): ItemsCache {
   return {
     compute(entriesIn: ConvoEntry[], live: boolean, moving: boolean, opts?: ItemsOpts): Item[] {
       const claudeBang = !!opts?.claudeBang
-      if (prevEntries.length > 0 && claudeBang === prevClaudeBang && turnEntryIdx.length >= 2) {
+      const agent = opts?.agent
+      const waitingToolName = opts?.waitingToolName
+      const lastRev = entriesIn.length > 0 ? entriesIn[entriesIn.length - 1]?.rev : undefined
+
+      // O(1) exact-hit fast path (e.g. hot-switching back to a cached session
+      // or remounting with unchanged `kept` entries).
+      if (
+        prevEntries === entriesIn &&
+        prevLen === entriesIn.length &&
+        prevLastRev === lastRev &&
+        prevLive === live &&
+        prevMoving === moving &&
+        prevClaudeBang === claudeBang &&
+        prevAgent === agent &&
+        prevWaitingToolName === waitingToolName
+      ) {
+        return prevItems
+      }
+
+      if (prevEntries && prevEntries.length > 0 && claudeBang === prevClaudeBang && turnEntryIdx.length >= 2) {
         // Find first index where entry reference or revision changed.
         const minLen = Math.min(prevEntries.length, entriesIn.length)
         let firstDiff = 0
@@ -918,8 +945,14 @@ export function createItemsCache(): ItemsCache {
           const tailItems = items(entriesIn.slice(cutEntry), live, moving, opts)
           const combined = prefixItems.concat(tailItems)
           prevEntries = entriesIn
+          prevLen = entriesIn.length
+          prevLastRev = lastRev
+          prevLive = live
+          prevMoving = moving
           prevItems = combined
           prevClaudeBang = claudeBang
+          prevAgent = agent
+          prevWaitingToolName = waitingToolName
           // Update turn index only for the tail turns (O(tail) instead of O(N)!).
           turnEntryIdx.length = safeIdx
           turnItemIdx.length = safeIdx
@@ -945,10 +978,72 @@ export function createItemsCache(): ItemsCache {
       }
       const full = items(entriesIn, live, moving, opts)
       prevEntries = entriesIn
+      prevLen = entriesIn.length
+      prevLastRev = lastRev
+      prevLive = live
+      prevMoving = moving
       prevItems = full
       prevClaudeBang = claudeBang
+      prevAgent = agent
+      prevWaitingToolName = waitingToolName
       rebuildIndex(entriesIn, full)
       return full
     },
   }
+}
+
+// Per-session LRU pool of isolated ItemsCache instances so switching between
+// conversations or remounting an evicted view hits O(1) without cross-session
+// interference.
+export interface ItemsCachePool {
+  get: (key: string) => ItemsCache
+  has: (key: string) => boolean
+  delete: (key: string) => boolean
+  clear: () => void
+  size: () => number
+}
+
+export function createItemsCachePool(maxSessions = ITEMS_CACHE_POOL_MAX): ItemsCachePool {
+  const cap = Math.max(1, maxSessions)
+  const map = new Map<string, ItemsCache>()
+  return {
+    get(key: string): ItemsCache {
+      let cache = map.get(key)
+      if (cache) {
+        map.delete(key)
+        map.set(key, cache)
+        return cache
+      }
+      cache = createItemsCache()
+      map.set(key, cache)
+      while (map.size > cap) {
+        const oldest = map.keys().next().value
+        if (oldest === undefined) break
+        map.delete(oldest)
+      }
+      return cache
+    },
+    has(key: string) {
+      return map.has(key)
+    },
+    delete(key: string) {
+      return map.delete(key)
+    },
+    clear() {
+      map.clear()
+    },
+    size() {
+      return map.size
+    },
+  }
+}
+
+const sharedItemsCachePool = createItemsCachePool(ITEMS_CACHE_POOL_MAX)
+
+export function getOrCreateSessionItemsCache(accountGen: number, sessionKey: string): ItemsCache {
+  return sharedItemsCachePool.get(`${accountGen}\0${sessionKey}`)
+}
+
+export function clearSharedItemsCachePool(): void {
+  sharedItemsCachePool.clear()
 }
