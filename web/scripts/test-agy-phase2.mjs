@@ -576,7 +576,7 @@ assert.doesNotMatch(secWarnCssMatch[0], /var\(--err\)|var\(--border\)/, 'securit
 
   // 10c. Static focus isolation assertions (P1-11).
   assert.match(replyDialogSrc, /if\s*\(\s*agyWriteInOpen\s*&&\s*active\s*&&\s*!isTouchOnly\s*\)/, 'InlineReply Write-in focus must be gated by active')
-  assert.match(agentsChatSrc, /if\s*\(\s*activeNow\.current\s*\)\s*requestAnimationFrame\(\(\)\s*=>\s*field\.current\?\.focus\(\)\)/, 'AgentsChat onFocusComposer must be gated by activeNow.current')
+  assert.match(agentsChatSrc, /if\s*\(\s*activeNow\.current\s*\)\s*requestAnimationFrame\(\(\)\s*=>\s*(?:field|composerRef)\.current\?\.focus\(\)\)/, 'AgentsChat onFocusComposer must be gated by activeNow.current')
 
   // 11. Round 3 (P1-B): Bound agy Question / file-edit cards with target.live MUST NOT degrade to PanelWindow or show askUnread.
   for (const tc of [

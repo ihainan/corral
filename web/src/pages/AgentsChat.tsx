@@ -1,5 +1,5 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
-import { useCallback, Activity, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { memo, useCallback, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Unlink } from 'lucide-react'
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
@@ -28,6 +28,7 @@ import { chromeVars, corralDark, corralLight } from '../terminal/themes'
 import { HostHistoryDialog, hostHistorySupported } from '../terminal/hostHistory'
 import { CardNotice, useClaudeCard, type ClaudeCard } from '../terminal/cardNotice'
 import { attachedIn, getDraft, keepDraft, keepPaste, keepSent, keptSent, showDraft, subscribeDraftKey, unsendable } from '../terminal/drafts'
+import { migrateDraftOnKeyChange, resolveComposerNonEmpty, selectPrefetchTargets, type ComposerController } from '../terminal/composerController'
 import { buildAgentHistory, composerHistoryKeyDirection, stepComposerHistory } from '../terminal/composerHistory'
 import { geminiPath, shellPath, type LineSpan } from '../terminal/paths'
 import type { DockSink } from '../terminal/dock'
@@ -2144,13 +2145,21 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const prefetched = useRef(new Set<string>())
   const curKey = cur?.key
   const listing = stack && screen === 'list'
+  const focusedWorking = !listing && cur?.row?.status === 'working'
   const mark = (e: Entry) => `${e.key} ${e.s.id} ${e.row?.status} ${e.row?.a.round ?? 0}`
-  const want = active && sessions !== null
-    ? entries.filter((e) => {
-        const r = e.row
-        return !!r && !r.lost && !r.a.exited && !e.s.standalone_exited && (r.status === 'blocked' || r.status === 'done') && readsLog(r.a.agent) && (listing || e.key !== curKey) && !prefetched.current.has(mark(e))
-      }).slice(0, PREFETCH_MOST)
-    : []
+  const want = selectPrefetchTargets({
+    active,
+    sessionsLoaded: sessions !== null,
+    focusedWorking,
+    entries,
+    isEligible: (e) => {
+      const r = e.row
+      return !!r && !r.lost && !r.a.exited && !e.s.standalone_exited && (r.status === 'blocked' || r.status === 'done') && readsLog(r.a.agent) && (listing || e.key !== curKey)
+    },
+    markOf: mark,
+    prefetched: prefetched.current,
+    limit: PREFETCH_MOST,
+  })
   const wantRef = useRef(want)
   wantRef.current = want
   // (By who they are: the list asked for again with the same ones goes on as it was.)
@@ -2911,6 +2920,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessions, displayEntries, prefs.pinnedAgents, effectiveFocusedKey, splitKeysSig, arrivingKeyUpgrades, placedAs, liveStatuses, keptConvoVer, wtCacheVer, lang, exitedAgentsOn])
+  const sideEmpty = useMemo(() => <p className="agents-list-none">{t('agents.sideEmpty')}</p>, [lang])
   const focusedRow = effectiveFocusedKey ? sidebarRows.find((r) => r.key === effectiveFocusedKey) : undefined
   // Resolve a corrald push notification click (/agents?group=needs&alert_tag=...)
   // once sessions are loaded: jump directly to the matching agent if present,
@@ -4188,7 +4198,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         <div className="wb-agent-layout">
           <div className="wb-side-slot">
             {sessions !== null && (
-              <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={active} hasConversation={!!sidebarOwnerGroupId} onShownChange={setFallbackSideShown} empty={<p className="agents-list-none">{t('agents.sideEmpty')}</p>} />
+              <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={active} hasConversation={!!sidebarOwnerGroupId} onShownChange={setFallbackSideShown} empty={sideEmpty} />
             )}
           </div>
           <div className="wb-agent-main">
@@ -4207,7 +4217,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       ) : (
         <>
           {!sidebarOwnerGroupId && sessions !== null && (
-            <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={active} hasConversation={false} onShownChange={setFallbackSideShown} empty={<p className="agents-list-none">{t('agents.sideEmpty')}</p>} />
+            <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={active} hasConversation={false} onShownChange={setFallbackSideShown} empty={sideEmpty} />
           )}
           {banners}
           {groupsContent}
@@ -5371,22 +5381,36 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const pins = usePrefs().pinnedAgents
   const rowMenu = useRef<(e: Entry) => (MenuItem | null)[]>(() => [])
   const rows = sharedRows
-  const peerTitles = useMemo(
-    () =>
-      buildPeerTitles(
-        entries.map((e, i) => ({
-          key: e.key,
-          sessionId: e.s.id,
-          pane: e.pane,
-          isHerdr: !!e.row,
-          lost: e.row?.lost,
-          title: rows[i]?.title ?? '',
-        })),
-        all,
-        { herdr: agentKey, tmux: tmuxKey },
-      ),
-    [entries, rows, all],
-  )
+  const prevPeerTitlesRef = useRef<Map<string, string> | null>(null)
+  const peerTitles = useMemo(() => {
+    const next = buildPeerTitles(
+      entries.map((e, i) => ({
+        key: e.key,
+        sessionId: e.s.id,
+        pane: e.pane,
+        isHerdr: !!e.row,
+        lost: e.row?.lost,
+        title: rows[i]?.title ?? '',
+      })),
+      all,
+      { herdr: agentKey, tmux: tmuxKey },
+    )
+    const prev = prevPeerTitlesRef.current
+    if (prev && prev.size === next.size) {
+      let same = true
+      for (const [k, v] of next) {
+        if (prev.get(k) !== v) {
+          same = false
+          break
+        }
+      }
+      if (same) return prev
+    }
+    prevPeerTitlesRef.current = next
+    return next
+  }, [entries, rows, all])
+  const openPeerCtxRef = useRef({ entries, all, onPick })
+  openPeerCtxRef.current = { entries, all, onPick }
   const openPeer = useCallback(
     (sessionId: string, pane: string | undefined, how?: PeerPickHow, href?: string) => {
       let stable: ReturnType<typeof parseStableSessionIdentity>
@@ -5397,9 +5421,10 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           /* ignore */
         }
       }
-      const target = resolveAgentDeepLink(entries, all, { s: sessionId, pane, stable }, { exitedAgentsOn: true, tmuxKey })
+      const { entries: curEntries, all: curAll, onPick: curOnPick } = openPeerCtxRef.current
+      const target = resolveAgentDeepLink(curEntries, curAll, { s: sessionId, pane, stable }, { exitedAgentsOn: true, tmuxKey })
       if (target) {
-        onPick(target, how)
+        curOnPick(target, how)
         return
       }
       const fallbackHref = href || peerHref(sessionId, pane)
@@ -5407,7 +5432,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       if (how === 'tab') window.open(fallbackHref, '_blank', 'noopener')
       else window.location.assign(fallbackHref)
     },
-    [all, entries, onPick],
+    [],
   )
 
   // Stop and "send now": pressed by the gateway in the agent's pane, for the
@@ -6246,306 +6271,50 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
 
   // The composer: its draft kept per agent (as the terminal's per session;
   // a tmux session's per pane: another pane in front is another agent).
+  // High-frequency draft text, history browsing, completion, voice dictation,
+  // and upload queue state live inside <ComposerBox> so typing never re-renders
+  // AgentChat or ConversationView; AgentChat subscribes ONLY to the low-frequency
+  // empty <-> non-empty boolean needed for askHides / stop placement.
   const baseKey = 'agents ' + cur.key
   const draftKey = baseKey + (!herdr && convo.bind ? ' ' + convo.bind.pane : '')
   // (The box in front: what another agent's send puts back is not shown over this one's.)
   const draftKeyNow = useRef(draftKey)
   draftKeyNow.current = draftKey
-  const subscribeStoredDraft = useCallback(
+  const panelNow = useRef(panelOpen)
+  panelNow.current = panelOpen
+  const subscribeHasDraft = useCallback(
     (onChange: () => void) => subscribeDraftKey(draftKey, onChange),
     [draftKey],
   )
-  const getStoredDraft = useCallback(() => getDraft(draftKey), [draftKey])
-  const storedDraft = useSyncExternalStore(subscribeStoredDraft, getStoredDraft, getStoredDraft)
-  // Local state holds ONLY the temporary history-browsing override; normal drafts
-  // live solely in drafts.ts via useSyncExternalStore so hidden <Activity> resume
-  // and tmux pane-binding key switches always reflect the live snapshot.
-  const [historyDraft, setHistoryDraft] = useState<{ key: string; text: string } | null>(null)
-  const draft = historyDraft && historyDraft.key === draftKey ? historyDraft.text : storedDraft
+  const getHasNonEmptyDraft = useCallback(() => resolveComposerNonEmpty(draftKey), [draftKey])
+  const hasNonEmptyDraft = useSyncExternalStore(subscribeHasDraft, getHasNonEmptyDraft, getHasNonEmptyDraft)
+  const composerRef = useRef<ComposerController | null>(null)
+  const [hasActiveUpload, setHasActiveUpload] = useState(false)
+  const alive = useRef(true)
+  const kept = useWhenGone()
   useEffect(() => {
-    showDraft(draftKey, draft)
-    return () => showDraft(draftKey, '')
-  }, [draftKey, draft])
-  // What is typed or put in (a path, a completion, a long paste) is the
-  // draft, kept; an entry of what was sent, shown while going through them,
-  // is not: the draft put aside stays kept (and only there, so that a send
-  // of it, from here or from before, takes it), and comes back.
-  const histPos = useRef<string | null>(null)
-  const setDraft = (s: string) => {
-    const k = draftKeyNow.current
-    histPos.current = null
-    setHistoryDraft(null)
-    keepDraft(k, s)
-  }
-  // (One picked from a history: in the composer, the cursor at its end; not sent.)
-  const putBack = (h: string) => {
-    if (dictation.busy) return toast(t('speech.waitFinish'), true)
-    showSent(h)
-    requestAnimationFrame(() => {
-      const el = field.current
-      if (!el) return
-      el.focus()
-      el.selectionStart = el.selectionEnd = h.length
-    })
-  }
-  const showSent = (h: string | null) => {
-    const k = draftKeyNow.current
-    if (h === null) {
-      histPos.current = null
-      setHistoryDraft(null)
-      return
-    }
-    if (histPos.current === null) keepDraft(k, draft)
-    histPos.current = h
-    setHistoryDraft({ key: k, text: h })
-  }
-  const lastKey = useRef(draftKey)
-  useEffect(() => {
-    const was = lastKey.current
-    if (was === draftKey) return
-    lastKey.current = draftKey
-    histPos.current = null
-    setHistoryDraft(null)
-    if (slashPut.current) {
-      slashPut.current = false // (another agent shown with the keys: not left in front of that one's words)
-      const left = unslash(getDraft(was))
-      if (left !== null) keepDraft(was, left)
-    }
-    upAbort.current?.abort() // (what goes up has its path for the agent before)
-    setUps([])
-    // (Its pane first known: what was typed before was for it.)
-    if (draftKey !== baseKey && !getDraft(draftKey) && getDraft(baseKey)) {
-      keepDraft(draftKey, getDraft(baseKey))
-      keepDraft(baseKey, '')
-    } else if (was === baseKey && !getDraft(draftKey)) {
-      keepDraft(draftKey, getDraft(was))
-      keepDraft(was, '')
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftKey])
-  useEffect(
-    () => () => {
-      // (Another agent shown: drop only the history browsing overlay; stored
-      // drafts live in drafts.ts and resume automatically via useSyncExternalStore.)
-      if (histPos.current !== null) setHistoryDraft(null)
-      histPos.current = null
-    },
-    [],
-  )
-  const field = useRef<HTMLTextAreaElement>(null)
-  // (The box as it is now: taken out under the terminal view and made anew as it goes — its width and its height
-  // measured again on the new one: review of 36e1069.)
-  const [fieldEl, setFieldEl] = useState<HTMLTextAreaElement | null>(null)
-  const fieldRef = useCallback((el: HTMLTextAreaElement | null) => {
-    field.current = el
-    setFieldEl(el)
-  }, [])
-  const dictation = useDictation({
-    target: 'chat',
-    enabled: !pi,
-    userId: me?.id,
-    draftKey,
-    draft,
-    setDraft,
-    fieldRef: field,
-    onBeforeInsert: () => onInteract?.(),
-    onToast: toast,
-  })
-  const completion = useCompletion({ sessionId: sid, field, draft, setDraft, agent: row?.a.agent ?? convo.bind?.agent ?? (agy ? 'agy' : codex ? 'codex' : 'claude'), pane: herdr ? cur.pane : convo.bind?.pane })
-  // The commands button: a "/" put where a command goes, for the list that opens on one (the
-  // same as typed: typing on narrows it). With words in the box it goes in front of them, the
-  // command they are then for; given up (pressed again, Escape, the box left) that "/" goes.
-  const slashPut = useRef(false)
-  const takeSlash = () => {
-    const left = slashPut.current ? unslash(draft) : null
-    slashPut.current = false
-    if (left === null) return false
-    setDraft(left)
-    requestAnimationFrame(() => field.current?.setSelectionRange(left.length, left.length))
-    return true
-  }
-  const pressCommands = () => {
-    const el = field.current
-    if (!el) return
-    const inIt = document.activeElement === el
-    el.focus() // (now, in the press: a phone opens its keyboard only from one)
-    if (inIt && draft === '/') {
-      slashPut.current = false
-      return setDraft('')
-    }
-    if (inIt && takeSlash()) return
-    // (A command already there: its word, to change it. A path is not one.)
-    const word = /^\s*\/[^\s/]*(?=\s|$)/.exec(draft)
-    if (!word) {
-      setDraft(draft ? '/ ' + draft : '/')
-      slashPut.current = true
-    }
-    const caret = word ? word[0].length : 1
-    requestAnimationFrame(() => {
-      el.setSelectionRange(caret, caret)
-      completion.update()
-    })
-  }
-  // (A panel shut, its screen having had the keys: the box has them again; not
-  // where the focus has gone somewhere since.)
-  const panelNow = useRef(panelOpen)
-  panelNow.current = panelOpen
-  const panelWas = useRef(false)
-  useEffect(() => {
-    if (panelWas.current && !panelOpen && hasKeyboardPointer() && (document.activeElement === document.body || !document.activeElement)) field.current?.focus({ preventScroll: true })
-    panelWas.current = panelOpen
-  }, [panelOpen])
-  // (Another agent picked with the keyboard, or the page back in front: its
-  // box takes the keys, as the terminal's does. Not from a dialog over it.)
-  useEffect(() => {
-    if (!kActive || !hasKeyboardPointer()) return
-    const frame = requestAnimationFrame(() => {
-      const at = document.activeElement
-      if ((!at || at === document.body) && !modalShown()) field.current?.focus()
-    })
-    return () => cancelAnimationFrame(frame)
-  }, [kActive])
+    alive.current = true
+    kept.back()
+    return () =>
+      kept.gone(() => {
+        alive.current = false
+      })
+  }, [kept])
   // Text put in where the cursor is (or at the end, the field away).
   // (A path put in the composer as the agent takes one: quoted for a shell, or Gemini's @path.)
   const insertPath = (p: string) => {
     const quoted = /gemini/i.test(row?.a.agent ?? convo.bind?.agent ?? '') ? geminiPath(p) : shellPath(p)
-    if (quoted) insert(quoted + ' ')
+    if (!quoted) return
+    if (composerRef.current) {
+      composerRef.current.insert(quoted + ' ')
+    } else {
+      const k = draftKeyNow.current
+      keepDraft(k, getDraft(k) + quoted + ' ')
+    }
   }
   const insertPathNow = useRef(insertPath)
   insertPathNow.current = insertPath
   const dockSink = useMemo(() => ({ set: (s: DockSink | null) => void (dock.current = s), insert: (p: string) => insertPathNow.current(p) }), [])
-  // (From what finishes later — a file gone up, behind or not —: the box as it is now, not as it was when it began — review 8.)
-  const insertNow = useRef<{ key: string; insert: (text: string) => void } | null>(null)
-  const insert = (text: string) => {
-    const el = field.current
-    // (No box — its tab behind —: the draft as kept, not as last drawn — one gone through history then shown — review 10.)
-    const d = el ? el.value : getDraft(draftKey)
-    // (Where the person is typing; else — a file come up after a tap elsewhere, a retry — at its end.)
-    const typing = !!el && document.activeElement === el
-    const a = typing ? el.selectionStart : d.length
-    const b = typing ? el.selectionEnd : a
-    setDraft(d.slice(0, a) + text + d.slice(b))
-    requestAnimationFrame(() => {
-      const f = field.current
-      if (!f) return
-      // (Not taken from where the person went meanwhile, an answer's box say: only from the composer, or nowhere.)
-      const at = document.activeElement
-      if (at && at !== document.body && !f.closest('.composer')?.contains(at)) return
-      f.focus()
-      f.setSelectionRange(a + text.length, a + text.length)
-    })
-  }
-  // (With the draft it goes into: the one its file was for, or none — review 9; as committed, not as a drawing left
-  // unfinished had it — review 10.)
-  useLayoutEffect(() => void (insertNow.current = { key: draftKey, insert }))
-  // Files (picked, pasted, dropped) go up to the host one at a time, each
-  // path then put in the draft for the agent to read (not sent: there is
-  // more to say, as a rule). Sending waits for them. 11-13: taken in while
-  // others go up (they wait their turn), each shown over the box from the
-  // first — how far it has gone drawn on it; one that failed left there, to
-  // be tried again or taken out — not a line of its own, nor "wait" for a
-  // second file.
-  const [ups, setUpsRaw] = useState<(Going & { file: File; forKey: string; abort?: AbortController })[]>([])
-  const upsRef = useRef(ups)
-  upsRef.current = ups
-  const tabIdRef = useRef(tabId)
-  const onUploadingChangeRef = useRef(onUploadingChange)
-  onUploadingChangeRef.current = onUploadingChange
-  const setUps = useCallback((nextOrFn: (Going & { file: File; forKey: string; abort?: AbortController })[] | ((prev: (Going & { file: File; forKey: string; abort?: AbortController })[]) => (Going & { file: File; forKey: string; abort?: AbortController })[])) => {
-    setUpsRaw((prev) => {
-      const next = typeof nextOrFn === 'function' ? nextOrFn(prev) : nextOrFn
-      upsRef.current = next
-      const tid = tabIdRef.current
-      if (tid) {
-        const hasActive = next.some((u) => u.state === 'wait' || u.state === 'going')
-        queueMicrotask(() => {
-          onUploadingChangeRef.current?.(tid, alive.current && upsRef.current.some((u) => u.state === 'wait' || u.state === 'going'))
-        })
-        if (hasActive) onUploadingChangeRef.current?.(tid, true)
-      }
-      return next
-    })
-  }, [])
-  useEffect(() => {
-    const prevTid = tabIdRef.current
-    tabIdRef.current = tabId
-    if (prevTid && prevTid !== tabId) {
-      onUploadingChangeRef.current?.(prevTid, false)
-    }
-    if (tabId) {
-      onUploadingChangeRef.current?.(tabId, upsRef.current.some((u) => u.state === 'wait' || u.state === 'going'))
-    }
-  }, [tabId])
-  const up = ups.find((u) => u.state !== 'failed') ?? null // (still to go up: sending waits)
-  const upN = useRef(0)
-  const fileRef = useRef<HTMLInputElement>(null)
-  // (Another agent shown, or the page left: what goes up is stopped, its path having nowhere to go.)
-  const alive = useRef(true)
-  const upAbort = useRef<AbortController | null>(null)
-  const kept = useWhenGone()
-  const offTransferRef = useRef<(() => void) | null>(null)
-  useEffect(() => {
-    alive.current = true
-    kept.back()
-    if (!offTransferRef.current) {
-      offTransferRef.current = registerReloadBlocker('transfer', () => upsRef.current.some((u) => u.state === 'wait' || u.state === 'going'))
-    }
-    // (Sent to a tab behind: what is going goes on up, the next after it — review 7; let go from there, stopped.)
-    return () =>
-      kept.gone(() => {
-        alive.current = false
-        upAbort.current?.abort()
-        if (tabIdRef.current) onUploadingChangeRef.current?.(tabIdRef.current, false)
-        offTransferRef.current?.()
-        offTransferRef.current = null
-      })
-  }, [])
-  const upload = (files: File[]) => {
-    if (files.length) onInteract?.()
-    const forKey = draftKey // (its path is for this agent's draft only)
-    setUps((l) => [
-      ...l,
-      ...files.map((f) => {
-        const name = f.name || 'image'
-        return { id: ++upN.current, name, image: /^image\//.test(f.type) || PICTURE_PATH.test(name), size: f.size, p: 0, state: 'wait' as const, file: f, forKey }
-      }),
-    ])
-  }
-  // (The next one up, once none is going.)
-  useEffect(() => {
-    if (ups.some((u) => u.state === 'going')) return
-    const u = ups.find((x) => x.state === 'wait')
-    if (!u) return
-    if (lastKey.current !== u.forKey) return setUps((l) => l.filter((x) => x.forKey === lastKey.current))
-    const abort = new AbortController()
-    upAbort.current = abort
-    const mine = (f: (x: (typeof ups)[number]) => (typeof ups)[number] | null) => setUps((l) => l.flatMap((x) => (x.id === u.id ? (f(x) ?? []) : [x])))
-    mine((x) => ({ ...x, state: 'going', p: 0, error: undefined, abort }))
-    uploadFile(sid, u.file, (p) => mine((x) => ({ ...x, p })), abort.signal).then(
-      (r) => {
-        if (!alive.current) return
-        mine(() => null)
-        const quoted = r.prefix === '@' ? geminiPath(r.path) : shellPath(r.path)
-        if (lastKey.current !== u.forKey) return
-        // (In the draft as a label, a chip over the box; sent as the path.)
-        const into = insertNow.current
-        if (!into || into.key !== u.forKey) return
-        if (quoted) into.insert(attach(u.file, r.path, quoted, cur.s.host_id) + ' ')
-        else toast(r.path)
-      },
-      (e) => {
-        if (!alive.current) return
-        if (e instanceof ApiError && e.code === 'aborted') return mine(() => null) // (taken out, or another agent shown)
-        mine((x) => ({ ...x, state: 'failed', error: errorText(e), abort: undefined }))
-      },
-    )
-  }, [ups])
-  const retryUp = (id: number) => setUps((l) => l.map((x) => (x.id === id ? { ...x, state: 'wait', p: 0, error: undefined } : x)))
-  const cancelUp = (id: number) =>
-    setUps((l) => {
-      l.find((x) => x.id === id)?.abort?.abort()
-      return l.filter((x) => x.id !== id)
-    })
   const [dragOver, setDragOver] = useState(false)
   const convoKey = sid + ' ' + (cur.pane ?? '')
   const sessionHistory = useMemo(
@@ -6557,24 +6326,6 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       }),
     [convo.of, convoKey, convo.entries, convo.queued, shownSent],
   )
-  // Going through what was sent in this session (Up at the box's start, Down at its end).
-  const historyStep = (dir: -1 | 1): boolean => {
-    if (dictation.busy) return false
-    const res = stepComposerHistory({
-      history: sessionHistory,
-      currentPos: histPos.current,
-      stashedDraft: getDraft(draftKey),
-      dir,
-    })
-    if (!res.handled) return false
-    if (!res.changed) return true
-    showSent(res.nextPos)
-    requestAnimationFrame(() => {
-      const el = field.current
-      if (el) el.selectionStart = el.selectionEnd = res.caret
-    })
-    return true
-  }
   // Claude Code's suggestion of the next message, greyed in its input once
   // a turn ends (the terminal's composer reads it off its screen): read off
   // the pane's screen by the gateway a moment after the turn ended (then
@@ -6921,10 +6672,6 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     if (norm) dismissedLiveRef.current.set(bindKey, norm)
     setBlocker((cur) => (cur && cur.bind === bindKey ? { ...cur, mode: 'dismissed' } : cur))
   }
-  const draftNow = useRef(draft)
-  draftNow.current = draft
-  const upNow = useRef(up)
-  upNow.current = up
   const panelOpenNow = useRef(panelOpen)
   panelOpenNow.current = panelOpen
   const mountedVisible = useRef(true)
@@ -7012,13 +6759,12 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         if (alive.current && authGen() === startAccount && bindKeyNow.current === startBind) setDraftActionBusy('')
       })
   }
-  const hasComposerText = Boolean(draft.trim() && !up)
   const clearDraftAndSend = () => {
     const b = convo.bind
     const curBlocker = activeBlocker
     if (!b || !curBlocker || !curBlocker.digest || draftActionBusy) return
-    const textToSend = field.current ? field.current.value : draftNow.current
-    if (!textToSend.trim() || upNow.current) return
+    const textToSend = composerRef.current ? composerRef.current.getLatestDraft() : getDraft(draftKeyNow.current)
+    if (!textToSend.trim() || composerRef.current?.hasActiveUpload()) return
     const startBind = bindKey
     const startAccount = authGen()
     const expectedIdentity = broadcastIdentityFromBind(b, { terminalId: cur.row?.a.terminal_id })
@@ -7037,8 +6783,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         setBlocker((prev) => (prev && prev.bind === startBind ? null : prev))
         setDraftActionBusy('')
         if (!activeNow.current) return
-        const liveText = field.current ? field.current.value : draftNow.current
-        if (upNow.current || panelOpenNow.current || !liveText.trim()) return
+        const liveText = composerRef.current ? composerRef.current.getLatestDraft() : getDraft(draftKeyNow.current)
+        if (composerRef.current?.hasActiveUpload() || panelOpenNow.current || !liveText.trim()) return
         void sendMessageRef.current(liveText, {
           fromComposer: true,
           ignoreClearedDraftBlocker: true,
@@ -7296,28 +7042,10 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [askKey, inFront])
   const suggestion = (askKey && suggestAsks.get(askKey)?.text) || null // (askKey: nothing in the way of sending)
-  const takeSuggestion = () => {
-    if (!suggestion) return
-    onInteract?.()
-    const s = suggestion
-    setDraft(s)
-    requestAnimationFrame(() => {
-      const el = field.current
-      if (!el) return
-      el.focus()
-      el.selectionStart = el.selectionEnd = s.length
-    })
-  }
   const to = agent ? [agent.title?.trim().startsWith('<') ? '' : agent.title, agent.where].filter((x) => x && x !== '~').join(' · ') : ''
   // (A Codex at work takes a message into the turn under way, as its own
   // Enter does: it says so.)
   const steers = convo.bind?.agent === 'codex' && agent?.status === 'working'
-  // (Not its name: said by the bar above and its tab — the person's ask of 11-25, doc UI item 16.)
-  const fieldW = useWidth(fieldEl)
-  // (With a keyboard and room for it, the keys of what its two buttons did — gone there: T3 Code's way, the person's ask of 11-23.)
-  const keysSaid = !steers && fieldW >= 480 && matchMedia(KEYED_COMPOSER).matches // (as the buttons go: the same query — a touch laptop used with its trackpad too)
-  const placeholder = suggestion ?? (to ? t(steers ? 'convo.toPlaceholderSteer' : keysSaid ? 'convo.toPlaceholderKeys' : 'convo.toPlaceholder') : t('term.composerPlaceholder'))
-  useComposerFit(field, draft, placeholder, !!fieldEl)
   // Track a newly-begun session refresh (when a fresh NO_SESSION bind hits
   // agent_changed because the agent just opened its rollout/session file), so
   // the composer immediately stays disabled with live status until that refresh
@@ -7475,15 +7203,15 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     return () => clearTimeout(timer)
   }, [sentAt])
   // (The question's card in the box's place: the box, its stop too, out of sight.)
-  const askHides = !!(waits && replyTo && !answered && (convo.status === 'ready' || convo.status === 'none') && !draft.trim() && !up)
+  const askHides = !!(waits && replyTo && !answered && (convo.status === 'ready' || convo.status === 'none') && !hasNonEmptyDraft && !hasActiveUpload)
   const stopPlacement = resolveComposerStopPlacement({
     pi,
     canPress,
     askHides,
     sending,
     sentAt,
-    hasDraft: !!draft.trim(),
-    hasUpload: !!up,
+    hasDraft: hasNonEmptyDraft,
+    hasUpload: hasActiveUpload,
   })
   const stopNote = said?.what === 'stop' && said.bind === bindKey ? said.text : undefined
   const interruptDisabled = sending || !!(said?.busy && said.bind === bindKey)
@@ -7508,7 +7236,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     const queue = opts?.queue
     const expectedIdentity = opts?.expectedIdentity
     const effBlocked = opts?.ignoreClearedDraftBlocker ? blockedIgnoreDraft : blocked
-    if (fromComposer && dictation.busy) {
+    const composerUploadActive = !!composerRef.current?.hasActiveUpload()
+    if (fromComposer && composerRef.current?.isDictationBusy()) {
       const msg = t('speech.waitFinish')
       toast(msg, true)
       return Promise.resolve({ ok: false, status: 'rejected', error: msg })
@@ -7522,7 +7251,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     if (sending) {
       return Promise.resolve({ ok: false, status: 'rejected', error: t('broadcast.reason.sending') })
     }
-    if (fromComposer ? !rawText.trim() && !up : !rawText.trim()) {
+    if (fromComposer ? !rawText.trim() && !composerUploadActive : !rawText.trim()) {
       return Promise.resolve({ ok: false, status: 'rejected', error: t('convo.err.textInvalid') })
     }
     if (expectedIdentity) {
@@ -7543,7 +7272,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       if (fromComposer) toast(msg, true)
       return Promise.resolve({ ok: false, status: 'rejected', error: msg })
     }
-    if (fromComposer && up) {
+    if (fromComposer && composerUploadActive) {
       const msg = t('term.waitUpload')
       toast(msg, true) // (its path is not in the draft yet; nor, while it goes up, in an empty one)
       return Promise.resolve({ ok: false, status: 'rejected', error: msg })
@@ -7563,7 +7292,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       const clearComposerDraft = () => {
         const wentDraft = getDraft(draftKey) === was
         if (wentDraft) keepDraft(draftKey, '')
-        if (histPos.current === was) showSent(null)
+        if (composerRef.current?.getHistoryPos() === was) composerRef.current.showSent(null)
         return wentDraft
       }
       if (agyRoute.tier === 'A') {
@@ -7634,7 +7363,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             if (wentDraft && !getDraft(key).trim()) {
               keepDraft(key, was)
               if (draftKeyNow.current === key) {
-                setHistoryDraft((prev) => (prev && prev.key === key && !prev.text.trim() ? null : prev))
+                composerRef.current?.clearEmptyHistoryOverlay(key)
               }
             }
             const msg = errorText(e)
@@ -7653,7 +7382,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     const afterTs = last?.ts
     const at = Date.now()
     const account = authGen() // (signed out meanwhile: nothing of it is kept for the next account)
-    const focused = fromComposer && document.activeElement === field.current
+    const focused = fromComposer && !!composerRef.current?.isFocused()
     // It shows at once, as sending, so the box emptying is not all there is
     // to see while the gateway types it on the host; what became of it is
     // said when the answer comes.
@@ -7681,7 +7410,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     // back if the message is refused.
     const went = fromComposer && getDraft(draftKey) === was
     if (went) keepDraft(draftKey, '')
-    if (fromComposer && histPos.current === was) showSent(null) // (an entry sent again: the draft put aside is back)
+    if (fromComposer && composerRef.current?.getHistoryPos() === was) composerRef.current.showSent(null) // (an entry sent again: the draft put aside is back)
     // What was typed comes back to the box it was typed in, if nothing was
     // typed there since; shown again only while that box is the one in
     // front (another agent's is its own).
@@ -7697,8 +7426,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       const next = curDraft.trim() ? mergeResendDraft(curDraft, was) : was
       keepDraft(key, next)
       if (draftKeyNow.current === key) {
-        histPos.current = null
-        setHistoryDraft(null)
+        composerRef.current?.clearHistoryOverlay()
       }
     }
 
@@ -8029,14 +7757,13 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     return attemptSend(b, sentBind, !!opts?._autoContinued).finally(() => {
       setSending(false)
       // (Back to the box only from it, and only if the focus went nowhere meanwhile.)
-      const at = document.activeElement
-      if (focused && (!at || at === document.body || at === field.current)) field.current?.focus() // (null once another agent is shown)
+      if (focused) composerRef.current?.focusIfUnfocused()
     })
   }
   sendMessageRef.current = sendMessage
-  const send = (queue?: true) => {
-    void sendMessage(draft, { queue, fromComposer: true })
-  }
+  const sendFromComposer = useCallback((rawText: string, queue?: true) => {
+    void sendMessageRef.current(rawText, { queue, fromComposer: true })
+  }, [])
   const liveHandleRef = useRef<LiveAgentHandle>({
     sendDirect: (rawText, opts) => sendMessage(rawText, { queue: opts?.queue, queueIfBusy: opts?.queueIfBusy, expectedIdentity: opts?.expectedIdentity, fromComposer: false }),
     getLiveState: () => ({
@@ -8103,442 +7830,102 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       </div>
     </div>
   ) : (
-    // (A question over it: the box kept to a line, its tools back when it is typed in.)
-    // (The card asking is up: the box gives its room to the card — one line says why — rather than stand empty under it, as on a small phone it pushed the card's own buttons out of sight.)
-    <div
-      className={
-        'composer' +
-        (waits ? ' is-held' : '') +
-        (askHides ? ' is-asked' : '') +
-        (panelOpen ? ' is-paneled' : '') +
-        (composerDisabled && !askHides ? ' is-disabled' : '') +
-        (composerDisabled && !askHides && !draft.trim() && !up ? ' is-empty-draft' : '')
+    <ComposerBox
+      controllerRef={composerRef}
+      sid={sid}
+      hostId={cur.s.host_id}
+      curKey={cur.key}
+      tabId={tabId}
+      baseKey={baseKey}
+      draftKey={draftKey}
+      bindKey={bindKey}
+      userId={me?.id}
+      completionAgent={row?.a.agent ?? convo.bind?.agent ?? (agy ? 'agy' : codex ? 'codex' : 'claude')}
+      completionPane={herdr ? cur.pane : convo.bind?.pane}
+      cwd={row?.a.cwd}
+      active={active}
+      kActive={kActive}
+      herdr={herdr}
+      pi={pi}
+      codex={codex}
+      agy={agy}
+      notClaude={notClaude}
+      working={working}
+      agentStatus={agent?.status}
+      waits={waits}
+      answered={answered}
+      askHides={askHides}
+      panelOpen={panelOpen}
+      composerDisabled={composerDisabled}
+      composerBlock={composerBlock}
+      blocked={blocked}
+      blockedBannerActions={blockedBannerActions}
+      shutting={shutting}
+      standaloneExited={!!cur.s.standalone_exited}
+      canPress={canPress}
+      sending={sending}
+      sentAt={sentAt}
+      interruptDisabled={interruptDisabled}
+      stopNote={stopNote}
+      steers={steers}
+      to={to}
+      suggestion={suggestion}
+      hasQueuedMine={!!convo.queued?.some((q) => !q.note)}
+      canHostHistory={canHostHistory}
+      hostHistoryOpen={hostHistory}
+      isTouch={isTouch}
+      composerEnter={composerEnter}
+      enterKey={enterKey}
+      modEnter={modEnter}
+      sendKey={sendKey}
+      sendNowKey={sendNowKey}
+      sessionHistory={sessionHistory}
+      claudeCard={claudeCard}
+      hideClaudeCard={hideClaudeCard}
+      convoBindAgent={convo.bind?.agent}
+      pressBody={pressBody}
+      showDraftCard={showDraftCard}
+      activeBlocker={activeBlocker}
+      draftActionBusy={draftActionBusy}
+      draftCardError={draftCardError}
+      showInlineLive={showInlineLive}
+      showBlockerTerminal={showBlockerTerminal}
+      onInteract={onInteract}
+      onToast={toast}
+      onSend={sendFromComposer}
+      onPress={press}
+      onOpenTerminal={openTerminal}
+      onCloseDialog={closeDialog}
+      onSetBlockerMode={(targetMode) => setBlocker((cur) => (cur && cur.bind === bindKey ? { ...cur, mode: targetMode } : cur))}
+      onOpenLive={() => setLiveOf(bindKey)}
+      onCloseInlineLive={() => setLiveOf(null)}
+      onDismissBlocker={dismissBlocker}
+      onPanelSettled={() => {
+        convo.refresh()
+        readSessionsNow()
+      }}
+      onLiveSettled={() => {
+        convo.refresh()
+        readSessionsNow()
+        checkBlockerNow.current?.()
+      }}
+      onBlockerScreenObs={(b) =>
+        applyBlockerObs({
+          waits: liveUiNow.current.waits,
+          panelOpen: liveUiNow.current.panelOpen,
+          agentStatus: agentStatusNow.current,
+          logAdvanced: !!activeBlockerNow.current && endSeqNow.current > activeBlockerNow.current.openedEndSeq,
+          screenChecked: true,
+          screenBlocker: b ?? { code: '' },
+        })
       }
-    >
-      {claudeCard.card && !hideClaudeCard && (
-        <CardNotice
-          card={claudeCard.card}
-          stale={claudeCard.stale}
-          busyKey={claudeCard.busyKey}
-          error={claudeCard.error}
-          errorSeq={claudeCard.errorSeq}
-          onPress={(key) => {
-            onInteract?.()
-            return claudeCard.press(key)
-          }}
-        />
-      )}
-      {completion.list}
-      {/* (When the answer card replaces the composer box on empty draft, keep the compact status line above.) */}
-      {blocked && askHides && !(answered && (waits || agent?.status === 'blocked')) && (
-        <p className="agents-chat-why" role="status" aria-live="polite">
-          {blocked}
-        </p>
-      )}
-      {/* (Something written while it works: what will become of it, said while it is typed — the placeholder that said so is gone by then.) */}
-      {!blocked && draft.trim() && agent?.status === 'working' && <p className="agents-chat-why is-note is-queue-hint">{t(steers ? 'convo.steerNote' : 'convo.queueNote')}</p>}
-      {panelOpen && (
-        <PanelWindow
-          key={bindKey}
-          sid={sid}
-          agent={convo.bind?.agent}
-          active={active}
-          allowPty={herdr}
-          press={pressBody}
-          onSettled={() => {
-            convo.refresh()
-            readSessionsNow()
-          }}
-          onInput={onInteract}
-          onFull={() => openTerminal()}
-          toast={toast}
-        />
-      )}
-      {showDraftCard && activeBlocker?.draft && (
-        <DraftCard
-          draft={activeBlocker.draft}
-          busy={draftActionBusy}
-          error={draftCardError}
-          hasComposerText={hasComposerText}
-          onClearAndSend={clearDraftAndSend}
-          onSend={() => actOnDraft('send')}
-          onClear={() => actOnDraft('clear')}
-          onTerminal={() => setBlocker((cur) => (cur && cur.bind === bindKey ? { ...cur, mode: 'terminal' } : cur))}
-          onClose={dismissBlocker}
-        />
-      )}
-      {showInlineLive && (
-        <PanelWindow
-          key={'live ' + bindKey}
-          sid={sid}
-          agent={convo.bind?.agent}
-          active={active}
-          allowPty={herdr}
-          press={pressBody}
-          onSettled={() => {
-            convo.refresh()
-            readSessionsNow()
-            checkBlockerNow.current?.()
-          }}
-          onInput={onInteract}
-          toast={toast}
-          live={{
-            note: showBlockerTerminal && activeBlocker ? t(liveTerminalNoteKey(activeBlocker.reason)) : undefined,
-            onClose: showBlockerTerminal ? dismissBlocker : () => setLiveOf(null),
-            onFull: () => openTerminal(),
-            onBlocker: showBlockerTerminal
-              ? (b) =>
-                  applyBlockerObs({
-                    waits: liveUiNow.current.waits,
-                    panelOpen: liveUiNow.current.panelOpen,
-                    agentStatus: agentStatusNow.current,
-                    logAdvanced: !!activeBlockerNow.current && endSeqNow.current > activeBlockerNow.current.openedEndSeq,
-                    screenChecked: true,
-                    screenBlocker: b ?? { code: '' },
-                  })
-              : undefined,
-            letters: convo.bind?.agent === 'codex',
-          }}
-        />
-      )}
-      <DictationBar dictation={dictation} isTouch={isTouch} />
-      <SpeechNoticeDialog dictation={dictation} />
-      <div className={'composer-box' + (composerDisabled && !askHides ? ' is-disabled' : '')}>
-        {blocked && !askHides && (
-          <div className={'composer-blocked-bar is-' + (composerBlock.tone ?? 'waiting')} role="status" aria-live="polite">
-            <span className={'composer-blocked-dot' + (composerBlock.tone === 'progress' ? ' is-pulse' : '')} aria-hidden="true" />
-            <span className="composer-blocked-text">{blocked}</span>
-            {blockedBannerActions.showCloseMenu && (
-              <button type="button" className="btn btn-ghost btn-sm composer-blocked-act" disabled={shutting} onClick={closeDialog}>
-                {t('agents.closeMenu')}
-              </button>
-            )}
-            {blockedBannerActions.dismissedAction && (
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm composer-blocked-act"
-                onClick={() => {
-                  const targetMode = blockedBannerActions.dismissedAction!.targetMode
-                  setBlocker((cur) => (cur && cur.bind === bindKey ? { ...cur, mode: targetMode } : cur))
-                }}
-              >
-                {t(blockedBannerActions.dismissedAction.labelKey)}
-              </button>
-            )}
-            {blockedBannerActions.reloginInlineAction && (
-              <button type="button" className="btn btn-ghost btn-sm composer-blocked-act" onClick={() => setLiveOf(bindKey)}>
-                {t('agents.blockedAction.auth')}
-              </button>
-            )}
-            {composerBlock.showTerminalAction && !cur.s.standalone_exited && (
-              <button type="button" className="btn btn-ghost btn-sm composer-blocked-act" onClick={openTerminal}>
-                {t('convo.openTerminal')}
-              </button>
-            )}
-          </div>
-        )}
-        <AttachStrip
-          draft={draft}
-          sid={sid}
-          host={cur.s.host_id}
-          onRemove={(l) => setDraft(takeOut(draft, l))}
-          onOpen={(a) => (a.image ? (setViewSet(null), setViewing(a.path)) : setFilesAt(a.path))}
-          going={ups}
-          onRetry={retryUp}
-          onCancel={cancelUp}
-        />
-        <textarea
-          ref={fieldRef}
-          className="composer-input"
-          value={draft}
-          disabled={composerDisabled}
-          aria-label={t('term.composer')}
-          autoCapitalize="off"
-          autoCorrect="off"
-          spellCheck={false}
-          placeholder={composerDisabled ? '' : placeholder}
-          rows={1}
-          onChange={(e) => {
-            setDraft(e.target.value)
-            if (e.target.value.trim()) onInteract?.()
-          }} // (an entry edited is a draft of its own)
-          onSelect={() => completion.update()}
-          {...completion.field}
-          onBlur={() => {
-            takeSlash()
-            setTimeout(completion.update)
-          }}
-          onPaste={(e) => {
-            const files = [...(e.clipboardData?.files ?? [])]
-            if (files.length > 0) {
-              e.preventDefault()
-              void upload(files)
-              return
-            }
-            // A long paste goes in as a label, as in the terminal's composer; it is sent as the text.
-            // Any rich-text separators or disallowed control characters are silently normalized here.
-            const raw = e.clipboardData?.getData('text/plain') ?? ''
-            const text = normalizeSendText(raw)
-            // (One holding a file's label is not folded: the label stays one, its chip shown.)
-            const fold = (text.split('\n').length > PASTE_LINES || text.length > PASTE_CHARS) && !attachedIn(text).length
-            if (!fold && !needsPasteNormalize(raw)) return
-            e.preventDefault()
-            const el = e.currentTarget
-            const inserted = fold ? keepPaste(text, (n) => t('term.pasteLabel', { n, lines: text.split('\n').length })) : text
-            const s = el.selectionStart
-            const next = draft.slice(0, s) + inserted + draft.slice(el.selectionEnd)
-            setDraft(next)
-            if (next.trim()) onInteract?.()
-            requestAnimationFrame(() => field.current?.setSelectionRange(s + inserted.length, s + inserted.length))
-          }}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) return
-            if (dictation.visible && isDictationShortcut(e)) {
-              e.preventDefault()
-              dictation.toggle()
-              return
-            }
-            if (e.key === 'Escape' && dictation.handleEscape()) {
-              e.preventDefault()
-              return
-            }
-            if (e.key === 'Tab' && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && !draft && suggestion) {
-              e.preventDefault()
-              takeSuggestion()
-              return
-            }
-            if (e.key === 'Escape' && completion.open && takeSlash()) {
-              e.preventDefault()
-              return
-            }
-            if (completion.onKey(e)) return
-            // (Escape stops it, as in its terminal: from an empty box only, where it has no words to
-            // take back, and no panel over the page is what it would be meant for.)
-            // (A key held: for what it first closed, not on to stopping it.)
-            if (e.key === 'Escape' && !e.repeat && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && stopPlacement.escStops && !firstShown(ESC_HELD)) {
-              e.preventDefault()
-              press('stop')
-              return
-            }
-            const el = e.currentTarget
-            const dir = composerHistoryKeyDirection(
-              {
-                key: e.key,
-                shiftKey: e.shiftKey,
-                altKey: e.altKey,
-                metaKey: e.metaKey,
-                ctrlKey: e.ctrlKey,
-                isComposing: e.nativeEvent.isComposing,
-                keyCode: e.keyCode,
-                selectionStart: el.selectionStart,
-                selectionEnd: el.selectionEnd,
-                valueLength: el.value.length,
-              },
-              dictation.busy,
-            )
-            if (dir !== 0 && historyStep(dir)) {
-              e.preventDefault()
-            } else {
-              const act = composerEnterAction({
-                key: e.key,
-                code: e.code,
-                ctrlKey: e.ctrlKey,
-                metaKey: e.metaKey,
-                shiftKey: e.shiftKey,
-                altKey: e.altKey,
-                isMac,
-                hasKeyboard: hasKeyboardPointer(),
-                composerEnter,
-                agent: !notClaude ? 'claude' : agy ? 'agy' : 'other',
-                working,
-                hasDraft: !!draft.trim(),
-                hasUpload: !!up,
-                hasQueuedMine: !!convo.queued?.some((q) => !q.note),
-              })
-              if (act === 'send') {
-                e.preventDefault()
-                send()
-              } else if (act === 'sendNow') {
-                e.preventDefault()
-                send(true)
-              } else if (act === 'sendNowQueued') {
-                e.preventDefault()
-                if (canPress) press('now')
-              }
-            }
-          }}
-        />
-        <div className="composer-tools">
-          {/* (A phone: the three as one "+", its menu a sheet of large rows — workbench 11-23.) */}
-          <span className="composer-plus">
-            <Menu
-              label={t('composer.more')}
-              items={() => {
-                const recent = [...sessionHistory].reverse().slice(0, 5)
-                return [
-                  { label: t('term.upload'), icon: <Paperclip size={16} />, onSelect: () => fileRef.current?.click() },
-                  { label: t('term.commands'), icon: <SquareSlash size={16} />, onSelect: pressCommands },
-                  ...recent.map((h, i) => ({ label: h.trim().replace(/\s*\n\s*/g, ' ⏎ ').slice(0, 80), icon: i === 0 ? <History size={16} /> : <span className="menu-ic-gap" aria-hidden="true" />, separator: i === 0, onSelect: () => putBack(h) })),
-                  ...(canHostHistory ? [{ label: t('hostHistory.open'), icon: recent.length ? <span className="menu-ic-gap" aria-hidden="true" /> : <History size={16} />, separator: recent.length === 0, onSelect: () => setHostHistory(true) }] : []),
-                ]
-              }}
-              button={(open, toggle) => (
-                <button type="button" className="icon-btn" disabled={composerDisabled} aria-expanded={open} aria-haspopup="menu" onClick={toggle} aria-label={t('composer.more')} title={t('composer.more')}>
-                  <Plus size={20} />
-                </button>
-              )}
-            />
-          </span>
-          <span className="composer-tools-full">
-          <button type="button" className="icon-btn" disabled={composerDisabled} onClick={() => fileRef.current?.click()} aria-label={t('term.upload')} title={t('term.upload')}>
-            <Paperclip size={18} />
-          </button>
-          <Menu
-            label={t('term.history')}
-            note={sessionHistory.length === 0 ? t('convo.historyEmpty') : undefined}
-            items={() => [
-              ...[...sessionHistory].reverse().map((h) => ({
-                label: h.trim().replace(/\s*\n\s*/g, ' ⏎ ').slice(0, 80),
-                onSelect: () => putBack(h),
-              })),
-              // (What was sent anywhere on the host, from any device: Claude Code and Antigravity keep it.)
-              ...(canHostHistory ? [{ label: t('hostHistory.open'), separator: sessionHistory.length > 0, onSelect: () => setHostHistory(true) }] : []),
-            ]}
-            button={(open, toggle) => (
-              <button type="button" className="icon-btn composer-history-btn" disabled={composerDisabled} aria-expanded={open} onClick={toggle} aria-label={t('term.history')} title={t('term.history') + (isTouch ? '' : ' (↑)')}>
-                <History size={18} />
-              </button>
-            )}
-          />
-          <button
-            type="button"
-            className="icon-btn composer-slash-btn"
-            disabled={composerDisabled}
-            aria-haspopup="listbox"
-            aria-expanded={completion.open && draft.trimStart().startsWith('/')}
-            onMouseDown={(e) => e.preventDefault()} // (the box keeps the focus, and the list open)
-            onClick={pressCommands}
-            aria-label={t('term.commands')}
-            title={t('term.commands') + (isTouch ? '' : ' (/)')}
-          >
-            <SquareSlash size={18} />
-          </button>
-          </span>
-          {hostHistory && canHostHistory && (
-            <HostHistoryDialog
-              sid={sid}
-              cwd={row?.a.cwd}
-              agent={agy ? 'agy' : 'claude'}
-              onPick={(h) => {
-                setHostHistory(false)
-                putBack(h)
-              }}
-              onClose={() => setHostHistory(false)}
-            />
-          )}
-          <input
-            ref={fileRef}
-            type="file"
-            multiple
-            hidden
-            onChange={(e) => {
-              const files = [...(e.target.files ?? [])]
-              e.target.value = ''
-              if (files.length) void upload(files)
-            }}
-          />
-          <ComposerModelSlot shown={!waits && !askHides && !panelOpen && !composerDisabled} />
-          <MicButton dictation={dictation} isTouch={isTouch} disabled={composerDisabled} />
-          <div className="spacer" />
-          {suggestion && !draft && !hasKeyboardPointer() && (
-            <button type="button" className="btn btn-ghost composer-insert" onClick={takeSuggestion} title={suggestion}>
-              {t('term.useSuggestion')}
-            </button>
-          )}
-          {!blocked && hasKeyboardPointer() && (
-            <span className="composer-keys" aria-hidden="true">
-              {suggestion && !draft ? t('term.suggestionKey') + ' · ' : ''}
-              {composerEnter === 'send' ? t('term.composerKeysSend', { send: enterKey, newline: isMac ? 'Shift+Return' : 'Shift+Enter' }) : t('term.composerKeysNewline', { send: modEnter })}
-            </span>
-          )}
-          {(() => {
-            const tipAgent = codex ? 'codex' : agy ? 'agy' : !notClaude ? 'claude' : 'other'
-            const tipPlan = resolveComposerSendTips({
-              agent: tipAgent,
-              working,
-              hasDraft: !!draft.trim(),
-              hasUpload: !!up,
-              canShowAlt: !sending && !blocked && !up,
-              showShortcut: !isTouch,
-              sendKey,
-              sendNowKey,
-            })
-            const stopAttrs = resolveComposerStopAttrs({
-              interruptDisabled,
-              stopNote,
-              stopLabel: t('convo.stop'),
-              showEscHint: !isTouch && stopPlacement.escStops,
-            })
-            const showStop = stopPlacement.inComposer
-            const showPrimary = !showStop && tipPlan.showPrimary
-            const secondaryMenuItems: (MenuItem | null)[] = showPrimary
-              ? [
-                  tipPlan.alt
-                    ? {
-                        label: t(tipPlan.alt.labelKey),
-                        icon:
-                          tipPlan.alt.kind === 'queueAfter' ? (
-                            <ListPlus size={16} aria-hidden="true" />
-                          ) : (
-                            <CornerRightUp size={16} aria-hidden="true" />
-                          ),
-                        keys: tipPlan.alt.shortcut ? [tipPlan.alt.shortcut] : undefined,
-                        onSelect: () => send(true),
-                      }
-                    : null,
-                  stopPlacement.inHeaderMenu
-                    ? {
-                        label: t('convo.stop'),
-                        icon: <CircleStop size={16} aria-hidden="true" />,
-                        disabled: stopAttrs.disabled,
-                        title: stopNote,
-                        hint: stopNote,
-                        onSelect: () => press('stop'),
-                      }
-                    : null,
-                ]
-              : []
-            return (
-              <ComposerActionBtn
-                className={showStop ? 'composer-send is-stop' : 'composer-send' + (showPrimary && tipPlan.primaryShowLabel ? ' is-labeled' : '')}
-                ariaLabel={showStop ? stopAttrs.ariaLabel : showPrimary ? t(tipPlan.primaryLabelKey) : t('term.send')}
-                tip={showStop ? stopAttrs.title : showPrimary ? formatComposerSendTip(tipPlan, t) : ''}
-                disabled={showStop ? stopAttrs.disabled : !showPrimary || sending || !!blocked || (!draft.trim() && !up)}
-                guardMode={showStop ? 'stop' : 'send'}
-                guardScope={cur.key}
-                menuLabel={t('convo.sendMenu')}
-                menuItems={secondaryMenuItems}
-                onClick={showStop ? () => press('stop') : () => send()}
-              >
-                {showStop ? (
-                  <Square size={14} fill="currentColor" strokeWidth={0} aria-hidden="true" />
-                ) : (
-                  <>
-                    <ArrowUp size={showPrimary && tipPlan.primaryShowLabel ? 15 : 18} strokeWidth={2} aria-hidden="true" />
-                    {showPrimary && tipPlan.primaryShowLabel && (
-                      <span className="composer-send-label">{t(tipPlan.primaryLabelKey)}</span>
-                    )}
-                  </>
-                )}
-              </ComposerActionBtn>
-            )
-          })()}
-        </div>
-      </div>
-      {showClaudeBangHint({ draft, isClaude: !notClaude }) && (
-        <p className="agents-chat-why is-note is-below">{t('convo.bangHint')}</p>
-      )}
-    </div>
+      onActOnDraft={actOnDraft}
+      onClearDraftAndSend={clearDraftAndSend}
+      onHostHistoryOpenChange={setHostHistory}
+      onOpenAttachment={(a) => (a.image ? (setViewSet(null), setViewing(a.path)) : setFilesAt(a.path))}
+      onUploadingChange={onUploadingChange}
+      onHasActiveUploadChange={setHasActiveUpload}
+    />
   )
 
   // Closing one: its herdr pane, asked first (what runs there ends; its
@@ -9291,15 +8678,10 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         ? p.shown
         : p.text
     // (After what is in the box already, if anything — without duplicating content auto-putBack already restored.)
-    const liveDraft = getDraft(draftKeyNow.current) || draft
+    const liveDraft = getDraft(draftKeyNow.current) || (composerRef.current?.getLatestDraft() ?? '')
     const next = mergeResendDraft(liveDraft, raw, p.was)
-    setDraft(next)
-    requestAnimationFrame(() => {
-      const el = field.current
-      if (!el) return
-      el.focus()
-      el.selectionStart = el.selectionEnd = next.length
-    })
+    if (composerRef.current) composerRef.current.setDraftAndFocusEnd(next)
+    else keepDraft(draftKeyNow.current, next)
   }
   const stableResend = useCallback((id: number) => resendRef.current(id), [])
 
@@ -9405,13 +8787,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     if (draftKeyNow.current === targetDraftKey) {
       // P2-1: exit any active ↑ history-browsing overlay so the composer
       // immediately shows the withdrawn draft instead of a stale history item.
-      showSent(null)
-      requestAnimationFrame(() => {
-        const el = field.current
-        if (!el || draftKeyNow.current !== targetDraftKey) return
-        el.focus()
-        el.selectionStart = el.selectionEnd = next.length
-      })
+      composerRef.current?.showSent(null)
+      composerRef.current?.focusAt(next.length, targetDraftKey)
     }
     convo.refresh()
     return 'ok'
@@ -9477,7 +8854,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         e.preventDefault()
         setDragOver(false)
         const files = [...e.dataTransfer.files]
-        if (files.length) void upload(files)
+        if (files.length) composerRef.current?.uploadFiles(files)
       }}
     >
     {dragOver && <div className="term-drop">{t('term.dropHint')}</div>}
@@ -9596,7 +8973,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
                 }
               }}
               onFocusComposer={() => {
-                if (activeNow.current) requestAnimationFrame(() => field.current?.focus())
+                if (activeNow.current) requestAnimationFrame(() => composerRef.current?.focus())
               }}
               waitSince={cur.row && !cur.row.lost && cur.row.a.since ? cur.row.a.since : undefined}
             />
@@ -9723,14 +9100,10 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       // (The session card's request of the agent: in the composer to be read and sent — after a draft there, never over it.)
       onDraft={pi ? undefined : (text) => {
         onInteract?.()
-        const d = field.current ? field.current.value : draft
-        setDraft(d.trim() ? d.replace(/\s*$/, '\n\n') + text : text)
-        requestAnimationFrame(() => {
-          const f = field.current
-          if (!f) return
-          f.focus()
-          f.setSelectionRange(f.value.length, f.value.length)
-        })
+        const d = composerRef.current ? composerRef.current.getLatestDraft() : getDraft(draftKeyNow.current)
+        const next = d.trim() ? d.replace(/\s*$/, '\n\n') + text : text
+        if (composerRef.current) composerRef.current.setDraftAndFocusEnd(next)
+        else keepDraft(draftKeyNow.current, next)
       }}
       onForkAt={canForkHere ? stableForkHere : undefined}
       forkWhole={cur.row ? cur.row.status === 'idle' || cur.row.status === 'done' : cur.s.persistence === 'tmux' && (agent?.status === 'idle' || agent?.status === 'done')}
@@ -9834,7 +9207,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     {rewinding && (
       <RewindDialog
         target={rewinding}
-        hasDraft={shouldWarnRewindDraft(rewinding.draftKey === draftKey ? draft : getDraft(rewinding.draftKey), rewinding.text)}
+        hasDraft={shouldWarnRewindDraft(rewinding.draftKey === draftKey ? (composerRef.current ? composerRef.current.getLatestDraft() : getDraft(rewinding.draftKey)) : getDraft(rewinding.draftKey), rewinding.text)}
         onRefresh={() => convo.refresh()}
         onDone={(text, warning, restoredFiles, images, missingImages, origin) => {
           onInteract?.()
@@ -9852,14 +9225,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           setRewinding(null)
           keepDraft(key, restoredDraft)
           if (draftKeyNow.current === key) {
-            histPos.current = null
-            setHistoryDraft(null)
-            requestAnimationFrame(() => {
-              const f = field.current
-              if (!f) return
-              f.focus()
-              f.setSelectionRange(f.value.length, f.value.length)
-            })
+            composerRef.current?.clearHistoryOverlay()
+            composerRef.current?.focusAtEnd()
           }
           convo.refresh()
           const restore =
@@ -9869,14 +9236,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
                   run: () => {
                     keepDraft(key, prevDraft)
                     if (draftKeyNow.current === key) {
-                      histPos.current = null
-                      setHistoryDraft(null)
-                      requestAnimationFrame(() => {
-                        const f = field.current
-                        if (!f) return
-                        f.focus()
-                        f.setSelectionRange(f.value.length, f.value.length)
-                      })
+                      composerRef.current?.clearHistoryOverlay()
+                      composerRef.current?.focusAtEnd()
                     }
                   },
                 }
@@ -9964,6 +9325,1002 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     </div>
   )
 }
+
+interface ComposerBoxProps {
+  controllerRef: React.RefObject<ComposerController | null>
+  sid: string
+  hostId: number
+  curKey: string
+  tabId?: string
+  baseKey: string
+  draftKey: string
+  bindKey: string
+  userId: number | null | undefined
+  completionAgent: string
+  completionPane?: string
+  cwd?: string
+  active: boolean
+  kActive: boolean
+  herdr: boolean
+  pi: boolean
+  codex: boolean
+  agy: boolean
+  notClaude: boolean
+  working: boolean
+  agentStatus?: AgentStatus
+  waits: boolean
+  answered: boolean
+  askHides: boolean
+  panelOpen: boolean
+  composerDisabled: boolean
+  composerBlock: ReturnType<typeof resolveComposerBlockState>
+  blocked: string | null
+  blockedBannerActions: ReturnType<typeof resolveBlockedBannerActions>
+  shutting: boolean
+  standaloneExited: boolean
+  canPress: boolean
+  sending: boolean
+  sentAt: number
+  interruptDisabled: boolean
+  stopNote?: string
+  steers: boolean
+  to: string
+  suggestion: string | null
+  hasQueuedMine: boolean
+  canHostHistory: boolean
+  hostHistoryOpen: boolean
+  isTouch: boolean
+  composerEnter: string
+  enterKey: string
+  modEnter: string
+  sendKey: string
+  sendNowKey: string
+  sessionHistory: readonly string[]
+  claudeCard: ReturnType<typeof useClaudeCard>
+  hideClaudeCard: boolean
+  convoBindAgent?: string
+  pressBody: () => { pane: string; pid: number; start: number; session: string }
+  showDraftCard: boolean
+  activeBlocker: TerminalBlockerState | null
+  draftActionBusy: '' | 'send' | 'clear' | 'clear_and_send'
+  draftCardError: string
+  showInlineLive: boolean
+  showBlockerTerminal: boolean
+  onInteract?: () => void
+  onToast: (msg: string, err?: boolean, action?: ToastAction) => void
+  onSend: (rawText: string, queue?: true) => void
+  onPress: (what: 'stop' | 'now') => void
+  onOpenTerminal: () => void
+  onCloseDialog: () => void
+  onSetBlockerMode: (mode: 'draft_card' | 'terminal') => void
+  onOpenLive: () => void
+  onCloseInlineLive: () => void
+  onDismissBlocker: () => void
+  onPanelSettled: () => void
+  onLiveSettled: () => void
+  onBlockerScreenObs: (b?: ScreenBlocker | null) => void
+  onActOnDraft: (action: 'send' | 'clear') => void
+  onClearDraftAndSend: () => void
+  onHostHistoryOpenChange: (open: boolean) => void
+  onOpenAttachment: (a: { path: string; image: boolean }) => void
+  onUploadingChange?: (tabId: string, active: boolean) => void
+  onHasActiveUploadChange: (hasActive: boolean) => void
+}
+
+// Isolated composer subtree: owns high-frequency draft text subscription,
+// history browsing, completion, voice dictation, textarea autosizing, and
+// attachment upload queue so typing, IME composition, and cursor movement
+// re-render ONLY ComposerBox without touching AgentChat or ConversationView.
+const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
+  const {
+    controllerRef,
+    sid,
+    hostId,
+    curKey,
+    tabId,
+    baseKey,
+    draftKey,
+    bindKey,
+    userId,
+    completionAgent,
+    completionPane,
+    cwd,
+    active,
+    kActive,
+    herdr,
+    pi,
+    codex,
+    agy,
+    notClaude,
+    working,
+    agentStatus,
+    waits,
+    answered,
+    askHides,
+    panelOpen,
+    composerDisabled,
+    composerBlock,
+    blocked,
+    blockedBannerActions,
+    shutting,
+    standaloneExited,
+    canPress,
+    sending,
+    sentAt,
+    interruptDisabled,
+    stopNote,
+    steers,
+    to,
+    suggestion,
+    hasQueuedMine,
+    canHostHistory,
+    hostHistoryOpen,
+    isTouch,
+    composerEnter,
+    enterKey,
+    modEnter,
+    sendKey,
+    sendNowKey,
+    sessionHistory,
+    claudeCard,
+    hideClaudeCard,
+    convoBindAgent,
+    pressBody,
+    showDraftCard,
+    activeBlocker,
+    draftActionBusy,
+    draftCardError,
+    showInlineLive,
+    showBlockerTerminal,
+    onInteract,
+    onToast,
+    onSend,
+    onPress,
+    onOpenTerminal,
+    onCloseDialog,
+    onSetBlockerMode,
+    onOpenLive,
+    onCloseInlineLive,
+    onDismissBlocker,
+    onPanelSettled,
+    onLiveSettled,
+    onBlockerScreenObs,
+    onActOnDraft,
+    onClearDraftAndSend,
+    onHostHistoryOpenChange,
+    onOpenAttachment,
+    onUploadingChange,
+    onHasActiveUploadChange,
+  } = props
+
+  const draftKeyNow = useRef(draftKey)
+  draftKeyNow.current = draftKey
+  const subscribeStoredDraft = useCallback(
+    (onChange: () => void) => subscribeDraftKey(draftKey, onChange),
+    [draftKey],
+  )
+  const getStoredDraft = useCallback(() => getDraft(draftKey), [draftKey])
+  const storedDraft = useSyncExternalStore(subscribeStoredDraft, getStoredDraft, getStoredDraft)
+  // Local state holds ONLY the temporary history-browsing override; normal drafts
+  // live solely in drafts.ts via useSyncExternalStore so hidden <Activity> resume
+  // and tmux pane-binding key switches always reflect the live snapshot.
+  const [historyDraft, setHistoryDraft] = useState<{ key: string; text: string } | null>(null)
+  const draft = historyDraft && historyDraft.key === draftKey ? historyDraft.text : storedDraft
+  const draftNow = useRef(draft)
+  draftNow.current = draft
+  useEffect(() => {
+    showDraft(draftKey, draft)
+    return () => showDraft(draftKey, '')
+  }, [draftKey, draft])
+
+  const histPos = useRef<string | null>(null)
+  const setDraft = useCallback((s: string) => {
+    const k = draftKeyNow.current
+    histPos.current = null
+    draftNow.current = s
+    setHistoryDraft(null)
+    keepDraft(k, s)
+  }, [])
+  const showSent = useCallback((h: string | null) => {
+    const k = draftKeyNow.current
+    if (h === null) {
+      histPos.current = null
+      draftNow.current = getDraft(k)
+      setHistoryDraft(null)
+      return
+    }
+    if (histPos.current === null) keepDraft(k, getDraft(k))
+    histPos.current = h
+    draftNow.current = h
+    setHistoryDraft({ key: k, text: h })
+  }, [])
+
+  const field = useRef<HTMLTextAreaElement>(null)
+  const [fieldEl, setFieldEl] = useState<HTMLTextAreaElement | null>(null)
+  const fieldRef = useCallback((el: HTMLTextAreaElement | null) => {
+    field.current = el
+    setFieldEl(el)
+  }, [])
+  const onInteractRef = useRef(onInteract)
+  onInteractRef.current = onInteract
+  const onToastRef = useRef(onToast)
+  onToastRef.current = onToast
+  const dictation = useDictation({
+    target: 'chat',
+    enabled: !pi,
+    userId,
+    draftKey,
+    draft,
+    setDraft,
+    fieldRef: field,
+    onBeforeInsert: () => onInteractRef.current?.(),
+    onToast,
+  })
+  const dictationBusyRef = useRef(dictation.busy)
+  dictationBusyRef.current = dictation.busy
+  const putBack = (h: string) => {
+    if (dictation.busy) return onToast(t('speech.waitFinish'), true)
+    showSent(h)
+    requestAnimationFrame(() => {
+      const el = field.current
+      if (!el) return
+      el.focus()
+      el.selectionStart = el.selectionEnd = h.length
+    })
+  }
+  const completion = useCompletion({ sessionId: sid, field, draft, setDraft, agent: completionAgent, pane: completionPane })
+
+  // The commands button: a "/" put where a command goes, for the list that opens on one (the
+  // same as typed: typing on narrows it). With words in the box it goes in front of them, the
+  // command they are then for; given up (pressed again, Escape, the box left) that "/" goes.
+  const slashPut = useRef(false)
+  const takeSlash = () => {
+    const left = slashPut.current ? unslash(draft) : null
+    slashPut.current = false
+    if (left === null) return false
+    setDraft(left)
+    requestAnimationFrame(() => field.current?.setSelectionRange(left.length, left.length))
+    return true
+  }
+  const pressCommands = () => {
+    const el = field.current
+    if (!el) return
+    const inIt = document.activeElement === el
+    el.focus() // (now, in the press: a phone opens its keyboard only from one)
+    if (inIt && draft === '/') {
+      slashPut.current = false
+      return setDraft('')
+    }
+    if (inIt && takeSlash()) return
+    // (A command already there: its word, to change it. A path is not one.)
+    const word = /^\s*\/[^\s/]*(?=\s|$)/.exec(draft)
+    if (!word) {
+      setDraft(draft ? '/ ' + draft : '/')
+      slashPut.current = true
+    }
+    const caret = word ? word[0].length : 1
+    requestAnimationFrame(() => {
+      el.setSelectionRange(caret, caret)
+      completion.update()
+    })
+  }
+
+  // (A panel shut, its screen having had the keys: the box has them again; not
+  // where the focus has gone somewhere since.)
+  const panelWas = useRef(false)
+  useEffect(() => {
+    if (panelWas.current && !panelOpen && hasKeyboardPointer() && (document.activeElement === document.body || !document.activeElement)) field.current?.focus({ preventScroll: true })
+    panelWas.current = panelOpen
+  }, [panelOpen])
+  // (Another agent picked with the keyboard, or the page back in front: its
+  // box takes the keys, as the terminal's does. Not from a dialog over it.)
+  useEffect(() => {
+    if (!kActive || !hasKeyboardPointer()) return
+    const frame = requestAnimationFrame(() => {
+      const at = document.activeElement
+      if ((!at || at === document.body) && !modalShown()) field.current?.focus()
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [kActive])
+
+  // (From what finishes later — a file gone up, behind or not —: the box as it is now, not as it was when it began — review 8.)
+  const insertNow = useRef<{ key: string; insert: (text: string) => void } | null>(null)
+  const insert = (text: string) => {
+    const el = field.current
+    // (No box — its tab behind —: the draft as kept, not as last drawn — one gone through history then shown — review 10.)
+    const d = el ? el.value : getDraft(draftKeyNow.current)
+    // (Where the person is typing; else — a file come up after a tap elsewhere, a retry — at its end.)
+    const typing = !!el && document.activeElement === el
+    const a = typing ? el.selectionStart : d.length
+    const b = typing ? el.selectionEnd : a
+    setDraft(d.slice(0, a) + text + d.slice(b))
+    requestAnimationFrame(() => {
+      const f = field.current
+      if (!f) return
+      // (Not taken from where the person went meanwhile, an answer's box say: only from the composer, or nowhere.)
+      const at = document.activeElement
+      if (at && at !== document.body && !f.closest('.composer')?.contains(at)) return
+      f.focus()
+      f.setSelectionRange(a + text.length, a + text.length)
+    })
+  }
+  useLayoutEffect(() => void (insertNow.current = { key: draftKey, insert }))
+
+  // Files (picked, pasted, dropped) go up to the host one at a time, each
+  // path then put in the draft for the agent to read.
+  const [ups, setUpsRaw] = useState<(Going & { file: File; forKey: string; abort?: AbortController })[]>([])
+  const upsRef = useRef(ups)
+  upsRef.current = ups
+  const tabIdRef = useRef(tabId)
+  const onUploadingChangeRef = useRef(onUploadingChange)
+  onUploadingChangeRef.current = onUploadingChange
+  const composerAlive = useRef(true)
+  const upAbort = useRef<AbortController | null>(null)
+  const setUps = useCallback((nextOrFn: (Going & { file: File; forKey: string; abort?: AbortController })[] | ((prev: (Going & { file: File; forKey: string; abort?: AbortController })[]) => (Going & { file: File; forKey: string; abort?: AbortController })[])) => {
+    setUpsRaw((prev) => {
+      const next = typeof nextOrFn === 'function' ? nextOrFn(prev) : nextOrFn
+      upsRef.current = next
+      const tid = tabIdRef.current
+      if (tid) {
+        const hasActive = next.some((u) => u.state === 'wait' || u.state === 'going')
+        queueMicrotask(() => {
+          onUploadingChangeRef.current?.(tid, composerAlive.current && upsRef.current.some((u) => u.state === 'wait' || u.state === 'going'))
+        })
+        if (hasActive) onUploadingChangeRef.current?.(tid, true)
+      }
+      return next
+    })
+  }, [])
+  useEffect(() => {
+    const prevTid = tabIdRef.current
+    tabIdRef.current = tabId
+    if (prevTid && prevTid !== tabId) {
+      onUploadingChangeRef.current?.(prevTid, false)
+    }
+    if (tabId) {
+      onUploadingChangeRef.current?.(tabId, upsRef.current.some((u) => u.state === 'wait' || u.state === 'going'))
+    }
+  }, [tabId])
+  const up = ups.find((u) => u.state !== 'failed') ?? null // (still to go up: sending waits)
+  const hasUp = !!up
+  const upNow = useRef(up)
+  upNow.current = up
+  useEffect(() => {
+    onHasActiveUploadChange(hasUp)
+  }, [hasUp, onHasActiveUploadChange])
+  const upN = useRef(0)
+  const fileRef = useRef<HTMLInputElement>(null)
+  const kept = useWhenGone()
+  const offTransferRef = useRef<(() => void) | null>(null)
+  useEffect(() => {
+    composerAlive.current = true
+    kept.back()
+    if (!offTransferRef.current) {
+      offTransferRef.current = registerReloadBlocker('transfer', () => upsRef.current.some((u) => u.state === 'wait' || u.state === 'going'))
+    }
+    // (Sent to a tab behind: what is going goes on up, the next after it — review 7; let go from there, stopped.)
+    return () =>
+      kept.gone(() => {
+        composerAlive.current = false
+        upAbort.current?.abort()
+        if (tabIdRef.current) onUploadingChangeRef.current?.(tabIdRef.current, false)
+        offTransferRef.current?.()
+        offTransferRef.current = null
+      })
+  }, [kept])
+  const lastKey = useRef(draftKey)
+  useEffect(() => {
+    const was = lastKey.current
+    if (was === draftKey) return
+    lastKey.current = draftKey
+    histPos.current = null
+    setHistoryDraft(null)
+    const hadSlash = slashPut.current
+    slashPut.current = false
+    upAbort.current?.abort() // (what goes up has its path for the agent before)
+    setUps([])
+    // (Its pane first known: what was typed before was for it.)
+    migrateDraftOnKeyChange({
+      prevKey: was,
+      nextKey: draftKey,
+      baseKey,
+      read: getDraft,
+      write: keepDraft,
+      clearSlash: unslash,
+      hadSlashPut: hadSlash,
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftKey])
+  useEffect(
+    () => () => {
+      // (Another agent shown: drop only the history browsing overlay; stored
+      // drafts live in drafts.ts and resume automatically via useSyncExternalStore.)
+      if (histPos.current !== null) setHistoryDraft(null)
+      histPos.current = null
+    },
+    [],
+  )
+  const upload = useCallback((files: File[]) => {
+    if (files.length) onInteractRef.current?.()
+    const forKey = draftKeyNow.current // (its path is for this agent's draft only)
+    setUps((l) => [
+      ...l,
+      ...files.map((f) => {
+        const name = f.name || 'image'
+        return { id: ++upN.current, name, image: /^image\//.test(f.type) || PICTURE_PATH.test(name), size: f.size, p: 0, state: 'wait' as const, file: f, forKey }
+      }),
+    ])
+  }, [setUps])
+  // (The next one up, once none is going.)
+  useEffect(() => {
+    if (ups.some((u) => u.state === 'going')) return
+    const u = ups.find((x) => x.state === 'wait')
+    if (!u) return
+    if (lastKey.current !== u.forKey) return setUps((l) => l.filter((x) => x.forKey === lastKey.current))
+    const abort = new AbortController()
+    upAbort.current = abort
+    const mine = (f: (x: (typeof ups)[number]) => (typeof ups)[number] | null) => setUps((l) => l.flatMap((x) => (x.id === u.id ? (f(x) ?? []) : [x])))
+    mine((x) => ({ ...x, state: 'going', p: 0, error: undefined, abort }))
+    uploadFile(sid, u.file, (p) => mine((x) => ({ ...x, p })), abort.signal).then(
+      (r) => {
+        if (!composerAlive.current) return
+        mine(() => null)
+        const quoted = r.prefix === '@' ? geminiPath(r.path) : shellPath(r.path)
+        if (lastKey.current !== u.forKey) return
+        // (In the draft as a label, a chip over the box; sent as the path.)
+        const into = insertNow.current
+        if (!into || into.key !== u.forKey) return
+        if (quoted) into.insert(attach(u.file, r.path, quoted, hostId) + ' ')
+        else onToastRef.current(r.path)
+      },
+      (e) => {
+        if (!composerAlive.current) return
+        if (e instanceof ApiError && e.code === 'aborted') return mine(() => null) // (taken out, or another agent shown)
+        mine((x) => ({ ...x, state: 'failed', error: errorText(e), abort: undefined }))
+      },
+    )
+  }, [ups, sid, hostId, setUps])
+  const retryUp = (id: number) => setUps((l) => l.map((x) => (x.id === id ? { ...x, state: 'wait', p: 0, error: undefined } : x)))
+  const cancelUp = (id: number) =>
+    setUps((l) => {
+      l.find((x) => x.id === id)?.abort?.abort()
+      return l.filter((x) => x.id !== id)
+    })
+
+  // Expose imperative controller so AgentChat can read/update/focus drafts
+  // without subscribing to high-frequency draft text.
+  useImperativeHandle(
+    controllerRef,
+    () => ({
+      getLatestDraft: () => (field.current ? field.current.value : draftNow.current),
+      setDraft,
+      setDraftAndFocusEnd: (text: string) => {
+        setDraft(text)
+        requestAnimationFrame(() => {
+          const el = field.current
+          if (!el) return
+          el.focus()
+          el.selectionStart = el.selectionEnd = text.length
+        })
+      },
+      showSent,
+      clearHistoryOverlay: () => {
+        histPos.current = null
+        setHistoryDraft(null)
+      },
+      clearEmptyHistoryOverlay: (forKey: string) => {
+        setHistoryDraft((prev) => (prev && prev.key === forKey && !prev.text.trim() ? null : prev))
+      },
+      getHistoryPos: () => histPos.current,
+      focus: (opts?: FocusOptions) => {
+        field.current?.focus(opts)
+      },
+      focusAt: (pos: number, expectedKey?: string) => {
+        requestAnimationFrame(() => {
+          const el = field.current
+          if (!el || (expectedKey !== undefined && draftKeyNow.current !== expectedKey)) return
+          el.focus()
+          el.selectionStart = el.selectionEnd = pos
+        })
+      },
+      focusAtEnd: () => {
+        requestAnimationFrame(() => {
+          const f = field.current
+          if (!f) return
+          f.focus()
+          f.setSelectionRange(f.value.length, f.value.length)
+        })
+      },
+      focusIfUnfocused: () => {
+        const at = document.activeElement
+        if (!at || at === document.body || at === field.current) field.current?.focus()
+      },
+      isFocused: () => document.activeElement === field.current,
+      insert: (text: string) => {
+        const into = insertNow.current
+        if (into) into.insert(text)
+        else {
+          const k = draftKeyNow.current
+          keepDraft(k, getDraft(k) + text)
+        }
+      },
+      uploadFiles: upload,
+      hasActiveUpload: () => !!upNow.current,
+      isDictationBusy: () => dictationBusyRef.current,
+    }),
+    [setDraft, showSent, upload],
+  )
+
+  // Going through what was sent in this session (Up at the box's start, Down at its end).
+  const historyStep = (dir: -1 | 1): boolean => {
+    if (dictation.busy) return false
+    const res = stepComposerHistory({
+      history: sessionHistory,
+      currentPos: histPos.current,
+      stashedDraft: getDraft(draftKey),
+      dir,
+    })
+    if (!res.handled) return false
+    if (!res.changed) return true
+    showSent(res.nextPos)
+    requestAnimationFrame(() => {
+      const el = field.current
+      if (el) el.selectionStart = el.selectionEnd = res.caret
+    })
+    return true
+  }
+  const takeSuggestion = () => {
+    if (!suggestion) return
+    onInteract?.()
+    const s = suggestion
+    setDraft(s)
+    requestAnimationFrame(() => {
+      const el = field.current
+      if (!el) return
+      el.focus()
+      el.selectionStart = el.selectionEnd = s.length
+    })
+  }
+  // (Not its name: said by the bar above and its tab — the person's ask of 11-25, doc UI item 16.)
+  const fieldW = useWidth(fieldEl)
+  // (With a keyboard and room for it, the keys of what its two buttons did — gone there: T3 Code's way, the person's ask of 11-23.)
+  const keysSaid = !steers && fieldW >= 480 && matchMedia(KEYED_COMPOSER).matches // (as the buttons go: the same query — a touch laptop used with its trackpad too)
+  const placeholder = suggestion ?? (to ? t(steers ? 'convo.toPlaceholderSteer' : keysSaid ? 'convo.toPlaceholderKeys' : 'convo.toPlaceholder') : t('term.composerPlaceholder'))
+  useComposerFit(field, draft, placeholder, !!fieldEl)
+
+  const hasComposerText = Boolean(draft.trim() && !up)
+  const stopPlacement = resolveComposerStopPlacement({
+    pi,
+    canPress,
+    askHides,
+    sending,
+    sentAt,
+    hasDraft: !!draft.trim(),
+    hasUpload: !!up,
+  })
+  const send = (queue?: true) => {
+    onSend(draft, queue)
+  }
+
+  // (A question over it: the box kept to a line, its tools back when it is typed in.)
+  // (The card asking is up: the box gives its room to the card — one line says why — rather than stand empty under it, as on a small phone it pushed the card's own buttons out of sight.)
+  return (
+    <div
+      className={
+        'composer' +
+        (waits ? ' is-held' : '') +
+        (askHides ? ' is-asked' : '') +
+        (panelOpen ? ' is-paneled' : '') +
+        (composerDisabled && !askHides ? ' is-disabled' : '') +
+        (composerDisabled && !askHides && !draft.trim() && !up ? ' is-empty-draft' : '')
+      }
+    >
+      {claudeCard.card && !hideClaudeCard && (
+        <CardNotice
+          card={claudeCard.card}
+          stale={claudeCard.stale}
+          busyKey={claudeCard.busyKey}
+          error={claudeCard.error}
+          errorSeq={claudeCard.errorSeq}
+          onPress={(key) => {
+            onInteract?.()
+            return claudeCard.press(key)
+          }}
+        />
+      )}
+      {completion.list}
+      {/* (When the answer card replaces the composer box on empty draft, keep the compact status line above.) */}
+      {blocked && askHides && !(answered && (waits || agentStatus === 'blocked')) && (
+        <p className="agents-chat-why" role="status" aria-live="polite">
+          {blocked}
+        </p>
+      )}
+      {/* (Something written while it works: what will become of it, said while it is typed — the placeholder that said so is gone by then.) */}
+      {!blocked && draft.trim() && agentStatus === 'working' && <p className="agents-chat-why is-note is-queue-hint">{t(steers ? 'convo.steerNote' : 'convo.queueNote')}</p>}
+      {panelOpen && (
+        <PanelWindow
+          key={bindKey}
+          sid={sid}
+          agent={convoBindAgent}
+          active={active}
+          allowPty={herdr}
+          press={pressBody}
+          onSettled={onPanelSettled}
+          onInput={onInteract}
+          onFull={onOpenTerminal}
+          toast={onToast}
+        />
+      )}
+      {showDraftCard && activeBlocker?.draft && (
+        <DraftCard
+          draft={activeBlocker.draft}
+          busy={draftActionBusy}
+          error={draftCardError}
+          hasComposerText={hasComposerText}
+          onClearAndSend={onClearDraftAndSend}
+          onSend={() => onActOnDraft('send')}
+          onClear={() => onActOnDraft('clear')}
+          onTerminal={() => onSetBlockerMode('terminal')}
+          onClose={onDismissBlocker}
+        />
+      )}
+      {showInlineLive && (
+        <PanelWindow
+          key={'live ' + bindKey}
+          sid={sid}
+          agent={convoBindAgent}
+          active={active}
+          allowPty={herdr}
+          press={pressBody}
+          onSettled={onLiveSettled}
+          onInput={onInteract}
+          toast={onToast}
+          live={{
+            note: showBlockerTerminal && activeBlocker ? t(liveTerminalNoteKey(activeBlocker.reason)) : undefined,
+            onClose: showBlockerTerminal ? onDismissBlocker : onCloseInlineLive,
+            onFull: onOpenTerminal,
+            onBlocker: showBlockerTerminal ? onBlockerScreenObs : undefined,
+            letters: convoBindAgent === 'codex',
+          }}
+        />
+      )}
+      <DictationBar dictation={dictation} isTouch={isTouch} />
+      <SpeechNoticeDialog dictation={dictation} />
+      <div className={'composer-box' + (composerDisabled && !askHides ? ' is-disabled' : '')}>
+        {blocked && !askHides && (
+          <div className={'composer-blocked-bar is-' + (composerBlock.tone ?? 'waiting')} role="status" aria-live="polite">
+            <span className={'composer-blocked-dot' + (composerBlock.tone === 'progress' ? ' is-pulse' : '')} aria-hidden="true" />
+            <span className="composer-blocked-text">{blocked}</span>
+            {blockedBannerActions.showCloseMenu && (
+              <button type="button" className="btn btn-ghost btn-sm composer-blocked-act" disabled={shutting} onClick={onCloseDialog}>
+                {t('agents.closeMenu')}
+              </button>
+            )}
+            {blockedBannerActions.dismissedAction && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm composer-blocked-act"
+                onClick={() => onSetBlockerMode(blockedBannerActions.dismissedAction!.targetMode)}
+              >
+                {t(blockedBannerActions.dismissedAction.labelKey)}
+              </button>
+            )}
+            {blockedBannerActions.reloginInlineAction && (
+              <button type="button" className="btn btn-ghost btn-sm composer-blocked-act" onClick={onOpenLive}>
+                {t('agents.blockedAction.auth')}
+              </button>
+            )}
+            {composerBlock.showTerminalAction && !standaloneExited && (
+              <button type="button" className="btn btn-ghost btn-sm composer-blocked-act" onClick={onOpenTerminal}>
+                {t('convo.openTerminal')}
+              </button>
+            )}
+          </div>
+        )}
+        <AttachStrip
+          draft={draft}
+          sid={sid}
+          host={hostId}
+          onRemove={(l) => setDraft(takeOut(draft, l))}
+          onOpen={onOpenAttachment}
+          going={ups}
+          onRetry={retryUp}
+          onCancel={cancelUp}
+        />
+        <textarea
+          ref={fieldRef}
+          className="composer-input"
+          value={draft}
+          disabled={composerDisabled}
+          aria-label={t('term.composer')}
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+          placeholder={composerDisabled ? '' : placeholder}
+          rows={1}
+          onChange={(e) => {
+            setDraft(e.target.value)
+            if (e.target.value.trim()) onInteract?.()
+          }} // (an entry edited is a draft of its own)
+          onSelect={() => completion.update()}
+          {...completion.field}
+          onBlur={() => {
+            takeSlash()
+            setTimeout(completion.update)
+          }}
+          onPaste={(e) => {
+            const files = [...(e.clipboardData?.files ?? [])]
+            if (files.length > 0) {
+              e.preventDefault()
+              void upload(files)
+              return
+            }
+            // A long paste goes in as a label, as in the terminal's composer; it is sent as the text.
+            // Any rich-text separators or disallowed control characters are silently normalized here.
+            const raw = e.clipboardData?.getData('text/plain') ?? ''
+            const text = normalizeSendText(raw)
+            // (One holding a file's label is not folded: the label stays one, its chip shown.)
+            const fold = (text.split('\n').length > PASTE_LINES || text.length > PASTE_CHARS) && !attachedIn(text).length
+            if (!fold && !needsPasteNormalize(raw)) return
+            e.preventDefault()
+            const el = e.currentTarget
+            const inserted = fold ? keepPaste(text, (n) => t('term.pasteLabel', { n, lines: text.split('\n').length })) : text
+            const s = el.selectionStart
+            const next = draft.slice(0, s) + inserted + draft.slice(el.selectionEnd)
+            setDraft(next)
+            if (next.trim()) onInteract?.()
+            requestAnimationFrame(() => field.current?.setSelectionRange(s + inserted.length, s + inserted.length))
+          }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return
+            if (dictation.visible && isDictationShortcut(e)) {
+              e.preventDefault()
+              dictation.toggle()
+              return
+            }
+            if (e.key === 'Escape' && dictation.handleEscape()) {
+              e.preventDefault()
+              return
+            }
+            if (e.key === 'Tab' && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && !draft && suggestion) {
+              e.preventDefault()
+              takeSuggestion()
+              return
+            }
+            if (e.key === 'Escape' && completion.open && takeSlash()) {
+              e.preventDefault()
+              return
+            }
+            if (completion.onKey(e)) return
+            // (Escape stops it, as in its terminal: from an empty box only, where it has no words to
+            // take back, and no panel over the page is what it would be meant for.)
+            // (A key held: for what it first closed, not on to stopping it.)
+            if (e.key === 'Escape' && !e.repeat && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && stopPlacement.escStops && !firstShown(ESC_HELD)) {
+              e.preventDefault()
+              onPress('stop')
+              return
+            }
+            const el = e.currentTarget
+            const dir = composerHistoryKeyDirection(
+              {
+                key: e.key,
+                shiftKey: e.shiftKey,
+                altKey: e.altKey,
+                metaKey: e.metaKey,
+                ctrlKey: e.ctrlKey,
+                isComposing: e.nativeEvent.isComposing,
+                keyCode: e.keyCode,
+                selectionStart: el.selectionStart,
+                selectionEnd: el.selectionEnd,
+                valueLength: el.value.length,
+              },
+              dictation.busy,
+            )
+            if (dir !== 0 && historyStep(dir)) {
+              e.preventDefault()
+            } else {
+              const act = composerEnterAction({
+                key: e.key,
+                code: e.code,
+                ctrlKey: e.ctrlKey,
+                metaKey: e.metaKey,
+                shiftKey: e.shiftKey,
+                altKey: e.altKey,
+                isMac,
+                hasKeyboard: hasKeyboardPointer(),
+                composerEnter,
+                agent: !notClaude ? 'claude' : agy ? 'agy' : 'other',
+                working,
+                hasDraft: !!draft.trim(),
+                hasUpload: !!up,
+                hasQueuedMine,
+              })
+              if (act === 'send') {
+                e.preventDefault()
+                send()
+              } else if (act === 'sendNow') {
+                e.preventDefault()
+                send(true)
+              } else if (act === 'sendNowQueued') {
+                e.preventDefault()
+                if (canPress) onPress('now')
+              }
+            }
+          }}
+        />
+        <div className="composer-tools">
+          {/* (A phone: the three as one "+", its menu a sheet of large rows — workbench 11-23.) */}
+          <span className="composer-plus">
+            <Menu
+              label={t('composer.more')}
+              items={() => {
+                const recent = [...sessionHistory].reverse().slice(0, 5)
+                return [
+                  { label: t('term.upload'), icon: <Paperclip size={16} />, onSelect: () => fileRef.current?.click() },
+                  { label: t('term.commands'), icon: <SquareSlash size={16} />, onSelect: pressCommands },
+                  ...recent.map((h, i) => ({ label: h.trim().replace(/\s*\n\s*/g, ' ⏎ ').slice(0, 80), icon: i === 0 ? <History size={16} /> : <span className="menu-ic-gap" aria-hidden="true" />, separator: i === 0, onSelect: () => putBack(h) })),
+                  ...(canHostHistory ? [{ label: t('hostHistory.open'), icon: recent.length ? <span className="menu-ic-gap" aria-hidden="true" /> : <History size={16} />, separator: recent.length === 0, onSelect: () => onHostHistoryOpenChange(true) }] : []),
+                ]
+              }}
+              button={(open, toggle) => (
+                <button type="button" className="icon-btn" disabled={composerDisabled} aria-expanded={open} aria-haspopup="menu" onClick={toggle} aria-label={t('composer.more')} title={t('composer.more')}>
+                  <Plus size={20} />
+                </button>
+              )}
+            />
+          </span>
+          <span className="composer-tools-full">
+          <button type="button" className="icon-btn" disabled={composerDisabled} onClick={() => fileRef.current?.click()} aria-label={t('term.upload')} title={t('term.upload')}>
+            <Paperclip size={18} />
+          </button>
+          <Menu
+            label={t('term.history')}
+            note={sessionHistory.length === 0 ? t('convo.historyEmpty') : undefined}
+            items={() => [
+              ...[...sessionHistory].reverse().map((h) => ({
+                label: h.trim().replace(/\s*\n\s*/g, ' ⏎ ').slice(0, 80),
+                onSelect: () => putBack(h),
+              })),
+              // (What was sent anywhere on the host, from any device: Claude Code and Antigravity keep it.)
+              ...(canHostHistory ? [{ label: t('hostHistory.open'), separator: sessionHistory.length > 0, onSelect: () => onHostHistoryOpenChange(true) }] : []),
+            ]}
+            button={(open, toggle) => (
+              <button type="button" className="icon-btn composer-history-btn" disabled={composerDisabled} aria-expanded={open} onClick={toggle} aria-label={t('term.history')} title={t('term.history') + (isTouch ? '' : ' (↑)')}>
+                <History size={18} />
+              </button>
+            )}
+          />
+          <button
+            type="button"
+            className="icon-btn composer-slash-btn"
+            disabled={composerDisabled}
+            aria-haspopup="listbox"
+            aria-expanded={completion.open && draft.trimStart().startsWith('/')}
+            onMouseDown={(e) => e.preventDefault()} // (the box keeps the focus, and the list open)
+            onClick={pressCommands}
+            aria-label={t('term.commands')}
+            title={t('term.commands') + (isTouch ? '' : ' (/)')}
+          >
+            <SquareSlash size={18} />
+          </button>
+          </span>
+          {hostHistoryOpen && canHostHistory && (
+            <HostHistoryDialog
+              sid={sid}
+              cwd={cwd}
+              agent={agy ? 'agy' : 'claude'}
+              onPick={(h) => {
+                onHostHistoryOpenChange(false)
+                putBack(h)
+              }}
+              onClose={() => onHostHistoryOpenChange(false)}
+            />
+          )}
+          <input
+            ref={fileRef}
+            type="file"
+            multiple
+            hidden
+            onChange={(e) => {
+              const files = [...(e.target.files ?? [])]
+              e.target.value = ''
+              if (files.length) void upload(files)
+            }}
+          />
+          <ComposerModelSlot shown={!waits && !askHides && !panelOpen && !composerDisabled} />
+          <MicButton dictation={dictation} isTouch={isTouch} disabled={composerDisabled} />
+          <div className="spacer" />
+          {suggestion && !draft && !hasKeyboardPointer() && (
+            <button type="button" className="btn btn-ghost composer-insert" onClick={takeSuggestion} title={suggestion}>
+              {t('term.useSuggestion')}
+            </button>
+          )}
+          {!blocked && hasKeyboardPointer() && (
+            <span className="composer-keys" aria-hidden="true">
+              {suggestion && !draft ? t('term.suggestionKey') + ' · ' : ''}
+              {composerEnter === 'send' ? t('term.composerKeysSend', { send: enterKey, newline: isMac ? 'Shift+Return' : 'Shift+Enter' }) : t('term.composerKeysNewline', { send: modEnter })}
+            </span>
+          )}
+          {(() => {
+            const tipAgent = codex ? 'codex' : agy ? 'agy' : !notClaude ? 'claude' : 'other'
+            const tipPlan = resolveComposerSendTips({
+              agent: tipAgent,
+              working,
+              hasDraft: !!draft.trim(),
+              hasUpload: !!up,
+              canShowAlt: !sending && !blocked && !up,
+              showShortcut: !isTouch,
+              sendKey,
+              sendNowKey,
+            })
+            const stopAttrs = resolveComposerStopAttrs({
+              interruptDisabled,
+              stopNote,
+              stopLabel: t('convo.stop'),
+              showEscHint: !isTouch && stopPlacement.escStops,
+            })
+            const showStop = stopPlacement.inComposer
+            const showPrimary = !showStop && tipPlan.showPrimary
+            const secondaryMenuItems: (MenuItem | null)[] = showPrimary
+              ? [
+                  tipPlan.alt
+                    ? {
+                        label: t(tipPlan.alt.labelKey),
+                        icon:
+                          tipPlan.alt.kind === 'queueAfter' ? (
+                            <ListPlus size={16} aria-hidden="true" />
+                          ) : (
+                            <CornerRightUp size={16} aria-hidden="true" />
+                          ),
+                        keys: tipPlan.alt.shortcut ? [tipPlan.alt.shortcut] : undefined,
+                        onSelect: () => send(true),
+                      }
+                    : null,
+                  stopPlacement.inHeaderMenu
+                    ? {
+                        label: t('convo.stop'),
+                        icon: <CircleStop size={16} aria-hidden="true" />,
+                        disabled: stopAttrs.disabled,
+                        title: stopNote,
+                        hint: stopNote,
+                        onSelect: () => onPress('stop'),
+                      }
+                    : null,
+                ]
+              : []
+            return (
+              <ComposerActionBtn
+                className={showStop ? 'composer-send is-stop' : 'composer-send' + (showPrimary && tipPlan.primaryShowLabel ? ' is-labeled' : '')}
+                ariaLabel={showStop ? stopAttrs.ariaLabel : showPrimary ? t(tipPlan.primaryLabelKey) : t('term.send')}
+                tip={showStop ? stopAttrs.title : showPrimary ? formatComposerSendTip(tipPlan, t) : ''}
+                disabled={showStop ? stopAttrs.disabled : !showPrimary || sending || !!blocked || (!draft.trim() && !up)}
+                guardMode={showStop ? 'stop' : 'send'}
+                guardScope={curKey}
+                menuLabel={t('convo.sendMenu')}
+                menuItems={secondaryMenuItems}
+                onClick={showStop ? () => onPress('stop') : () => send()}
+              >
+                {showStop ? (
+                  <Square size={14} fill="currentColor" strokeWidth={0} aria-hidden="true" />
+                ) : (
+                  <>
+                    <ArrowUp size={showPrimary && tipPlan.primaryShowLabel ? 15 : 18} strokeWidth={2} aria-hidden="true" />
+                    {showPrimary && tipPlan.primaryShowLabel && (
+                      <span className="composer-send-label">{t(tipPlan.primaryLabelKey)}</span>
+                    )}
+                  </>
+                )}
+              </ComposerActionBtn>
+            )
+          })()}
+        </div>
+      </div>
+      {showClaudeBangHint({ draft, isClaude: !notClaude }) && (
+        <p className="agents-chat-why is-note is-below">{t('convo.bangHint')}</p>
+      )}
+    </div>
+  )
+})
 
 // An element's inner width, as it changes (0 till it is laid out).
 function useWidth(el: HTMLElement | null): number {

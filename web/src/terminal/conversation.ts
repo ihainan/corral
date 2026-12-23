@@ -630,6 +630,36 @@ function buildKeptSummary(
   }
 }
 
+type KeptFacts = Omit<Answer, 'entries' | 'gen' | 'rev' | 'reset' | 'more'>
+
+function sameKeptFacts(prev: KeptFacts, next: KeptFacts): boolean {
+  if (prev === next) return true
+  return (
+    prev.available === next.available &&
+    prev.reason === next.reason &&
+    sameBind(prev.bind, next.bind) &&
+    prev.agent_status === next.agent_status &&
+    prev.waiting_for === next.waiting_for &&
+    prev.title === next.title &&
+    sameMeta(prev.meta, next.meta) &&
+    prev.older === next.older &&
+    prev.older_cut === next.older_cut &&
+    prev.default_changed === next.default_changed &&
+    prev.bg_cmds === next.bg_cmds &&
+    sameJsonValue(prev.bg_cmd_list, next.bg_cmd_list) &&
+    sameJsonValue(prev.bg_cmd_tasks, next.bg_cmd_tasks) &&
+    sameJsonValue(prev.bg_agent_list, next.bg_agent_list) &&
+    sameJsonValue(prev.tasks, next.tasks) &&
+    sameJsonValue(prev.queued, next.queued) &&
+    sameJsonValue(prev.running, next.running) &&
+    sameJsonValue(prev.ended_cmds, next.ended_cmds) &&
+    sameJsonValue(prev.peers, next.peers) &&
+    sameJsonValue(prev.permission_request, next.permission_request) &&
+    sameJsonValue(prev.permission_requests, next.permission_requests) &&
+    sameJsonValue(prev.permission_outcome, next.permission_outcome)
+  )
+}
+
 function remember(
   key: string,
   gen: number,
@@ -640,12 +670,33 @@ function remember(
 ) {
   const { entries: _e, gen: _g, rev: _r, reset: _x, more: _m, ...facts } = a
   const prev = kept.get(key)
-  kept.delete(key) // (the latest last: the map keeps its order of use)
   // Reuse the sorted array attached by mergeConvoEntries; fall back only for synthetic test Maps.
   const entries = (byseq as Map<number, ConvoEntry> & { _sorted?: ConvoEntry[] })._sorted ?? Array.from(byseq.values()).sort((x, y) => x.seq - y.seq)
-  const tail = entries.slice(-TAIL)
   const at = Date.now()
-  const built = buildKeptSummary(at, snap?.gen, snap?.paneTitle, entries, tail, facts, prev, pendingRenames.get(key))
+  const pending = pendingRenames.get(key)
+  // Fast-path empty-delta polls: when entries, rev/gen, herdr snapshot, pending
+  // rename, and all persisted facts are unchanged, refresh the LRU position and
+  // timestamp in-place without rebuilding the summary or running JSON.stringify.
+  if (
+    prev &&
+    prev.gen === gen &&
+    prev.rev === rev &&
+    prev.entries === entries &&
+    prev.summary.herdrGen === snap?.gen &&
+    prev.paneTitle === snap?.paneTitle &&
+    prev.pendingRename === pending &&
+    (!pending || at < pending.until) &&
+    sameKeptFacts(prev.a, facts)
+  ) {
+    prev.at = at
+    prev.summary.at = at
+    kept.delete(key)
+    kept.set(key, prev)
+    return
+  }
+  kept.delete(key) // (the latest last: the map keeps its order of use)
+  const tail = entries.slice(-TAIL)
+  const built = buildKeptSummary(at, snap?.gen, snap?.paneTitle, entries, tail, facts, prev, pending)
   if (built.summary.title && built.summary.bind?.session) {
     persistAgentTitle(built.summary.bind.session, built.summary.title)
   }
@@ -1530,4 +1581,4 @@ export function asking(entries: ConvoEntry[]): boolean {
   return false
 }
 
-export { mergeConvoEntries, sameJsonValue }
+export { mergeConvoEntries, remember, sameJsonValue }

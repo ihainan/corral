@@ -305,11 +305,15 @@ export function StatusBar({ children }: { children?: ReactNode }) {
   // Mark every visible left-side status item after the first with data-wb-sep
   // so 1px vertical dividers appear strictly between visible items (never before
   // the first, never after the last, and never stranded when portals or optional
-  // items mount/unmount or hide).
+  // items mount/unmount or hide). Observers mount once and coalesce subsequent
+  // mutations/resizes into a single animation frame instead of re-binding and
+  // forcing synchronous reflow on every parent re-render.
   useLayoutEffect(() => {
     const left = leftRef.current
     if (!left) return
+    let raf = 0
     const sync = () => {
+      raf = 0
       const nodes = [...left.querySelectorAll<HTMLElement>('.wb-status-item, .convo-runs.in-status > .convo-runs-item')]
       const barShown = left.getClientRects().length > 0
       let seen = false
@@ -324,16 +328,25 @@ export function StatusBar({ children }: { children?: ReactNode }) {
         if (visible) seen = true
       }
     }
+    const scheduleSync = () => {
+      if (raf) return
+      if (typeof requestAnimationFrame === 'function') {
+        raf = requestAnimationFrame(sync)
+      } else {
+        sync()
+      }
+    }
     sync()
-    const mo = new MutationObserver(sync)
+    const mo = new MutationObserver(scheduleSync)
     mo.observe(left, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] })
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(sync) : null
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleSync) : null
     ro?.observe(left)
     return () => {
+      if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
       mo.disconnect()
       ro?.disconnect()
     }
-  }, [children])
+  }, [])
   const items = (): MenuItem[] => {
     const { waiting, working } = countedAgents()
     const item = (r: (typeof waiting)[number], i: number, first: boolean): MenuItem => {
