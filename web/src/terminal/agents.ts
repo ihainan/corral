@@ -64,22 +64,45 @@ function scopedUserKey(base: string): string {
 // Looked at, on this device, while to be looked at so (by its agent, the
 // time its subagents went out): no longer among those to look at.
 const BG_ACK = 'corral.bgAck'
-function bgAcks(): Record<string, number> {
+let bgAckVer = 0
+let bgAckCacheKey = ''
+let bgAckCacheRaw: string | null = null
+let bgAckCacheParsed: Record<string, number> = {}
+function readBgAckRaw(key: string): string | null {
   try {
-    const v = JSON.parse(localStorage.getItem(scopedUserKey(BG_ACK)) ?? '{}')
-    return v && typeof v === 'object' ? v : {}
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null
   } catch {
-    return {}
+    return null
   }
+}
+function bgAcks(): Record<string, number> {
+  const key = scopedUserKey(BG_ACK)
+  const raw = readBgAckRaw(key)
+  if (key === bgAckCacheKey && raw === bgAckCacheRaw) return bgAckCacheParsed
+  bgAckCacheKey = key
+  bgAckCacheRaw = raw
+  try {
+    const v = JSON.parse(raw ?? '{}')
+    bgAckCacheParsed = v && typeof v === 'object' ? v : {}
+  } catch {
+    bgAckCacheParsed = {}
+  }
+  return bgAckCacheParsed
 }
 export function ackBg(key: string, since: number) {
   try {
-    const all = bgAcks()
+    const all = { ...bgAcks() }
     if (all[key] === since) return
     all[key] = since
     const keys = Object.keys(all)
     for (const k of keys.slice(0, Math.max(0, keys.length - 100))) delete all[k]
-    localStorage.setItem(scopedUserKey(BG_ACK), JSON.stringify(all))
+    const storageKey = scopedUserKey(BG_ACK)
+    const raw = JSON.stringify(all)
+    localStorage.setItem(storageKey, raw)
+    bgAckCacheKey = storageKey
+    bgAckCacheRaw = raw
+    bgAckCacheParsed = all
+    bgAckVer++
   } catch {
     // (not kept: it is to be looked at again on this device)
   }
@@ -135,14 +158,58 @@ function isMuxSummary(m: SessionInfo['meta']): m is HerdrSummary | TmuxSummary {
   return !!m && (m.t === 'herdr' || m.t === 'tmux')
 }
 
-export function listAgents(
+interface ListAgentsCacheEntry {
+  standaloneExited: readonly ExitedAgentItem[]
+  bgAckVer: number
+  bgAckKey: string
+  bgAckRaw: string | null
+  hasStaleCandidate: boolean
+  validFrom: number
+  validUntil: number
+  result: { rows: AgentRow[]; others: SessionInfo[] }
+  byKey: Map<string, AgentRow>
+}
+let listAgentsCache = new WeakMap<SessionInfo[], ListAgentsCacheEntry>()
+let herdrGenObserveVer = 0
+interface HerdrSnapshotCache {
+  list: SessionInfo[]
+  exited: readonly ExitedAgentItem[]
+  viewSeq: number
+  genVer: number
+  sessionsById: Map<string, SessionInfo>
+  byKey: Map<string, AgentRow>
+  snapshots: Map<string, { gen: number; paneTitle: string } | undefined>
+}
+let herdrSnapshotCache: HerdrSnapshotCache | null = null
+
+function listAgentsCached(
   sessions: SessionInfo[],
-  now = Date.now(),
-  standaloneExited: readonly ExitedAgentItem[] = lastStandaloneExited,
-): { rows: AgentRow[]; others: SessionInfo[] } {
+  now: number,
+  standaloneExited: readonly ExitedAgentItem[],
+): ListAgentsCacheEntry {
+  const cached = listAgentsCache.get(sessions)
+  if (
+    cached &&
+    cached.standaloneExited === standaloneExited &&
+    now >= cached.validFrom &&
+    now <= cached.validUntil
+  ) {
+    if (!cached.hasStaleCandidate) return cached
+    const curAckKey = scopedUserKey(BG_ACK)
+    if (
+      cached.bgAckVer === bgAckVer &&
+      cached.bgAckKey === curAckKey &&
+      cached.bgAckRaw === readBgAckRaw(curAckKey)
+    ) {
+      return cached
+    }
+  }
   const byKey = new Map<string, AgentRow>()
   const seenInstances = new Set<string>()
   const others: SessionInfo[] = []
+  let validFrom = -Infinity
+  let validUntil = Infinity
+  let hasStaleCandidate = false
   const putRow = (s: SessionInfo, a: HerdrAgent, wsMeta: { ws: string; wsId: string; wsNum?: number; wsAutoRename?: boolean }, m: HerdrSummary | TmuxSummary, hostReconnecting: boolean) => {
     const baseKey = agentKey(s, a.pane_id)
     const known = (STATUS_ORDER as string[]).includes(a.status) ? (a.status as AgentStatus) : 'unknown'
@@ -164,8 +231,19 @@ export function listAgents(
     if (a.instance_id) seenInstances.add(`${s.host_id}|${a.instance_id}`)
     if (hostReconnecting) {
       byKey.set(key, { key, s, a, ...wsMeta, status: 'unknown', reconnecting: true, last: known === 'unknown' ? undefined : known })
+    } else if (m.lost) {
+      byKey.set(key, { key, s, a, ...wsMeta, status: 'unknown', lost: true, lostAt: m.lost_at, last: known === 'unknown' ? undefined : known })
     } else {
-      byKey.set(key, m.lost ? { key, s, a, ...wsMeta, status: 'unknown', lost: true, lostAt: m.lost_at, last: known === 'unknown' ? undefined : known } : { key, s, a, ...wsMeta, ...withBg(key, a, known, now) })
+      if ((known === 'done' || known === 'idle') && a.bg === 'running' && a.bg_since) {
+        const threshold = a.bg_since + BG_STALE
+        if (now > threshold) {
+          hasStaleCandidate = true
+          if (threshold + 1 > validFrom) validFrom = threshold + 1
+        } else {
+          if (threshold < validUntil) validUntil = threshold
+        }
+      }
+      byKey.set(key, { key, s, a, ...wsMeta, ...withBg(key, a, known, now) })
     }
   }
   for (const s of sessions) {
@@ -238,7 +316,28 @@ export function listAgents(
   const rows = [...byKey.values()]
   // (Of one status, the latest to change first.)
   rows.sort((x, y) => STATUS_ORDER.indexOf(x.status) - STATUS_ORDER.indexOf(y.status) || (y.a.since ?? 0) - (x.a.since ?? 0) || x.s.host_name.localeCompare(y.s.host_name) || x.ws.localeCompare(y.ws) || x.key.localeCompare(y.key))
-  return { rows, others }
+  const bgAckKey = hasStaleCandidate ? scopedUserKey(BG_ACK) : ''
+  const entry: ListAgentsCacheEntry = {
+    standaloneExited,
+    bgAckVer,
+    bgAckKey,
+    bgAckRaw: hasStaleCandidate ? readBgAckRaw(bgAckKey) : null,
+    hasStaleCandidate,
+    validFrom,
+    validUntil,
+    result: { rows, others },
+    byKey,
+  }
+  listAgentsCache.set(sessions, entry)
+  return entry
+}
+
+export function listAgents(
+  sessions: SessionInfo[],
+  now = Date.now(),
+  standaloneExited: readonly ExitedAgentItem[] = lastStandaloneExited,
+): { rows: AgentRow[]; others: SessionInfo[] } {
+  return listAgentsCached(sessions, now, standaloneExited).result
 }
 
 // The running sessions, polled while on (one request at a time; every
@@ -478,6 +577,13 @@ export function forgetSessions() {
   visibleHostIds = null
   cachedHosts = null
   herdrGens.clear()
+  herdrGenObserveVer++
+  listAgentsCache = new WeakMap()
+  herdrSnapshotCache = null
+  bgAckVer++
+  bgAckCacheKey = ''
+  bgAckCacheRaw = null
+  bgAckCacheParsed = {}
   listFailed = false
   persistedTitlesCache = null
   persistedTitlesCacheKey = ''
@@ -1566,19 +1672,48 @@ function observeHerdrGenerations(list: SessionInfo[]) {
   for (const r of listAgents(list).rows) {
     herdrGens.observe(r.key, herdrRowFingerprint(r))
   }
+  herdrGenObserveVer++
 }
 
 // Snapshot of the current monotonic herdr summary generation & normalized pane
 // title for a (sessionId, pane) pair from the latest received session list.
+// Cached per (lastList, lastStandaloneExited, listViewSeq, herdrGenObserveVer)
+// so frequent before/after poll reads are O(1) without rebuilding listAgents().
 export function currentHerdrSnapshot(sessionId: string, pane: string | undefined): { gen: number; paneTitle: string } | undefined {
   if (!pane || !lastList) return undefined
-  const s = lastList.find((x) => x.id === sessionId)
-  if (!s || (s.persistence !== 'herdr' && s.persistence !== 'tmux')) return undefined
-  const key = agentKey(s, pane)
-  const { rows } = listAgents(lastList)
-  const hit = rows.find((r) => r.key === key)
-  if (!hit) return undefined
-  return { gen: herdrRowGen(hit), paneTitle: stablePaneTitle(hit.a) }
+  let cache = herdrSnapshotCache
+  if (
+    !cache ||
+    cache.list !== lastList ||
+    cache.exited !== lastStandaloneExited ||
+    cache.viewSeq !== listViewSeq ||
+    cache.genVer !== herdrGenObserveVer
+  ) {
+    const sessionsById = new Map<string, SessionInfo>()
+    for (const s of lastList) sessionsById.set(s.id, s)
+    const { byKey } = listAgentsCached(lastList, Date.now(), lastStandaloneExited)
+    cache = {
+      list: lastList,
+      exited: lastStandaloneExited,
+      viewSeq: listViewSeq,
+      genVer: herdrGenObserveVer,
+      sessionsById,
+      byKey,
+      snapshots: new Map(),
+    }
+    herdrSnapshotCache = cache
+  }
+  const cacheKey = `${sessionId}\0${pane}`
+  if (cache.snapshots.has(cacheKey)) return cache.snapshots.get(cacheKey)
+  const s = cache.sessionsById.get(sessionId)
+  if (!s || (s.persistence !== 'herdr' && s.persistence !== 'tmux')) {
+    cache.snapshots.set(cacheKey, undefined)
+    return undefined
+  }
+  const hit = cache.byKey.get(agentKey(s, pane))
+  const snap = hit ? { gen: herdrRowGen(hit), paneTitle: stablePaneTitle(hit.a) } : undefined
+  cache.snapshots.set(cacheKey, snap)
+  return snap
 }
 
 export function useSessionsFeed(on: boolean, every = 5000): SessionsFeedSnapshot {

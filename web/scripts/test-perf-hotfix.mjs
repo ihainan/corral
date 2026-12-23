@@ -344,9 +344,17 @@ assert.equal(perf.DRAWN_MAX, 3)
   showActivity()
   assert.equal(readVisibleDraft(), 'updated-while-hidden', 'P1-1: useSyncExternalStore reads live snapshot on Activity resume')
 
-  // Static guard: verify AgentsChat.tsx uses useSyncExternalStore for drafts and has no stale setDraftShown cleanup.
+  // Static guard: verify ComposerBox subscribes full draft via useSyncExternalStore,
+  // AgentChat subscribes only the low-frequency non-empty boolean, and no legacy setDraftShown remains.
   const agentsChatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
-  assert.match(agentsChatSrc, /useSyncExternalStore\(subscribeStoredDraft,\s*getStoredDraft/, 'P1-1: AgentsChat must subscribe stored draft via useSyncExternalStore')
+  const composerBoxIdx = agentsChatSrc.indexOf('const ComposerBox = memo(function ComposerBox(')
+  const agentChatIdx = agentsChatSrc.indexOf('function AgentChat(')
+  assert.ok(agentChatIdx > 0 && composerBoxIdx > agentChatIdx, 'ComposerBox must be colocated below AgentChat')
+  const agentChatBody = agentsChatSrc.slice(agentChatIdx, composerBoxIdx)
+  const composerBoxBody = agentsChatSrc.slice(composerBoxIdx)
+  assert.match(composerBoxBody, /useSyncExternalStore\(subscribeStoredDraft,\s*getStoredDraft/, 'P1-1: ComposerBox must subscribe stored draft via useSyncExternalStore')
+  assert.match(agentChatBody, /useSyncExternalStore\(subscribeHasDraft,\s*getHasNonEmptyDraft/, 'Step 4: AgentChat must subscribe only low-frequency non-empty boolean draft state')
+  assert.doesNotMatch(agentChatBody, /useSyncExternalStore\(subscribeStoredDraft,\s*getStoredDraft/, 'Step 4: AgentChat must not subscribe full storedDraft text')
   assert.ok(!agentsChatSrc.includes('setDraftShown('), 'P1-1: legacy setDraftShown local mirror must be removed')
   assert.ok(!agentsChatSrc.includes('if (histPos.current !== null) setDraftShown(() => getDraft(draftKey))'), 'P1-1: stale cleanup closure must be removed')
 }

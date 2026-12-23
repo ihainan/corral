@@ -3748,9 +3748,28 @@ export function ConversationView({
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
   }, [active, kActive])
+  const onOpenPeerRef = useRef(onOpenPeer)
+  onOpenPeerRef.current = onOpenPeer
+  const hasOnOpenPeer = !!onOpenPeer
+  const stableOnOpenPeer = useCallback(
+    (sessionId: string, pane: string | undefined, how?: PeerPickHow, href?: string) => {
+      onOpenPeerRef.current?.(sessionId, pane, how, href)
+    },
+    [],
+  )
+  // Consumers only check `parentOkAt > 0`, so project `convo.okAt` to a stable
+  // 0/1 flag to avoid invalidating PeerCtx (and memoized message subtrees) on
+  // every poll timestamp bump.
+  const peerHasOk = convo.okAt > 0 ? 1 : 0
   const peerCtx = useMemo(
-    () => ({ peers: convo.peers, peerTitles, okAt: convo.okAt, failing: convo.failing, onOpenPeer }),
-    [convo.peers, peerTitles, convo.okAt, convo.failing, onOpenPeer],
+    () => ({
+      peers: convo.peers,
+      peerTitles,
+      okAt: peerHasOk,
+      failing: convo.failing,
+      onOpenPeer: hasOnOpenPeer ? stableOnOpenPeer : undefined,
+    }),
+    [convo.peers, peerTitles, peerHasOk, convo.failing, hasOnOpenPeer, stableOnOpenPeer],
   )
   const rows = side?.rows ?? []
   const currentRow = rowShown
@@ -3962,10 +3981,11 @@ export function ConversationView({
           openRunsRequest={effectiveRunsReq}
         />
     ) : null
+  const handleSideSearchLeft = useCallback(() => setSearchAsked(0), [])
   const sideNode = sideShown && !externalSide ? (
     <>
       <nav className="convo-side" aria-label={t('convo.agents')} style={{ width: sideWidth }} ref={sideEl}>
-        <AgentList rows={rows} menus query={sideQuery} onQuery={setSideQuery} search={searchAsked} onSearchLeft={() => setSearchAsked(0)} hint={!isTouchOnly} compact showNew openTaskIds={openTaskIds} />
+        <AgentList rows={rows} menus query={sideQuery} onQuery={setSideQuery} search={searchAsked} onSearchLeft={handleSideSearchLeft} hint={!isTouchOnly} compact showNew openTaskIds={openTaskIds} />
         {!isTouchOnly && (
           <div className="convo-side-foot">
             <button type="button" className="icon-btn convo-side-foot-ic convo-side-foot-settings" onClick={() => openSettingsModal('chat')} aria-label={t('nav.settings')} title={`${t('nav.settings')} (${mac ? '⌘,' : 'Ctrl+,'})`}>
@@ -4585,12 +4605,13 @@ export function ConversationView({
           </button>
         )}
       </div>
-      {!termShown && (() => {
-        const showTasks = convo.status === 'ready' && hasVisibleTasks(convo.tasks)
+      {(() => {
+        const showTasks = !termShown && convo.status === 'ready' && hasVisibleTasks(convo.tasks)
         const isAgy = convo.bind?.agent === 'agy'
         const isAgyPausedQueue = isAgy && (agent?.status === 'idle' || agent?.status === 'done')
         const hasAgyNoLogQueue = isAgy && convo.status === 'none' && (convo.queued?.length ?? 0) > 0
         const showQueue =
+          !termShown &&
           (convo.status === 'ready' || hasAgyNoLogQueue) &&
           shouldShowConvoQueue({
             convoStatus: convo.status,
@@ -4600,25 +4621,32 @@ export function ConversationView({
             queuedCount: convo.queued?.length ?? 0,
             queueHandoffActive,
           })
-        const showWaiting = !!(waits && !ask && convo.status === 'ready')
-        const showWaitingChildren = waitingChildren.length > 0
-        const hasScrollStrips = showTasks || showRunning || showQueue
-        const stripCount =
-          Number(showTasks) +
-          Number(showRunning) +
-          Number(showQueue) +
-          Number(showWaiting) +
-          Number(showWaitingChildren) +
-          Number(!!sendError) +
-          Number(!!model?.switchError)
+        const showWaiting = !termShown && !!(waits && !ask && convo.status === 'ready')
+        const showWaitingChildren = !termShown && waitingChildren.length > 0
+        const hasScrollStrips = !termShown && (showTasks || showRunning || showQueue)
+        const stripCount = termShown
+          ? 0
+          : Number(showTasks) +
+            Number(showRunning) +
+            Number(showQueue) +
+            Number(showWaiting) +
+            Number(showWaitingChildren) +
+            Number(!!sendError) +
+            Number(!!model?.switchError)
         const availH = paneH || (typeof window !== 'undefined' ? window.innerHeight : 900)
         const availW = paneW || (typeof window !== 'undefined' ? window.innerWidth : 1024)
-        const compactStrips = shouldCompactDockStrips(stripCount, availH, availW)
+        const compactStrips = !termShown && shouldCompactDockStrips(stripCount, availH, availW)
         const toggleStrip = (id: 'tasks' | 'running' | 'queue' | 'subwait') => (next: boolean) =>
           setOpenStrip(next ? id : null)
         return (
-      <div className={'convo-dock' + (compactStrips ? ' has-tight-strips' : '')}>
-        {away && convo.status === 'ready' && !isStandaloneEmptyState && (
+      <div
+        className={'convo-dock' + (compactStrips ? ' has-tight-strips' : '')}
+        hidden={termShown || undefined}
+        style={termShown ? { display: 'none' } : undefined}
+        inert={termShown || undefined}
+        aria-hidden={termShown || undefined}
+      >
+        {!termShown && away && convo.status === 'ready' && !isStandaloneEmptyState && (
           <div className="convo-latest-row">
             <button
               type="button"
@@ -4703,7 +4731,7 @@ export function ConversationView({
           />
         )}
         {/* Persistent error banners stay outside the scrollable strip stack directly above the composer so opening WaitingSubagentsBar never hides them. */}
-        {sendError && (
+        {!termShown && sendError && (
           <div className="convo-model-err-banner convo-send-err-banner" role="alert">
             <span>
               <TriangleAlert size={14} aria-hidden="true" />
@@ -4732,7 +4760,7 @@ export function ConversationView({
             )}
           </div>
         )}
-        {model?.switchError && (
+        {!termShown && model?.switchError && (
           <div className="convo-model-err-banner" role="alert">
             <span>
               <TriangleAlert size={14} aria-hidden="true" />
@@ -4746,7 +4774,7 @@ export function ConversationView({
           </div>
         )}
         {/* (Asked from the screen: also where its log is not read.) */}
-        {(convo.status === 'ready' || convo.status === 'none') && ask && (
+        {!termShown && (convo.status === 'ready' || convo.status === 'none') && ask && (
           <ShowTerminal.Provider value={onShowTerminal}>
             <AskDock>{ask}</AskDock>
           </ShowTerminal.Provider>
@@ -4761,8 +4789,10 @@ export function ConversationView({
             turnTokens={convo.meta?.turn_out}
           />
         )}
-        <ComposerSlotOf.Provider value={inWb ? setModelSlot : null}>{composer}</ComposerSlotOf.Provider>
-        {!inWb && runsAt(false)}
+        <ComposerHiddenCtx.Provider value={termShown}>
+          <ComposerSlotOf.Provider value={inWb && !termShown ? setModelSlot : null}>{composer}</ComposerSlotOf.Provider>
+        </ComposerHiddenCtx.Provider>
+        {!termShown && !inWb && runsAt(false)}
       </div>
         )
       })()}
@@ -6269,6 +6299,9 @@ function compactThreshold(window: number, agentKind?: string, observedPre?: numb
 // The composer's place for its pane's model (the workbench's): the page
 // builds the composer, the conversation it is put in fills this.
 const ComposerSlotOf = createContext<((el: HTMLElement | null) => void) | null>(null)
+// True while the inline terminal view hides the composer dock without
+// unmounting <ComposerBox> so uploads, dictation, and history overlays survive.
+export const ComposerHiddenCtx = createContext<boolean>(false)
 export function ComposerModelSlot({ shown }: { shown: boolean }) {
   const set = useContext(ComposerSlotOf)
   return set && shown ? <span className="composer-model" ref={set} /> : null // (hidden, as by is-held, is-asked, is-paneled: none)
@@ -8238,7 +8271,7 @@ function Gauge({ part, tick }: { part: number; tick?: number }) {
 
 // The time on a row of the list, short: how long it has waited or worked;
 // else when it came to rest — the clock's time today, the date before.
-function stamp(r: ConvoListRow, now: number): string {
+function stamp(r: Pick<ConvoListRow, 'since' | 'status'>, now: number): string {
   const age = stampAgeMs(r.since, now)
   if (age === null) return ''
   // (Waiting or at work: how long, short — its colour and group say which; the room is the title's.)
@@ -8250,6 +8283,870 @@ function stamp(r: ConvoListRow, now: number): string {
   if (r.since! >= dayStart(now)) return hhmm(d)
   // (Before today: its date, short — never a word wider than a time.)
   return d.toLocaleDateString(getLang(), { month: 'numeric', day: 'numeric' })
+}
+
+// Shared 30s clock for sidebar row ages, background-task durations, and hover
+// cards so periodic relative-time ticks only re-render the leaf age spans
+// instead of diffing the entire 40-row AgentList tree.
+let sideClockTick = Date.now()
+let sideClockTimer: ReturnType<typeof setInterval> | undefined
+const sideClockListeners = new Set<() => void>()
+function subscribeSideClock(fn: () => void): () => void {
+  sideClockListeners.add(fn)
+  if (sideClockTimer === undefined) {
+    sideClockTick = Date.now()
+    sideClockTimer = setInterval(() => {
+      sideClockTick = Date.now()
+      for (const listener of sideClockListeners) listener()
+    }, 30000)
+  }
+  return () => {
+    sideClockListeners.delete(fn)
+    if (sideClockListeners.size === 0 && sideClockTimer !== undefined) {
+      clearInterval(sideClockTimer)
+      sideClockTimer = undefined
+    }
+  }
+}
+function getSideClockTick(): number {
+  return sideClockTick
+}
+function useSideClockNow(): number {
+  const tick = useSyncExternalStore(subscribeSideClock, getSideClockTick, getSideClockTick)
+  return Math.max(tick, Date.now())
+}
+
+export const RowAge = memo(function RowAge({
+  since,
+  status,
+  primary,
+  bgWords,
+  bgSecondary,
+  drafted,
+  lang: _lang,
+}: {
+  since?: number
+  status: ConvoListRow['status']
+  primary: ReturnType<typeof resolveAgentDisplayStatus>['primary']
+  bgWords: string
+  bgSecondary: boolean
+  drafted: boolean
+  lang: string
+}) {
+  const now = useSideClockNow()
+  const sinceText = stamp({ since, status }, now)
+  if (!bgWords && !sinceText && !drafted) return null
+  const sinceTip = sinceText
+    ? t(
+        primary === 'blocked'
+          ? 'convo.list.timeTip.blocked'
+          : primary === 'done' || primary === 'failed'
+            ? 'convo.list.timeTip.done'
+            : primary === 'working'
+              ? 'convo.list.timeTip.working'
+              : primary === 'bg' || primary === 'stale'
+                ? 'convo.list.timeTip.bg'
+                : 'convo.list.timeTip.idle',
+        { d: sinceText },
+      )
+    : undefined
+  return (
+    <span className="convo-list-when-t" title={!drafted ? sinceTip : undefined}>
+      {bgWords && <span className={'convo-list-bg' + (bgWords === 'stale' ? ' is-stale' : '') + (bgSecondary ? ' is-secondary' : '')}>{t(bgWords === 'bg' ? 'convo.list.bg' : 'convo.list.bgStale')}</span>}
+      {bgWords && (sinceText || drafted) && ' · '}
+      {drafted ? (
+        <span className="convo-list-draft" title={sinceTip || sinceText || undefined}>
+          <PencilLine size={11} aria-hidden="true" />
+          {t('convo.list.draft')}
+        </span>
+      ) : (
+        sinceText
+      )}
+    </span>
+  )
+})
+
+type SidebarPickHow = Parameters<ConvoListRow['onPick']>[0]
+
+export interface SidebarRowSub {
+  counts: ParentChildCounts
+  count: number
+  collapsed: boolean
+  dot: string
+}
+
+export interface SidebarRowProps {
+  row: ConvoListRow
+  flat: boolean
+  groupId: string
+  groupKind: AgentGroup['kind']
+  isTree: boolean
+  hasMenu: boolean
+  isMenuOpen: boolean
+  isHighlighted: boolean
+  drafted: boolean
+  lang: string
+  sub?: SidebarRowSub
+  onPickRow: (key: string, how?: SidebarPickHow) => void
+  onRowNav: (e: React.KeyboardEvent<HTMLButtonElement>) => void
+  onMenuKey: (key: string, e: React.KeyboardEvent) => void
+  onContextMenu: (key: string, e: React.MouseEvent) => void
+  onToggleMenu: (key: string) => void
+  onMouseEnter: (key: string, el: HTMLElement) => void
+  onMouseLeave: () => void
+  onToggleParent: (key: string) => void
+}
+
+function sameParentChildCounts(a: ParentChildCounts, b: ParentChildCounts): boolean {
+  return (
+    a === b ||
+    (a.count === b.count &&
+      a.subagentCount === b.subagentCount &&
+      a.activeSubagentCount === b.activeSubagentCount &&
+      a.inactiveSubagentCount === b.inactiveSubagentCount &&
+      a.idleSubagentCount === b.idleSubagentCount &&
+      a.failedSubagentCount === b.failedSubagentCount &&
+      a.runningCliCount === b.runningCliCount &&
+      a.runningNativeAgentCount === b.runningNativeAgentCount &&
+      a.runningCmdCount === b.runningCmdCount &&
+      a.runningBgCount === b.runningBgCount &&
+      a.endedCmdCount === b.endedCmdCount &&
+      a.endedCliCount === b.endedCliCount &&
+      a.endedBgCount === b.endedBgCount &&
+      a.hasToggle === b.hasToggle)
+  )
+}
+
+function sameSidebarSub(a?: SidebarRowSub, b?: SidebarRowSub): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.count === b.count && a.collapsed === b.collapsed && a.dot === b.dot && sameParentChildCounts(a.counts, b.counts)
+}
+
+function sameRowTasksVisual(a?: readonly RowTask[], b?: readonly RowTask[]): boolean {
+  if (a === b) return true
+  if (!a || !b) return (a?.length ?? 0) === (b?.length ?? 0)
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]
+    const y = b[i]
+    if (
+      x.kind !== y.kind ||
+      x.id !== y.id ||
+      x.live !== y.live ||
+      x.status !== y.status ||
+      x.agent !== y.agent ||
+      x.task !== y.task
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function sameSidebarRowData(a: ConvoListRow, b: ConvoListRow): boolean {
+  if (a === b) return true
+  return (
+    a.key === b.key &&
+    a.title === b.title &&
+    a.where === b.where &&
+    a.now === b.now &&
+    a.program === b.program &&
+    a.status === b.status &&
+    a.liveStatus === b.liveStatus &&
+    a.lastStatus === b.lastStatus &&
+    a.lost === b.lost &&
+    a.lostAt === b.lostAt &&
+    a.reconnecting === b.reconnecting &&
+    a.bg === b.bg &&
+    a.bgN === b.bgN &&
+    a.model === b.model &&
+    a.failed === b.failed &&
+    a.exited === b.exited &&
+    a.exitAbnormal === b.exitAbnormal &&
+    a.exitCode === b.exitCode &&
+    a.exitSignal === b.exitSignal &&
+    a.exitUnknownReason === b.exitUnknownReason &&
+    a.interrupted === b.interrupted &&
+    a.bgOverflow === b.bgOverflow &&
+    a.since === b.since &&
+    a.current === b.current &&
+    a.inSplit === b.inSplit &&
+    a.pinned === b.pinned &&
+    a.waitKind === b.waitKind &&
+    a.nestDepth === b.nestDepth &&
+    a.nestedParentKey === b.nestedParentKey &&
+    a.viaParentTitle === b.viaParentTitle &&
+    a.crossParentTitle === b.crossParentTitle &&
+    a.worktree?.label === b.worktree?.label &&
+    a.worktree?.title === b.worktree?.title &&
+    a.cmds?.n === b.cmds?.n &&
+    (a.cmds?.list.length ?? 0) === (b.cmds?.list.length ?? 0) &&
+    sameRowTasksVisual(a.tasks, b.tasks)
+  )
+}
+
+export function areSidebarRowPropsEqual(prev: SidebarRowProps, next: SidebarRowProps): boolean {
+  return (
+    prev.flat === next.flat &&
+    prev.groupId === next.groupId &&
+    prev.groupKind === next.groupKind &&
+    prev.isTree === next.isTree &&
+    prev.hasMenu === next.hasMenu &&
+    prev.isMenuOpen === next.isMenuOpen &&
+    prev.isHighlighted === next.isHighlighted &&
+    prev.drafted === next.drafted &&
+    prev.lang === next.lang &&
+    prev.onPickRow === next.onPickRow &&
+    prev.onRowNav === next.onRowNav &&
+    prev.onMenuKey === next.onMenuKey &&
+    prev.onContextMenu === next.onContextMenu &&
+    prev.onToggleMenu === next.onToggleMenu &&
+    prev.onMouseEnter === next.onMouseEnter &&
+    prev.onMouseLeave === next.onMouseLeave &&
+    prev.onToggleParent === next.onToggleParent &&
+    sameSidebarSub(prev.sub, next.sub) &&
+    sameSidebarRowData(prev.row, next.row)
+  )
+}
+
+export const SidebarRow = memo(function SidebarRow({
+  row: r,
+  flat,
+  groupId,
+  groupKind,
+  isTree,
+  hasMenu,
+  isMenuOpen,
+  isHighlighted,
+  drafted,
+  lang,
+  sub,
+  onPickRow,
+  onRowNav,
+  onMenuKey,
+  onContextMenu,
+  onToggleMenu,
+  onMouseEnter,
+  onMouseLeave,
+  onToggleParent,
+}: SidebarRowProps) {
+  const isChild = r.nestDepth === 1
+  const isNestedVisual = isTree || isChild
+  const display = resolveAgentDisplayStatus(r)
+  const mark = display.mark
+  // (Its state by one mark — shared with the top agent tabs via resolveAgentDisplayStatus.)
+  const failed = display.primary === 'failed' ? r.failed : undefined
+  const interrupted = !r.lost && !failed && !display.hasBg && !display.bgStale && r.status !== 'blocked' && r.status !== 'working' && !!r.interrupted
+  const exitAbnormal = !r.lost && !r.reconnecting && !!r.exited && !!r.exitAbnormal
+  const exitFailKind = exitAbnormal ? r.failed || 'exit_unknown' : undefined
+  const exited = !r.lost && !r.reconnecting && !failed && !display.hasBg && !display.bgStale && r.status !== 'blocked' && r.status !== 'working' && !!r.exited
+  // (At rest, nothing to say of it but when; interrupted/exited turns explicitly say so.)
+  const said = (display.primary !== 'idle' && display.primary !== 'unknown') || interrupted || exited
+  const hasSince = typeof r.since === 'number' && Number.isFinite(r.since) && r.since > 0
+  // (Its turn over, work of its left going — subagents, commands —: said in
+  // words by its time, as its dot alone did not say it; what goes on, in its
+  // tooltip. When done/failed, shown in secondary muted styling so done keeps priority.)
+  const bgSaid = display.bgStale ? 'stale' : display.hasBg && display.primary !== 'blocked' && display.primary !== 'working' ? 'bg' : ''
+  const bgSecondary = bgSaid === 'bg' && (display.primary === 'done' || display.primary === 'failed')
+  const rowBgNote =
+    (display.primary === 'done' || display.primary === 'failed') && display.hasBg
+      ? formatBgRunningNote(countBgWork({ bgN: r.bgN, cmds: r.cmds, tasks: r.tasks, bgOverflow: r.bgOverflow }), t, 'convo.status.bg')
+      : ''
+  const hasSub = !!sub
+  const parentRef = r.viaParentTitle
+    ? r.viaParentTitle
+    : r.crossParentTitle
+      ? t('convo.lineage.fromParent', { name: r.crossParentTitle })
+      : ''
+  // (A child's model first: what tells a parent's helpers apart — workbench 11-23.)
+  const childSub = isChild ? [r.model ? shortModelName(r.model) : '', r.where, parentRef ? '↳ ' + parentRef : ''].filter(Boolean).join(' · ') : ''
+  const isSingleChild = isChild && !childSub
+  // (One line a row, with a mouse: its state the dot on its icon's corner, and
+  // "Background" said in its hover card, not in the line — workbench 11-23, plan 2.)
+  const bgWords = flat ? '' : bgSaid
+  const iconDot = flat ? mark : ''
+  const reasonTag = groupKind === 'todo' ? todoReasonOf(r) : null
+  const exitedTag = groupKind !== 'todo' && exited
+  const subLabels = sub ? parentToggleLabels(sub.counts, sub.collapsed, t) : null
+  const showAge = (bgWords || hasSince || drafted) && !reasonTag
+  const whenEl =
+    hasSince || bgWords || drafted || reasonTag || exitedTag || (!flat && mark) ? (
+      <span className="convo-list-when">
+        {!flat && mark && <span className={'convo-list-sdot is-' + mark} aria-hidden="true" />}
+        {reasonTag && (
+          <span className={'convo-list-reason is-' + reasonTag.tone} data-reason={reasonTag.key}>
+            {t(reasonTag.key)}
+          </span>
+        )}
+        {exitedTag && (
+          <span
+            className={'convo-list-exited' + (exitAbnormal ? ' is-abnormal' : '')}
+            data-exited=""
+            data-exit-abnormal={exitAbnormal ? '1' : undefined}
+            title={
+              exitFailKind
+                ? failedWhy(exitFailKind)
+                : !exitAbnormal && r.exitCode === undefined && !r.exitSignal
+                  ? t('convo.status.exitedUnknownWithReason', { reason: unknownExitWhy(r.exitUnknownReason) })
+                  : undefined
+            }
+          >
+            {t('convo.status.exited')}
+          </span>
+        )}
+        {/* (The words in their own span: a single-line row's menu button
+            takes their place on hover or focus, and its mark stays.) */}
+        {showAge && (
+          <RowAge
+            since={r.since}
+            status={r.status}
+            primary={display.primary}
+            bgWords={bgWords}
+            bgSecondary={bgSecondary}
+            drafted={drafted}
+            lang={lang}
+          />
+        )}
+      </span>
+    ) : null
+  const oneLine = flat || isSingleChild
+  const whereText = isChild ? childSub : r.where && r.where !== r.title ? r.where : ''
+  const lostHint = r.lost ? (r.lostAt ? t('convo.list.lostSince', { time: hhmm(new Date(r.lostAt)) }) : t('convo.list.lost')) : ''
+  return (
+    <div
+      data-flip={'r:' + r.key}
+      className={
+        'convo-list-item' +
+        (hasMenu ? ' has-menu' : '') +
+        (hasSub ? ' has-children' : '') +
+        (isMenuOpen ? ' is-menu' : '') +
+        (isNestedVisual ? ' is-nested' : '') +
+        (isChild ? ' is-child' : '') +
+        (isSingleChild ? ' is-single' : '')
+      }
+      onMouseEnter={(e) => {
+        // (Not on a touch screen: a tap sends one too, and the card would stay over the list.)
+        onMouseEnter(r.key, e.currentTarget)
+      }}
+      onMouseLeave={onMouseLeave}
+      onContextMenu={hasMenu ? (e) => onContextMenu(r.key, e) : undefined}
+    >
+      <button
+        type="button"
+        className={'convo-list-row is-' + r.status + (r.lost ? ' is-lost' : '') + (r.reconnecting ? ' is-reconnecting' : '') + (failed ? ' is-failed' : '') + (isNestedVisual ? ' is-nested' : '') + (isChild ? ' is-child' : '') + (isHighlighted ? ' is-hi' : '')}
+        data-row={r.key}
+        aria-current={r.current || undefined}
+        onClick={(e) => onPickRow(r.key, e.metaKey || e.ctrlKey ? 'tab' : e.altKey ? 'split' : undefined)}
+        onDoubleClick={(e) => {
+          if (e.metaKey || e.ctrlKey || e.altKey) return
+          onPickRow(r.key, 'pin')
+        }}
+        // (The middle button: a new tab, as a link's. Held down, it would start the page's scrolling.)
+        onMouseDown={(e) => e.button === 1 && e.preventDefault()}
+        onAuxClick={(e) => {
+          if (e.button !== 1) return
+          e.preventDefault()
+          onPickRow(r.key, 'tab')
+        }}
+        onKeyDown={(e) => {
+          onRowNav(e)
+          if (!e.defaultPrevented && hasMenu) onMenuKey(r.key, e)
+        }}
+      >
+        <AgentIcon program={r.program} size={flat ? (isChild ? (isTouchOnly ? 16 : 14) : isTouchOnly ? 18 : 16) : isChild ? 18 : 20} bare dot={iconDot ? (iconDot as NonNullable<Parameters<typeof AgentIcon>[0]['dot']>) : undefined} />
+        {/* (Two lines a row, always: its name; where it is — the session's title,
+            which tells alike names apart — and when. A third only for what
+            waits on the person: what it asks, or messages not seen taken in.
+            Nested same-workspace children stay compact on one line when they
+            have no extra subtitle. Full details live in the hover card.) */}
+        <span className="convo-list-text">
+          <span className="convo-list-line">
+            <span className="convo-list-title mux-name">{r.title}</span>
+            {r.reconnecting && (
+              <span className="convo-list-reconnecting" title={t('convo.list.reconnecting')}>
+                {t('agents.reconnecting')}
+              </span>
+            )}
+            {r.lost && !r.reconnecting && (
+              <span className="convo-list-lost" title={lostHint}>
+                <WifiOff size={12} aria-hidden="true" />
+                <span className="sr-only">{lostHint}</span>
+              </span>
+            )}
+            {r.inSplit && (
+              <span className="convo-list-split" title={t('convo.split.rowBadge')}>
+                <Columns2 size={12} aria-hidden="true" />
+                <span className="sr-only">{t('convo.split.rowBadge')}</span>
+              </span>
+            )}
+            {pinned(r) && groupId !== 'convo.group.pinned' && (
+              <span className="convo-list-pin">
+                <Pin size={12} aria-hidden="true" />
+                <span className="sr-only">{t('convo.pinnedRow')}</span>
+              </span>
+            )}
+            {/* (Its subagents' count by its name, a tap folding them: the
+                pill at the row's end stays, for the keyboard, shown when focused.) */}
+            {flat && sub && (
+              <span
+                className={'convo-list-kids' + (sub.collapsed ? ' is-collapsed' : '') + (sub.count === 0 ? ' is-icon-only' : '')}
+                aria-hidden="true"
+                title={subLabels?.title}
+                onClick={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  onMouseLeave()
+                  onToggleParent(r.key)
+                }}
+              >
+                {sub.dot && <span className={'convo-list-gdot is-' + sub.dot} />}
+                {sub.collapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
+                {sub.count > 0 && sub.count}
+              </span>
+            )}
+            {flat && whereText && <span className="convo-list-where"><span className="convo-list-where-t">{whereText}</span></span>}
+            {oneLine && whenEl}
+          </span>
+          {!oneLine && (
+            <span className="convo-list-meta">
+              <span className="convo-list-where">{whereText || '\u00a0'}</span>
+              {whenEl}
+            </span>
+          )}
+          {!isChild && parentRef && <span className="convo-list-parent-ref">↳ {parentRef}</span>}
+          {/* (Its status by its dot only, and its group: in words for a screen
+              reader, and shown where the system's colours take the dot's away.) */}
+          {said && (
+            <span
+              className={
+                'convo-list-status is-' +
+                (display.primary === 'bg'
+                  ? 'working'
+                  : display.primary === 'stale' || interrupted
+                    ? 'idle'
+                    : display.primary)
+              }
+            >
+              {(() => {
+                const base = t(
+                  display.primary === 'failed'
+                    ? 'convo.status.failed'
+                    : exited
+                      ? 'convo.status.exited'
+                      : interrupted
+                        ? 'convo.status.interrupted'
+                        : display.primary === 'bg'
+                          ? 'convo.status.bg'
+                          : display.primary === 'stale'
+                            ? 'convo.status.bgStale'
+                            : (`convo.status.${display.primary}` as I18nKey),
+                )
+                return rowBgNote ? `${base} · ${rowBgNote}` : base
+              })()}
+            </span>
+          )}
+          {r.status === 'blocked' && r.now && <span className="convo-list-now is-blocked">{r.now}</span>}
+          {(failed || (exited && exitFailKind)) && <span className="convo-list-now is-failed">{failedWhy((failed || exitFailKind)!)}</span>}
+          {!(r.status === 'blocked' && r.now) && !failed && !(exited && exitFailKind) && r.worktree && (
+            <span className="convo-list-now convo-list-wt" title={r.worktree.title}>
+              <GitFork size={11} className="convo-list-wt-ic" aria-hidden="true" />
+              <span className="convo-list-wt-text">{r.worktree.label}</span>
+            </span>
+          )}
+        </span>
+      </button>
+      {(hasMenu || hasSub) && (
+        <span className="convo-list-actions">
+          {hasMenu && (
+            <button
+              type="button"
+              className="convo-list-dots"
+              data-key={r.key}
+              aria-label={t('convo.rowMenu', { name: r.title })}
+              aria-haspopup="menu"
+              aria-expanded={isMenuOpen}
+              title={t('common.more')}
+              onClick={() => onToggleMenu(r.key)}
+              onKeyDown={(e) => onMenuKey(r.key, e)}
+            >
+              <MoreHorizontal size={16} aria-hidden="true" />
+            </button>
+          )}
+          {sub && subLabels && (
+            <button
+              type="button"
+              className={'convo-list-subpill' + (sub.collapsed ? ' is-collapsed' : '') + (sub.count === 0 ? ' is-icon-only' : '')}
+              aria-expanded={!sub.collapsed}
+              aria-label={subLabels.ariaLabel}
+              title={subLabels.title}
+              onClick={() => onToggleParent(r.key)}
+            >
+              {sub.dot && <span className={'convo-list-gdot is-' + sub.dot} aria-hidden="true" />}
+              {sub.collapsed ? <ChevronRight size={11} aria-hidden="true" /> : <ChevronDown size={11} aria-hidden="true" />}
+              {sub.count > 0 && <span>{sub.count}</span>}
+            </button>
+          )}
+        </span>
+      )}
+    </div>
+  )
+}, areSidebarRowPropsEqual)
+
+const SidebarTaskChild = memo(function SidebarTaskChild({
+  rowKey,
+  task: x,
+  flat,
+  onPickTask,
+  onMouseEnter,
+  onMouseLeave,
+}: {
+  rowKey: string
+  task: RowTask
+  flat: boolean
+  onPickTask: (rowKey: string, task: RowTask) => void
+  onMouseEnter: (rowKey: string, el: HTMLElement, task: RowTask) => void
+  onMouseLeave: () => void
+}) {
+  const now = useSideClockNow()
+  const isCmd = x.kind === 'cmd'
+  const tf = formatBgTaskTime(x, now, t)
+  const isLive = tf.state === 'live'
+  const isFailed = tf.state === 'failed'
+  const label = x.name || x.cmd || t(isCmd ? 'convo.bgCmd' : 'convo.bgTasks.agent')
+  const hasShort = tf.compactText !== tf.text
+  const srStatus = isLive
+    ? t('convo.status.working')
+    : isFailed
+      ? tf.exitCodeText
+        ? `${t('convo.bgTasks.failed')} (${tf.exitCodeText})`
+        : t('convo.bgTasks.failed')
+      : t('sub.cliEnded')
+  return (
+    <div
+      data-flip={(isCmd ? 'm:' : 'c:') + rowKey + ':' + x.id}
+      className={'convo-list-item is-nested is-child is-single ' + (isCmd ? 'is-bg-cmd' : 'is-bg-cli') + (isLive ? '' : isFailed ? ' is-ended is-failed' : ' is-ended')}
+      onMouseEnter={(e) => onMouseEnter(rowKey, e.currentTarget, x)}
+      onMouseLeave={onMouseLeave}
+    >
+      <button
+        type="button"
+        className={'convo-list-row ' + (isLive ? 'is-working' : 'is-idle is-ended') + (isFailed ? ' is-failed' : '') + ' is-nested is-child ' + (isCmd ? 'is-bg-cmd' : 'is-bg-cli')}
+        data-bg-cli={isCmd ? undefined : x.agent}
+        data-bg-cli-id={isCmd ? undefined : x.id}
+        data-bg-cmd-id={isCmd ? x.id : undefined}
+        data-bg-state={tf.state}
+        title={isTouchOnly ? label || undefined : undefined}
+        onClick={() => onPickTask(rowKey, x)}
+      >
+        <AgentIcon program={isCmd ? x.agentHint : x.agent} size={flat ? (isTouchOnly ? 16 : 14) : 18} bare dot={flat && isLive ? 'working' : undefined} badge={tf.state === 'live' ? undefined : tf.state} muted={!isLive} />
+        <span className="convo-list-text">
+          <span className="convo-list-line">
+            <span className="convo-list-title">{label}</span>
+            {(tf.text || (!flat && isLive)) && (
+              <span className="convo-list-when">
+                {!flat && isLive && <span className="convo-list-sdot is-working" aria-hidden="true" />}
+                {tf.text && (
+                  <span className="convo-list-when-t">
+                    {hasShort ? (
+                      <>
+                        <span className="convo-when-full">{tf.text}</span>
+                        <span className="convo-when-short" aria-hidden="true">{tf.compactText}</span>
+                      </>
+                    ) : (
+                      tf.text
+                    )}
+                  </span>
+                )}
+              </span>
+            )}
+          </span>
+          <span className={'convo-list-status ' + (isLive ? 'is-working' : isFailed ? 'is-failed' : 'is-idle')}>{srStatus}</span>
+        </span>
+      </button>
+    </div>
+  )
+})
+
+const SidebarBgTaskItem = memo(function SidebarBgTaskItem({
+  rowKey,
+  rowProgram,
+  task: x,
+  onPickTask,
+  onMouseEnter,
+  onMouseLeave,
+}: {
+  rowKey: string
+  rowProgram?: string
+  task: RowTask
+  onPickTask: (rowKey: string, task: RowTask) => void
+  onMouseEnter: (rowKey: string, el: HTMLElement, task: RowTask) => void
+  onMouseLeave: () => void
+}) {
+  const now = useSideClockNow()
+  const tf = formatBgTaskTime(x, now, t)
+  const isLive = tf.state === 'live'
+  const isFailed = tf.state === 'failed'
+  const hasShort = tf.compactText !== tf.text
+  const r = { program: rowProgram }
+  const subProg = x.kind === 'cmd' ? x.agentHint : (x.agent || r.program)
+  const hasSubIcon = !!(subProg && agentMark(subProg))
+  return (
+    <button
+      type="button"
+      className={'convo-bgrow' + (isLive ? '' : isFailed ? ' is-ended is-failed' : ' is-ended')}
+      data-bg-state={tf.state}
+      title={isTouchOnly ? x.name || undefined : undefined}
+      onMouseEnter={(e) => {
+        // (Its own card, of the command: what it does, its words, how long — doc UI item 19.)
+        onMouseEnter(rowKey, e.currentTarget, x)
+      }}
+      onMouseLeave={onMouseLeave}
+      onClick={() => onPickTask(rowKey, x)}
+    >
+      {hasSubIcon ? (
+        <AgentIcon program={subProg} size={14} bare badge={tf.state === 'live' ? undefined : tf.state} muted={!isLive} />
+      ) : isLive ? (
+        <span className="convo-bgdot is-live" aria-hidden="true" />
+      ) : isFailed ? (
+        <X size={11} strokeWidth={2.25} className="convo-bgmark is-failed" aria-hidden="true" />
+      ) : (
+        <Check size={11} strokeWidth={2.25} className="convo-bgmark is-ended" aria-hidden="true" />
+      )}
+      <span className={'convo-bgrow-n' + (x.kind === 'cmd' && (!x.cmd || x.name === x.cmd) ? ' is-cmd' : '')}>{x.name || t(x.kind === 'cmd' ? 'convo.bgCmd' : 'convo.bgTasks.agent')}</span>
+      {tf.text && (
+        <span className="convo-bgrow-d">
+          {hasShort ? (
+            <>
+              <span className="convo-when-full">{tf.text}</span>
+              <span className="convo-when-short" aria-hidden="true">{tf.compactText}</span>
+            </>
+          ) : (
+            tf.text
+          )}
+        </span>
+      )}
+    </button>
+  )
+})
+
+function SidebarRowTip({
+  rowTip,
+  rows,
+}: {
+  rowTip: { key: string; task?: RowTask; rect: { top: number; bottom: number; left: number; right: number } }
+  rows: ConvoListRow[]
+}) {
+  const now = useSideClockNow()
+  if (rowTip.task) {
+    // (A command or subagent it set going: its own card, plainer than an agent's — what it does in
+    // the agent's words, how long it has run, the command's words whole, where its output goes. 11-26.)
+    const x = rowTip.task
+    const tipRow = rows.find((r) => r.key === rowTip.key)
+    // (Gone from its row since — ended, the row gone —: no card left over it. Review b5-4.)
+    if (!tipRow?.tasks?.some((y) => y.kind === x.kind && y.id === x.id)) return null
+    const cardW = 320
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+    const left = rowTip.rect.right + 10 + cardW <= vw - 8 ? rowTip.rect.right + 10 : Math.max(8, rowTip.rect.left - cardW - 10)
+    const top = Math.min(Math.max(8, rowTip.rect.top - 4), Math.max(8, vh - 200))
+    const isCmd = x.kind === 'cmd'
+    const isCli = x.kind === 'agent' && !!x.agent
+    const tipState = bgTaskState(x)
+    const tipTime = formatBgTaskTipTime(x, now, t, duration)
+    const words = (isCmd || isCli) && x.cmd && x.cmd !== x.name ? x.cmd : ''
+    const outName = x.out ? x.out.slice(x.out.lastIndexOf('/') + 1) : ''
+    return (
+      <div className="convo-row-tip is-task" role="tooltip" style={{ top, left }}>
+        <div className="convo-row-tip-head">
+          <span className={'convo-row-tip-taskic' + (tipState === 'failed' ? ' is-failed' : tipState === 'done' ? ' is-ended' : '')} aria-hidden="true">
+            {isCli ? (
+              <AgentIcon program={x.agent} size={14} bare badge={tipState === 'live' ? undefined : tipState} muted={tipState !== 'live'} />
+            ) : isCmd ? (
+              <AgentIcon program={x.agentHint} size={14} bare badge={tipState === 'live' ? undefined : tipState} muted={tipState !== 'live'} />
+            ) : tipRow.program && agentMark(tipRow.program) ? (
+              <AgentIcon program={tipRow.program} size={14} bare badge={tipState === 'live' ? undefined : tipState} muted={tipState !== 'live'} />
+            ) : (
+              <span className={'agent-icon is-bare is-plain' + (tipState !== 'live' ? ' is-muted' : '')} style={{ width: 14, height: 14 }} aria-hidden="true">
+                <Bot size={14} />
+                {tipState !== 'live' && <AgentIconBadge kind={tipState} />}
+              </span>
+            )}
+          </span>
+          <div className="convo-row-tip-titles">
+            <div className={'convo-row-tip-title' + (isCmd && !words && x.name ? ' is-mono' : '')}>{x.name || t(isCmd ? 'convo.rowTip.bgCmd' : 'convo.bgTasks.agent')}</div>
+            <div className={'convo-row-tip-state' + (tipState === 'failed' ? ' is-failed' : '')}>
+              <span className="convo-row-tip-kind">
+                {tipState === 'live' ? (
+                  <span className="convo-bgdot is-live" aria-hidden="true" />
+                ) : tipState === 'failed' ? (
+                  <X size={11} strokeWidth={2.25} className="convo-bgmark is-failed" aria-hidden="true" />
+                ) : (
+                  <Check size={11} strokeWidth={2.25} className="convo-bgmark is-ended" aria-hidden="true" />
+                )}
+                <span>{isCli ? t('convo.rowTip.bgCli', { cli: agentName(x.agent) }) : isCmd ? t('convo.rowTip.bgCmd') : t('convo.bgTasks.agent')}</span>
+              </span>
+              {tipTime && <span className="convo-row-tip-time">{tipTime}</span>}
+            </div>
+          </div>
+        </div>
+        {words && <pre className="convo-row-tip-code">{words}</pre>}
+        {outName && (
+          <div className="convo-row-tip-row">
+            <FileText size={12} aria-hidden="true" />
+            <span className="convo-row-tip-val is-mono">{outName}</span>
+          </div>
+        )}
+        <div className="convo-row-tip-hint">{t(isCmd ? 'convo.rowTip.openCmd' : 'convo.rowTip.openSub')}</div>
+      </div>
+    )
+  }
+  const tipRow = rows.find((r) => r.key === rowTip.key)
+  if (!tipRow) return null
+  const tipSince = stamp(tipRow, now)
+  const tipDisplay = resolveAgentDisplayStatus(tipRow)
+  const tipMark = tipDisplay.mark
+  const tipStatusKey: I18nKey | null =
+    tipMark === 'blocked'
+      ? 'convo.status.blocked'
+      : tipMark === 'working'
+        ? 'convo.status.working'
+        : tipMark === 'bg'
+          ? 'convo.status.bg'
+          : tipMark === 'stale'
+            ? 'convo.status.bgStale'
+            : tipMark === 'failed'
+              ? 'convo.status.failed'
+              : tipMark === 'done'
+                ? 'convo.status.done'
+                : !tipRow.lost && tipRow.exited
+                  ? 'convo.status.exited'
+                  : !tipRow.lost && tipRow.interrupted
+                    ? 'convo.status.interrupted'
+                    : null
+  const tipSecondaryBg =
+    (tipDisplay.primary === 'done' || tipDisplay.primary === 'failed') && tipDisplay.hasBg
+      ? formatBgRunningNote(countBgWork({ bgN: tipRow.bgN, cmds: tipRow.cmds, tasks: tipRow.tasks, bgOverflow: tipRow.bgOverflow }), t, 'convo.status.bg')
+      : ''
+  const tipStatusTone = tipMark
+  const tipParent = tipRow.parentKey ? rows.find((p) => p.key === tipRow.parentKey)?.title : ''
+  const cmds = tipRow.cmds?.list ?? []
+  const tipBg = summarizeBgTasks(tipRow.tasks, { lost: tipRow.lost })
+  const tipLiveCmdCount = tipBg.live.filter((x) => x.kind === 'cmd').length
+  // (More of it, doc UI item 9, 11-24: what it is at — the step under way, or how its answer begins —, the
+  // model that answered, why its turn failed. What waits on the person is said above already.)
+  const tipGlance = tipRow.status !== 'blocked' ? (tipRow.glance?.() ?? '') : ''
+  const tipModel = tipRow.model ? shortModelName(tipRow.model) : ''
+  // (Its folder as one reads it: the home folder "~".)
+  const tipFolder = tipRow.projectKey ? tipRow.projectKey.replace(/^\/(?:home|Users)\/[^/]+(?=\/|$)|^\/root(?=\/|$)/, '~') : ''
+  const cardW = 320
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+  const left = rowTip.rect.right + 10 + cardW <= vw - 8 ? rowTip.rect.right + 10 : Math.max(8, rowTip.rect.left - cardW - 10)
+  const top = Math.min(Math.max(8, rowTip.rect.top - 4), Math.max(8, vh - 240))
+  return (
+    <div className="convo-row-tip" role="tooltip" style={{ top, left }}>
+      {/* (Its state a dot and words under its names, not a badge beside them: the title had the
+          card's width to itself no more and broke over three lines — doc UI item 22, 11-26.) */}
+      <div className="convo-row-tip-head">
+        <AgentIcon program={tipRow.program} size={18} bare />
+        <div className="convo-row-tip-titles">
+          <div className="convo-row-tip-title">{tipRow.title}</div>
+          {tipRow.where && tipRow.where !== tipRow.title && <div className="convo-row-tip-sub">{tipRow.where}</div>}
+          {tipStatusKey && (
+            <div className={'convo-row-tip-state is-' + tipStatusTone}>
+              <span className="convo-row-tip-dot" aria-hidden="true" />
+              <span>
+                {t(tipStatusKey)}
+                {tipSecondaryBg && <span className="convo-row-tip-bg-sub"> · {tipSecondaryBg}</span>}
+              </span>
+            </div>
+          )}
+          {tipRow.reconnecting && (
+            <div className="convo-row-tip-state is-reconnecting">
+              <span>{t('convo.list.reconnecting')}</span>
+            </div>
+          )}
+          {tipRow.lost && !tipRow.reconnecting && (
+            <div className="convo-row-tip-state is-lost">
+              <WifiOff size={12} aria-hidden="true" />
+              <span>{tipRow.lostAt ? t('convo.list.lostSince', { time: hhmm(new Date(tipRow.lostAt)) }) : t('convo.list.lost')}</span>
+            </div>
+          )}
+        </div>
+      </div>
+      {tipRow.status === 'blocked' && tipRow.now && (
+        <div className="convo-row-tip-wait">
+          <TriangleAlert size={13} aria-hidden="true" />
+          <span>{tipRow.now}</span>
+        </div>
+      )}
+      {tipGlance && (
+        <div className="convo-row-tip-glance">
+          <Activity size={13} aria-hidden="true" />
+          <span>{tipGlance}</span>
+        </div>
+      )}
+      {tipRow.failed && (
+        <div className="convo-row-tip-wait is-failed">
+          <TriangleAlert size={13} aria-hidden="true" />
+          <span>{failedWhy(tipRow.failed)}</span>
+        </div>
+      )}
+      {(tipParent || tipRow.sessionGroup || tipRow.projectKey || tipSince || tipModel) && (
+        <div className="convo-row-tip-meta">
+          {tipParent && (
+            <div className="convo-row-tip-row">
+              <GitFork size={12} aria-hidden="true" />
+              <span className="convo-row-tip-val">{tipParent}</span>
+            </div>
+          )}
+          {(tipRow.sessionGroup || tipSince) && (() => {
+            const rawGroup = tipRow.sessionGroup || tipRow.program || ''
+            const tipGroupText =
+              tipRow.mux && rawGroup.endsWith(` · ${tipRow.mux}`)
+                ? rawGroup.slice(0, -(tipRow.mux.length + 3))
+                : rawGroup
+            return (
+              <div className="convo-row-tip-row">
+                <Server size={12} aria-hidden="true" />
+                <span className="convo-row-tip-val mux-name">{tipGroupText}</span>
+                {tipRow.mux && <MuxBadge kind={tipRow.mux} size={11} className="convo-list-mux" />}
+                {tipSince && <span className="convo-row-tip-time">{tipSince}</span>}
+              </div>
+            )
+          })()}
+          {tipFolder && (
+            <div className="convo-row-tip-row">
+              <Folder size={12} aria-hidden="true" />
+              <span className="convo-row-tip-val is-mono" title={tipRow.projectKey}>{tipFolder}</span>
+            </div>
+          )}
+          {tipModel && (
+            <div className="convo-row-tip-row">
+              <Cpu size={12} aria-hidden="true" />
+              <span className="convo-row-tip-val">{tipModel}</span>
+            </div>
+          )}
+        </div>
+      )}
+      {(tipRow.bg === 'running' || (tipRow.bg === 'stale' && tipMark !== 'stale') || cmds.length > 0) && (
+        <div className="convo-row-tip-cmds">
+          {tipRow.bg === 'running' && <div className="convo-row-tip-bgnote">{t('convo.list.bgAgents')}</div>}
+          {tipRow.bg === 'stale' && tipMark !== 'stale' && <div className="convo-row-tip-bgnote is-stale">{t('convo.status.bgStale')}</div>}
+          {cmds.slice(0, 3).map((c, idx) => (
+            <div key={idx} className={'convo-row-tip-cmd' + (c.desc ? ' is-said' : '')}>
+              <SquareTerminal size={11} aria-hidden="true" />
+              <span>{c.desc || c.title || '?'}</span>
+            </div>
+          ))}
+          {cmds.length > 0 && tipLiveCmdCount > Math.min(cmds.length, 3) && (
+            <div className="convo-row-tip-more">{t('convo.rowTip.moreCmds', { n: tipLiveCmdCount - Math.min(cmds.length, 3) })}</div>
+          )}
+        </div>
+      )}
+    </div>
+  )
 }
 
 
@@ -8369,12 +9266,6 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
   // contextmenu that may follow it, while that menu is open, is the same
   // asking.)
   const keyOpened = useRef<{ key: string; at: number } | null>(null)
-  const menuKey = (key: string) => (e: React.KeyboardEvent) => {
-    if (e.key !== 'ContextMenu' && !(e.key === 'F10' && e.shiftKey)) return
-    e.preventDefault()
-    keyOpened.current = { key, at: Date.now() }
-    openMenu(key)
-  }
   // Something picked from it: the focus put on its button first (a dialog
   // it opens gives it back there), and onto that button again where it was
   // drawn anew meanwhile with the focus left nowhere (pinned: its row in
@@ -8417,14 +9308,7 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
       actions: it.actions?.map((a) => ({ ...a, onSelect: wrap(a.onSelect) })),
     }))
   }
-  // (The times move on: drawn again every half minute; use the fresher of the
-  // periodic tick and render time so a row that just transitioned never appears blank.)
-  const [tickNow, setNow] = useState(Date.now())
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 30000)
-    return () => clearInterval(timer)
-  }, [])
-  const now = Math.max(tickNow, Date.now())
+  const lang = getLang()
   const prefs = usePrefs()
   // Which of the long groups are opened out (by their name; shut again at
   // a tap).
@@ -8518,7 +9402,7 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
       keepNames(SIDE_TASKS_OPEN_KEY, next)
       return next
     })
-  const toggleParentFolded = (key: string) => setParentFoldedNow(toggleKeptName(SIDE_PARENT_FOLD_KEY, key))
+  const toggleParentFolded = useCallback((key: string) => setParentFoldedNow(toggleKeptName(SIDE_PARENT_FOLD_KEY, key)), [])
   const toggleIdleExpanded = (key: string) => {
     idleExpandedStore.toggle(key)
   }
@@ -8539,6 +9423,57 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
   const [searchFocusTick, setSearchFocusTick] = useState(0)
   const [hostFilter, setHostFilter] = useState<number | null>(null)
   const rowsByKey = useMemo(() => new Map(rows.map((r) => [r.key, r])), [rows])
+  const rowsByKeyRef = useRef(rowsByKey)
+  rowsByKeyRef.current = rowsByKey
+  const onPickedRef = useRef(onPicked)
+  onPickedRef.current = onPicked
+  const rowMenuKeyRef = useRef<string | null>(rowMenu?.key ?? null)
+  rowMenuKeyRef.current = rowMenu?.key ?? null
+  const openMenuRef = useRef(openMenu)
+  openMenuRef.current = openMenu
+  const stablePickRow = useCallback((key: string, how?: SidebarPickHow) => {
+    clearRowTip()
+    const r = rowsByKeyRef.current.get(key)
+    if (!r) return
+    const onPicked = onPickedRef.current
+    const tok = !onPicked && !r.current ? holdSideScroll(r.key) : 0
+    onPicked?.()
+    // (of the one shown: nothing, or the end of a switch to another; the list may be of before. With ⌘ or
+    // Ctrl a new tab, with ⌥ or Alt beside it — 11-24, as Claude Code's desktop app and Slack.)
+    r.onPick(how)
+    if (tok) queueMicrotask(() => clearSideScrollHold(tok))
+  }, [clearRowTip])
+  const stablePickTask = useCallback((key: string, x: RowTask) => {
+    clearRowTip()
+    const r = rowsByKeyRef.current.get(key)
+    if (!r) return
+    const onPicked = onPickedRef.current
+    const tok = !onPicked && !r.current ? holdSideScroll(r.key) : 0
+    onPicked?.()
+    askTask(r.key, x)
+    r.onPick()
+    if (tok) queueMicrotask(() => clearSideScrollHold(tok))
+  }, [clearRowTip])
+  const stableRowMouseEnter = useCallback((key: string, el: HTMLElement, task?: RowTask) => {
+    if (!rowMenuKeyRef.current && !isTouchOnly) scheduleRowTip(key, el, task)
+  }, [scheduleRowTip])
+  const stableContextMenu = useCallback((key: string, e: React.MouseEvent) => {
+    e.preventDefault()
+    clearRowTip()
+    const k = keyOpened.current
+    if (k && k.key === key && rowMenuKeyRef.current === key && Date.now() - k.at < 1000) return
+    openMenuRef.current(key, { x: e.clientX, y: e.clientY })
+  }, [clearRowTip])
+  const stableToggleMenu = useCallback((key: string) => {
+    if (rowMenuKeyRef.current === key) closeMenu()
+    else openMenuRef.current(key)
+  }, [closeMenu])
+  const stableMenuKey = useCallback((key: string, e: React.KeyboardEvent) => {
+    if (e.key !== 'ContextMenu' && !(e.key === 'F10' && e.shiftKey)) return
+    e.preventDefault()
+    keyOpened.current = { key, at: Date.now() }
+    openMenuRef.current(key)
+  }, [])
   const hostChips = useMemo(() => buildHostFilterChips(rows, rowsByKey), [rows, rowsByKey])
   const hasStatusFilters = !!statusFilters
   const hasHostFilters = hostChips.length >= 2
@@ -8633,7 +9568,7 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
   // (On a row itself — the list opened by its button puts the focus on the one shown —: Up and Down go to the
   // row before or after, Return opens it as a button does; Up from the first, back to the search box. The person
   // after the first fix, 11-23: opened, the keys did nothing.)
-  const rowNav = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+  const rowNav = useCallback((e: React.KeyboardEvent<HTMLButtonElement>) => {
     if ((e.key !== 'ArrowDown' && e.key !== 'ArrowUp') || e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return
     const all = shownRows(e.currentTarget)
     const at = all.indexOf(e.currentTarget)
@@ -8645,7 +9580,7 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
     const to = all[e.key === 'ArrowDown' ? (at + 1) % all.length : (at - 1 + all.length) % all.length]
     to.focus()
     to.scrollIntoView({ block: 'nearest' })
-  }
+  }, [])
   const navKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (composing(e.nativeEvent)) return
     const all = shownRows(e.currentTarget)
@@ -8902,75 +9837,17 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
             childMap.set(r.nestedParentKey, list)
           }
         }
-        const renderTaskChild = (r: ConvoListRow, x: RowTask) => {
-          const isCmd = x.kind === 'cmd'
-          const tf = formatBgTaskTime(x, now, t)
-          const isLive = tf.state === 'live'
-          const isFailed = tf.state === 'failed'
-          const label = x.name || x.cmd || t(isCmd ? 'convo.bgCmd' : 'convo.bgTasks.agent')
-          const hasShort = tf.compactText !== tf.text
-          const srStatus = isLive
-            ? t('convo.status.working')
-            : isFailed
-              ? tf.exitCodeText
-                ? `${t('convo.bgTasks.failed')} (${tf.exitCodeText})`
-                : t('convo.bgTasks.failed')
-              : t('sub.cliEnded')
-          return (
-            <div
-              key={(isCmd ? 'cmd:' : 'cli:') + x.id}
-              data-flip={(isCmd ? 'm:' : 'c:') + r.key + ':' + x.id}
-              className={'convo-list-item is-nested is-child is-single ' + (isCmd ? 'is-bg-cmd' : 'is-bg-cli') + (isLive ? '' : isFailed ? ' is-ended is-failed' : ' is-ended')}
-              onMouseEnter={(e) => {
-                if (!rowMenu && !isTouchOnly) scheduleRowTip(r.key, e.currentTarget, x)
-              }}
-              onMouseLeave={clearRowTip}
-            >
-              <button
-                type="button"
-                className={'convo-list-row ' + (isLive ? 'is-working' : 'is-idle is-ended') + (isFailed ? ' is-failed' : '') + ' is-nested is-child ' + (isCmd ? 'is-bg-cmd' : 'is-bg-cli')}
-                data-bg-cli={isCmd ? undefined : x.agent}
-                data-bg-cli-id={isCmd ? undefined : x.id}
-                data-bg-cmd-id={isCmd ? x.id : undefined}
-                data-bg-state={tf.state}
-                title={isTouchOnly ? label || undefined : undefined}
-                onClick={() => {
-                  clearRowTip()
-                  const tok = !onPicked && !r.current ? holdSideScroll(r.key) : 0
-                  onPicked?.()
-                  askTask(r.key, x)
-                  r.onPick()
-                  if (tok) queueMicrotask(() => clearSideScrollHold(tok))
-                }}
-              >
-                <AgentIcon program={isCmd ? x.agentHint : x.agent} size={flat ? (isTouchOnly ? 16 : 14) : 18} bare dot={flat && isLive ? 'working' : undefined} badge={tf.state === 'live' ? undefined : tf.state} muted={!isLive} />
-                <span className="convo-list-text">
-                  <span className="convo-list-line">
-                    <span className="convo-list-title">{label}</span>
-                    {(tf.text || (!flat && isLive)) && (
-                      <span className="convo-list-when">
-                        {!flat && isLive && <span className="convo-list-sdot is-working" aria-hidden="true" />}
-                        {tf.text && (
-                          <span className="convo-list-when-t">
-                            {hasShort ? (
-                              <>
-                                <span className="convo-when-full">{tf.text}</span>
-                                <span className="convo-when-short" aria-hidden="true">{tf.compactText}</span>
-                              </>
-                            ) : (
-                              tf.text
-                            )}
-                          </span>
-                        )}
-                      </span>
-                    )}
-                  </span>
-                  <span className={'convo-list-status ' + (isLive ? 'is-working' : isFailed ? 'is-failed' : 'is-idle')}>{srStatus}</span>
-                </span>
-              </button>
-            </div>
-          )
-        }
+        const renderTaskChild = (r: ConvoListRow, x: RowTask) => (
+          <SidebarTaskChild
+            key={(x.kind === 'cmd' ? 'cmd:' : 'cli:') + x.id}
+            rowKey={r.key}
+            task={x}
+            flat={flat}
+            onPickTask={stablePickTask}
+            onMouseEnter={stableRowMouseEnter}
+            onMouseLeave={clearRowTip}
+          />
+        )
         const renderIdleFoldRow = (
           ownerKey: string,
           split: ReturnType<typeof splitIdleChildEntries>,
@@ -9023,314 +9900,36 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
             </div>
           )
         }
-        const renderRow = (r: ConvoListRow, sub?: { counts: ParentChildCounts; count: number; collapsed: boolean; dot: string; onToggle: () => void }) => {
+        const renderRow = (r: ConvoListRow, sub?: SidebarRowSub) => {
           const isChild = r.nestDepth === 1
-          const isNestedVisual = !!g.tree || isChild
           const { bgTasks: otherTasks } = splitRowTasks(r.tasks)
-          const display = resolveAgentDisplayStatus(r)
-          const mark = display.mark
-          // (Its state by one mark — shared with the top agent tabs via resolveAgentDisplayStatus.)
-          const failed = display.primary === 'failed' ? r.failed : undefined
-          const interrupted = !r.lost && !failed && !display.hasBg && !display.bgStale && r.status !== 'blocked' && r.status !== 'working' && !!r.interrupted
-          const exitAbnormal = !r.lost && !r.reconnecting && !!r.exited && !!r.exitAbnormal
-          const exitFailKind = exitAbnormal ? r.failed || 'exit_unknown' : undefined
-          const exited = !r.lost && !r.reconnecting && !failed && !display.hasBg && !display.bgStale && r.status !== 'blocked' && r.status !== 'working' && !!r.exited
-          // (At rest, nothing to say of it but when; interrupted/exited turns explicitly say so.)
-          const said = (display.primary !== 'idle' && display.primary !== 'unknown') || interrupted || exited
-          const since = stamp(r, now)
-          // (Its turn over, work of its left going — subagents, commands —: said in
-          // words by its time, as its dot alone did not say it; what goes on, in its
-          // tooltip. When done/failed, shown in secondary muted styling so done keeps priority.)
-          const bgSaid = display.bgStale ? 'stale' : display.hasBg && display.primary !== 'blocked' && display.primary !== 'working' ? 'bg' : ''
-          const bgSecondary = bgSaid === 'bg' && (display.primary === 'done' || display.primary === 'failed')
-          const rowBgNote =
-            (display.primary === 'done' || display.primary === 'failed') && display.hasBg
-              ? formatBgRunningNote(countBgWork({ bgN: r.bgN, cmds: r.cmds, tasks: r.tasks, bgOverflow: r.bgOverflow }), t, 'convo.status.bg')
-              : ''
           const hasMenu = !!(menus && r.menu)
-          const hasSub = !!sub
-          const parentRef = r.viaParentTitle
-            ? r.viaParentTitle
-            : r.crossParentTitle
-              ? t('convo.lineage.fromParent', { name: r.crossParentTitle })
-              : ''
-          // (A child's model first: what tells a parent's helpers apart — workbench 11-23.)
-          const childSub = isChild ? [r.model ? shortModelName(r.model) : '', r.where, parentRef ? '↳ ' + parentRef : ''].filter(Boolean).join(' · ') : ''
-          const isSingleChild = isChild && !childSub
-          // (One line a row, with a mouse: its state the dot on its icon's corner, and
-          // "Background" said in its hover card, not in the line — workbench 11-23, plan 2.)
-          const bgWords = flat ? '' : bgSaid
-          const iconDot = flat ? mark : ''
           // (Words typed to it and not sent, it not in front: "Draft" where its time was, a pencil
           // before — as a chat app marks one; no more weight than its time had. Doc UI item 20, 11-26.)
           const drafted = !r.current && hasAgentDraft(r.key)
-          const sinceTip = since
-            ? t(
-                display.primary === 'blocked'
-                  ? 'convo.list.timeTip.blocked'
-                  : display.primary === 'done' || display.primary === 'failed'
-                    ? 'convo.list.timeTip.done'
-                    : display.primary === 'working'
-                      ? 'convo.list.timeTip.working'
-                      : display.primary === 'bg' || display.primary === 'stale'
-                        ? 'convo.list.timeTip.bg'
-                        : 'convo.list.timeTip.idle',
-                { d: since },
-              )
-            : undefined
-          const reasonTag = g.kind === 'todo' ? todoReasonOf(r) : null
-          const exitedTag = g.kind !== 'todo' && exited
-          const subLabels = sub ? parentToggleLabels(sub.counts, sub.collapsed, t) : null
-          const whenEl =
-            since || bgWords || drafted || reasonTag || exitedTag || (!flat && mark) ? (
-              <span className="convo-list-when">
-                {!flat && mark && <span className={'convo-list-sdot is-' + mark} aria-hidden="true" />}
-                {reasonTag && (
-                  <span className={'convo-list-reason is-' + reasonTag.tone} data-reason={reasonTag.key}>
-                    {t(reasonTag.key)}
-                  </span>
-                )}
-                {exitedTag && (
-                  <span
-                    className={'convo-list-exited' + (exitAbnormal ? ' is-abnormal' : '')}
-                    data-exited=""
-                    data-exit-abnormal={exitAbnormal ? '1' : undefined}
-                    title={
-                      exitFailKind
-                        ? failedWhy(exitFailKind)
-                        : !exitAbnormal && r.exitCode === undefined && !r.exitSignal
-                          ? t('convo.status.exitedUnknownWithReason', { reason: unknownExitWhy(r.exitUnknownReason) })
-                          : undefined
-                    }
-                  >
-                    {t('convo.status.exited')}
-                  </span>
-                )}
-                {/* (The words in their own span: a single-line row's menu button
-                    takes their place on hover or focus, and its mark stays.) */}
-                {(bgWords || since || drafted) && !reasonTag && (
-                  <span className="convo-list-when-t" title={!drafted ? sinceTip : undefined}>
-                    {bgWords && <span className={'convo-list-bg' + (bgWords === 'stale' ? ' is-stale' : '') + (bgSecondary ? ' is-secondary' : '')}>{t(bgWords === 'bg' ? 'convo.list.bg' : 'convo.list.bgStale')}</span>}
-                    {bgWords && (since || drafted) && ' · '}
-                    {drafted ? (
-                      <span className="convo-list-draft" title={sinceTip || since || undefined}>
-                        <PencilLine size={11} aria-hidden="true" />
-                        {t('convo.list.draft')}
-                      </span>
-                    ) : (
-                      since
-                    )}
-                  </span>
-                )}
-              </span>
-            ) : null
-          const oneLine = flat || isSingleChild
-          const whereText = isChild ? childSub : r.where && r.where !== r.title ? r.where : ''
-          const lostHint = r.lost ? (r.lostAt ? t('convo.list.lostSince', { time: hhmm(new Date(r.lostAt)) }) : t('convo.list.lost')) : ''
           const item = (
-            <div
+            <SidebarRow
               key={r.key}
-              data-flip={'r:' + r.key}
-              className={
-                'convo-list-item' +
-                (hasMenu ? ' has-menu' : '') +
-                (hasSub ? ' has-children' : '') +
-                (rowMenu?.key === r.key ? ' is-menu' : '') +
-                (isNestedVisual ? ' is-nested' : '') +
-                (isChild ? ' is-child' : '') +
-                (isSingleChild ? ' is-single' : '')
-              }
-              onMouseEnter={(e) => {
-                // (Not on a touch screen: a tap sends one too, and the card would stay over the list.)
-                if (!rowMenu && !isTouchOnly) scheduleRowTip(r.key, e.currentTarget)
-              }}
+              row={r}
+              flat={flat}
+              groupId={g.id}
+              groupKind={g.kind}
+              isTree={!!g.tree}
+              hasMenu={hasMenu}
+              isMenuOpen={rowMenu?.key === r.key}
+              isHighlighted={hi === r.key}
+              drafted={drafted}
+              lang={lang}
+              sub={sub}
+              onPickRow={stablePickRow}
+              onRowNav={rowNav}
+              onMenuKey={stableMenuKey}
+              onContextMenu={stableContextMenu}
+              onToggleMenu={stableToggleMenu}
+              onMouseEnter={stableRowMouseEnter}
               onMouseLeave={clearRowTip}
-              onContextMenu={
-                hasMenu
-                  ? (e) => {
-                      e.preventDefault()
-                      clearRowTip()
-                      const k = keyOpened.current
-                      if (k && k.key === r.key && rowMenu?.key === r.key && Date.now() - k.at < 1000) return
-                      openMenu(r.key, { x: e.clientX, y: e.clientY })
-                    }
-                  : undefined
-              }
-            >
-            <button
-              type="button"
-              className={'convo-list-row is-' + r.status + (r.lost ? ' is-lost' : '') + (r.reconnecting ? ' is-reconnecting' : '') + (failed ? ' is-failed' : '') + (isNestedVisual ? ' is-nested' : '') + (isChild ? ' is-child' : '') + (hi === r.key ? ' is-hi' : '')}
-              data-row={r.key}
-              aria-current={r.current || undefined}
-              onClick={(e) => {
-                clearRowTip()
-                const tok = !onPicked && !r.current ? holdSideScroll(r.key) : 0
-                onPicked?.()
-                // (of the one shown: nothing, or the end of a switch to another; the list may be of before. With ⌘ or
-                // Ctrl a new tab, with ⌥ or Alt beside it — 11-24, as Claude Code's desktop app and Slack.)
-                r.onPick(e.metaKey || e.ctrlKey ? 'tab' : e.altKey ? 'split' : undefined)
-                if (tok) queueMicrotask(() => clearSideScrollHold(tok))
-              }}
-              onDoubleClick={(e) => {
-                if (e.metaKey || e.ctrlKey || e.altKey) return
-                clearRowTip()
-                const tok = !onPicked && !r.current ? holdSideScroll(r.key) : 0
-                onPicked?.()
-                r.onPick('pin')
-                if (tok) queueMicrotask(() => clearSideScrollHold(tok))
-              }}
-              // (The middle button: a new tab, as a link's. Held down, it would start the page's scrolling.)
-              onMouseDown={(e) => e.button === 1 && e.preventDefault()}
-              onAuxClick={(e) => {
-                if (e.button !== 1) return
-                e.preventDefault()
-                clearRowTip()
-                const tok = !onPicked && !r.current ? holdSideScroll(r.key) : 0
-                onPicked?.()
-                r.onPick('tab')
-                if (tok) queueMicrotask(() => clearSideScrollHold(tok))
-              }}
-              onKeyDown={(e) => {
-                rowNav(e)
-                if (!e.defaultPrevented && hasMenu) menuKey(r.key)(e)
-              }}
-            >
-              <AgentIcon program={r.program} size={flat ? (isChild ? (isTouchOnly ? 16 : 14) : isTouchOnly ? 18 : 16) : isChild ? 18 : 20} bare dot={iconDot ? (iconDot as NonNullable<Parameters<typeof AgentIcon>[0]['dot']>) : undefined} />
-              {/* (Two lines a row, always: its name; where it is — the session's title,
-                  which tells alike names apart — and when. A third only for what
-                  waits on the person: what it asks, or messages not seen taken in.
-                  Nested same-workspace children stay compact on one line when they
-                  have no extra subtitle. Full details live in the hover card.) */}
-              <span className="convo-list-text">
-                <span className="convo-list-line">
-                  <span className="convo-list-title mux-name">{r.title}</span>
-                  {r.reconnecting && (
-                    <span className="convo-list-reconnecting" title={t('convo.list.reconnecting')}>
-                      {t('agents.reconnecting')}
-                    </span>
-                  )}
-                  {r.lost && !r.reconnecting && (
-                    <span className="convo-list-lost" title={lostHint}>
-                      <WifiOff size={12} aria-hidden="true" />
-                      <span className="sr-only">{lostHint}</span>
-                    </span>
-                  )}
-                  {r.inSplit && (
-                    <span className="convo-list-split" title={t('convo.split.rowBadge')}>
-                      <Columns2 size={12} aria-hidden="true" />
-                      <span className="sr-only">{t('convo.split.rowBadge')}</span>
-                    </span>
-                  )}
-                  {pinned(r) && g.id !== 'convo.group.pinned' && (
-                    <span className="convo-list-pin">
-                      <Pin size={12} aria-hidden="true" />
-                      <span className="sr-only">{t('convo.pinnedRow')}</span>
-                    </span>
-                  )}
-                  {/* (Its subagents' count by its name, a tap folding them: the
-                      pill at the row's end stays, for the keyboard, shown when focused.) */}
-                  {flat && sub && (
-                    <span
-                      className={'convo-list-kids' + (sub.collapsed ? ' is-collapsed' : '') + (sub.count === 0 ? ' is-icon-only' : '')}
-                      aria-hidden="true"
-                      title={subLabels?.title}
-                      onClick={(e) => {
-                        e.preventDefault()
-                        e.stopPropagation()
-                        clearRowTip()
-                        sub.onToggle()
-                      }}
-                    >
-                      {sub.dot && <span className={'convo-list-gdot is-' + sub.dot} />}
-                      {sub.collapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
-                      {sub.count > 0 && sub.count}
-                    </span>
-                  )}
-                  {flat && whereText && <span className="convo-list-where"><span className="convo-list-where-t">{whereText}</span></span>}
-                  {oneLine && whenEl}
-                </span>
-                {!oneLine && (
-                  <span className="convo-list-meta">
-                    <span className="convo-list-where">{whereText || '\u00a0'}</span>
-                    {whenEl}
-                  </span>
-                )}
-                {!isChild && parentRef && <span className="convo-list-parent-ref">↳ {parentRef}</span>}
-                {/* (Its status by its dot only, and its group: in words for a screen
-                    reader, and shown where the system's colours take the dot's away.) */}
-                {said && (
-                  <span
-                    className={
-                      'convo-list-status is-' +
-                      (display.primary === 'bg'
-                        ? 'working'
-                        : display.primary === 'stale' || interrupted
-                          ? 'idle'
-                          : display.primary)
-                    }
-                  >
-                    {(() => {
-                      const base = t(
-                        display.primary === 'failed'
-                          ? 'convo.status.failed'
-                          : exited
-                            ? 'convo.status.exited'
-                            : interrupted
-                              ? 'convo.status.interrupted'
-                              : display.primary === 'bg'
-                                ? 'convo.status.bg'
-                                : display.primary === 'stale'
-                                  ? 'convo.status.bgStale'
-                                  : (`convo.status.${display.primary}` as I18nKey),
-                      )
-                      return rowBgNote ? `${base} · ${rowBgNote}` : base
-                    })()}
-                  </span>
-                )}
-                {r.status === 'blocked' && r.now && <span className="convo-list-now is-blocked">{r.now}</span>}
-                {(failed || (exited && exitFailKind)) && <span className="convo-list-now is-failed">{failedWhy((failed || exitFailKind)!)}</span>}
-                {!(r.status === 'blocked' && r.now) && !failed && !(exited && exitFailKind) && r.worktree && (
-                  <span className="convo-list-now convo-list-wt" title={r.worktree.title}>
-                    <GitFork size={11} className="convo-list-wt-ic" aria-hidden="true" />
-                    <span className="convo-list-wt-text">{r.worktree.label}</span>
-                  </span>
-                )}
-              </span>
-            </button>
-            {(hasMenu || hasSub) && (
-              <span className="convo-list-actions">
-                {hasMenu && (
-                  <button
-                    type="button"
-                    className="convo-list-dots"
-                    data-key={r.key}
-                    aria-label={t('convo.rowMenu', { name: r.title })}
-                    aria-haspopup="menu"
-                    aria-expanded={rowMenu?.key === r.key}
-                    title={t('common.more')}
-                    onClick={() => (rowMenu?.key === r.key ? closeMenu() : openMenu(r.key))}
-                    onKeyDown={menuKey(r.key)}
-                  >
-                    <MoreHorizontal size={16} aria-hidden="true" />
-                  </button>
-                )}
-                {sub && subLabels && (
-                  <button
-                    type="button"
-                    className={'convo-list-subpill' + (sub.collapsed ? ' is-collapsed' : '') + (sub.count === 0 ? ' is-icon-only' : '')}
-                    aria-expanded={!sub.collapsed}
-                    aria-label={subLabels.ariaLabel}
-                    title={subLabels.title}
-                    onClick={sub.onToggle}
-                  >
-                    {sub.dot && <span className={'convo-list-gdot is-' + sub.dot} aria-hidden="true" />}
-                    {sub.collapsed ? <ChevronRight size={11} aria-hidden="true" /> : <ChevronDown size={11} aria-hidden="true" />}
-                    {sub.count > 0 && <span>{sub.count}</span>}
-                  </button>
-                )}
-              </span>
-            )}
-            </div>
+              onToggleParent={toggleParentFolded}
+            />
           )
           const nestedTaskList = isChild ? visibleChildTasks(r, query, false, matchQuery) : []
           const nestedEntries = nestedTaskList.length > 0 ? mergeAndSortChildren([], nestedTaskList) : []
@@ -9397,59 +9996,17 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
               </button>
               {opened && (
                 <div className="convo-bgrows">
-                  {shown.map((x) => {
-                    const tf = formatBgTaskTime(x, now, t)
-                    const isLive = tf.state === 'live'
-                    const isFailed = tf.state === 'failed'
-                    const hasShort = tf.compactText !== tf.text
-                    const subProg = x.kind === 'cmd' ? x.agentHint : (x.agent || r.program)
-                    const hasSubIcon = !!(subProg && agentMark(subProg))
-                    return (
-                      <button
-                        key={x.kind + x.id}
-                        type="button"
-                        className={'convo-bgrow' + (isLive ? '' : isFailed ? ' is-ended is-failed' : ' is-ended')}
-                        data-bg-state={tf.state}
-                        title={isTouchOnly ? x.name || undefined : undefined}
-                        onMouseEnter={(e) => {
-                          // (Its own card, of the command: what it does, its words, how long — doc UI item 19.)
-                          if (!rowMenu && !isTouchOnly) scheduleRowTip(r.key, e.currentTarget, x)
-                        }}
-                        onMouseLeave={clearRowTip}
-                        onClick={() => {
-                          clearRowTip()
-                          const tok = !onPicked && !r.current ? holdSideScroll(r.key) : 0
-                          onPicked?.()
-                          askTask(r.key, x)
-                          r.onPick()
-                          if (tok) queueMicrotask(() => clearSideScrollHold(tok))
-                        }}
-                      >
-                        {hasSubIcon ? (
-                          <AgentIcon program={subProg} size={14} bare badge={tf.state === 'live' ? undefined : tf.state} muted={!isLive} />
-                        ) : isLive ? (
-                          <span className="convo-bgdot is-live" aria-hidden="true" />
-                        ) : isFailed ? (
-                          <X size={11} strokeWidth={2.25} className="convo-bgmark is-failed" aria-hidden="true" />
-                        ) : (
-                          <Check size={11} strokeWidth={2.25} className="convo-bgmark is-ended" aria-hidden="true" />
-                        )}
-                        <span className={'convo-bgrow-n' + (x.kind === 'cmd' && (!x.cmd || x.name === x.cmd) ? ' is-cmd' : '')}>{x.name || t(x.kind === 'cmd' ? 'convo.bgCmd' : 'convo.bgTasks.agent')}</span>
-                        {tf.text && (
-                          <span className="convo-bgrow-d">
-                            {hasShort ? (
-                              <>
-                                <span className="convo-when-full">{tf.text}</span>
-                                <span className="convo-when-short" aria-hidden="true">{tf.compactText}</span>
-                              </>
-                            ) : (
-                              tf.text
-                            )}
-                          </span>
-                        )}
-                      </button>
-                    )
-                  })}
+                  {shown.map((x) => (
+                    <SidebarBgTaskItem
+                      key={x.kind + x.id}
+                      rowKey={r.key}
+                      rowProgram={r.program}
+                      task={x}
+                      onPickTask={stablePickTask}
+                      onMouseEnter={stableRowMouseEnter}
+                      onMouseLeave={clearRowTip}
+                    />
+                  ))}
                   {!all && tasks.length > TASKS_SHOWN && (
                     <button type="button" className="convo-bgrow is-more" onClick={() => setTasksAll((a) => [...a, r.key])}>
                       <span className="convo-bgrow-n">{t('convo.bgTasks.more', { n: tasks.length - TASKS_SHOWN })}</span>
@@ -9510,7 +10067,7 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
                 {renderRow(
                   r,
                   subCounts.hasToggle
-                    ? { counts: pillCounts, count: pillCounts.count, collapsed: isParentCollapsed, dot: subDot, onToggle: () => toggleParentFolded(r.key) }
+                    ? { counts: pillCounts, count: pillCounts.count, collapsed: isParentCollapsed, dot: subDot }
                     : undefined,
                 )}
                 {(visibleChildren.length > 0 || foldedIdleCount > 0 || canCollapseIdle) && (
@@ -9597,217 +10154,7 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
       {rowMenu && menuRow && (
         <MenuLayer label={t('convo.rowMenu', { name: menuRow.title })} anchor={rowMenu.anchor} at={rowMenu.at} sheet={rowMenu.sheet} trigger={menuTrigger} items={menuItems(menuRow)} onClose={closeMenu} />
       )}
-      {!rowMenu && rowTip?.task && (() => {
-        // (A command or subagent it set going: its own card, plainer than an agent's — what it does in
-        // the agent's words, how long it has run, the command's words whole, where its output goes. 11-26.)
-        const x = rowTip.task
-        const tipRow = rows.find((r) => r.key === rowTip.key)
-        // (Gone from its row since — ended, the row gone —: no card left over it. Review b5-4.)
-        if (!tipRow?.tasks?.some((y) => y.kind === x.kind && y.id === x.id)) return null
-        const cardW = 320
-        const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
-        const vh = typeof window !== 'undefined' ? window.innerHeight : 800
-        const left = rowTip.rect.right + 10 + cardW <= vw - 8 ? rowTip.rect.right + 10 : Math.max(8, rowTip.rect.left - cardW - 10)
-        const top = Math.min(Math.max(8, rowTip.rect.top - 4), Math.max(8, vh - 200))
-        const isCmd = x.kind === 'cmd'
-        const isCli = x.kind === 'agent' && !!x.agent
-        const tipState = bgTaskState(x)
-        const tipTime = formatBgTaskTipTime(x, now, t, duration)
-        const words = (isCmd || isCli) && x.cmd && x.cmd !== x.name ? x.cmd : ''
-        const outName = x.out ? x.out.slice(x.out.lastIndexOf('/') + 1) : ''
-        return (
-          <div className="convo-row-tip is-task" role="tooltip" style={{ top, left }}>
-            <div className="convo-row-tip-head">
-              <span className={'convo-row-tip-taskic' + (tipState === 'failed' ? ' is-failed' : tipState === 'done' ? ' is-ended' : '')} aria-hidden="true">
-                {isCli ? (
-                  <AgentIcon program={x.agent} size={14} bare badge={tipState === 'live' ? undefined : tipState} muted={tipState !== 'live'} />
-                ) : isCmd ? (
-                  <AgentIcon program={x.agentHint} size={14} bare badge={tipState === 'live' ? undefined : tipState} muted={tipState !== 'live'} />
-                ) : tipRow.program && agentMark(tipRow.program) ? (
-                  <AgentIcon program={tipRow.program} size={14} bare badge={tipState === 'live' ? undefined : tipState} muted={tipState !== 'live'} />
-                ) : (
-                  <span className={'agent-icon is-bare is-plain' + (tipState !== 'live' ? ' is-muted' : '')} style={{ width: 14, height: 14 }} aria-hidden="true">
-                    <Bot size={14} />
-                    {tipState !== 'live' && <AgentIconBadge kind={tipState} />}
-                  </span>
-                )}
-              </span>
-              <div className="convo-row-tip-titles">
-                <div className={'convo-row-tip-title' + (isCmd && !words && x.name ? ' is-mono' : '')}>{x.name || t(isCmd ? 'convo.rowTip.bgCmd' : 'convo.bgTasks.agent')}</div>
-                <div className={'convo-row-tip-state' + (tipState === 'failed' ? ' is-failed' : '')}>
-                  <span className="convo-row-tip-kind">
-                    {tipState === 'live' ? (
-                      <span className="convo-bgdot is-live" aria-hidden="true" />
-                    ) : tipState === 'failed' ? (
-                      <X size={11} strokeWidth={2.25} className="convo-bgmark is-failed" aria-hidden="true" />
-                    ) : (
-                      <Check size={11} strokeWidth={2.25} className="convo-bgmark is-ended" aria-hidden="true" />
-                    )}
-                    <span>{isCli ? t('convo.rowTip.bgCli', { cli: agentName(x.agent) }) : isCmd ? t('convo.rowTip.bgCmd') : t('convo.bgTasks.agent')}</span>
-                  </span>
-                  {tipTime && <span className="convo-row-tip-time">{tipTime}</span>}
-                </div>
-              </div>
-            </div>
-            {words && <pre className="convo-row-tip-code">{words}</pre>}
-            {outName && (
-              <div className="convo-row-tip-row">
-                <FileText size={12} aria-hidden="true" />
-                <span className="convo-row-tip-val is-mono">{outName}</span>
-              </div>
-            )}
-            <div className="convo-row-tip-hint">{t(isCmd ? 'convo.rowTip.openCmd' : 'convo.rowTip.openSub')}</div>
-          </div>
-        )
-      })()}
-      {!rowMenu && rowTip && !rowTip.task && (() => {
-        const tipRow = rows.find((r) => r.key === rowTip.key)
-        if (!tipRow) return null
-        const tipSince = stamp(tipRow, now)
-        const tipDisplay = resolveAgentDisplayStatus(tipRow)
-        const tipMark = tipDisplay.mark
-        const tipStatusKey: I18nKey | null =
-          tipMark === 'blocked'
-            ? 'convo.status.blocked'
-            : tipMark === 'working'
-              ? 'convo.status.working'
-              : tipMark === 'bg'
-                ? 'convo.status.bg'
-                : tipMark === 'stale'
-                  ? 'convo.status.bgStale'
-                  : tipMark === 'failed'
-                    ? 'convo.status.failed'
-                    : tipMark === 'done'
-                      ? 'convo.status.done'
-                      : !tipRow.lost && tipRow.exited
-                        ? 'convo.status.exited'
-                        : !tipRow.lost && tipRow.interrupted
-                          ? 'convo.status.interrupted'
-                          : null
-        const tipSecondaryBg =
-          (tipDisplay.primary === 'done' || tipDisplay.primary === 'failed') && tipDisplay.hasBg
-            ? formatBgRunningNote(countBgWork({ bgN: tipRow.bgN, cmds: tipRow.cmds, tasks: tipRow.tasks, bgOverflow: tipRow.bgOverflow }), t, 'convo.status.bg')
-            : ''
-        const tipStatusTone = tipMark
-        const tipParent = tipRow.parentKey ? rows.find((p) => p.key === tipRow.parentKey)?.title : ''
-        const cmds = tipRow.cmds?.list ?? []
-        const tipBg = summarizeBgTasks(tipRow.tasks, { lost: tipRow.lost })
-        const tipLiveCmdCount = tipBg.live.filter((x) => x.kind === 'cmd').length
-        // (More of it, doc UI item 9, 11-24: what it is at — the step under way, or how its answer begins —, the
-        // model that answered, why its turn failed. What waits on the person is said above already.)
-        const tipGlance = tipRow.status !== 'blocked' ? (tipRow.glance?.() ?? '') : ''
-        const tipModel = tipRow.model ? shortModelName(tipRow.model) : ''
-        // (Its folder as one reads it: the home folder "~".)
-        const tipFolder = tipRow.projectKey ? tipRow.projectKey.replace(/^\/(?:home|Users)\/[^/]+(?=\/|$)|^\/root(?=\/|$)/, '~') : ''
-        const cardW = 320
-        const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
-        const vh = typeof window !== 'undefined' ? window.innerHeight : 800
-        const left = rowTip.rect.right + 10 + cardW <= vw - 8 ? rowTip.rect.right + 10 : Math.max(8, rowTip.rect.left - cardW - 10)
-        const top = Math.min(Math.max(8, rowTip.rect.top - 4), Math.max(8, vh - 240))
-        return (
-          <div className="convo-row-tip" role="tooltip" style={{ top, left }}>
-            {/* (Its state a dot and words under its names, not a badge beside them: the title had the
-                card's width to itself no more and broke over three lines — doc UI item 22, 11-26.) */}
-            <div className="convo-row-tip-head">
-              <AgentIcon program={tipRow.program} size={18} bare />
-              <div className="convo-row-tip-titles">
-                <div className="convo-row-tip-title">{tipRow.title}</div>
-                {tipRow.where && tipRow.where !== tipRow.title && <div className="convo-row-tip-sub">{tipRow.where}</div>}
-                {tipStatusKey && (
-                  <div className={'convo-row-tip-state is-' + tipStatusTone}>
-                    <span className="convo-row-tip-dot" aria-hidden="true" />
-                    <span>
-                      {t(tipStatusKey)}
-                      {tipSecondaryBg && <span className="convo-row-tip-bg-sub"> · {tipSecondaryBg}</span>}
-                    </span>
-                  </div>
-                )}
-                {tipRow.reconnecting && (
-                  <div className="convo-row-tip-state is-reconnecting">
-                    <span>{t('convo.list.reconnecting')}</span>
-                  </div>
-                )}
-                {tipRow.lost && !tipRow.reconnecting && (
-                  <div className="convo-row-tip-state is-lost">
-                    <WifiOff size={12} aria-hidden="true" />
-                    <span>{tipRow.lostAt ? t('convo.list.lostSince', { time: hhmm(new Date(tipRow.lostAt)) }) : t('convo.list.lost')}</span>
-                  </div>
-                )}
-              </div>
-            </div>
-            {tipRow.status === 'blocked' && tipRow.now && (
-              <div className="convo-row-tip-wait">
-                <TriangleAlert size={13} aria-hidden="true" />
-                <span>{tipRow.now}</span>
-              </div>
-            )}
-            {tipGlance && (
-              <div className="convo-row-tip-glance">
-                <Activity size={13} aria-hidden="true" />
-                <span>{tipGlance}</span>
-              </div>
-            )}
-            {tipRow.failed && (
-              <div className="convo-row-tip-wait is-failed">
-                <TriangleAlert size={13} aria-hidden="true" />
-                <span>{failedWhy(tipRow.failed)}</span>
-              </div>
-            )}
-            {(tipParent || tipRow.sessionGroup || tipRow.projectKey || tipSince || tipModel) && (
-              <div className="convo-row-tip-meta">
-                {tipParent && (
-                  <div className="convo-row-tip-row">
-                    <GitFork size={12} aria-hidden="true" />
-                    <span className="convo-row-tip-val">{tipParent}</span>
-                  </div>
-                )}
-                {(tipRow.sessionGroup || tipSince) && (() => {
-                  const rawGroup = tipRow.sessionGroup || tipRow.program || ''
-                  const tipGroupText =
-                    tipRow.mux && rawGroup.endsWith(` · ${tipRow.mux}`)
-                      ? rawGroup.slice(0, -(tipRow.mux.length + 3))
-                      : rawGroup
-                  return (
-                    <div className="convo-row-tip-row">
-                      <Server size={12} aria-hidden="true" />
-                      <span className="convo-row-tip-val mux-name">{tipGroupText}</span>
-                      {tipRow.mux && <MuxBadge kind={tipRow.mux} size={11} className="convo-list-mux" />}
-                      {tipSince && <span className="convo-row-tip-time">{tipSince}</span>}
-                    </div>
-                  )
-                })()}
-                {tipFolder && (
-                  <div className="convo-row-tip-row">
-                    <Folder size={12} aria-hidden="true" />
-                    <span className="convo-row-tip-val is-mono" title={tipRow.projectKey}>{tipFolder}</span>
-                  </div>
-                )}
-                {tipModel && (
-                  <div className="convo-row-tip-row">
-                    <Cpu size={12} aria-hidden="true" />
-                    <span className="convo-row-tip-val">{tipModel}</span>
-                  </div>
-                )}
-              </div>
-            )}
-            {(tipRow.bg === 'running' || (tipRow.bg === 'stale' && tipMark !== 'stale') || cmds.length > 0) && (
-              <div className="convo-row-tip-cmds">
-                {tipRow.bg === 'running' && <div className="convo-row-tip-bgnote">{t('convo.list.bgAgents')}</div>}
-                {tipRow.bg === 'stale' && tipMark !== 'stale' && <div className="convo-row-tip-bgnote is-stale">{t('convo.status.bgStale')}</div>}
-                {cmds.slice(0, 3).map((c, idx) => (
-                  <div key={idx} className={'convo-row-tip-cmd' + (c.desc ? ' is-said' : '')}>
-                    <SquareTerminal size={11} aria-hidden="true" />
-                    <span>{c.desc || c.title || '?'}</span>
-                  </div>
-                ))}
-                {cmds.length > 0 && tipLiveCmdCount > Math.min(cmds.length, 3) && (
-                  <div className="convo-row-tip-more">{t('convo.rowTip.moreCmds', { n: tipLiveCmdCount - Math.min(cmds.length, 3) })}</div>
-                )}
-              </div>
-            )}
-          </div>
-        )
-      })()}
+      {!rowMenu && rowTip && <SidebarRowTip rowTip={rowTip} rows={rows} />}
     </>
   )
 })
@@ -10357,13 +10704,16 @@ export function AgentSidePane({
     return () => window.removeEventListener('keydown', onKey)
   }, [active, hasConversation])
 
+  const handleSearchLeft = useCallback(() => setSearchAsked(0), [])
+  const handleClosePicker = useCallback(() => setPicking(false), [])
+
   return (
     <>
       <span ref={anchorEl} hidden />
       {sideShown && (
         <>
           <nav className="convo-side" aria-label={t('convo.agents')} style={{ width: sideWidth }} ref={sideEl}>
-            <AgentList rows={rows} menus query={query} onQuery={onQuery} search={searchAsked} onSearchLeft={() => setSearchAsked(0)} hint={!isTouchOnly} compact showNew empty={empty} openTaskIds={openTaskIds} />
+            <AgentList rows={rows} menus query={query} onQuery={onQuery} search={searchAsked} onSearchLeft={handleSearchLeft} hint={!isTouchOnly} compact showNew empty={empty} openTaskIds={openTaskIds} />
           </nav>
           <div
             className="convo-side-grip"
@@ -10413,7 +10763,7 @@ export function AgentSidePane({
           />
         </>
       )}
-      {picking && <Picker rows={rows} searchFirst={picking === 'search'} onClose={() => setPicking(false)} showHintBanner={!sideShown} openTaskIds={openTaskIds} />}
+      {picking && <Picker rows={rows} searchFirst={picking === 'search'} onClose={handleClosePicker} showHintBanner={!sideShown} openTaskIds={openTaskIds} />}
     </>
   )
 }
