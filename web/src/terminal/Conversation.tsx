@@ -1082,7 +1082,8 @@ export function ConversationView({
       drag.current = null // (its edge gone mid-drag: what was dragged is let go)
     }
   }, [sideShown])
-  const [picking, setPicking] = useState<PickerOpenState | null>(null) // (search: by ⌘K/⌘P/⌘T, its search box first)
+  const [pickerState, setPickerState] = useState<PickerOpenState | null>(null) // (search: by ⌘K/⌘P/⌘T, its search box first)
+  const picking: boolean | 'search' = pickerState ? (pickerState.search ? 'search' : true) : false
   const [bgCmd, setBgCmd] = useState<ConvoRunning | null>(null) // (a background command's details, open)
   // (Another agent shown: its own commands, none of the one before's open.)
   const agentOf = convo.bind ? `${convo.bind.pane}|${convo.bind.pid}|${convo.bind.start}|${convo.bind.session}` : ''
@@ -1091,10 +1092,10 @@ export function ConversationView({
   // is not beside the thread, the switcher, its box first. (A count: each
   // press puts the focus there again.)
   const [searchAsked, setSearchAsked] = useState(0)
-  const unpick = useCallback(() => setPicking(null), [])
+  const unpick = useCallback(() => setPickerState(null), [])
   // (Its view sent to a tab behind — kept, its props as they were: the switcher closed, and ⌘T's ask with it.)
   useOnHide(() => {
-    setPicking(null)
+    setPickerState(null)
     dropPickInTab()
     if (!termShownNow.current) {
       setKeptTermKey(null)
@@ -1103,7 +1104,7 @@ export function ConversationView({
   const pickingNow = useRef(picking)
   pickingNow.current = picking
   useEffect(() => {
-    if (sideShown || !active) setPicking(null) // (a tab sent to the back keeps no dialog open)
+    if (sideShown || !active) setPickerState(null) // (a tab sent to the back keeps no dialog open)
   }, [sideShown, active])
   // What the side list is searched for (the page's, else kept here: the keys below go by it).
   const [ownQuery, setOwnQuery] = useState('')
@@ -2936,7 +2937,7 @@ export function ConversationView({
       if (sideShownNow.current) {
         if (externalSide) window.dispatchEvent(new Event(SIDE_SEARCH_EVENT))
         else setSearchAsked((n) => n + 1)
-      } else setPicking({ search: true })
+      } else setPickerState({ search: true })
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -2955,11 +2956,11 @@ export function ConversationView({
       if (!e.repeat && !mac) takenFromTerminal(e, 'Ctrl+P', (m) => toast(m), (key) => t('keys.taken', { key }))
       const others = [...document.querySelectorAll('[aria-modal="true"]')].some((d) => isShown(d) && !d.classList.contains('convo-picker')) || (!pickingNow.current && document.documentElement.classList.contains('modal-open'))
       if (others) return
-      if (pickingNow.current) setPicking(null)
+      if (pickingNow.current) setPickerState(null)
       else if (sideShownNow.current) {
         if (externalSide) window.dispatchEvent(new Event(SIDE_SEARCH_EVENT))
         else setSearchAsked((n) => n + 1)
-      } else setPicking({ search: true })
+      } else setPickerState({ search: true })
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
@@ -2970,7 +2971,7 @@ export function ConversationView({
     if (!active || !side) return
     const on = (e: Event) => {
       const detail = e instanceof CustomEvent ? (e.detail as OpenPickerDetail | undefined) : undefined
-      setPicking({ search: true, groupId: detail?.groupId, anchorEl: detail?.anchorEl ?? null })
+      setPickerState({ search: true, groupId: detail?.groupId, anchorEl: detail?.anchorEl ?? null })
     } // (the dialog, even with the list beside open: its pick is the new tab's)
     window.addEventListener(OPEN_PICKER, on)
     return () => window.removeEventListener(OPEN_PICKER, on)
@@ -4097,12 +4098,12 @@ export function ConversationView({
           {/* (Too narrow for the list beside, on the workbench — a tablet upright: the same button where it was, the
               list as the picker — turned, it does not go from under the finger. 11-23) */}
           {side && !wide && inWb && (
-            <button type="button" className="icon-btn convo-side-btn" aria-haspopup="dialog" aria-expanded={!!picking} onClick={(e) => setPicking({ search: false, anchorEl: e.currentTarget })} aria-label={t('convo.pick')} title={t('convo.pick')}>
+            <button type="button" className="icon-btn convo-side-btn" aria-haspopup="dialog" aria-expanded={!!picking} onClick={(e) => setPickerState({ search: false, anchorEl: e.currentTarget })} aria-label={t('convo.pick')} title={t('convo.pick')}>
               <PanelLeft size={16} strokeWidth={1.75} aria-hidden="true" />
             </button>
           )}
           {side && !sideShown ? (
-            <button type="button" className="convo-bar-pick" aria-haspopup="dialog" aria-expanded={!!picking} aria-label={t('convo.pick')} title={[barTip, t('convo.pickKey', { key: keySearch(wbWide) })].filter(Boolean).join('\n')} onClick={(e) => setPicking({ search: false, anchorEl: e.currentTarget })}>
+            <button type="button" className="convo-bar-pick" aria-haspopup="dialog" aria-expanded={!!picking} aria-label={t('convo.pick')} title={[barTip, t('convo.pickKey', { key: keySearch(wbWide) })].filter(Boolean).join('\n')} onClick={(e) => setPickerState({ search: false, anchorEl: e.currentTarget })}>
               {label}
             </button>
           ) : (
@@ -5028,17 +5029,7 @@ export function ConversationView({
         />
       )}
       </div>
-      {picking && side && (
-        <Picker
-          rows={rows}
-          onClose={unpick}
-          searchFirst={picking.search}
-          trigger={picking}
-          portalHost={root.current?.closest<HTMLElement>('.agents-chat') ?? null}
-          showHintBanner={!sideShown}
-          openTaskIds={openTaskIds}
-        />
-      )}
+      {picking && side && <Picker rows={rows} onClose={unpick} searchFirst={picking === 'search'} trigger={pickerState} portalHost={root.current?.closest<HTMLElement>('.agents-chat') ?? null} showHintBanner={!sideShown} openTaskIds={openTaskIds} />}
     </div>
     </FileLinkOf.Provider>
     </CodeSpanOf.Provider>
@@ -10913,7 +10904,8 @@ export function AgentSidePane({
   const [wide, setWide] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= SIDE_MIN : true))
   const [viewW, setViewW] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : SIDE_MIN))
   const [searchAsked, setSearchAsked] = useState(0)
-  const [picking, setPicking] = useState<PickerOpenState | null>(null)
+  const [pickerState, setPickerState] = useState<PickerOpenState | null>(null)
+  const picking: boolean | 'search' = pickerState ? (pickerState.search ? 'search' : true) : false
   const openTaskIds = useVisibleOpenTaskIds()
 
   const sideWidth = sideWidthOf(sideW, viewW || SIDE_MIN)
@@ -11038,9 +11030,9 @@ export function AgentSidePane({
       e.stopPropagation()
       const others = [...document.querySelectorAll('[aria-modal="true"]')].some((d) => isShown(d) && !d.classList.contains('convo-picker')) || (!pickingNow.current && document.documentElement.classList.contains('modal-open'))
       if (others) return
-      if (pickingNow.current) setPicking(null)
+      if (pickingNow.current) setPickerState(null)
       else if (sideShownNow.current) setSearchAsked((n) => n + 1)
-      else setPicking({ search: true })
+      else setPickerState({ search: true })
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
@@ -11050,7 +11042,7 @@ export function AgentSidePane({
     if (!active || hasConversation) return
     const on = (e: Event) => {
       const detail = e instanceof CustomEvent ? (e.detail as OpenPickerDetail | undefined) : undefined
-      setPicking({ search: true, groupId: detail?.groupId, anchorEl: detail?.anchorEl ?? null })
+      setPickerState({ search: true, groupId: detail?.groupId, anchorEl: detail?.anchorEl ?? null })
     }
     window.addEventListener(OPEN_PICKER, on)
     return () => window.removeEventListener(OPEN_PICKER, on)
@@ -11061,7 +11053,7 @@ export function AgentSidePane({
   }, [picking])
 
   useEffect(() => {
-    if (sideShown || !active || hasConversation) setPicking(null)
+    if (sideShown || !active || hasConversation) setPickerState(null)
   }, [sideShown, active, hasConversation])
 
   useEffect(() => {
@@ -11080,7 +11072,7 @@ export function AgentSidePane({
   }, [active, hasConversation])
 
   const handleSearchLeft = useCallback(() => setSearchAsked(0), [])
-  const handleClosePicker = useCallback(() => setPicking(null), [])
+  const handleClosePicker = useCallback(() => setPickerState(null), [])
 
   return (
     <>
@@ -11138,17 +11130,7 @@ export function AgentSidePane({
           />
         </>
       )}
-      {picking && (
-        <Picker
-          rows={rows}
-          searchFirst={picking.search}
-          trigger={picking}
-          portalHost={anchorEl.current?.closest<HTMLElement>('.agents-chat') ?? null}
-          onClose={handleClosePicker}
-          showHintBanner={!sideShown}
-          openTaskIds={openTaskIds}
-        />
-      )}
+      {picking && <Picker rows={rows} searchFirst={picking === 'search'} trigger={pickerState} portalHost={anchorEl.current?.closest<HTMLElement>('.agents-chat') ?? null} onClose={handleClosePicker} showHintBanner={!sideShown} openTaskIds={openTaskIds} />}
     </>
   )
 }
