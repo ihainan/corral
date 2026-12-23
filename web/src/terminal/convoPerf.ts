@@ -16,6 +16,7 @@ export const TOOL_OUTPUT_CHUNK_CHARS = 16_000
 
 export const DRAWN_MAX = 3
 export const DRAWN_WAITING_EXTRA_MAX = 2
+export const PREVIEW_POOL_MAX = 2
 
 export interface RenderFloorInput {
   listLength: number
@@ -279,6 +280,342 @@ export function selectDrawnTabEvictions(
   const evictable = [...nonWaiting, ...excessWaiting]
   const need = entries.length - maxDrawn
   return evictable.slice(0, need).map((e) => e.tabId)
+}
+
+export interface DrawnViewSlot<TEl = unknown, TBox = unknown> {
+  /** Stable React <Activity key={slotId}> identity — survives preview swaps, splits, and convoCarry upgrades. */
+  slotId: string
+  entryKey: string
+  sid: string
+  pane?: string
+  /** Owning workspace tabId, or null when parked in the preview warm pool. */
+  tabId: string | null
+  el: TEl
+  box: TBox
+  seen: number
+  warmPooled: boolean
+}
+
+export interface VisibleViewRequest<TEl = unknown> {
+  tabId: string
+  entryKey: string
+  sid: string
+  pane?: string
+  /** True when the owning workspace tab is the italic preview tab. */
+  isPreview?: boolean
+  renderEl: (slotId: string) => TEl
+}
+
+export interface ReconcileViewPoolInput<TEl, TBox> {
+  prev: ReadonlyMap<string, DrawnViewSlot<TEl, TBox>>
+  visible: readonly VisibleViewRequest<TEl>[]
+  /** Current workspace tabs (id -> { key, preview }) across all groups. */
+  workspaceTabs: ReadonlyMap<string, { key: string; preview?: boolean }>
+  /** Keys explicitly closed locally (must not linger in warm pool). */
+  closedEntryKeys?: ReadonlySet<string>
+  /** Live entry keys currently waiting for user approval (status === 'blocked'). */
+  waitingEntryKeys: ReadonlySet<string>
+  /** Slot IDs currently protected from eviction (active upload or voice dictation). */
+  protectedSlotIds: ReadonlySet<string>
+  now: number
+  makeSlotId: () => string
+  makeBox: () => TBox
+  maxDrawn?: number
+  maxPreviewPool?: number
+  waitingExtraMax?: number
+}
+
+export interface ReconcileViewPoolResult<TEl, TBox> {
+  next: Map<string, DrawnViewSlot<TEl, TBox>>
+  /** Maps visible tabId -> assigned stable slotId. */
+  visibleSlotByTabId: Map<string, string>
+  /** Set of currently visible slotIds. */
+  visibleSlotIds: Set<string>
+  /** Boxes belonging to evicted or truly closed views (caller invokes letGoBox on each). */
+  goneBoxes: TBox[]
+  /** Slot IDs evicted/removed (caller clears protection tracking for these). */
+  removedSlotIds: string[]
+}
+
+// Reconcile the flat <Activity> view pool across visible tabs, hidden pinned
+// tabs, and the small-capacity preview warm pool (PREVIEW_POOL_MAX = 2):
+// 1. Reuses an existing slot by exact (entryKey, sid) whether tab-owned or
+//    warm-pooled (zero remount on A <-> B preview toggling or split claim).
+// 2. Supports `convoCarry` pane upgrade (pane: undefined -> '%pane' on same sid)
+//    in place without duplicating or remounting the view.
+// 3. Parks a preview-replaced view into the warm pool (tabId: null, warmPooled:
+//    true) instead of destroying it immediately, while disposing explicitly
+//    closed tabs immediately.
+// 4. Enforces PREVIEW_POOL_MAX and DRAWN_MAX (with waiting extra cap) via LRU,
+//    never evicting visible or protected (uploading / dictating) views.
+export function reconcileDrawnViewPool<TEl, TBox>(
+  input: ReconcileViewPoolInput<TEl, TBox>,
+): ReconcileViewPoolResult<TEl, TBox> {
+  const {
+    prev,
+    visible,
+    workspaceTabs,
+    closedEntryKeys,
+    waitingEntryKeys,
+    protectedSlotIds,
+    now,
+    makeSlotId,
+    makeBox,
+    maxDrawn = DRAWN_MAX,
+    maxPreviewPool = PREVIEW_POOL_MAX,
+    waitingExtraMax = DRAWN_WAITING_EXTRA_MAX,
+  } = input
+
+  const next = new Map<string, DrawnViewSlot<TEl, TBox>>()
+  for (const [id, v] of prev) next.set(id, { ...v })
+
+  const goneBoxes: TBox[] = []
+  const removedSlotIds: string[] = []
+  const visibleSlotByTabId = new Map<string, string>()
+  const visibleSlotIds = new Set<string>()
+
+  const disposeSlot = (slotId: string) => {
+    const slot = next.get(slotId)
+    if (!slot) return
+    goneBoxes.push(slot.box)
+    removedSlotIds.push(slotId)
+    next.delete(slotId)
+  }
+
+  // Track which tabIds are being replaced in place (same tabId, different entryKey)
+  // so their displaced view can be parked in the preview warm pool.
+  const visibleTabIds = new Set(visible.map((v) => v.tabId))
+
+  // First pass: resolve every visible tab to a unique slotId.
+  for (let i = 0; i < visible.length; i++) {
+    const req = visible[i]
+    let matched: DrawnViewSlot<TEl, TBox> | undefined
+
+    // 1) Current tab's own slot ALWAYS has top priority for both exact match and
+    //    convoCarry unknown-pane upgrade (pane: undefined -> '%pane' on same sid),
+    //    so a historical warm-pooled slot can never hijack an active/protected
+    //    tab (e.g. active dictation or upload) during pane upgrade.
+    for (const slot of next.values()) {
+      if (visibleSlotIds.has(slot.slotId)) continue
+      if (slot.tabId !== req.tabId) continue
+      if (slot.entryKey === req.entryKey && slot.sid === req.sid) {
+        matched = slot
+        break
+      }
+      if (req.pane !== undefined && slot.sid === req.sid && slot.pane === undefined) {
+        matched = slot
+        break
+      }
+    }
+
+    // 2) Exact (entryKey, sid) match anywhere in the pool (moved tab, split claim,
+    //    or warm pool hit on A <-> B preview toggle), preferring protected/tab-owned slots.
+    if (!matched) {
+      for (const slot of next.values()) {
+        if (visibleSlotIds.has(slot.slotId)) continue
+        if (slot.entryKey === req.entryKey && slot.sid === req.sid) {
+          if (
+            !matched ||
+            (protectedSlotIds.has(slot.slotId) && !protectedSlotIds.has(matched.slotId)) ||
+            (!slot.warmPooled && matched.warmPooled)
+          ) {
+            matched = slot
+          }
+        }
+      }
+    }
+
+    // 3) convoCarry unknown-pane upgrade on a warm-pooled slot when current tab did not own it.
+    if (!matched && req.pane !== undefined) {
+      for (const slot of next.values()) {
+        if (visibleSlotIds.has(slot.slotId)) continue
+        if (slot.warmPooled && slot.sid === req.sid && slot.pane === undefined) {
+          matched = slot
+          break
+        }
+      }
+    }
+
+    // If another slot currently claims req.tabId with a DIFFERENT entry (preview replacement!),
+    // detach req.tabId from that displaced slot and park it in the warm pool.
+    for (const slot of next.values()) {
+      if (slot === matched) continue
+      if (slot.tabId === req.tabId) {
+        slot.tabId = null
+        slot.warmPooled = true
+      }
+    }
+
+    if (matched) {
+      matched.entryKey = req.entryKey
+      matched.sid = req.sid
+      matched.pane = req.pane
+      matched.tabId = req.tabId
+      matched.warmPooled = false
+      matched.seen = now + i
+      matched.el = req.renderEl(matched.slotId)
+      visibleSlotByTabId.set(req.tabId, matched.slotId)
+      visibleSlotIds.add(matched.slotId)
+    } else {
+      const slotId = makeSlotId()
+      const box = makeBox()
+      const el = req.renderEl(slotId)
+      next.set(slotId, {
+        slotId,
+        entryKey: req.entryKey,
+        sid: req.sid,
+        pane: req.pane,
+        tabId: req.tabId,
+        el,
+        box,
+        seen: now + i,
+        warmPooled: false,
+      })
+      visibleSlotByTabId.set(req.tabId, slotId)
+      visibleSlotIds.add(slotId)
+    }
+  }
+
+  // Second pass: reconcile non-visible slots against workspaceTabs.
+  const activeEntryKeys = new Set<string>()
+  for (const id of visibleSlotIds) {
+    const s = next.get(id)
+    if (s) activeEntryKeys.add(s.entryKey)
+  }
+  // Track workspace tabIds already owned by a live non-warm slot so an orphaned
+  // or explicitly closed slot can never steal another tab's slot regardless of Map order.
+  const ownedTabIds = new Set<string>()
+  for (const s of next.values()) {
+    if (!s.warmPooled && s.tabId && workspaceTabs.has(s.tabId)) {
+      ownedTabIds.add(s.tabId)
+    }
+  }
+
+  for (const [slotId, slot] of [...next.entries()]) {
+    if (visibleSlotIds.has(slotId)) continue
+
+    // If an entry is already mounted in a visible or retained slot:
+    // - Dispose unprotected pure warm-pool copies immediately.
+    // - For tab-owned slots, ALWAYS verify workspaceTabs ownership: if the user
+    //   explicitly closed that tab (`!workspaceTabs.has(slot.tabId)`), dispose the
+    //   slot (cancelling its uploads/dictation) even if protected; only keep it if
+    //   it is still a real open background workspace tab.
+    if (activeEntryKeys.has(slot.entryKey)) {
+      if (slot.warmPooled && slot.tabId === null) {
+        if (!protectedSlotIds.has(slotId)) {
+          disposeSlot(slotId)
+        }
+        continue
+      }
+      const tab = slot.tabId ? workspaceTabs.get(slot.tabId) : undefined
+      if (!tab) {
+        disposeSlot(slotId)
+        continue
+      }
+      if (tab.key !== slot.entryKey) {
+        if (protectedSlotIds.has(slotId)) {
+          ownedTabIds.delete(slot.tabId!)
+          slot.tabId = null
+          slot.warmPooled = true
+        } else {
+          disposeSlot(slotId)
+        }
+      }
+      continue
+    }
+
+    // If explicitly closed locally, dispose immediately.
+    if (closedEntryKeys?.has(slot.entryKey)) {
+      disposeSlot(slotId)
+      continue
+    }
+
+    if (slot.warmPooled) {
+      // If another open (hidden) workspace tab now owns this entryKey, let that tab claim it.
+      let claimedTabId: string | null = null
+      for (const [tid, tab] of workspaceTabs) {
+        if (!visibleTabIds.has(tid) && !ownedTabIds.has(tid) && tab.key === slot.entryKey) {
+          claimedTabId = tid
+          break
+        }
+      }
+      if (claimedTabId) {
+        slot.tabId = claimedTabId
+        slot.warmPooled = false
+        ownedTabIds.add(claimedTabId)
+      }
+      activeEntryKeys.add(slot.entryKey)
+      continue
+    }
+
+    // Slot was owned by a workspace tab.
+    const tab = slot.tabId ? workspaceTabs.get(slot.tabId) : undefined
+    if (!tab) {
+      // Tab was explicitly closed (removed from workspace): dispose unless another
+      // unowned background tab holds its entryKey.
+      let adoptedTabId: string | null = null
+      for (const [tid, other] of workspaceTabs) {
+        if (!visibleTabIds.has(tid) && !ownedTabIds.has(tid) && other.key === slot.entryKey) {
+          adoptedTabId = tid
+          break
+        }
+      }
+      if (adoptedTabId) {
+        slot.tabId = adoptedTabId
+        ownedTabIds.add(adoptedTabId)
+        activeEntryKeys.add(slot.entryKey)
+      } else {
+        disposeSlot(slotId)
+      }
+      continue
+    }
+
+    if (tab.key !== slot.entryKey) {
+      // Tab still exists in workspace, but now points to a different agent (e.g. preview replacement
+      // that happened while in background): park in warm pool.
+      slot.tabId = null
+      slot.warmPooled = true
+    }
+    activeEntryKeys.add(slot.entryKey)
+  }
+
+  // Third pass: enforce warm-pool capacity cap (PREVIEW_POOL_MAX) on warm-pooled slots first.
+  const warmSlots = [...next.values()].filter((s) => s.warmPooled && !visibleSlotIds.has(s.slotId))
+  if (warmSlots.length > maxPreviewPool) {
+    const evictableWarm = warmSlots
+      .filter((s) => !protectedSlotIds.has(s.slotId))
+      .sort((a, b) => a.seen - b.seen || a.slotId.localeCompare(b.slotId))
+    const overWarm = warmSlots.length - maxPreviewPool
+    for (let i = 0; i < Math.min(overWarm, evictableWarm.length); i++) {
+      disposeSlot(evictableWarm[i].slotId)
+    }
+  }
+
+  // Fourth pass: enforce global kept <Activity> budget (DRAWN_MAX + waiting extra cap).
+  if (next.size > maxDrawn) {
+    const waitingSlotIds = new Set<string>()
+    for (const [slotId, slot] of next) {
+      if (waitingEntryKeys.has(slot.entryKey)) waitingSlotIds.add(slotId)
+    }
+    const evictIds = selectDrawnTabEvictions(
+      [...next].map(([slotId, v]) => ({ tabId: slotId, seen: v.seen })),
+      visibleSlotIds,
+      waitingSlotIds,
+      maxDrawn,
+      waitingExtraMax,
+      protectedSlotIds,
+    )
+    for (const slotId of evictIds) disposeSlot(slotId)
+  }
+
+  return { next, visibleSlotByTabId, visibleSlotIds, goneBoxes, removedSlotIds }
+}
+
+export function clearDrawnViewPool<TEl, TBox>(pool: Map<string, DrawnViewSlot<TEl, TBox>>): TBox[] {
+  const gone: TBox[] = []
+  for (const v of pool.values()) gone.push(v.box)
+  pool.clear()
+  return gone
 }
 
 // Maintain the mounted terminal tabs list (oldest first, current at end),

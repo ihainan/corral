@@ -758,7 +758,8 @@ async function flushMicrotasks(rounds = 6) {
     assert.equal(afterLabel, 'Read 2 files, 2 notes', `P2-5: after async en merge, convoFolds WeakMap must recompute English label; got ${afterLabel}`)
 
     const convoSrc = readSrc('../src/terminal/Conversation.tsx')
-    assert.match(convoSrc, /computeFolds\(list,\s*t,\s*\{\s*foldLatest:[^}]*i18nRev\s*\}\),\s*\[list,\s*working,\s*waits,\s*langKey,\s*i18nRev\]/, 'P2-5: Conversation.tsx folds useMemo must depend on i18nRev')
+    assert.match(convoSrc, /cachedComputeFolds\(list,\s*foldLatest,\s*langKey,\s*i18nRev\),\s*\[list,\s*foldLatest,\s*langKey,\s*i18nRev\]/, 'P2-5: Conversation.tsx folds useMemo must depend on i18nRev')
+    assert.match(convoSrc, /function cachedComputeFolds\([^)]*i18nRev\s*=\s*getI18nRev\(\)\)[\s\S]*?computeFolds\(list,\s*t,\s*\{\s*foldLatest,\s*lang,\s*i18nRev\s*\}\)/, 'P2-5: cachedComputeFolds must key WeakMap by i18nRev and forward i18nRev to computeFolds')
     assert.match(convoSrc, /resolveRunningBarInfo\([\s\S]*?\[list,\s*fallbackStartedAt,\s*agentSince,\s*agent,\s*waitingToolName,\s*lang,\s*i18nRev\]/, 'P2-5: Conversation.tsx RunningStatusBar useMemo must depend on i18nRev')
   }
 

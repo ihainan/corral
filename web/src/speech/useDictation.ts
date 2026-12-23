@@ -44,13 +44,19 @@ export function hasActiveUnsavedDictation(): boolean {
 export interface UseDictationOptions {
   target: DictationTarget
   enabled?: boolean
+  /** When false (e.g. composer hidden under inline terminal or inactive tab), skip document-level Escape interception. */
+  shortcutsEnabled?: boolean
   userId: number | null | undefined
   draftKey: string
   draft: string
+  /** Optional synchronous reader for the live draft (used when <Activity mode="hidden"> defers React re-renders). */
+  readLiveDraft?: () => string
   setDraft: (next: string) => void
   fieldRef: React.RefObject<HTMLTextAreaElement | null>
   onBeforeInsert?: () => void
   onToast?: (msg: string, err?: boolean) => void
+  /** Called synchronously when dictation enters or leaves an eviction-protected state (active or unsaved result). */
+  onProtectedChange?: (protectedNow: boolean) => void
 }
 
 export interface DictationController {
@@ -101,7 +107,20 @@ export interface DictationController {
 }
 
 export function useDictation(opts: UseDictationOptions): DictationController {
-  const { target, enabled = true, userId, draftKey, draft, setDraft, fieldRef, onBeforeInsert, onToast } = opts
+  const {
+    target,
+    enabled = true,
+    shortcutsEnabled = true,
+    userId,
+    draftKey,
+    draft,
+    readLiveDraft,
+    setDraft,
+    fieldRef,
+    onBeforeInsert,
+    onToast,
+    onProtectedChange,
+  } = opts
   const config = useSpeechConfig(enabled)
   const supported = isSpeechCaptureSupported()
   // Visible when backend says available=true. Design: HTTP/unsupported hides button unless needed;
@@ -109,11 +128,26 @@ export function useDictation(opts: UseDictationOptions): DictationController {
   // while still handling unsupported AudioWorklet cleanly if somehow triggered.
   const visible = enabled && config.available && (typeof window === 'undefined' ? false : window.isSecureContext)
 
-  const [state, dispatch] = useReducer(dictationReducer, INITIAL_DICTATION_STATE)
+  const [state, dispatchRaw] = useReducer(dictationReducer, INITIAL_DICTATION_STATE)
   const [replacePrompt, setReplacePrompt] = useState(false)
   const [confirmDiscard, setConfirmDiscard] = useState(false)
   const stateRef = useRef(state)
   stateRef.current = state
+  const protectedNowRef = useRef(false)
+  // Always read latest props from async callbacks without stale closures.
+  const latest = useRef({ config, userId, draftKey, draft, readLiveDraft, setDraft, onBeforeInsert, onToast, onProtectedChange })
+  latest.current = { config, userId, draftKey, draft, readLiveDraft, setDraft, onBeforeInsert, onToast, onProtectedChange }
+
+  const dispatch = useCallback((action: Parameters<typeof dictationReducer>[1]) => {
+    const next = dictationReducer(stateRef.current, action)
+    stateRef.current = next
+    const held = isDictationActive(next) || hasUnsavedDictation(next)
+    if (held !== protectedNowRef.current) {
+      protectedNowRef.current = held
+      latest.current.onProtectedChange?.(held)
+    }
+    dispatchRaw(action)
+  }, [])
 
   useEffect(() => {
     if (!hasUnhandledDictation(state)) setReplacePrompt(false)
@@ -157,10 +191,6 @@ export function useDictation(opts: UseDictationOptions): DictationController {
       })
   }, [kept])
 
-  // Always read latest props from async callbacks without stale closures.
-  const latest = useRef({ config, userId, draftKey, draft, setDraft, onBeforeInsert, onToast })
-  latest.current = { config, userId, draftKey, draft, setDraft, onBeforeInsert, onToast }
-
   const genRef = useRef(0)
   const aliveRef = useRef(true)
   const captureRef = useRef<CaptureHandle | null>(null)
@@ -193,13 +223,14 @@ export function useDictation(opts: UseDictationOptions): DictationController {
   }, [])
 
   const captureAnchor = useCallback((): DraftAnchor => {
-    const { draftKey: key, draft: curDraft } = latest.current
+    const cur = latest.current
+    const curDraft = cur.readLiveDraft ? cur.readLiveDraft() : cur.draft
     const el = fieldRef.current
     const len = curDraft.length
     const start = el && typeof el.selectionStart === 'number' ? Math.min(el.selectionStart, len) : len
     const end = el && typeof el.selectionEnd === 'number' ? Math.min(Math.max(el.selectionEnd, start), len) : start
     return {
-      draftKey: key,
+      draftKey: cur.draftKey,
       snapshot: curDraft,
       selectionStart: start,
       selectionEnd: end,
@@ -225,12 +256,13 @@ export function useDictation(opts: UseDictationOptions): DictationController {
           if (!aliveRef.current || genRef.current !== myGen) return
           abortRef.current = null
           const cur = latest.current
+          const liveDraft = cur.readLiveDraft ? cur.readLiveDraft() : cur.draft
           const resolution = resolveDictationInsert({
             rawText: res.text,
             target,
             anchor,
             currentDraftKey: cur.draftKey,
-            currentDraft: cur.draft,
+            currentDraft: liveDraft,
           })
           if (resolution.kind === 'empty') {
             dispatch({ type: 'TRANSCRIBE_EMPTY', hintKey: 'speech.empty' })
@@ -604,8 +636,10 @@ export function useDictation(opts: UseDictationOptions): DictationController {
   // Handle Escape according to dictation phase: starting/recording cancels
   // immediately; transcribing/interrupted/pending/retryable-error opens two-step
   // confirmation in DictationBar so audio/transcripts are never silently dropped.
+  // Disabled while the composer is hidden (e.g. inline terminal or background tab)
+  // so Escape reaches the active terminal without cancelling background recording.
   useEffect(() => {
-    if (decideDictationEscapeAction(state) === 'none') return
+    if (!shortcutsEnabled || decideDictationEscapeAction(state) === 'none') return
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return
       if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return
@@ -615,24 +649,30 @@ export function useDictation(opts: UseDictationOptions): DictationController {
     }
     document.addEventListener('keydown', onKey, true)
     return () => document.removeEventListener('keydown', onKey, true)
-  }, [state, handleEscape])
+  }, [shortcutsEnabled, state, handleEscape])
 
-  // Cleanup on unmount: always stop tracks, close AudioContext, abort in-flight request.
+  // Cleanup on real unmount or KeptBox disposal only: hiding an agent tab under
+  // React <Activity mode="hidden"> keeps active capture / in-flight transcription
+  // intact instead of cancelling handles behind a stale 'recording' reducer state.
+  const keptAudio = useWhenGone()
   useEffect(() => {
     aliveRef.current = true
-    return () => {
-      aliveRef.current = false
-      genRef.current++
-      clearTickTimer()
-      clearHintTimer()
-      startAbortRef.current?.abort()
-      startAbortRef.current = null
-      captureRef.current?.cancel()
-      captureRef.current = null
-      abortRef.current?.abort()
-      abortRef.current = null
-    }
-  }, [])
+    keptAudio.back()
+    return () =>
+      keptAudio.gone(() => {
+        aliveRef.current = false
+        genRef.current++
+        clearTickTimer()
+        clearHintTimer()
+        startAbortRef.current?.abort()
+        startAbortRef.current = null
+        captureRef.current?.cancel()
+        captureRef.current = null
+        abortRef.current?.abort()
+        abortRef.current = null
+        dispatch({ type: 'CANCEL' })
+      })
+  }, [keptAudio])
 
   return {
     config,

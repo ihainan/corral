@@ -14,11 +14,12 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { createPortal } from 'react-dom'
 import { AppLink } from '../components/AppLink'
 import { Activity, Bot, Check, ChevronDown, ChevronRight, Copy, Cpu, Eye, EyeOff, FolderOpen, Gauge, GitBranch, GitCommitHorizontal, GitFork, GitPullRequest, KeyRound, ListTodo, Maximize2, MessageSquareText, Search, SquareTerminal, Terminal, X } from 'lucide-react'
-import { api, ApiError } from '../api'
+import { api, ApiError, authGen } from '../api'
 import { t } from '../i18n'
 import { copyText, Dialog, DialogHead, useToast } from '../components/ui'
 import { placePopoverLeft, type PopoverSide } from '../components/popoverScroll'
 import { recordGitInfoWorktree } from './worktreeCache'
+import { formatSwrKey, GIT_SWR_FRESH_MS, gitSwrCache } from './swrCache'
 import { resolveCardSessionIdentity } from './sessionIdentity'
 import { formatCardWorktreeMeta, formatInspectWorktreeTag } from './worktreeLogic'
 import { duration } from './convoTime'
@@ -97,6 +98,9 @@ export interface CardData {
   sid: string
   pane: string
   hostId?: number
+  pid?: number
+  start?: number
+  gen?: number
   sessionId?: string
   agent?: string
   sessionName?: string
@@ -134,31 +138,82 @@ const shortDir = (p: string) => {
 const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1)
 const FILES_SHOWN = 5
 
-function useGit(sid: string, pane: string, hostId?: number) {
-  const [git, setGit] = useState<GitInfo | null>(null)
-  const [pr, setPR] = useState<GitPR | null>(null)
+function useGit(
+  sid: string,
+  pane: string,
+  hostId?: number,
+  scope?: { pid?: number; start?: number; agentSession?: string; gen?: number },
+) {
+  const swrKey = sid
+    ? formatSwrKey({
+        accountGen: authGen(),
+        sessionId: sid,
+        pane,
+        pid: scope?.pid,
+        start: scope?.start,
+        agentSession: scope?.agentSession,
+        gen: scope?.gen,
+      })
+    : ''
+  const [gitState, setGitState] = useState<{ key: string; git: GitInfo | null }>(() => {
+    if (!swrKey) return { key: '', git: null }
+    const cached = gitSwrCache.read(swrKey, Date.now(), { freshMs: GIT_SWR_FRESH_MS })
+    return { key: swrKey, git: cached.hit && cached.value ? (cached.value as GitInfo) : null }
+  })
+  const [prState, setPRState] = useState<{ key: string; pr: GitPR | null }>({ key: swrKey, pr: null })
   const [error, setError] = useState('')
   const [again, setAgain] = useState(0)
   useEffect(() => {
     const ctl = new AbortController()
     const q = pane ? '?pane=' + encodeURIComponent(pane) : ''
     setError('')
+    setPRState((cur) => (cur.key === swrKey ? cur : { key: swrKey, pr: null }))
+    const reqAccount = authGen()
+    const cached = swrKey
+      ? gitSwrCache.read(swrKey, Date.now(), { freshMs: GIT_SWR_FRESH_MS })
+      : { hit: false, value: undefined, fresh: false, fetchedAt: 0 }
+    if (cached.hit && cached.value) {
+      setGitState({ key: swrKey, git: cached.value as GitInfo })
+    } else {
+      setGitState({ key: swrKey, git: null })
+    }
+    const fetchPR = (g: GitInfo) => {
+      // (Its pull request only of a branch of a repository: gh asked apart, a network call of the host's.)
+      if (g.repo && g.branch)
+        api<GitPR>(
+          'GET',
+          `/api/sessions/${sid}/git/pr?` + new URLSearchParams({ pane, root: g.root ?? '', branch: g.branch }).toString(),
+          undefined,
+          { signal: ctl.signal, timeoutMs: 20000 },
+        ).then(
+          (p) => !ctl.signal.aborted && authGen() === reqAccount && setPRState({ key: swrKey, pr: p }),
+          () => {},
+        )
+    }
+    if (again === 0 && cached.hit && cached.fresh && cached.value) {
+      fetchPR(cached.value as GitInfo)
+      return () => ctl.abort()
+    }
+    const writeToken = gitSwrCache.beginRequest(swrKey)
     api<GitInfo>('GET', `/api/sessions/${sid}/git${q}`, undefined, { signal: ctl.signal, timeoutMs: 20000 }).then(
       (g) => {
-        if (ctl.signal.aborted) return
-        setGit(g)
-        recordGitInfoWorktree(hostId, g)
-        // (Its pull request only of a branch of a repository: gh asked apart, a network call of the host's.)
-        if (g.repo && g.branch)
-          api<GitPR>('GET', `/api/sessions/${sid}/git/pr?` + new URLSearchParams({ pane, root: g.root ?? '', branch: g.branch }).toString(), undefined, { signal: ctl.signal, timeoutMs: 20000 }).then(
-            (p) => !ctl.signal.aborted && setPR(p),
-            () => {},
-          )
+        if (ctl.signal.aborted || authGen() !== reqAccount) return
+        let resolved: GitInfo = g
+        if (swrKey && !gitSwrCache.commit(writeToken, g, Date.now())) {
+          const latest = gitSwrCache.read(swrKey, Date.now(), { freshMs: GIT_SWR_FRESH_MS })
+          if (!latest.hit || !latest.value) return
+          resolved = latest.value as GitInfo
+        }
+        setGitState({ key: swrKey, git: resolved })
+        recordGitInfoWorktree(hostId, resolved)
+        fetchPR(resolved)
       },
       (e) => !ctl.signal.aborted && setError(e instanceof ApiError && e.code === 'busy' ? t('card.gitBusy') : t('card.gitFailed')),
     )
     return () => ctl.abort()
-  }, [sid, pane, hostId, again])
+  }, [sid, pane, hostId, again, swrKey])
+  const git = gitState.key === swrKey ? gitState.git : null
+  const pr = prState.key === swrKey ? prState.pr : null
   return { git, pr, error, retry: () => setAgain((n) => n + 1) }
 }
 
@@ -448,7 +503,12 @@ function Counts({ add, del }: { add: number; del: number }) {
 
 export function CardBody({ data, acts, quota, close }: { data: CardData; acts: CardActs; quota?: ReactNode; close: () => void }) {
   const toast = useToast()
-  const { git, pr, error, retry } = useGit(data.sid, data.pane, data.hostId)
+  const { git, pr, error, retry } = useGit(data.sid, data.pane, data.hostId, {
+    pid: data.pid,
+    start: data.start,
+    agentSession: data.sessionId,
+    gen: data.gen,
+  })
   const [copiedWtPath, setCopiedWtPath] = useState(false)
   const [copiedId, setCopiedId] = useState<'session' | 'name' | ''>('')
   const sessionIdentity = useMemo(

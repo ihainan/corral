@@ -45,6 +45,7 @@ export function PaneTerminal({
   pane,
   agent,
   active,
+  visible = true,
   live,
   fullAction,
   backToCard,
@@ -56,6 +57,8 @@ export function PaneTerminal({
   pane: string
   agent?: string
   active: boolean
+  /** Explicit layout visibility decoupled from keyboard focus `active`. */
+  visible?: boolean
   live?: PanelLive
   fullAction?: () => void
   backToCard?: () => void
@@ -94,12 +97,16 @@ export function PaneTerminal({
   agentRef.current = agent
   const activeRef = useRef(active)
   activeRef.current = active
+  const visibleRef = useRef(visible)
+  visibleRef.current = visible
   const prevActiveRef = useRef(false)
+  const prevVisibleRef = useRef(visible)
   const lastSentSizeRef = useRef<TermDims | null>(null)
   const appliedPrefsRef = useRef<{ fontSize: number; optionIsMeta: boolean; schemeId: string } | null>(null)
   const settleTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
 
   const syncFit = useCallback((sendResize: boolean) => {
+    if (!visibleRef.current) return
     const el = hostRef.current
     const term = termRef.current
     const fit = fitRef.current
@@ -300,7 +307,7 @@ export function PaneTerminal({
     )
 
     const act = paneFocusAction({
-      active: activeRef.current,
+      active: activeRef.current && visibleRef.current,
       wasActive: false,
       coarse: isCoarse(),
       isLive: !!liveRef.current,
@@ -308,13 +315,18 @@ export function PaneTerminal({
       modalOpen: modalShown(),
       hasFocus: !!ta && document.activeElement === ta,
     })
-    prevActiveRef.current = activeRef.current
+    prevActiveRef.current = activeRef.current && visibleRef.current
+    prevVisibleRef.current = visibleRef.current
     if (act === 'focus') term.focus()
 
     let fitTimer: ReturnType<typeof setTimeout> | undefined
     const ro = new ResizeObserver(() => {
+      if (!visibleRef.current) return
       clearTimeout(fitTimer)
-      fitTimer = setTimeout(() => syncFit(true), 40)
+      fitTimer = setTimeout(() => {
+        if (!visibleRef.current) return
+        syncFit(true)
+      }, 40)
     })
     ro.observe(el)
 
@@ -345,15 +357,25 @@ export function PaneTerminal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sid, pane])
 
-  // Refit (if dimensions actually changed) and switch focus synchronously when
-  // a kept PaneTerminal toggles between hidden and visible.
+  // Compensate with a synchronous fit whenever layout visibility transitions
+  // from hidden -> visible, completely independent of keyboard focus `active`.
+  useLayoutEffect(() => {
+    const wasVisible = prevVisibleRef.current
+    prevVisibleRef.current = visible
+    if (!wasVisible && visible) {
+      syncFit(true)
+    }
+  }, [visible, syncFit])
+
+  // Switch keyboard focus synchronously when focusable active state toggles.
   useLayoutEffect(() => {
     const term = termRef.current
     if (!term) return
+    const focusActive = active && visible
     const wasActive = prevActiveRef.current
-    prevActiveRef.current = active
+    prevActiveRef.current = focusActive
     const act = paneFocusAction({
-      active,
+      active: focusActive,
       wasActive,
       coarse: isCoarse(),
       isLive: !!liveRef.current,
@@ -361,10 +383,9 @@ export function PaneTerminal({
       modalOpen: modalShown(),
       hasFocus: !!term.textarea && document.activeElement === term.textarea,
     })
-    if (active) syncFit(true)
     if (act === 'focus') term.focus()
     else if (act === 'blur') term.blur()
-  }, [active, syncFit])
+  }, [active, visible])
 
   // Keep font size and Option-as-Meta synced with user preferences.
   useEffect(() => {

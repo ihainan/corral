@@ -630,6 +630,36 @@ function buildKeptSummary(
   }
 }
 
+type KeptFacts = Omit<Answer, 'entries' | 'gen' | 'rev' | 'reset' | 'more'>
+
+function sameKeptFacts(prev: KeptFacts, next: KeptFacts): boolean {
+  if (prev === next) return true
+  return (
+    prev.available === next.available &&
+    prev.reason === next.reason &&
+    sameBind(prev.bind, next.bind) &&
+    prev.agent_status === next.agent_status &&
+    prev.waiting_for === next.waiting_for &&
+    prev.title === next.title &&
+    sameMeta(prev.meta, next.meta) &&
+    prev.older === next.older &&
+    prev.older_cut === next.older_cut &&
+    prev.default_changed === next.default_changed &&
+    prev.bg_cmds === next.bg_cmds &&
+    sameJsonValue(prev.bg_cmd_list, next.bg_cmd_list) &&
+    sameJsonValue(prev.bg_cmd_tasks, next.bg_cmd_tasks) &&
+    sameJsonValue(prev.bg_agent_list, next.bg_agent_list) &&
+    sameJsonValue(prev.tasks, next.tasks) &&
+    sameJsonValue(prev.queued, next.queued) &&
+    sameJsonValue(prev.running, next.running) &&
+    sameJsonValue(prev.ended_cmds, next.ended_cmds) &&
+    sameJsonValue(prev.peers, next.peers) &&
+    sameJsonValue(prev.permission_request, next.permission_request) &&
+    sameJsonValue(prev.permission_requests, next.permission_requests) &&
+    sameJsonValue(prev.permission_outcome, next.permission_outcome)
+  )
+}
+
 function remember(
   key: string,
   gen: number,
@@ -640,12 +670,36 @@ function remember(
 ) {
   const { entries: _e, gen: _g, rev: _r, reset: _x, more: _m, ...facts } = a
   const prev = kept.get(key)
-  kept.delete(key) // (the latest last: the map keeps its order of use)
   // Reuse the sorted array attached by mergeConvoEntries; fall back only for synthetic test Maps.
   const entries = (byseq as Map<number, ConvoEntry> & { _sorted?: ConvoEntry[] })._sorted ?? Array.from(byseq.values()).sort((x, y) => x.seq - y.seq)
-  const tail = entries.slice(-TAIL)
   const at = Date.now()
-  const built = buildKeptSummary(at, snap?.gen, snap?.paneTitle, entries, tail, facts, prev, pendingRenames.get(key))
+  const pending = pendingRenames.get(key)
+  // Fast-path empty-delta polls: when entries, rev/gen, herdr snapshot, pending
+  // rename, and all persisted facts are unchanged, refresh the LRU position and
+  // timestamp in-place without rebuilding the summary or running JSON.stringify.
+  if (
+    prev &&
+    prev.gen === gen &&
+    prev.rev === rev &&
+    prev.entries === entries &&
+    prev.summary.herdrGen === snap?.gen &&
+    prev.paneTitle === snap?.paneTitle &&
+    prev.pendingRename === pending &&
+    (!pending || at < pending.until) &&
+    sameKeptFacts(prev.a, facts)
+  ) {
+    prev.at = at
+    prev.summary.at = at
+    if (prev.summary.title && prev.summary.bind?.session) {
+      persistAgentTitle(prev.summary.bind.session, prev.summary.title)
+    }
+    kept.delete(key)
+    kept.set(key, prev)
+    return
+  }
+  kept.delete(key) // (the latest last: the map keeps its order of use)
+  const tail = entries.slice(-TAIL)
+  const built = buildKeptSummary(at, snap?.gen, snap?.paneTitle, entries, tail, facts, prev, pending)
   if (built.summary.title && built.summary.bind?.session) {
     persistAgentTitle(built.summary.bind.session, built.summary.title)
   }
@@ -863,10 +917,19 @@ export function keptScreen(sessionId: string, pane: string | undefined, since?: 
   return item
 }
 
+const forgetListeners = new Set<() => void>()
+export function onForgetConversations(fn: () => void): () => void {
+  forgetListeners.add(fn)
+  return () => {
+    forgetListeners.delete(fn)
+  }
+}
+
 // (Another account signed in, or none: nothing of the one before stays.)
 export function forgetConversations() {
   pendingRenames.clear()
   clearDismissedPermissionOutcomes()
+  for (const fn of [...forgetListeners]) fn()
   const had = kept.size > 0 || keptScreens.size > 0
   kept.clear()
   keptScreens.clear()
@@ -878,7 +941,29 @@ const sameBind = (a?: ConvoBind, b?: ConvoBind) =>
   a === b || (!!a && !!b && a.pane === b.pane && a.terminal_id === b.terminal_id && a.pid === b.pid && a.start === b.start && a.session === b.session && a.session_name === b.session_name && a.title === b.title && a.agent === b.agent && a.via === b.via && a.auth === b.auth)
 
 const sameMeta = (a?: ConvoMeta, b?: ConvoMeta) =>
-  a === b || (!!a && !!b && a.model === b.model && a.model_source === b.model_source && a.mode === b.mode && a.collab === b.collab && a.approvals_reviewer === b.approvals_reviewer && a.effort === b.effort && a.branch === b.branch && a.forked === b.forked && a.history_partial === b.history_partial && a.context === b.context && a.window === b.window && a.window_by === b.window_by && sameJsonValue(a.cost, b.cost) && sameJsonValue(a.quota, b.quota) && sameJsonValue(a.answer, b.answer) && a.turn_out === b.turn_out)
+  a === b ||
+  (!!a &&
+    !!b &&
+    a.model === b.model &&
+    a.model_name === b.model_name &&
+    a.model_source === b.model_source &&
+    a.version === b.version &&
+    a.mode === b.mode &&
+    a.collab === b.collab &&
+    a.approvals_reviewer === b.approvals_reviewer &&
+    a.effort === b.effort &&
+    a.branch === b.branch &&
+    a.forked === b.forked &&
+    a.history_partial === b.history_partial &&
+    a.context === b.context &&
+    a.window === b.window &&
+    a.window_by === b.window_by &&
+    a.auto_compact === b.auto_compact &&
+    a.auto_compact_by === b.auto_compact_by &&
+    sameJsonValue(a.cost, b.cost) &&
+    sameJsonValue(a.quota, b.quota) &&
+    sameJsonValue(a.answer, b.answer) &&
+    a.turn_out === b.turn_out)
 
 const POLL = 2000
 const RETRY = 5000
@@ -1530,4 +1615,4 @@ export function asking(entries: ConvoEntry[]): boolean {
   return false
 }
 
-export { mergeConvoEntries, sameJsonValue }
+export { mergeConvoEntries, remember, sameJsonValue }

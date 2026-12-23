@@ -229,9 +229,11 @@ const { selectDrawnTabEvictions } = await import(convoPerfUrl)
   assert.match(filesSrc, /collator\.compare\(a\.name, b\.name\) \|\| \(a\.name < b\.name \? -1 : a\.name > b\.name \? 1 : 0\)/)
 
   const agentsChatSrc = readSrc('../src/pages/AgentsChat.tsx')
-  assert.match(agentsChatSrc, /selectDrawnTabEvictions\(/)
+  assert.match(agentsChatSrc, /reconcileDrawnViewPool</)
 
   const convoPerfSrc = readSrc('../src/terminal/convoPerf.ts')
+  assert.match(convoPerfSrc, /selectDrawnTabEvictions\(/)
+  assert.match(convoPerfSrc, /\.sort\(\(a, b\) => a\.seen - b\.seen \|\| a\.slotId\.localeCompare\(b\.slotId\)\)/)
   assert.match(convoPerfSrc, /\.sort\(\(a, b\) => b\.seen - a\.seen \|\| b\.tabId\.localeCompare\(a\.tabId\)\)/)
   const evictSorts = convoPerfSrc.match(/\.sort\(\(a, b\) => a\.seen - b\.seen \|\| a\.tabId\.localeCompare\(b\.tabId\)\)/g) ?? []
   assert.equal(evictSorts.length, 2, 'convoPerf.ts nonWaiting and excessWaiting evictions must tie-break by tabId')

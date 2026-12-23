@@ -791,12 +791,12 @@ const makeSeq = (prefix) => {
     'drawn map key must not include groupId (would unmount view & abort uploads on move)',
   )
   assert.ok(
-    agentsChatSrc.includes('<Activity key={tabId}'),
-    'kept Activity views must be keyed strictly by tabId in one flat container',
+    agentsChatSrc.includes('<Activity key={slotId}'),
+    'kept Activity views must be keyed strictly by stable slotId in one flat container',
   )
   assert.ok(
-    agentsChatSrc.includes('const found = findTabInWorkspace(workspace, tabId)'),
-    'drawn pruning must check across all groups so moved tabs are never destroyed',
+    agentsChatSrc.includes('reconcileDrawnViewPool') && agentsChatSrc.includes('workspaceTabs: workspaceTabsMap'),
+    'drawn pool reconciliation must inspect all workspace tabs across all groups so moved tabs are never destroyed',
   )
 
   // Simulate drawn map lifecycle across split + cross-group move + close:

@@ -173,6 +173,22 @@ export function pollCardFailed(state: CardViewState): CardViewState {
   return { ...state, stale: true }
 }
 
+// Hydrate card UI state from an SWR cache snapshot:
+// - `cachedCard === null`: clears any residual card.
+// - `fresh === true`: restores actionable card (`stale: false`).
+// - `fresh === false` (expired or revSig mismatch): restores display-only card
+//   with `stale: true` (disabling interactive presses) until a live poll confirms.
+export function hydrateCachedCard(
+  state: CardViewState,
+  cachedCard: ClaudeCard | null,
+  fresh: boolean,
+  now: number,
+): CardViewState {
+  const next = pollCardFound(state, cachedCard, now)
+  if (!next.card || fresh) return next
+  return { ...next, stale: true }
+}
+
 export function expireCardSettle(state: CardViewState, now: number): CardViewState {
   if (!state.pending || state.pending.phase !== 'settling' || now < state.pending.until) return state
   return { ...state, pending: null }
