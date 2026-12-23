@@ -6611,7 +6611,7 @@ owner() {
 # the one in front.)
 owned() {
   [ "$kind" = claude ] && [ -z "$cx" ] || return 0
-  case $gate in free|enter|idle|stop|box:*) ;; *) return 0;; esac
+  case $gate in free|enter|idle|stop|box:*|rawbox:*) ;; *) return 0;; esac
   if [ "$2" = 1 ]; then front_or_exit 16; fi
   owner "$1"
   [ "$o" = main ] && return 0
@@ -7253,6 +7253,7 @@ palette_box_ok() {
 # still there, exit 18. Its box read as the box: gate reads it.
 cc= b0= b1=
 _box_awk() { awk "$@" 'BOXAWK'; }
+_raw_box_awk() { awk "$@" 'RAWBOXAWK'; }
 boxread() {
   if [ "$mode" = tmux ]; then
     check_tmux_pane || exit 22
@@ -7743,6 +7744,16 @@ if [ -n "$gate" ]; then
     else bs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || exit 10; fi
     d=$(printf '%s\n' "$bs" | _box_awk | sha256sum)
     [ "${d%% *}" = "${gate#box:}" ] || exit 10 ;;
+  rawbox:*)
+    [ "$st" = waiting ] && exit 9
+    command -v sha256sum >/dev/null 2>&1 || exit 11
+    if [ "$mode" = tmux ]; then
+      check_tmux_pane || exit 22
+      bs=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || { check_tmux_pane || exit 22; exit 10; }
+      check_tmux_pane || exit 22
+    else bs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || exit 10; fi
+    d=$(printf '%s\n' "$bs" | _raw_box_awk | sha256sum)
+    [ "${d%% *}" = "${gate#rawbox:}" ] || exit 10 ;;
   screen:*)
     [ "$st" = waiting ] && exit 9; [ "$st" = title-unread ] && exit 11
     command -v sha256sum >/dev/null 2>&1 || exit 11
@@ -7887,7 +7898,7 @@ if [ -n "$gate" ]; then
   # (Keys after a text of ours — Enter again, gate "enter" — read not what
   # the box holds; any other, its line read too: a subagent's placeholder
   # alone, its list out of sight, is a subagent's — review560.)
-  case $len:$gate in keys:enter|keys:box:*) owned 1 0 ;; *) owned 0 0 ;; esac
+  case $len:$gate in keys:enter|keys:box:*|keys:rawbox:*) owned 1 0 ;; *) owned 0 0 ;; esac
 fi
 dv_check_enter() {
   _dv_saved_k=$k
@@ -8238,6 +8249,10 @@ fi`
 	subOwnerAwk := compactAwkPipe(claudeOwnerAwk)
 	subPaletteAwk := compactAwkPipe(claudePaletteAwk)
 	subBoxAwk := compactAwkPipe(claudeBoxAwk)
+	subRawBoxAwk := "exit 1"
+	if strings.HasPrefix(gate, "rawbox:") {
+		subRawBoxAwk = compactAwkPipe(claudeBoxRawAwk)
+	}
 	subSqueezeAwk := compactAwkPipe(claudeBoxSqueezeAwk)
 	subReplyDigit := compactAwkPipe(replyDigitCheckPipe)
 	subSteady := compactAwkPipe(steadyPipe)
@@ -8269,6 +8284,7 @@ fi`
 	script = strings.ReplaceAll(script, "REPLYDIGITPIPE", subReplyDigit)    // (see convo_reply.go)
 	script = strings.ReplaceAll(script, "OWNERAWK", subOwnerAwk)            // (see convo_view.go)
 	script = strings.ReplaceAll(script, "PALETTEAWK", subPaletteAwk)
+	script = strings.ReplaceAll(script, "RAWBOXAWK", subRawBoxAwk)
 	script = strings.ReplaceAll(script, "BOXAWK", subBoxAwk)
 	script = strings.ReplaceAll(script, "SQUEEZEAWK", subSqueezeAwk)
 	script = stripShellCommentLines(script)
@@ -8725,10 +8741,13 @@ func initialSessionLogCommand(pid int64, logPath string, maxBytes int) string {
 		maxBytes = initialSessionLogMaxBytes
 	}
 	script := `[ ! -L "$1" ] && [ -f "$1" ] && [ ! -L "${1%/*}" ] || exit 1; ` +
-		`if [ -n "$2" ] && [ -d "/proc/$2" ]; then ` +
-		`pm=$(stat -c %Y "/proc/$2" 2>/dev/null); fm=$(stat -c %Y "$1" 2>/dev/null); ` +
-		`if [ -n "$pm" ] && [ -n "$fm" ] && [ $((fm + 5)) -lt "$pm" ]; then exit 3; fi; ` +
-		`fi; ` +
+		`[ -n "$2" ] && [ -d "/proc/$2" ] || exit 3; ` +
+		`pm=$(stat -c %Y "/proc/$2" 2>/dev/null) || exit 3; ` +
+		`fm=$(stat -c %Y "$1" 2>/dev/null) || exit 3; ` +
+		`now=$(date +%s 2>/dev/null) || exit 3; ` +
+		`case "$pm:$fm:$now" in *[!0-9:]*|:*|*:*:|*::*) exit 3 ;; esac; ` +
+		`[ $((fm + 5)) -ge "$pm" ] || exit 3; ` +
+		`[ $((now - fm)) -le 30 ] || exit 4; ` +
 		`sz=$(wc -c < "$1" 2>/dev/null) || exit 1; [ "$sz" -le ` + strconv.Itoa(maxBytes) + ` ] || exit 2; cat -- "$1"`
 	pidArg := ""
 	if pid > 0 {
@@ -8745,7 +8764,7 @@ func (s *Server) readInitialSessionLog(ctx context.Context, sess *term.Session, 
 		return hook(ctx, sess, agent, logPath)
 	}
 	logPath = strings.TrimSpace(logPath)
-	if logPath == "" || sess == nil || sess.Client() == nil {
+	if pid <= 0 || logPath == "" || sess == nil || sess.Client() == nil {
 		return nil, false
 	}
 	tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -8831,14 +8850,10 @@ func initialSessionLineAllowed(agent string, line []byte) bool {
 			return false
 		}
 	case "agy":
-		// Antigravity transcript_full.jsonl only writes conversation steps
-		// (USER_INPUT, PLANNER_RESPONSE, GENERIC, SYSTEM_MESSAGE, CHECKPOINT);
-		// an initial 0-turn session has 0 lines (empty file) or pure metadata
-		// lines with no step_type/content.
-		if jsonFieldNonEmpty(obj["step_type"]) || jsonFieldNonEmpty(obj["type"]) || jsonFieldNonEmpty(obj["user_input"]) || jsonFieldNonEmpty(obj["planner_response"]) || jsonFieldNonEmpty(obj["message"]) {
-			return false
-		}
-		return true
+		// Antigravity 0-turn initial transcript_full.jsonl must be completely
+		// empty (handled before line iteration); reject any non-empty JSON line
+		// so unknown/untyped records can never pass as 0-turn.
+		return false
 	default:
 		return false
 	}

@@ -150,6 +150,7 @@ import { classifyCloseAgentError } from '../terminal/closeAgentError'
 import { composeRewindDraft, mergeResendDraft, shouldWarnRewindDraft, stashRewindDraft } from '../terminal/rewindFiles'
 import { needsTerminalActionOnSendError, shouldToastSendError } from '../terminal/sendView'
 import {
+  canUseDraftCard,
   composerBlockKey,
   decideLiveTerminal,
   isLiveReason,
@@ -6736,8 +6737,17 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         if (e instanceof ApiError && e.code === 'screen_changed') {
           const nextDraft = typeof e.extra.draft === 'string' ? e.extra.draft : ''
           const nextDigest = typeof e.extra.digest === 'string' ? e.extra.digest : ''
+          const nextComplete = typeof e.extra.complete === 'boolean' ? e.extra.complete : undefined
+          const nextTruncated = typeof e.extra.truncated === 'boolean' ? e.extra.truncated : undefined
           if (nextDraft && nextDigest) {
-            setBlocker((prev) => (prev && prev.bind === startBind ? { ...prev, draft: nextDraft, digest: nextDigest } : prev))
+            const draftComplete = nextComplete === false || nextTruncated === true ? false : nextComplete === true ? true : undefined
+            setBlocker((prev) => {
+              if (!prev || prev.bind !== startBind) return prev
+              if (canUseDraftCard({ code: prev.reason, agent: b.agent, draft: nextDraft, digest: nextDigest, complete: nextComplete, truncated: nextTruncated })) {
+                return { ...prev, draft: nextDraft, digest: nextDigest, draftComplete }
+              }
+              return { ...prev, mode: 'terminal', draft: undefined, digest: undefined, draftComplete: false }
+            })
           } else {
             checkBlockerNow.current?.()
           }
@@ -6796,8 +6806,17 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         if (e instanceof ApiError && e.code === 'screen_changed') {
           const nextDraft = typeof e.extra.draft === 'string' ? e.extra.draft : ''
           const nextDigest = typeof e.extra.digest === 'string' ? e.extra.digest : ''
+          const nextComplete = typeof e.extra.complete === 'boolean' ? e.extra.complete : undefined
+          const nextTruncated = typeof e.extra.truncated === 'boolean' ? e.extra.truncated : undefined
           if (nextDraft && nextDigest) {
-            setBlocker((prev) => (prev && prev.bind === startBind ? { ...prev, draft: nextDraft, digest: nextDigest } : prev))
+            const draftComplete = nextComplete === false || nextTruncated === true ? false : nextComplete === true ? true : undefined
+            setBlocker((prev) => {
+              if (!prev || prev.bind !== startBind) return prev
+              if (canUseDraftCard({ code: prev.reason, agent: b.agent, draft: nextDraft, digest: nextDigest, complete: nextComplete, truncated: nextTruncated })) {
+                return { ...prev, draft: nextDraft, digest: nextDigest, draftComplete }
+              }
+              return { ...prev, mode: 'terminal', draft: undefined, digest: undefined, draftComplete: false }
+            })
           } else {
             checkBlockerNow.current?.()
           }
@@ -7002,11 +7021,52 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
                 }
                 const dismissed = dismissedLiveRef.current.get(bindKey) ?? null
                 if (!sameBlockerReason(dismissed, 'box_draft') && !liveUiNow.current.waits && !liveUiNow.current.panelOpen) {
+                  const canCard = canUseDraftCard({
+                    code: 'box_draft',
+                    agent: convo.bind?.agent,
+                    draft: r.box_draft.text,
+                    digest: r.box_draft.digest,
+                    complete: r.box_draft.complete,
+                    truncated: r.box_draft.truncated,
+                  })
+                  const draftComplete =
+                    r.box_draft.complete === false || r.box_draft.truncated === true
+                      ? false
+                      : r.box_draft.complete === true
+                        ? true
+                        : undefined
                   setBlocker((cur) => {
                     if (cur && cur.bind === bindKey && cur.mode === 'terminal') return cur
-                    if (cur && cur.bind === bindKey && cur.mode === 'draft_card' && cur.draft === r.box_draft!.text && cur.digest === r.box_draft!.digest) return cur
+                    if (canCard) {
+                      if (
+                        cur &&
+                        cur.bind === bindKey &&
+                        cur.mode === 'draft_card' &&
+                        cur.draft === r.box_draft!.text &&
+                        cur.digest === r.box_draft!.digest &&
+                        cur.draftComplete === draftComplete
+                      ) {
+                        return cur
+                      }
+                      setDraftCardError('')
+                      return {
+                        bind: bindKey,
+                        reason: 'box_draft',
+                        mode: 'draft_card',
+                        draft: r.box_draft!.text,
+                        digest: r.box_draft!.digest,
+                        draftComplete,
+                        openedEndSeq: endSeqNow.current,
+                      }
+                    }
                     setDraftCardError('')
-                    return { bind: bindKey, reason: 'box_draft', mode: 'draft_card', draft: r.box_draft!.text, digest: r.box_draft!.digest, openedEndSeq: endSeqNow.current }
+                    return {
+                      bind: bindKey,
+                      reason: 'box_draft',
+                      mode: 'terminal',
+                      draftComplete: false,
+                      openedEndSeq: endSeqNow.current,
+                    }
                   })
                 }
               } else {
@@ -7349,6 +7409,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         const accountAtOp = authGen()
         return runOp(b, agyRoute.command).then(
           () => {
+            if (authGen() !== accountAtOp) return { ok: true, status: 'sent' as const }
             if (agyRoute.rebindAfter) {
               convo.refresh()
               window.setTimeout(() => {
@@ -7360,6 +7421,9 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             return { ok: true, status: 'sent' as const }
           },
           (e) => {
+            if (authGen() !== accountAtOp) {
+              return { ok: false, status: 'rejected' as const, error: errorText(e) }
+            }
             if (wentDraft && !getDraft(key).trim()) {
               keepDraft(key, was)
               if (draftKeyNow.current === key) {
@@ -7415,16 +7479,25 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     // typed there since; shown again only while that box is the one in
     // front (another agent's is its own).
     const key = draftKey
-    const putBack = () => {
+    const putBack = (uncertain = false) => {
       // P1-2: never write an old account's draft into a newly signed-in account.
       if (authGen() !== account) return
       // (Seen in the log since, whatever the request then said: it went.)
       if ((!went && !opts?.putBackOnFail) || arrived.current.has(id)) return
-      // P1-5: if the user already started typing a new draft B while the send
-      // or auto-continue was in flight, safely merge A and B so neither is lost.
       const curDraft = getDraft(key)
-      const next = curDraft.trim() ? mergeResendDraft(curDraft, was) : was
-      keepDraft(key, next)
+      if (uncertain) {
+        // For uncertain outcomes (unknown/network), the pending bubble stays
+        // in the thread with `was`; if the user already started typing a new
+        // draft B, do NOT merge A into B so A arriving later never leaves A+B
+        // stuck in the box.
+        if (curDraft.trim()) return
+        keepDraft(key, was)
+      } else {
+        // P1-5: for explicit refusals where the bubble is dropped, safely merge
+        // A with any concurrent draft B so neither is lost.
+        const next = curDraft.trim() ? mergeResendDraft(curDraft, was) : was
+        keepDraft(key, next)
+      }
       if (draftKeyNow.current === key) {
         composerRef.current?.clearHistoryOverlay()
       }
@@ -7711,7 +7784,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             // (It is looked for as one sent; the draft comes back until it is seen.)
             const msg = t('agents.sendUnknown')
             reportSendError(sentBind, msg, liveHint)
-            putBack()
+            putBack(true)
             mark({ state: 'waiting', was })
             return { ok: false, status: 'rejected', error: msg, uncertain: true }
           }
@@ -9022,7 +9095,12 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       onDismiss={stableDismiss}
       onResend={stableResend}
       onEnter={stableEnter}
-      canEnter={(p) => canSubmitStuckDraft(convo.bind?.agent, p.text)}
+      canEnter={(p) => {
+        const item = sent.find((q) => q.id === p.id)
+        const group = item?.unqueued ? sent.filter((q) => q.unqueued && q.state === 'stuck' && q.bind === item.bind).sort((a, b) => a.id - b.id) : []
+        const candidateText = group.length > 1 ? group.map((q) => q.text).join('\n') : p.text
+        return canSubmitStuckDraft(convo.bind?.agent, candidateText)
+      }}
       onWithdrawDraft={convo.bind && canWithdrawStuckDraft(convo.bind.agent) ? stableWithdrawDraft : undefined}
       onShowTerminal={stableShowTerminal}
       onReturnFromTerminal={stableReturnFromTerminal}

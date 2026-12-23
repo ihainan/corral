@@ -1494,6 +1494,11 @@ func corraldSupportsGate(cl *gw.Client, req gatedReq, lenSpec string, isCallGate
 			return false, true
 		}
 	}
+	if strings.HasPrefix(req.Gate, "rawbox:") {
+		if hello == nil || !hello.HasFeature(proto.FeatureRawBoxGate) {
+			return false, true
+		}
+	}
 	if req.Mode == "tmux" {
 		canFB := !strings.HasPrefix(req.Gate, "sem:") && !isCallGate
 		if customSock && (hello == nil || !hello.HasFeature(proto.FeatureTmuxCustomSocket)) {

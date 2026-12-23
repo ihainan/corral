@@ -928,7 +928,7 @@ func (r *gatedRun) owned(after, typed bool) int {
 		return 0
 	}
 	switch {
-	case r.pg.gate == "free" || r.pg.gate == "enter" || r.pg.gate == "idle" || r.pg.gate == "stop" || strings.HasPrefix(r.pg.gate, "box:"):
+	case r.pg.gate == "free" || r.pg.gate == "enter" || r.pg.gate == "idle" || r.pg.gate == "stop" || strings.HasPrefix(r.pg.gate, "box:") || strings.HasPrefix(r.pg.gate, "rawbox:"):
 	default:
 		return 0
 	}
@@ -1628,6 +1628,18 @@ func (r *gatedRun) checkInitialGate() int {
 		if claudeBoxDigest(bs) != strings.TrimPrefix(g, "box:") {
 			return 10
 		}
+	case strings.HasPrefix(g, "rawbox:"):
+		if r.st == "waiting" {
+			return 9
+		}
+		raw, ok := r.readPlainScreen(false)
+		if !ok {
+			return 10
+		}
+		bs := strings.TrimRight(string(raw), "\n")
+		if claudeBoxRawDigest(bs) != strings.TrimPrefix(g, "rawbox:") {
+			return 10
+		}
 	case strings.HasPrefix(g, "screen:"):
 		if r.st == "waiting" {
 			return 9
@@ -1742,7 +1754,7 @@ func (r *gatedRun) checkInitialGate() int {
 		return 4
 	}
 
-	if r.ls.isKeys && (g == "enter" || strings.HasPrefix(g, "box:")) {
+	if r.ls.isKeys && (g == "enter" || strings.HasPrefix(g, "box:") || strings.HasPrefix(g, "rawbox:")) {
 		return r.owned(true, false)
 	}
 	return r.owned(false, false)

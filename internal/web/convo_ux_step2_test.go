@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -785,7 +788,7 @@ func TestUXStep2_BoxDraftExpectedTextWithdraw(t *testing.T) {
 			},
 		)
 
-		// 1. Exact match without digest -> 200 OK with host-side box:<curDigest> gate.
+		// 1. Exact match without digest -> 200 OK with whitespace-preserving host-side rawbox:<rawDigest> gate.
 		rec := callUXStep2Press(env, lh, "box_draft", map[string]any{
 			"pane": "%0", "pid": 100, "start": 200, "session": claudeSID,
 			"action": "clear", "expected_text": "hello claude draft",
@@ -793,8 +796,8 @@ func TestUXStep2_BoxDraftExpectedTextWithdraw(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("exact match clear: status=%d body=%s", rec.Code, rec.Body.String())
 		}
-		if sends.Load() != 1 || lastGate.Load().(string) != "box:"+boxDigest(draftScreen) {
-			t.Fatalf("sends=%d gate=%v, want 1 and box:%s", sends.Load(), lastGate.Load(), boxDigest(draftScreen))
+		if sends.Load() != 1 || lastGate.Load().(string) != "rawbox:"+boxRawDigest(draftScreen) {
+			t.Fatalf("sends=%d gate=%v, want 1 and rawbox:%s", sends.Load(), lastGate.Load(), boxRawDigest(draftScreen))
 		}
 
 		// 2. Modified draft in terminal -> 409 draft_modified, 0 additional PaneSend calls.
@@ -920,7 +923,8 @@ func TestUXStep2_BoxDraftExpectedTextWithdraw(t *testing.T) {
 			t.Fatalf("codex folded: status=%d code=%q sends=%d", recFold.Code, code, sends.Load())
 		}
 
-		// P1-3: blank line + appended paragraph or [Image #1] without real footer MUST return 409 draft_modified (0 keys).
+		// P1-3 & P1-4a: blank line + appended paragraph, footer-with-[Image #1],
+		// wide/unknown-width explicit 20+ char newline, double spaces, or picture paths MUST return 409 draft_modified (0 keys).
 		for _, tc := range []struct {
 			name string
 			scr  string
@@ -928,6 +932,9 @@ func TestUXStep2_BoxDraftExpectedTextWithdraw(t *testing.T) {
 		}{
 			{"blank_line_extra_para", "› 继续\n\n  新增段落\n", "继续"},
 			{"blank_line_image_token", "› 继续\n\n  [Image #1]\n", "继续"},
+			{"footer_line_with_image_token", "› 继续\n\n  ? for shortcuts  [Image #1]\n", "继续"},
+			{"footer_line_with_pasted_token", "› 继续\n\n  ? for shortcuts  [Pasted Content 90 chars]\n", "继续"},
+			{"wide_explicit_newline_20plus_chars", "› abcdefghijklmnopqrst\n  xyz\n\n  ? for shortcuts\n", "abcdefghijklmnopqrst xyz"},
 			{"double_space_mismatch", "› a  b\n\n  ? for shortcuts\n", "a b"},
 			{"short_newline_mismatch", "› a\n  b\n\n  ? for shortcuts\n", "a b"},
 			{"picture_path_rejected", "› [Image #1] ok\n\n  ? for shortcuts\n", "/tmp/a.png ok"},
@@ -940,6 +947,19 @@ func TestUXStep2_BoxDraftExpectedTextWithdraw(t *testing.T) {
 			if code, _, _ := decodeErrResp(t, recBad); recBad.Code != http.StatusConflict || code != "draft_modified" || sends.Load() != 1 {
 				t.Fatalf("codex %s: status=%d code=%q sends=%d, want 409 draft_modified with 0 extra sends", tc.name, recBad.Code, code, sends.Load())
 			}
+		}
+
+		// P1-4a: direct width checks — 120-col and unknown (0) reject 20-char explicit newline;
+		// genuine 22-col soft wrap (availWidth=20) accepts it.
+		wrapped20 := "› abcdefghijklmnopqrst\n  xyz\n\n  ? for shortcuts\n"
+		if codexDraftMatchesExpected(wrapped20, "abcdefghijklmnopqrst xyz", 120) {
+			t.Fatal("120-col codex screen must NOT treat 20-char newline as soft wrap")
+		}
+		if codexDraftMatchesExpected(wrapped20, "abcdefghijklmnopqrst xyz", 0) {
+			t.Fatal("unknown-col codex screen must NOT treat 20-char newline as soft wrap")
+		}
+		if !codexDraftMatchesExpected(wrapped20, "abcdefghijklmnopqrst xyz", 22) {
+			t.Fatal("22-col codex screen should accept genuine soft wrap at col 20")
 		}
 
 		// Genuine multi-paragraph draft without footer matches verbatim -> 200 OK.
@@ -1007,6 +1027,221 @@ func TestUXStep2_BoxDraftExpectedTextWithdraw(t *testing.T) {
 		})
 		if code, _, _ := decodeErrResp(t, recAtt); recAtt.Code != http.StatusConflict || code != "draft_modified" || sends.Load() != 1 {
 			t.Fatalf("agy attachment: status=%d code=%q sends=%d", recAtt.Code, code, sends.Load())
+		}
+	})
+
+	t.Run("claude_rawbox_host_whitespace_parity_and_corrald_refusal", func(t *testing.T) {
+		scrSingle := "────────────────────\n❯ a b\n────────────────────\n"
+		scrDouble := "────────────────────\n❯ a  b\n────────────────────\n"
+		scrIndent := "────────────────────\n❯   a b\n────────────────────\n"
+		scrNbspPad := "────────────────────\n❯\u00a0a  b   \n────────────────────\n"
+
+		// Old boxDigest collides on single vs double space; boxRawDigest distinguishes them!
+		if boxDigest(scrSingle) != boxDigest(scrDouble) {
+			t.Fatal("sanity: expected legacy boxDigest to collapse spaces")
+		}
+		if boxRawDigest(scrSingle) == boxRawDigest(scrDouble) {
+			t.Fatal("boxRawDigest MUST distinguish 'a b' vs 'a  b'")
+		}
+		if boxRawDigest(scrSingle) == boxRawDigest(scrIndent) {
+			t.Fatal("boxRawDigest MUST distinguish 'a b' vs '  a b'")
+		}
+		if boxRawDigest(scrDouble) != boxRawDigest(scrNbspPad) {
+			t.Fatal("boxRawDigest must strip single NBSP after ❯ and trailing right-margin spaces identically")
+		}
+
+		// Verify host AWK script (claudeBoxRawAwk) matches Go boxRawDigest byte-for-byte.
+		if awkBin, err := exec.LookPath("awk"); err == nil {
+			for name, scr := range map[string]string{
+				"single":  scrSingle,
+				"double":  scrDouble,
+				"indent":  scrIndent,
+				"nbspPad": scrNbspPad,
+			} {
+				cmd := exec.Command(awkBin, claudeBoxRawAwk)
+				cmd.Stdin = strings.NewReader(strings.TrimRight(scr, "\n") + "\n")
+				out, err := cmd.Output()
+				if err != nil {
+					t.Fatalf("awk claudeBoxRawAwk(%s): %v", name, err)
+				}
+				sum := sha256.Sum256(out)
+				if hex.EncodeToString(sum[:]) != boxRawDigest(scr) {
+					t.Fatalf("awk vs Go boxRawDigest mismatch on %s: awk=%q", name, string(out))
+				}
+			}
+		}
+
+		// Verify real corraldagent.PaneSender rawbox:<rawDigest> accepts exact match
+		// and refuses space-mutated draft with Exit=10 and 0 keys sent!
+		const sid = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+		home := t.TempDir()
+		procRoot := t.TempDir()
+		const (
+			pid   int64 = 52002
+			start int64 = 1234567
+		)
+		pdir := filepath.Join(procRoot, strconv.FormatInt(pid, 10))
+		if err := os.MkdirAll(filepath.Join(pdir, "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(pdir, "comm"), []byte("claude\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(pdir, "cmdline"), []byte("claude\x00"), 0o644)
+		_ = os.WriteFile(filepath.Join(pdir, "stat"), []byte(fmt.Sprintf("%d (claude) S 1 %d 1 0 %d 0 0 0 0 0 0 0 0 0 20 0 1 0 %d 0 0\n", pid, pid, pid, start)), 0o644)
+		_ = os.WriteFile(filepath.Join(pdir, "environ"), []byte(fmt.Sprintf("HOME=%s\x00HERDR_PANE_ID=w1:p1\x00", home)), 0o644)
+		sessDir := filepath.Join(home, ".claude", "sessions")
+		_ = os.MkdirAll(sessDir, 0o755)
+		_ = os.WriteFile(filepath.Join(sessDir, fmt.Sprintf("%d.json", pid)), []byte(`{"pid":52002,"sessionId":"`+sid+`","status":"idle"}`), 0o600)
+
+		sockDir, err := os.MkdirTemp("", "ux2-rb-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sock := filepath.Join(sockDir, "h.sock")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		var mu sync.Mutex
+		curScr := scrDouble // mutated to "a  b" before host Ctrl+C!
+		var sentKeys []string
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					sc := bufio.NewScanner(c)
+					if !sc.Scan() {
+						return
+					}
+					var req struct {
+						ID     string         `json:"id"`
+						Method string         `json:"method"`
+						Params map[string]any `json:"params"`
+					}
+					if json.Unmarshal(sc.Bytes(), &req) != nil {
+						return
+					}
+					var res any = map[string]any{"ok": true}
+					mu.Lock()
+					switch req.Method {
+					case "pane.read":
+						res = map[string]any{"read": map[string]any{"text": curScr}}
+					case "pane.send_keys":
+						if ks, ok := req.Params["keys"].([]any); ok {
+							for _, k := range ks {
+								sentKeys = append(sentKeys, fmt.Sprint(k))
+							}
+						}
+					}
+					mu.Unlock()
+					b, _ := json.Marshal(map[string]any{"id": req.ID, "result": res})
+					_, _ = c.Write(append(b, '\n'))
+				}(conn)
+			}
+		}()
+
+		uid := uint32(os.Geteuid())
+		loc, err := corraldagent.NewLocator(corraldagent.LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		val := corraldagent.NewPathValidator(home, uid, procRoot)
+		val.UpdateHerdrSockets(corraldagent.LocateScopeFull, []string{sock})
+		ps := corraldagent.NewPaneSender(loc, val, corraldagent.NewTmuxExecutor(home), corraldagent.NewHerdrExecutorForTest(uid, procRoot, val))
+		ps.SetRuntimeDirForTest(t.TempDir())
+		ps.SetSleepForTest(func(context.Context, time.Duration) error { return nil })
+
+		// 1) Gateway hashed "a b", terminal was mutated to "a  b" -> Exit 10, 0 keys sent!
+		resMut := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Socket:  sock,
+			Pane:    "w1:p1",
+			PID:     pid,
+			Start:   start,
+			SID:     sid,
+			LenSpec: "keys",
+			Keys:    []string{"ctrl+c"},
+			Gate:    "rawbox:" + boxRawDigest(scrSingle),
+		})
+		if resMut.Exit != 10 || resMut.KeysSent != 0 {
+			t.Fatalf("rawbox mutated space: got exit=%d keysSent=%d, want exit=10 keysSent=0", resMut.Exit, resMut.KeysSent)
+		}
+		mu.Lock()
+		gotKeys := len(sentKeys)
+		mu.Unlock()
+		if gotKeys != 0 {
+			t.Fatalf("rawbox mutated space sent keys: %v", sentKeys)
+		}
+
+		// 2) Exact match ("a b" on host) -> Exit 0 and sends ctrl+c!
+		mu.Lock()
+		curScr = scrSingle
+		mu.Unlock()
+		resOK := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Socket:  sock,
+			Pane:    "w1:p1",
+			PID:     pid,
+			Start:   start,
+			SID:     sid,
+			LenSpec: "keys",
+			Keys:    []string{"ctrl+c"},
+			Gate:    "rawbox:" + boxRawDigest(scrSingle),
+		})
+		if resOK.Exit != 0 {
+			t.Fatalf("rawbox exact match: got %+v, want exit=0", resOK)
+		}
+	})
+
+	t.Run("initial_session_log_command_fail_closed_and_agy_zero_line", func(t *testing.T) {
+		// P1-1: agy rejects any non-empty JSON line (even untyped objects).
+		if initialSessionLogHasZeroUserTurns("agy", []byte(`{"foo":"bar"}`+"\n")) {
+			t.Fatal("agy must reject untyped non-empty JSON lines as non-initial")
+		}
+		if !initialSessionLogHasZeroUserTurns("agy", []byte("  \n")) {
+			t.Fatal("agy should allow completely empty initial log")
+		}
+
+		// Execute real initialSessionLogCommand shell script locally against real files.
+		dir := t.TempDir()
+		fresh := filepath.Join(dir, "fresh.jsonl")
+		if err := os.WriteFile(fresh, []byte(`{"type":"session_meta"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stale := filepath.Join(dir, "stale.jsonl")
+		if err := os.WriteFile(stale, []byte(`{"type":"session_meta"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldTime := time.Now().Add(-60 * time.Second)
+		if err := os.Chtimes(stale, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+
+		myPID := int64(os.Getpid())
+		// 1) Fresh log + valid /proc/<pid> -> exit 0 and returns file content.
+		out, err := exec.Command("sh", "-c", initialSessionLogCommand(myPID, fresh, 1024)).Output()
+		if err != nil || strings.TrimSpace(string(out)) != `{"type":"session_meta"}` {
+			t.Fatalf("fresh log failed: err=%v out=%q", err, string(out))
+		}
+		// 2) Missing /proc/<pid> -> fail closed (exit 3).
+		if err := exec.Command("sh", "-c", initialSessionLogCommand(99999999, fresh, 1024)).Run(); err == nil {
+			t.Fatal("missing /proc/<pid> MUST fail closed")
+		}
+		// 3) pid == 0 -> fail closed (exit 3).
+		if err := exec.Command("sh", "-c", initialSessionLogCommand(0, fresh, 1024)).Run(); err == nil {
+			t.Fatal("pid == 0 MUST fail closed")
+		}
+		// 4) Stale log (> 30s old) -> fail closed (exit 4).
+		if err := exec.Command("sh", "-c", initialSessionLogCommand(myPID, stale, 1024)).Run(); err == nil {
+			t.Fatal("stale log (>30s old) MUST fail closed")
 		}
 	})
 }

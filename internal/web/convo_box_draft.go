@@ -390,7 +390,17 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 			writeErrorExtra(w, http.StatusConflict, "screen_changed", "the terminal input changed; review it before acting", extra)
 			return
 		}
-		gate = "box:" + curDigest
+		if action == "clear" && expectedText != "" {
+			rawDig := boxRawDigest(plain)
+			if rawDig == "" {
+				*outcome, *reason = "refused", "screen_changed"
+				writeError(w, http.StatusConflict, "screen_changed", "the terminal input changed; review it before acting")
+				return
+			}
+			gate = "rawbox:" + rawDig
+		} else {
+			gate = "box:" + curDigest
+		}
 
 	case "codex":
 		d, ok := codexDraftText(scr)
@@ -411,7 +421,13 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 		}
 		_, curDigest, _ := screenOf([]byte(plain))
 		if action == "clear" && expectedText != "" {
-			if !codexDraftMatchesExpected(plain, expectedText) {
+			codexCols := 0
+			if sess.CurrentPersistence() == "herdr" {
+				if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok && hp.Cols >= 12 {
+					codexCols = hp.Cols
+				}
+			}
+			if !codexDraftMatchesExpected(plain, expectedText, codexCols) {
 				*outcome, *reason = "refused", "draft_modified"
 				extra := map[string]any{"draft": clip(d, 200)}
 				if curDigest != "" {
@@ -791,8 +807,10 @@ func claudeDraftMatchesExpected(scr, expectedText string) bool {
 
 // codexDraftMatchesExpected strictly verifies that Codex's entire input box
 // (including any non-footer lines after a blank line, e.g. newly appended
-// paragraphs or [Image #N] tokens) holds expectedText verbatim.
-func codexDraftMatchesExpected(plain, expectedText string) bool {
+// paragraphs or [Image #N] tokens) holds expectedText verbatim. paneCols must
+// be the real terminal pane column width when known (or 0 when unknown, which
+// forbids soft-wrap guessing and requires exact line-for-line equality).
+func codexDraftMatchesExpected(plain, expectedText string, paneCols int) bool {
 	if strings.Contains(plain, "esc to interrupt") || strings.Contains(plain, "Browsing transcript") {
 		return false
 	}
@@ -805,12 +823,20 @@ func codexDraftMatchesExpected(plain, expectedText string) bool {
 	if !ok {
 		return false
 	}
+	// Reject ANY image or folded-paste token anywhere in lines[at:end] BEFORE
+	// footer classification so codexFooter can never swallow lines like
+	// "? for shortcuts  [Image #1]".
+	for i := at; i < end; i++ {
+		if containsFoldedOrImageToken(lines[i]) {
+			return false
+		}
+	}
 	contentEnd := foot
 	if footed {
 		// Check EVERY non-empty line in the trailing block after the blank line:
 		// only confirmed Codex footer lines (codexFooter) may be excluded. Any
-		// unrecognized text or [Image #N] token after a blank line counts as
-		// draft content so clearing can NEVER wipe appended paragraphs/images.
+		// unrecognized text after a blank line counts as draft content so
+		// clearing can NEVER wipe appended paragraphs.
 		allKnownFooter := true
 		for i := foot; i < end; i++ {
 			t := strings.TrimSpace(lines[i])
@@ -827,12 +853,8 @@ func codexDraftMatchesExpected(plain, expectedText string) bool {
 		}
 	}
 	gotLines := make([]string, 0, contentEnd-at)
-	maxWidth := 0
 	for i := at; i < contentEnd; i++ {
 		l := strings.TrimRight(lines[i], " \t")
-		if w := utf8.RuneCountInString(l); w > maxWidth {
-			maxWidth = w
-		}
 		if i == at {
 			l = strings.TrimPrefix(l, "›")
 			l = strings.TrimPrefix(l, " ")
@@ -847,9 +869,9 @@ func codexDraftMatchesExpected(plain, expectedText string) bool {
 	if len(gotLines) == 0 || codexEmptyInput(strings.TrimSpace(strings.Join(gotLines, " "))) {
 		return false
 	}
-	availWidth := maxWidth - 2
-	if availWidth < 0 {
-		availWidth = 0
+	availWidth := 0
+	if paneCols > 2 {
+		availWidth = paneCols - 2
 	}
 	return strictDraftLinesMatch(gotLines, expectedText, availWidth)
 }
