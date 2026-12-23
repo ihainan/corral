@@ -1,9 +1,10 @@
-<!-- i18n-source: README.md sha256:f3e043f7779c -->
+<!-- i18n-source: README.md sha256:ef06042d7129 -->
 <p align="center">
-  <img src="web/public/icons/icon.svg" width="72" height="72" alt="Corral 徽标：佩戴终端提示符项圈的边境牧羊犬">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/corral-lockup-dark.svg">
+    <img src="docs/brand/corral-lockup.svg" height="88" alt="Corral">
+  </picture>
 </p>
-
-<h1 align="center">Corral</h1>
 
 <p align="center"><b>编程智能体跑在你自己的服务器上，在任何浏览器里查看并回复它们。</b></p>
 

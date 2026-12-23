@@ -1,8 +1,9 @@
 <p align="center">
-  <img src="web/public/icons/icon.svg" width="72" height="72" alt="Corral logo: a border collie with a terminal prompt collar">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/corral-lockup-dark.svg">
+    <img src="docs/brand/corral-lockup.svg" height="88" alt="Corral">
+  </picture>
 </p>
-
-<h1 align="center">Corral</h1>
 
 <p align="center"><b>Run coding agents on your own servers. Follow and answer them from any browser.</b></p>
 

@@ -10,10 +10,19 @@ const readBuf = (rel) => readFileSync(relPath(rel))
 
 const normPath = (d) => d.replace(/\s+/g, ' ').trim()
 
-function extractPathD(svg, contextLabel) {
-  const m = svg.match(/<path[^>]*\bd="([^"]+)"/)
-  assert.ok(m, `${contextLabel}: expected <path d="...">`)
-  return normPath(m[1])
+function extractAllPaths(svg) {
+  return [...svg.matchAll(/<path\b([^>]*)>/g)].map((m) => {
+    const attrs = m[1]
+    const get = (name) => {
+      const am = attrs.match(new RegExp(`\\b${name}="([^"]*)"`))
+      return am ? am[1] : undefined
+    }
+    return {
+      fill: get('fill'),
+      fillRule: get('fill-rule'),
+      d: get('d') ? normPath(get('d')) : undefined,
+    }
+  })
 }
 
 function paethPredictor(a, b, c) {
@@ -128,26 +137,70 @@ for (const f of [...requiredBrandFiles, ...requiredIconFiles]) {
   assert.ok(existsSync(relPath(f)), `missing required brand asset: ${f}`)
 }
 
-// 2. Verify docs/brand/*.svg and web/public/icons/icon.svg structure, optical CSS rules & refinements.
+// 2. Verify docs/brand/*.svg and web/public/icons/icon.svg structure, optical CSS rules & colors.
 const corralSvg = readText('../../docs/brand/corral.svg')
 const corralSmallSvg = readText('../../docs/brand/corral-small.svg')
 const lockupLightSvg = readText('../../docs/brand/corral-lockup.svg')
 const lockupDarkSvg = readText('../../docs/brand/corral-lockup-dark.svg')
 const iconSvg = readText('../public/icons/icon.svg')
 
-const regularPath = extractPathD(corralSvg, 'docs/brand/corral.svg')
-const smallPath = extractPathD(corralSmallSvg, 'docs/brand/corral-small.svg')
+// All 4 docs/brand/*.svg must be frameless (no <rect background plates).
+for (const [name, svg] of [
+  ['docs/brand/corral.svg', corralSvg],
+  ['docs/brand/corral-small.svg', corralSmallSvg],
+  ['docs/brand/corral-lockup.svg', lockupLightSvg],
+  ['docs/brand/corral-lockup-dark.svg', lockupDarkSvg],
+]) {
+  assert.ok(!svg.includes('<rect'), `${name} must not contain any <rect background box`)
+}
 
-assert.ok(!corralSvg.includes('<rect'), 'docs/brand/corral.svg should be standalone mark without plate rect')
-assert.ok(!corralSmallSvg.includes('<rect'), 'docs/brand/corral-small.svg should be standalone mark without plate rect')
-assert.ok(smallPath.startsWith('M 76 453 C 82 356 112 262 160 195'), 'small path must use smoothed back-neck curve')
-assert.ok(!smallPath.includes('L 101 328'), 'small path must not retain old jagged fur-spike notch')
-assert.ok(smallPath.includes('L 252 146') && smallPath.includes('M 272 120'), 'small path must keep widened ear separation')
+// Standalone marks: explicit white muzzle + charcoal silhouette + brand blue chevron.
+const corralPaths = extractAllPaths(corralSvg)
+assert.equal(corralPaths.length, 3, 'docs/brand/corral.svg must have white muzzle, charcoal coat, and blue chevron')
+assert.equal(corralPaths[0].fill, '#FFFFFF')
+assert.equal(corralPaths[1].fill, '#16181D')
+assert.equal(corralPaths[1].fillRule, 'evenodd')
+assert.equal(corralPaths[2].fill, '#2C5FCC')
 
-// icon.svg: unified high-contrast #E8EFF8 plate + inner stroke, no .night white-stroke branch, precise <style> rules.
+const corralSmallPaths = extractAllPaths(corralSmallSvg)
+assert.equal(corralSmallPaths.length, 3, 'docs/brand/corral-small.svg must have white muzzle, charcoal coat, and blue chevron')
+assert.equal(corralSmallPaths[0].fill, '#FFFFFF')
+assert.equal(corralSmallPaths[1].fill, '#16181D')
+assert.equal(corralSmallPaths[1].fillRule, 'evenodd')
+assert.ok(corralSmallPaths[1].d.startsWith('M 76 453 C 82 356 112 262 160 195'), 'corral-small.svg must use smoothed back-neck curve')
+assert.ok(corralSmallPaths[1].d.includes('252 146') && corralSmallPaths[1].d.includes('M 272 120'), 'corral-small.svg must keep widened ear separation')
+assert.ok(corralSmallPaths[1].d.includes('a 13 13 0 1 0 -26 0'), 'corral-small.svg must use r=13 optical eye')
+assert.equal(corralSmallPaths[2].fill, '#3B76F6')
+
+// Horizontal lockups: light & dark frameless styling, exact wordmark kerning, and dark stroke layer without eye circle.
+for (const [name, svg] of [
+  ['corral-lockup.svg', lockupLightSvg],
+  ['corral-lockup-dark.svg', lockupDarkSvg],
+]) {
+  assert.ok(svg.includes('viewBox="0 0 516 148"'), `${name}: must use viewBox="0 0 516 148"`)
+  assert.ok(svg.includes('transform="translate(-24 -12) scale(0.345)"'), `${name}: must use calibrated dog transform`)
+  assert.ok(svg.includes('M 355 4 H 373 V 102 H 355 Z'), `${name}: letter l must align top to y=4 with tightened kerning`)
+  assert.ok(!svg.includes('M 360 2 H 378'), `${name}: old unaligned letter l path must be replaced`)
+  assert.ok(svg.includes('M 323 40 V 32 H 341 V 102'), `${name}: letter a must use tightened kerning`)
+}
+
+assert.ok(lockupLightSvg.includes('fill="#FFFFFF"'), 'corral-lockup.svg must include explicit #FFFFFF muzzle fill')
+assert.ok(lockupLightSvg.includes('fill="#16181D" fill-rule="evenodd"'), 'corral-lockup.svg must use #16181D coat and wordmark')
+assert.ok(lockupLightSvg.includes('fill="#2C5FCC"'), 'corral-lockup.svg must use #2C5FCC chevron collar')
+
+const darkStrokeGroupMatch = lockupDarkSvg.match(
+  /<g fill="none" stroke="#DCE6F5" stroke-width="18" stroke-linejoin="round" stroke-linecap="round">([\s\S]*?)<\/g>/,
+)
+assert.ok(darkStrokeGroupMatch, 'corral-lockup-dark.svg must have #DCE6F5 outer silhouette stroke group')
+assert.ok(!darkStrokeGroupMatch[1].includes('a 10 10'), 'corral-lockup-dark.svg stroke layer must NOT include eye circle path')
+assert.ok(lockupDarkSvg.includes('fill="#FFFFFF"'), 'corral-lockup-dark.svg must have #FFFFFF muzzle fill')
+assert.ok(lockupDarkSvg.includes('fill="#161E2E" fill-rule="evenodd"'), 'corral-lockup-dark.svg must have #161E2E coat')
+assert.ok(lockupDarkSvg.includes('fill="#58A6FF"'), 'corral-lockup-dark.svg must have #58A6FF chevron collar')
+assert.ok(lockupDarkSvg.includes('fill="#F0F6FC" fill-rule="evenodd"'), 'corral-lockup-dark.svg must have #F0F6FC wordmark')
+
+// icon.svg: pure #FFFFFF plate, clipPath, bottom-bleed transform, charcoal coat/border, #3B76F6 chevron, precise @media (max-width: 32px).
 assert.ok(!iconSvg.includes('.night'), 'icon.svg must not contain .night dark sticker branch')
 assert.ok(!iconSvg.includes('prefers-color-scheme: dark'), 'icon.svg must not contain prefers-color-scheme: dark branch')
-assert.ok(!iconSvg.includes('stroke="#F4F8FF"'), 'icon.svg must not use white sticker stroke')
 
 const styleMatch = iconSvg.match(/<style>([\s\S]*?)<\/style>/)
 assert.ok(styleMatch, 'icon.svg must include a <style> block')
@@ -161,31 +214,38 @@ assert.doesNotMatch(baseCss, /\.regular\s*\{\s*display:\s*none/, 'default style 
 assert.match(mediaCss, /\.regular\s*\{\s*display:\s*none\s*;?\s*\}/, '@media (max-width: 32px) must hide .regular')
 assert.match(mediaCss, /\.small\s*\{\s*display:\s*inline\s*;?\s*\}/, '@media (max-width: 32px) must show .small inline')
 
-assert.ok(iconSvg.includes('<rect width="512" height="512" rx="112" fill="#E8EFF8"/>'), 'icon.svg must use unified #E8EFF8 rounded plate')
+assert.ok(iconSvg.includes('<clipPath id="corral-squircle">'), 'icon.svg must define clipPath#corral-squircle')
+assert.ok(iconSvg.includes('clip-path="url(#corral-squircle)"'), 'icon.svg must clip content to rounded squircle')
+assert.ok(iconSvg.includes('<rect width="512" height="512" rx="112" fill="#FFFFFF"/>'), 'icon.svg must use pure #FFFFFF rounded plate')
 assert.ok(
-  iconSvg.includes('<rect x="4" y="4" width="504" height="504" rx="108" fill="none" stroke="#142540" stroke-opacity="0.08" stroke-width="8"/>'),
-  'icon.svg must include subtle inner border stroke',
+  iconSvg.includes('<rect class="regular" x="6" y="6" width="500" height="500" rx="106" fill="none" stroke="#16181D" stroke-opacity="0.14" stroke-width="12"/>'),
+  'icon.svg must include regular inner border stroke',
+)
+assert.ok(
+  iconSvg.includes('<rect class="small" x="9" y="9" width="494" height="494" rx="103" fill="none" stroke="#16181D" stroke-opacity="0.18" stroke-width="18"/>'),
+  'icon.svg must include small inner border stroke',
 )
 
-const iconRegularMatch = iconSvg.match(/<g class="regular">([\s\S]*?)<\/g>/)
-const iconSmallMatch = iconSvg.match(/<g class="small">([\s\S]*?)<\/g>/)
-assert.ok(iconRegularMatch, 'icon.svg must have .regular group')
-assert.ok(iconSmallMatch, 'icon.svg must have .small group')
-assert.equal(extractPathD(iconRegularMatch[1], 'icon.svg .regular'), regularPath, 'icon.svg .regular path must match docs/brand/corral.svg')
-assert.equal(extractPathD(iconSmallMatch[1], 'icon.svg .small'), smallPath, 'icon.svg .small path must match docs/brand/corral-small.svg')
+const iconRegularMatch = iconSvg.match(/<g class="regular" transform="translate\(-42 -12\) scale\(1\.19\)">([\s\S]*?)<\/g>/)
+const iconSmallMatch = iconSvg.match(/<g class="small" transform="translate\(-42 -12\) scale\(1\.19\)">([\s\S]*?)<\/g>/)
+assert.ok(iconRegularMatch, 'icon.svg must have .regular group with translate(-42 -12) scale(1.19)')
+assert.ok(iconSmallMatch, 'icon.svg must have .small group with translate(-42 -12) scale(1.19)')
 
-// Lockups: light & dark optical alignment and zero white sticker stroke.
-assert.ok(!lockupDarkSvg.includes('stroke="#F4F8FF"'), 'corral-lockup-dark.svg must not apply white stroke to naked dog')
-assert.ok(lockupDarkSvg.includes('rx="112" fill="#E8EFF8"'), 'corral-lockup-dark.svg must place dog on #E8EFF8 rounded badge')
-assert.ok(lockupDarkSvg.includes('fill="#F4F8FF"'), 'corral-lockup-dark.svg must render #F4F8FF wordmark')
-for (const [name, svg] of [
-  ['corral-lockup.svg', lockupLightSvg],
-  ['corral-lockup-dark.svg', lockupDarkSvg],
-]) {
-  assert.ok(svg.includes('M 355 4 H 373 V 102 H 355 Z'), `${name}: letter l must align top to y=4 with tightened kerning`)
-  assert.ok(!svg.includes('M 360 2 H 378'), `${name}: old unaligned letter l path must be replaced`)
-  assert.ok(svg.includes('M 323 40 V 32 H 341 V 102'), `${name}: letter a must use tightened kerning`)
-}
+const iconRegularPaths = extractAllPaths(iconRegularMatch[1])
+const iconSmallPaths = extractAllPaths(iconSmallMatch[1])
+assert.equal(iconRegularPaths.length, 2, 'icon.svg .regular must have coat and chevron paths')
+assert.equal(iconRegularPaths[0].fill, '#16181D')
+assert.equal(iconRegularPaths[0].fillRule, 'evenodd')
+assert.equal(iconRegularPaths[1].fill, '#3B76F6')
+assert.equal(iconSmallPaths.length, 2, 'icon.svg .small must have coat and chevron paths')
+assert.equal(iconSmallPaths[0].fill, '#16181D')
+assert.equal(iconSmallPaths[0].fillRule, 'evenodd')
+assert.equal(iconSmallPaths[1].fill, '#3B76F6')
+
+const regularBleedPath = iconRegularPaths[0].d
+const regularChevronPath = iconRegularPaths[1].d
+const smallBleedPath = iconSmallPaths[0].d
+const smallChevronPath = iconSmallPaths[1].d
 
 // 3. Verify PNG IHDR dimensions AND real decoded pixels for all 5 rasterized icons.
 const expectedPngSpecs = [
@@ -214,28 +274,28 @@ for (const spec of expectedPngSpecs) {
     } else {
       assert.equal(px.a, 255, `${spec.rel}: corner ${idx} must be opaque, got alpha=${px.a}`)
       assert.ok(
-        nearRgb(px, 232, 239, 248, 2),
-        `${spec.rel}: corner ${idx} must be #E8EFF8, got rgb(${px.r},${px.g},${px.b})`,
+        nearRgb(px, 255, 255, 255, 2),
+        `${spec.rel}: corner ${idx} must be pure white #FFFFFF, got rgb(${px.r},${px.g},${px.b})`,
       )
     }
   }
 
-  let inkNavyPixels = 0
-  let platePixels = 0
-  let legacyBluePixels = 0
+  let whitePixels = 0
+  let charcoalPixels = 0
+  let brandBluePixels = 0
   for (let i = 0; i < img.rgba.length; i += 4) {
     const px = { r: img.rgba[i], g: img.rgba[i + 1], b: img.rgba[i + 2], a: img.rgba[i + 3] }
     if (px.a < 250) continue
-    if (nearRgb(px, 20, 37, 64, 4)) inkNavyPixels++
-    if (nearRgb(px, 232, 239, 248, 2)) platePixels++
-    if (nearRgb(px, 44, 95, 204, 6)) legacyBluePixels++
+    if (nearRgb(px, 255, 255, 255, 2)) whitePixels++
+    if (nearRgb(px, 22, 24, 29, 4)) charcoalPixels++
+    if (nearRgb(px, 59, 118, 246, 12)) brandBluePixels++
   }
-  assert.ok(inkNavyPixels > 0, `${spec.rel}: expected deep ink navy (#142540) silhouette pixels`)
-  assert.ok(platePixels > 0, `${spec.rel}: expected ice grey-blue (#E8EFF8) plate pixels`)
-  assert.equal(legacyBluePixels, 0, `${spec.rel}: must not contain legacy #2c5fcc blue pixels`)
+  assert.ok(whitePixels > 0, `${spec.rel}: expected pure white (#FFFFFF) plate/muzzle pixels`)
+  assert.ok(charcoalPixels > 0, `${spec.rel}: expected charcoal (#16181D) coat pixels`)
+  assert.ok(brandBluePixels > 0, `${spec.rel}: expected brand blue (#3B76F6) collar pixels`)
 }
 
-// 4. Verify BrandMark optical-size switching (22px, 32px -> .small; 48px -> .regular), explicit size style, and Alert inline BrandMark usage.
+// 4. Verify BrandMark virtual tree structure at size=22 / 32 / 48 and Alert inline BrandMark usage.
 const rawUiSrc = readText('../src/components/ui.tsx')
 const rawPopoverScrollSrc = readText('../src/components/popoverScroll.ts')
 assert.ok(!rawUiSrc.includes('src="/icons/icon.svg"'), 'Alert in ui.tsx must not render <img src="/icons/icon.svg">')
@@ -258,6 +318,7 @@ const transformedUi = rawUiSrc
   .replace(/^import \{ AppLink \} from '\.\/AppLink'\r?\n/m, "const AppLink = (props) => React.createElement('a', props, props.children);\n")
   .replace(/^import \{[^}]+\} from '\.\/popoverScroll'\r?\n/m, () => rawPopoverScrollSrc.replace(/^export /gm, '') + '\n')
 
+let idCounter = 0
 globalThis.__blReact = {
   Fragment: Symbol('Fragment'),
   createElement(type, props, ...children) {
@@ -273,7 +334,7 @@ globalThis.__blReact = {
   useCallback: (fn) => fn,
   useEffect: () => {},
   useLayoutEffect: () => {},
-  useId: () => 'bl-id',
+  useId: () => `bl-id-${++idCounter}`,
 }
 
 const { outputText: uiJs } = ts.transpileModule(transformedUi, {
@@ -285,7 +346,8 @@ const { outputText: uiJs } = ts.transpileModule(transformedUi, {
 })
 const uiMod = await import(`data:text/javascript;base64,${Buffer.from(uiJs).toString('base64')}`)
 
-function assertBrandMarkTree(node, expectedSize, expectedClass, expectedPath) {
+const seenClipIds = new Set()
+function assertBrandMarkTree(node, expectedSize, expectedClass, isSmall) {
   assert.equal(node.type, 'svg')
   assert.equal(node.props.viewBox, '0 0 512 512')
   assert.equal(node.props.width, expectedSize)
@@ -293,24 +355,63 @@ function assertBrandMarkTree(node, expectedSize, expectedClass, expectedPath) {
   assert.deepEqual(node.props.style, { width: expectedSize, height: expectedSize })
   assert.equal(node.props.className, expectedClass)
   assert.equal(node.props['aria-hidden'], 'true')
+
   const children = node.props.children
-  const rects = children.filter((c) => c.type === 'rect')
-  const paths = children.filter((c) => c.type === 'path')
-  assert.equal(rects.length, 2, 'BrandMark must render plate rect and inner stroke rect')
-  assert.equal(rects[0].props.fill, '#E8EFF8')
-  assert.equal(rects[1].props.stroke, '#142540')
-  assert.equal(rects[1].props.strokeOpacity, '0.08')
-  assert.equal(paths.length, 1)
-  assert.equal(paths[0].props.fill, '#142540')
+  const defs = children.find((c) => c.type === 'defs')
+  const clippedGroup = children.find((c) => c.type === 'g')
+  const borderRect = children.find((c) => c.type === 'rect')
+  assert.ok(defs, 'BrandMark must render <defs>')
+  assert.ok(clippedGroup, 'BrandMark must render clipped <g>')
+  assert.ok(borderRect, 'BrandMark must render outer inner-stroke <rect>')
+
+  const clipPath = defs.props.children.find((c) => c.type === 'clipPath')
+  assert.ok(clipPath && clipPath.props.id, 'BrandMark must define <clipPath id={useId()}>')
+  assert.ok(!seenClipIds.has(clipPath.props.id), 'BrandMark clipPath id must be unique per instance via useId()')
+  seenClipIds.add(clipPath.props.id)
+  assert.equal(clippedGroup.props.clipPath, `url(#${clipPath.props.id})`)
+
+  const plateRect = clippedGroup.props.children.find((c) => c.type === 'rect')
+  const dogGroup = clippedGroup.props.children.find((c) => c.type === 'g')
+  assert.ok(plateRect, 'BrandMark must render pure white plate <rect>')
+  assert.equal(plateRect.props.fill, '#FFFFFF')
+  assert.equal(plateRect.props.rx, '112')
+  assert.ok(dogGroup, 'BrandMark must render transformed dog <g>')
+  assert.equal(dogGroup.props.transform, 'translate(-42 -12) scale(1.19)')
+
+  const paths = dogGroup.props.children.filter((c) => c.type === 'path')
+  assert.equal(paths.length, 2, 'BrandMark dog group must contain coat and chevron paths')
+  assert.equal(paths[0].props.fill, '#16181D')
   assert.equal(paths[0].props.fillRule, 'evenodd')
-  assert.equal(normPath(paths[0].props.d), expectedPath)
+  assert.equal(normPath(paths[0].props.d), isSmall ? smallBleedPath : regularBleedPath)
+  assert.equal(paths[1].props.fill, '#3B76F6')
+  assert.equal(normPath(paths[1].props.d), isSmall ? smallChevronPath : regularChevronPath)
+
+  assert.equal(borderRect.props.fill, 'none')
+  assert.equal(borderRect.props.stroke, '#16181D')
+  if (isSmall) {
+    assert.equal(borderRect.props.x, '9')
+    assert.equal(borderRect.props.y, '9')
+    assert.equal(borderRect.props.width, '494')
+    assert.equal(borderRect.props.height, '494')
+    assert.equal(borderRect.props.rx, '103')
+    assert.equal(borderRect.props.strokeOpacity, '0.18')
+    assert.equal(borderRect.props.strokeWidth, 18)
+  } else {
+    assert.equal(borderRect.props.x, '6')
+    assert.equal(borderRect.props.y, '6')
+    assert.equal(borderRect.props.width, '500')
+    assert.equal(borderRect.props.height, '500')
+    assert.equal(borderRect.props.rx, '106')
+    assert.equal(borderRect.props.strokeOpacity, '0.14')
+    assert.equal(borderRect.props.strokeWidth, 12)
+  }
 }
 
-assertBrandMarkTree(uiMod.BrandMark({}), 22, 'brand-mark', smallPath)
-assertBrandMarkTree(uiMod.BrandMark({ size: 22 }), 22, 'brand-mark', smallPath)
-assertBrandMarkTree(uiMod.BrandMark({ size: 32 }), 32, 'brand-mark', smallPath)
-assertBrandMarkTree(uiMod.BrandMark({ size: 48 }), 48, 'brand-mark', regularPath)
-assertBrandMarkTree(uiMod.BrandMark({ size: 48, className: 'alert-icon' }), 48, 'alert-icon', regularPath)
+assertBrandMarkTree(uiMod.BrandMark({}), 22, 'brand-mark', true)
+assertBrandMarkTree(uiMod.BrandMark({ size: 22 }), 22, 'brand-mark', true)
+assertBrandMarkTree(uiMod.BrandMark({ size: 32 }), 32, 'brand-mark', true)
+assertBrandMarkTree(uiMod.BrandMark({ size: 48 }), 48, 'brand-mark', false)
+assertBrandMarkTree(uiMod.BrandMark({ size: 48, className: 'alert-icon' }), 48, 'alert-icon', false)
 
 // 5. Verify index.html, manifest.webmanifest, README.md, and README.zh-CN.md references.
 const indexHtml = readText('../index.html')
@@ -325,7 +426,7 @@ assert.ok(
 )
 
 const manifest = JSON.parse(readText('../public/manifest.webmanifest'))
-assert.equal(manifest.background_color, '#e8eff8', 'manifest background_color must match icon plate #e8eff8')
+assert.equal(manifest.background_color, '#ffffff', 'manifest background_color must match pure white icon plate #ffffff')
 assert.equal(manifest.theme_color, '#f6f7f9', 'manifest theme_color must remain #f6f7f9')
 const manifestIconSrcs = new Set((manifest.icons ?? []).map((i) => i.src))
 assert.ok(manifestIconSrcs.has('/icons/icon-192.png'))
@@ -334,13 +435,20 @@ assert.ok(manifestIconSrcs.has('/icons/maskable-512.png'))
 
 const readmeEn = readText('../../README.md')
 const readmeZh = readText('../../README.zh-CN.md')
-assert.ok(
-  readmeEn.includes('<img src="web/public/icons/icon.svg" width="72" height="72" alt="Corral logo: a border collie with a terminal prompt collar">'),
-  'README.md must reference updated border collie icon alt',
-)
-assert.ok(
-  readmeZh.includes('<img src="web/public/icons/icon.svg" width="72" height="72" alt="Corral 徽标：佩戴终端提示符项圈的边境牧羊犬">'),
-  'README.zh-CN.md must reference updated border collie icon alt',
-)
+for (const [name, md] of [
+  ['README.md', readmeEn],
+  ['README.zh-CN.md', readmeZh],
+]) {
+  assert.ok(md.includes('<picture>'), `${name}: must use <picture> for theme-aware lockup`)
+  assert.ok(
+    md.includes('<source media="(prefers-color-scheme: dark)" srcset="docs/brand/corral-lockup-dark.svg">'),
+    `${name}: must reference docs/brand/corral-lockup-dark.svg for dark mode`,
+  )
+  assert.ok(
+    md.includes('<img src="docs/brand/corral-lockup.svg" height="88" alt="Corral">'),
+    `${name}: must reference docs/brand/corral-lockup.svg`,
+  )
+  assert.ok(!md.includes('<h1 align="center">Corral</h1>'), `${name}: must not retain duplicate <h1 align="center">Corral</h1>`)
+}
 
 console.log('test-brand-logo: ok')
