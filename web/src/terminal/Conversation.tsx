@@ -815,6 +815,7 @@ export function ConversationView({
   wbWideNow.current = wbWide
   const [wide, setWide] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= SIDE_MIN : false))
   const [viewW, setViewW] = useState(0)
+  const [wbW, setWbW] = useState(0)
   const [viewH, setViewH] = useState(0)
   const [paneW, setPaneW] = useState(0)
   const [paneH, setPaneH] = useState(0)
@@ -829,7 +830,7 @@ export function ConversationView({
     window.addEventListener(TERM_VIEWS_EVENT, again)
     return () => window.removeEventListener(TERM_VIEWS_EVENT, again)
   }, [])
-  const canTermView = !!dockTerminal?.can && !!viewOf && !!convo.of && viewW >= TERM_VIEW_MIN
+  const canTermView = !!dockTerminal?.can && !!viewOf && !!convo.of && (wbW || viewW) >= TERM_VIEW_MIN
   const termShown = canTermView && termViews.includes(viewOf!)
   const termShownNow = useRef(termShown)
   termShownNow.current = termShown
@@ -1010,9 +1011,11 @@ export function ConversationView({
     // measure the whole workbench layout for the primary view so wide/sideWidthMax/
     // split thresholds stay stable and never oscillate as the sidebar opens/closes.
     const box = side ? (el.closest('.wb-agent-layout') ?? el) : el
+    const wbBox = el.closest('.wb-agent-layout') ?? box
     const look = () => {
       setWide(box.clientWidth >= SIDE_MIN)
       setViewW(box.clientWidth)
+      setWbW(wbBox.clientWidth)
       setViewH(box.clientHeight)
       setPaneW(el.clientWidth)
       setPaneH(el.clientHeight)
@@ -1021,8 +1024,9 @@ export function ConversationView({
     const ro = new ResizeObserver(look)
     ro.observe(box)
     if (box !== el) ro.observe(el)
+    if (wbBox !== box && wbBox !== el) ro.observe(wbBox)
     return () => ro.disconnect()
-  }, [!!side, wbSideSlot])
+  }, [!!side, wbSideSlot, inWb])
   const sideShown = !!side && wide && !folded
   const splitShown = !!splitPane && (splitIsCol || viewW === 0 || viewW >= SPLIT_MIN_W)
   const splitCompactCol = splitShown && splitIsCol && viewH > 0 && viewH < 760
