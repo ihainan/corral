@@ -2762,10 +2762,10 @@ details.adv > .form { margin-top: 16px; }
 .desk-refusals .desk-col-ref-reason { width: auto; }
 .desk-refusals .desk-col-ref-keys { width: 84px; text-align: right; }
 .desk-fallbacks { table-layout: fixed; }
-.desk-fallbacks .desk-col-fb-agent { width: 116px; }
+.desk-fallbacks .desk-col-fb-agent { width: 152px; }
 .desk-fallbacks .desk-col-fb-reason { width: auto; }
-.desk-fallbacks .desk-col-fb-hits { width: 76px; text-align: right; }
-.desk-fallbacks .desk-col-fb-time { width: 138px; }
+.desk-fallbacks .desk-col-fb-hits { width: 72px; text-align: right; }
+.desk-fallbacks .desk-col-fb-time { width: 134px; }
 .desk-more { padding: 12px 16px; }
 /* (The table and, for the entry chosen, all of it beside it — kept in sight as the table goes by.) */
 .desk-split { display: flex; align-items: flex-start; min-width: 0; }

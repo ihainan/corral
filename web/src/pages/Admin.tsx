@@ -2977,6 +2977,7 @@ export function AdminAuditPage() {
             <button
               key={k}
               type="button"
+              data-reason={k}
               className={'admin-sys-badge tnum refusal-chip fallback-chip' + (active ? ' is-active' : '')}
               aria-pressed={active}
               title={`${refusalReasonLabel(k)} (${k})`}
@@ -3524,7 +3525,6 @@ export function AdminAuditPage() {
                   >
                     {recs.map((r) => {
                       const on = r.shape_hash === selFallback
-                      const agentShort = formatFallbackAgent(r, false)
                       const agentFull = formatFallbackAgent(r, true)
                       const reasonText = fallbackRuleLabel(r.rule)
                       const firstFull = formatDateTime(Date.parse(r.first_seen_at))
@@ -3548,7 +3548,7 @@ export function AdminAuditPage() {
                         >
                           <td>
                             <span className="desk-ellipsis" title={agentFull}>
-                              {agentShort}
+                              {agentFull}
                             </span>
                           </td>
                           <td>
