@@ -413,25 +413,49 @@ assertBrandMarkTree(uiMod.BrandMark({ size: 32 }), 32, 'brand-mark', true)
 assertBrandMarkTree(uiMod.BrandMark({ size: 48 }), 48, 'brand-mark', false)
 assertBrandMarkTree(uiMod.BrandMark({ size: 48, className: 'alert-icon' }), 48, 'alert-icon', false)
 
-// 5. Verify index.html, manifest.webmanifest, README.md, and README.zh-CN.md references.
+// 5. Verify index.html, manifest.webmanifest, sw.js, README.md, and README.zh-CN.md references.
 const indexHtml = readText('../index.html')
-assert.ok(indexHtml.includes('<link rel="icon" href="/icons/icon.svg" type="image/svg+xml" />'), 'index.html must reference /icons/icon.svg')
 assert.ok(
-  indexHtml.includes('<link rel="icon" href="/icons/favicon-32.png" sizes="32x32" type="image/png" />'),
-  'index.html must reference /icons/favicon-32.png fallback',
+  indexHtml.includes('<link rel="manifest" href="/manifest.webmanifest" />'),
+  'index.html must keep /manifest.webmanifest without query parameters',
 )
 assert.ok(
-  indexHtml.includes('<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />'),
-  'index.html must keep /icons/apple-touch-icon.png',
+  indexHtml.includes('<link rel="icon" href="/icons/icon.svg?v=2" type="image/svg+xml" />'),
+  'index.html must reference /icons/icon.svg?v=2',
+)
+assert.ok(
+  indexHtml.includes('<link rel="icon" href="/icons/favicon-32.png?v=2" sizes="32x32" type="image/png" />'),
+  'index.html must reference /icons/favicon-32.png?v=2 fallback',
+)
+assert.ok(
+  indexHtml.includes('<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png?v=2" />'),
+  'index.html must reference /icons/apple-touch-icon.png?v=2',
 )
 
 const manifest = JSON.parse(readText('../public/manifest.webmanifest'))
 assert.equal(manifest.background_color, '#ffffff', 'manifest background_color must match pure white icon plate #ffffff')
 assert.equal(manifest.theme_color, '#f6f7f9', 'manifest theme_color must remain #f6f7f9')
 const manifestIconSrcs = new Set((manifest.icons ?? []).map((i) => i.src))
-assert.ok(manifestIconSrcs.has('/icons/icon-192.png'))
-assert.ok(manifestIconSrcs.has('/icons/icon-512.png'))
-assert.ok(manifestIconSrcs.has('/icons/maskable-512.png'))
+assert.ok(manifestIconSrcs.has('/icons/icon-192.png?v=2'))
+assert.ok(manifestIconSrcs.has('/icons/icon-512.png?v=2'))
+assert.ok(manifestIconSrcs.has('/icons/maskable-512.png?v=2'))
+
+const swJs = readText('../public/sw.js')
+assert.equal(
+  (swJs.match(/icon:\s*'\/icons\/icon-192\.png\?v=2'/g) ?? []).length,
+  3,
+  'sw.js must use /icons/icon-192.png?v=2 for all 3 notification icons',
+)
+assert.equal(
+  (swJs.match(/badge:\s*'\/icons\/icon-192\.png\?v=2'/g) ?? []).length,
+  3,
+  'sw.js must use /icons/icon-192.png?v=2 for all 3 notification badges',
+)
+assert.doesNotMatch(
+  swJs,
+  /['"]\/icons\/icon-192\.png['"]/,
+  'sw.js must not retain unversioned /icons/icon-192.png references',
+)
 
 const readmeEn = readText('../../README.md')
 const readmeZh = readText('../../README.zh-CN.md')
