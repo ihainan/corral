@@ -22,18 +22,33 @@ import { InPageAlerts } from './components/InPageAlerts'
 import { AppLink, openInNewTab } from './components/AppLink'
 import { isPlainPrimaryClick } from './linkPolicy'
 import { disablePush, syncPush } from './push'
-import { LoginPage, NewPasswordPage, SetupPage, InvitePage } from './pages/Auth'
 import { AgentsChat } from './pages/AgentsChat'
-import { HostsPage } from './pages/Hosts'
-import { HostEditPage } from './pages/HostEdit'
-import { HostDiagnosticsPage } from './pages/HostDiagnostics'
-import { KeysPage } from './pages/Keys'
-import { isDesktopSettings, OPEN_SETTINGS, openSettingsModal, SettingsDialog, SettingsPage, type SettingsCatId, type SettingsSubId } from './pages/Settings'
+import { isDesktopSettings, OPEN_SETTINGS, openSettingsModal, type SettingsCatId, type SettingsSubId } from './pages/settingsModal'
 import { buildSettingsPath, parseLegacyAdminSettingsTarget } from './pages/settingsNav'
-import { SubscriptionsPage } from './pages/Subscriptions'
-import { AdminUsersPage, AdminUserDetailPage, AdminAuditPage } from './pages/Admin'
-import { RequireTwoStepPage } from './pages/TwoStep'
-import { preloadTerminal, RecordingPlayerPage, RecordingsPage, TerminalPage } from './pages/lazyPages'
+import {
+  AdminAuditPage,
+  AdminUserDetailPage,
+  AdminUsersPage,
+  HostDiagnosticsPage,
+  HostEditPage,
+  HostsPage,
+  InvitePage,
+  KeysPage,
+  LoginPage,
+  NewPasswordPage,
+  preloadHosts,
+  preloadSettings,
+  preloadTerminal,
+  RecordingPlayerPage,
+  RecordingsPage,
+  RequireTwoStepPage,
+  SettingsDialog,
+  SettingsPage,
+  SetupPage,
+  SubscriptionsPage,
+  TerminalPage,
+} from './pages/lazyPages'
+import { preloadPaneTerminal } from './terminal/PanelWindow'
 import { TERMINALS, TerminalTabs, useTabsMode } from './pages/TerminalTabs'
 import { draftsFor } from './terminal/drafts'
 import { Rail, SkipToMain, StatusBar, useWorkbench } from './workbench'
@@ -235,12 +250,18 @@ export function App() {
         setMe(b.user)
         alertsFor(b.user?.id ?? null) // (also signed out while no page was open)
         booted.current = true
-        // (The terminal's code, loaded beside once the page is up: a terminal
-        // opened later comes up at once.)
+        // (Terminal, inline PTY, and common secondary views loaded beside once
+        // the page is up: opening them later comes up at once.)
         if (b.user) {
+          const preloadIdle = () => {
+            void preloadTerminal().catch(() => {})
+            void preloadPaneTerminal().catch(() => {})
+            void preloadHosts().catch(() => {})
+            void preloadSettings().catch(() => {})
+          }
           const idle = (window as { requestIdleCallback?: (f: () => void, o?: { timeout: number }) => void }).requestIdleCallback
-          if (idle) idle(() => void preloadTerminal().catch(() => {}), { timeout: 3000 })
-          else setTimeout(() => void preloadTerminal().catch(() => {}), 1500)
+          if (idle) idle(preloadIdle, { timeout: 3000 })
+          else setTimeout(preloadIdle, 1500)
         }
         bootUser.current = b.user ? `${b.user.id} ${!!b.user.must_change_password} ${!!b.user.mfa_required}` : ''
         if (b.user && !b.user.must_change_password && !b.user.mfa_required) syncPrefsFromServer(b.user.id, getLang())

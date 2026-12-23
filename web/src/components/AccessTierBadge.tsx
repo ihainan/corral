@@ -4,7 +4,7 @@ import { api, type HerdrInstallStatus, type Host, type HostCapabilities, type Ho
 import { useSession } from '../app'
 import { hasKey, relTime, t, type I18nKey } from '../i18n'
 import { navigate } from '../router'
-import { openSettingsModal } from '../pages/Settings'
+import { openSettingsModal } from '../pages/settingsModal'
 import { usePrefs } from '../prefs'
 import { AppLink } from './AppLink'
 import { copyText, Dialog, useToast } from './ui'

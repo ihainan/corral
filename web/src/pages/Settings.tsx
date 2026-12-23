@@ -71,7 +71,7 @@ import {
 import { currentPushEndpoint, disablePush, enablePush, pushState, syncPush, type PushState } from '../push'
 import { api, ApiError, authGen, beginActiveUpload, errorText, onAuthChange, type Me, type PersonalAccessToken } from '../api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
-import { getLang, hasKey, setLang, subscribeLang, t, type Lang } from '../i18n'
+import { getI18nRev, getLang, hasKey, setLang, subscribeLang, t, type Lang } from '../i18n'
 import { registerDraftCheck, reloadPage } from '../leaveGuard'
 import { setPrefs, setPrefsNow, syncUserLang, usePrefs } from '../prefs'
 import { triggerCorraldHintsCheck } from '../corraldApi'
@@ -177,15 +177,16 @@ import { SubscriptionsSection } from './Subscriptions'
 import { AccessTokensSubpage } from './AccessTokens'
 import { isBuiltin, layoutIn } from '../terminal/layout'
 
-// Settings modal event: opens the two-column native-style Settings dialog over
-// the current workspace (preserving live agents & terminals) when the viewport
-// has room in both dimensions (>= 820px wide and >= 600px tall); narrow screens
-// and landscape phones (e.g. 844x390) stay on the full page.
-export const OPEN_SETTINGS = 'corral.openSettings'
+import {
+  isDesktopSettings,
+  OPEN_SETTINGS,
+  openSettingsModal,
+  type OpenSettingsOptions,
+} from './settingsModal'
+
+export { OPEN_SETTINGS, isDesktopSettings, openSettingsModal, type OpenSettingsOptions }
+
 const DESKTOP_SETTINGS_MQ = '(min-width: 820px) and (min-height: 600px)'
-export function isDesktopSettings(): boolean {
-  return window.matchMedia(DESKTOP_SETTINGS_MQ).matches
-}
 function useDesktopSettings(): boolean {
   const [matches, setMatches] = useState(isDesktopSettings)
   useEffect(() => {
@@ -196,33 +197,6 @@ function useDesktopSettings(): boolean {
     return () => mq.removeEventListener('change', sync)
   }, [])
   return matches
-}
-export interface OpenSettingsOptions {
-  via?: string
-}
-
-export function openSettingsModal(cat?: SettingsCatId, opts?: OpenSettingsOptions): void
-export function openSettingsModal(cat?: SettingsCatId, sub?: SettingsSubId | null, focusItem?: string | null): void
-export function openSettingsModal(
-  cat?: SettingsCatId,
-  subOrOpts?: SettingsSubId | OpenSettingsOptions | null,
-  focusItem?: string | null,
-) {
-  const isOpts = typeof subOrOpts === 'object' && subOrOpts !== null
-  const sub: SettingsSubId | null = isOpts ? null : (subOrOpts ?? null)
-  const via = isOpts ? subOrOpts.via?.trim() || undefined : undefined
-  const focus = isOpts ? null : (focusItem ?? null)
-  const onFullSettingsPage =
-    location.pathname === '/settings' || location.pathname.startsWith('/settings/')
-  if (isDesktopSettings() && !onFullSettingsPage) {
-    window.dispatchEvent(new CustomEvent(OPEN_SETTINGS, { detail: { cat, sub, focusItem: focus, via } }))
-  } else if (cat === 'subscriptions' && !sub && !onFullSettingsPage) {
-    navigate(via ? '/subscriptions?via=' + encodeURIComponent(via) : '/subscriptions')
-  } else {
-    const base = cat ? buildSettingsPath(cat, sub) : '/settings'
-    const dest = focus ? base + '?focus=' + encodeURIComponent(focus) : base
-    navigate(dest)
-  }
 }
 
 export type { SettingsCatId, SettingsSubId } from './settingsNav'
@@ -3338,9 +3312,10 @@ function SettingsWorkbench({
     }),
     [oidcEnabled, prefs.chime, prefs.notifySubagents, prefs.keybar, pushEnabled],
   )
+  const i18nRev = getI18nRev()
   const { cats: matchedCats, unmatchedCats, links: matchedLinks, groups: navGroups, items: matchedItems } = useMemo(
     () => filterSettingsNav({ query, isAdmin, hasRecordings, visibility }),
-    [query, isAdmin, hasRecordings, visibility],
+    [query, isAdmin, hasRecordings, visibility, i18nRev],
   )
 
   // Keep activeCat pinned to the selected category while searching so
@@ -3951,9 +3926,10 @@ function MobileSettingsPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean)
     }),
     [oidcEnabled, prefs.chime, prefs.notifySubagents, prefs.keybar, pushEnabled],
   )
+  const i18nRev = getI18nRev()
   const { items: matchedItems, unmatchedCats, links: matchedLinks } = useMemo(
     () => filterSettingsNav({ query, isAdmin, hasRecordings, visibility }),
-    [query, isAdmin, hasRecordings, visibility],
+    [query, isAdmin, hasRecordings, visibility, i18nRev],
   )
 
   const pageSections = fullPageSettingsSections({ isAdmin, hasRecordings })

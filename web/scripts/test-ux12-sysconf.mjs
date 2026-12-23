@@ -588,9 +588,10 @@ const accessTierSrc = readSrc('../src/components/AccessTierBadge.tsx')
 // Review #7: Command palette navigates in-place on full-page /settings/sysconf/... without stacking modal
 // ============================================================================
 {
+  const settingsModalSrc = readSrc('../src/pages/settingsModal.ts')
   assert.ok(
-    settingsSrc.includes("location.pathname === '/settings' || location.pathname.startsWith('/settings/')") &&
-      settingsSrc.includes('if (isDesktopSettings() && !onFullSettingsPage)'),
+    settingsModalSrc.includes("location.pathname === '/settings' || location.pathname.startsWith('/settings/')") &&
+      settingsModalSrc.includes('if (isDesktopSettings() && !onFullSettingsPage)'),
     'openSettingsModal navigates in-place (through nav guard) when already on full-page /settings/...',
   )
   assert.ok(

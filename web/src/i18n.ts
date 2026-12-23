@@ -39,6 +39,8 @@ const zh = {
   'toast.more': '还有 {n} 条通知',
   'toast.collapsed': '{n} 条通知',
   'app.partFailed': '这部分页面没能加载，可能是网络断了。网络恢复后重新加载页面即可。',
+  'app.reloadActiveTitle': '中断当前操作并刷新？',
+  'app.reloadActiveBody': '当前仍有进行中的终端会话、文件传输或语音输入，刷新页面会中断这些操作。',
   'boot.unreachableTitle': '无法连接服务器',
   'boot.retryingNote': '正在自动重试，连接恢复后会自动进入页面。',
   'boot.failedTitle': '无法加载页面',
@@ -6354,6 +6356,8 @@ const en: Record<Key, string> = {
   'toast.more': '+{n} more',
   'toast.collapsed': '{n} notices',
   'app.partFailed': 'This part of the page did not load; the network may have dropped. Reload the page once it is back.',
+  'app.reloadActiveTitle': 'Interrupt active work and reload?',
+  'app.reloadActiveBody': 'An active terminal session, file transfer, or voice dictation is still running. Reloading now will interrupt it.',
   'boot.unreachableTitle': 'Cannot reach the server',
   'boot.retryingNote': 'Retrying automatically. The page will open once the connection is back.',
   'boot.failedTitle': 'Could not load the page',
@@ -12625,9 +12629,103 @@ const en: Record<Key, string> = {
   'readiness.reason.legacy_probe': 'Cached probe data is from an older version; re-check for full readiness details.',
 }
 
-const tables: Record<string, Record<Key, string>> = { 'zh-CN': zh, en }
+const tables: Record<Lang, Partial<Record<Key, string>>> = { 'zh-CN': zh, en }
 
 export type Lang = 'zh-CN' | 'en'
+
+type LocaleTableLoader = () => Promise<Partial<Record<Key, string>> | { default: Partial<Record<Key, string>> }>
+
+// Vite build plugin (`splitI18nEn`) rewrites these two lines in production builds
+// so only boot/auth/error English strings stay in the main bundle and the full
+// English dictionary loads asynchronously from `i18n-en-*.js`.
+let enFullLoaded = true
+let enLoader: LocaleTableLoader | null = null
+let enLoading: Promise<void> | null = null
+let enRetryPending = false
+let langLoadSeq = 0
+let enLoaderEpoch = 0
+let i18nRev = 0
+
+export function getI18nRev(): number {
+  return i18nRev
+}
+
+function extractLocaleDict(raw: unknown): Partial<Record<Key, string>> | null {
+  if (!raw || typeof raw !== 'object') return null
+  const maybeDefault = (raw as { default?: unknown }).default
+  if (maybeDefault && typeof maybeDefault === 'object') {
+    return maybeDefault as Partial<Record<Key, string>>
+  }
+  return raw as Partial<Record<Key, string>>
+}
+
+function ensureLangLoaded(l: Lang): Promise<void> {
+  const seq = ++langLoadSeq
+  if (l !== 'en' || enFullLoaded || !enLoader) {
+    enRetryPending = false
+    return Promise.resolve()
+  }
+  if (enLoading) {
+    // A recovery or language-switch request arrived before the in-flight load
+    // settled (e.g. `online` fired before an offline request rejected): perform
+    // one compensating retry if the in-flight attempt fails.
+    enRetryPending = true
+  } else {
+    const startLoad = (): Promise<void> => {
+      const loader = enLoader
+      if (!loader || enFullLoaded) return Promise.resolve()
+      const epoch = enLoaderEpoch
+      enRetryPending = false
+      const load = loader()
+        .then((raw) => {
+          if (epoch !== enLoaderEpoch) return
+          const dict = extractLocaleDict(raw)
+          if (dict) Object.assign(tables.en, dict)
+          enFullLoaded = true
+          enRetryPending = false
+          i18nRev++
+        })
+        .catch(() => {
+          // Offline or chunk load error: retain sync English essentials + zh fallback
+          // and allow retry on the next language switch or online event.
+        })
+        .then(() => {
+          if (enLoading === load) enLoading = null
+          if (epoch === enLoaderEpoch && !enFullLoaded && enRetryPending && current === 'en' && enLoader) {
+            enRetryPending = false
+            enLoading = startLoad()
+            return enLoading
+          }
+        })
+      return load
+    }
+    enLoading = startLoad()
+  }
+  return enLoading.then(() => {
+    if (seq === langLoadSeq && current === 'en' && enFullLoaded) {
+      notifyLangListeners()
+    }
+  })
+}
+
+export function preloadLang(l: Lang = current): Promise<void> {
+  return ensureLangLoaded(l)
+}
+
+export function isLangLoaded(l: Lang = current): boolean {
+  return l !== 'en' || enFullLoaded
+}
+
+export function __setEnLoaderForTest(loader: LocaleTableLoader | null, syncSubset?: Partial<Record<Key, string>>) {
+  enLoaderEpoch++
+  langLoadSeq++
+  enLoader = loader
+  enLoading = null
+  enRetryPending = false
+  enFullLoaded = !loader
+  i18nRev++
+  tables.en = syncSubset ? { ...syncSubset } : { ...en }
+}
 
 let current: Lang = pickLanguage()
 let chosenInMemory = false
@@ -12677,8 +12775,10 @@ export function applyDefaultLanguage(def: string): boolean {
   if (saved !== null) {
     if (saved !== current) {
       current = saved
+      i18nRev++
       setDocumentLang(saved)
       tellServiceWorker(saved)
+      void ensureLangLoaded(saved)
       notifyLangListeners()
     }
     return false
@@ -12687,8 +12787,10 @@ export function applyDefaultLanguage(def: string): boolean {
   const l: Lang = def ? (def.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en') : pickLanguage()
   if (l === current) return false
   current = l
+  i18nRev++
   setDocumentLang(l)
   tellServiceWorker(l)
+  void ensureLangLoaded(l)
   notifyLangListeners()
   return true
 }
@@ -12700,6 +12802,7 @@ export function getLang(): Lang {
 export function setLang(l: Lang) {
   const changed = current !== l
   current = l
+  if (changed) i18nRev++
   try {
     localStorage.setItem('corral.lang', l)
     chosenInMemory = savedLanguage() !== l
@@ -12708,6 +12811,7 @@ export function setLang(l: Lang) {
   }
   setDocumentLang(l)
   tellServiceWorker(l)
+  void ensureLangLoaded(l)
   if (changed) notifyLangListeners()
 }
 
@@ -12717,10 +12821,15 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
     const saved = savedLanguage()
     if (saved && saved !== current) {
       current = saved
+      i18nRev++
       setDocumentLang(saved)
       tellServiceWorker(saved)
+      void ensureLangLoaded(saved)
       notifyLangListeners()
     }
+  })
+  window.addEventListener('online', () => {
+    if (current === 'en' && !enFullLoaded) void ensureLangLoaded('en')
   })
 }
 
@@ -12735,6 +12844,7 @@ function tellServiceWorker(l: Lang) {
 }
 // Whatever language the app ends up in, notifications follow it.
 tellServiceWorker(current)
+if (current === 'en' && !enFullLoaded) void ensureLangLoaded('en')
 
 export function t(key: Key, params?: Record<string, string | number>): string {
   let s = tables[current][key] ?? zh[key] ?? key

@@ -3,7 +3,7 @@ import { t } from '../i18n'
 import { navigate } from '../router'
 import { AppLink } from './AppLink'
 import type { OnboardingChecklistModel, OnboardingStep } from '../terminal/onboardingLogic'
-import { isDesktopSettings, openSettingsModal } from '../pages/Settings'
+import { isDesktopSettings, openSettingsModal } from '../pages/settingsModal'
 
 export function GettingStartedCard({
   model,

@@ -2,13 +2,12 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import '@fontsource/jetbrains-mono/400.css'
 import '@fontsource/jetbrains-mono/700.css'
-import '@xterm/xterm/css/xterm.css'
 import './styles/app.css'
 import './styles/terminal.css'
 import { getLang } from './i18n'
 import { App } from './app'
 import { askEarly } from './api'
-import { preloadTerminal } from './pages/lazyPages'
+import { preloadAuth, preloadHosts, preloadTerminal } from './pages/lazyPages'
 import { keyboardIsUp } from './keyboard'
 import './notifyopen' // listens from the start (see there)
 import { unlockChime } from './terminal/chime'
@@ -17,8 +16,10 @@ document.documentElement.lang = getLang()
 
 // The start-up answer and the lists a first page shows, asked for all at
 // once now (see askEarly): not one after another as the app comes up.
-// (A terminal's address: its code, loaded at once, beside the app's.)
+// (Route-matched lazy chunks are also started in parallel to avoid a waterfall.)
 if (/^\/[tw]\//.test(location.pathname)) void preloadTerminal().catch(() => {})
+else if (location.pathname === '/' || location.pathname === '/hosts') void preloadHosts().catch(() => {})
+else if (location.pathname === '/login' || location.pathname === '/setup' || location.pathname.startsWith('/invite/')) void preloadAuth().catch(() => {})
 askEarly(['/api/bootstrap', '/api/sessions', ...(location.pathname === '/' ? ['/api/hosts', '/api/shared'] : [])])
 
 // Older versions kept composer drafts in sessionStorage; drafts can hold secrets.

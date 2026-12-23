@@ -7,7 +7,7 @@ import { isCoarse } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { ansiLines, trimAnsiLines, uniformAnsiBg, type AnsiRun } from './ansi'
 import { readNoticeDialog, type NoticeAction } from './noticeDialog'
-import { PaneTerminal } from './PaneTerminal'
+import type { PaneTerminal as PaneTerminalComponent } from './PaneTerminal'
 import { rememberPanelScreen, sendPanelKeySteadily } from './panelSteady'
 import { PanelTouchKeys, TOUCH_KEYS } from './panelTouchKeys'
 import { claimPaneTerminal } from './termViewKeep'
@@ -32,6 +32,10 @@ const FAILS = 4
 // (The look for a notice before the live terminal, at most this long: not read by then — the host busy,
 // slow — the terminal as it was before the look, not "loading" till it answers. Review of 11-24.)
 const NOTICE_LOOK_MS = 4000
+// Upper bound for waiting on the very first screen read (even when every poll
+// hits transient busy / ssh_channels_busy and fails stays 0): surface a visible
+// error state while continuing background polling until the first read lands.
+const INITIAL_LOAD_TIMEOUT_MS = 8000
 
 // (Shift+Tab: under a plan, it approves.)
 const settles = (k: string) => k === 'enter' || k === 'space' || k === 'shift+tab' || /^[0-9]$/.test(k)
@@ -99,6 +103,41 @@ const runStyle = (r: AnsiRun): React.CSSProperties => {
 // (main: the conversation's whole place, its terminal view — no head of its own, the person's terminal scheme and size. UI 14, 11-25.)
 export type PanelLive = { onClose?: () => void; onFull?: () => void; note?: string; letters?: boolean; onLeave?: () => void; who?: string; onComposer?: () => void; canNotice?: boolean; onNoticeSent?: () => void; onBlocker?: (b: ScreenBlocker | null) => void; main?: boolean; bare?: boolean }
 const PTY_TRIES = 2
+
+// PaneTerminal pulls in @xterm/* and its addons; load it asynchronously so the
+// main entry bundle stays terminal-free, and cache the module so subsequent
+// opens render synchronously with zero flash. While loading or on chunk error
+// (offline / deploy version skew), PanelWindow seamlessly stays on its ANSI
+// screen polling view instead of blocking on a blank placeholder.
+type PaneTerminalComp = typeof PaneTerminalComponent
+type PaneTerminalLoader = () => Promise<{ PaneTerminal: PaneTerminalComp }>
+let paneTerminalComp: PaneTerminalComp | null = null
+let paneTerminalLoading: Promise<PaneTerminalComp> | null = null
+let paneTerminalLoader: PaneTerminalLoader = () => import('./PaneTerminal')
+
+export function getLoadedPaneTerminal(): PaneTerminalComp | null {
+  return paneTerminalComp
+}
+
+export function preloadPaneTerminal(): Promise<PaneTerminalComp> {
+  if (paneTerminalComp) return Promise.resolve(paneTerminalComp)
+  paneTerminalLoading ??= paneTerminalLoader().then(
+    (m) => (paneTerminalComp = m.PaneTerminal),
+    (e) => {
+      paneTerminalLoading = null
+      throw e
+    },
+  )
+  return paneTerminalLoading
+}
+
+export function __setPaneTerminalLoaderForTest(loader?: PaneTerminalLoader, resetCache = true) {
+  paneTerminalLoader = loader ?? (() => import('./PaneTerminal'))
+  if (resetCache) {
+    paneTerminalComp = null
+    paneTerminalLoading = null
+  }
+}
 // active: in sight (its screen read, said when old); keys: whether it may take the keys as it comes — not so the side
 // of a split without them (review of 36e1069). Unsaid, as active. visible: explicit layout visibility for PaneTerminal
 // resize observation (decoupled from keyboard focus `keys`).
@@ -111,6 +150,8 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   const [lost, setLost] = useState(false)
   const [said, setSaid] = useState('')
   const [ptyFailed, setPtyFailed] = useState(false)
+  const [paneComp, setPaneComp] = useState<PaneTerminalComp | null>(() => getLoadedPaneTerminal())
+  const [initialWaitExpired, setInitialWaitExpired] = useState(false)
   const allowNotice = !live || !!live.canNotice
   // (Wherever a notice may be shown as a card, the screen is read once before the live terminal takes over: the
   // panel opened from a conversation, not only the reply's. Since the PTY stream, 96d9b7c, that one went straight
@@ -132,6 +173,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   useEffect(() => {
     setPtyFailed(false)
     setLookGaveUp(false)
+    setInitialWaitExpired(false)
     tries.current = 0
     return () => clearTimeout(retry.current)
   }, [sid, paneId])
@@ -203,6 +245,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
       a.readAt = Date.now()
       setLoaded(true)
       setLost(false)
+      setInitialWaitExpired(false)
       const nextDigest = (isLive.current ? r.look : r.digest) ?? r.digest
       const nextLook = r.look ?? r.digest
       rememberPanelScreen(r.text, nextDigest)
@@ -331,7 +374,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
       }
     } finally {
       a.pumping = false
-      if (a.alive) setPumping(false)
+      setPumping(false)
     }
   }, [sid, read, sayKey])
 
@@ -358,7 +401,28 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
     [allowNotice, loaded, lines],
   )
   const canPty = allowPty && !!paneId
-  const usePty = canPty && !ptyFailed && (!needNoticeCheck || rawView || (loaded && !notice) || (lookGaveUp && !loaded))
+  const loadedPane = paneComp ?? getLoadedPaneTerminal()
+  const wantPty = canPty && !ptyFailed && (!needNoticeCheck || rawView || (loaded && !notice) || (lookGaveUp && !loaded))
+  const hasPendingKeys = pumping || at.current.pumping || at.current.queue.length > 0
+  // Wait for any in-flight ANSI key press queue to drain before handing over to
+  // PaneTerminal so queued keys are never dropped and cannot strand ANSI polling
+  // if the live PTY later falls back.
+  const usePty = wantPty && !!loadedPane && !hasPendingKeys
+  useEffect(() => {
+    if (!canPty || ptyFailed || loadedPane) return
+    let live = true
+    void preloadPaneTerminal().then(
+      (comp) => {
+        if (live) setPaneComp(() => comp)
+      },
+      () => {
+        if (live) setPtyFailed(true)
+      },
+    )
+    return () => {
+      live = false
+    }
+  }, [canPty, ptyFailed, loadedPane])
   // (Counted only while it is in front: one behind is not read — its look waits — and would go to the terminal unread.)
   const waitingLook = active && canPty && !ptyFailed && needNoticeCheck && !loaded && !lookGaveUp
   useEffect(() => {
@@ -366,6 +430,12 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
     const timer = setTimeout(() => setLookGaveUp(true), NOTICE_LOOK_MS)
     return () => clearTimeout(timer)
   }, [waitingLook])
+  const waitingFirstScreen = active && !usePty && !loaded && !lost && !initialWaitExpired
+  useEffect(() => {
+    if (!waitingFirstScreen) return
+    const timer = setTimeout(() => setInitialWaitExpired(true), INITIAL_LOAD_TIMEOUT_MS)
+    return () => clearTimeout(timer)
+  }, [waitingFirstScreen])
 
   // Read over and over while it is open and seen; skipped whenever the live
   // WebSocket PTY (PaneTerminal) is handling the terminal directly.
@@ -373,6 +443,9 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
     if (usePty) return
     const a = at.current
     a.alive = true
+    if (!a.pumping && a.queue.length > 0) {
+      a.queue.length = 0
+    }
     kept.back()
     let timer: ReturnType<typeof setTimeout>
     const run = a.looks
@@ -468,7 +541,8 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
     if (el && pinned.current) el.scrollTop = el.scrollHeight
   }, [lines, loaded, rawView, noticeTitle])
 
-  if (usePty) {
+  if (usePty && loadedPane) {
+    const PaneTerminal = loadedPane
     return (
       <PaneTerminal
         key={ptyTry}
@@ -494,7 +568,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
       </div>
     )
   }
-  if (allowNotice && !loaded && !lost) {
+  if (allowNotice && !loaded && !lost && !initialWaitExpired) {
     return (
       <div className="convo-notice" role="status">
         <p className="convo-notice-clip">{t('notice.loading')}</p>
@@ -669,11 +743,11 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
           </div>
         </pre>
       </div>
-      {(said || lost || old > 0) && (
+      {(said || lost || (!loaded && initialWaitExpired) || old > 0) && (
         // (What is said once: the seconds, which count on, beside it and not read out each time.)
         <p className="convo-panelwin-note">
-          <span role="status">{lost ? t('panel.lost') : said || t('panel.old')}</span>
-          {!lost && !said && old > 0 && <span aria-hidden="true">{' ' + t('panel.oldAgo', { s: old })}</span>}
+          <span role="status">{lost || (!loaded && initialWaitExpired) ? t('panel.lost') : said || t('panel.old')}</span>
+          {!lost && !(!loaded && initialWaitExpired) && !said && old > 0 && <span aria-hidden="true">{' ' + t('panel.oldAgo', { s: old })}</span>}
         </p>
       )}
       {keyBar ? (
