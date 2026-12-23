@@ -1554,10 +1554,14 @@ export class ApiError extends Error {
 export function useSpeechConfig() { return { available: true, language: 'auto', max_seconds: 120 } }
 export async function transcribeAudio() {
   globalThis.__STEP4_TRANSCRIBE_CALLS__++
+  if (globalThis.__STEP4_TRANSCRIBE_GATE__) {
+    return await globalThis.__STEP4_TRANSCRIBE_GATE__()
+  }
   return { text: 'dictated after resume' }
 }
 `)
   globalThis.__STEP4_TRANSCRIBE_CALLS__ = 0
+  globalThis.__STEP4_TRANSCRIBE_GATE__ = null
   globalThis.__STEP4_CAPTURE_CANCEL__ = () => { cancelCount++ }
   globalThis.__STEP4_CAPTURE_STOP__ = () => { stopCount++ }
   const fakeCaptureUrl = transpileToDataUrl(`
@@ -1725,6 +1729,222 @@ export const useWhenGone = globalThis.__STEP4_SHOWN__.useWhenGone
   )
 
   console.log('[step4] 6. Review R1 regressions (P1-1..P1-5, P2-1..P2-3, P2-6): PASS')
+
+  // ============================================================================
+  // 7. Review R2 regressions:
+  //    - P1-1: hidden composer (shortcutsEnabled=false) must NOT intercept Escape
+  //    - P1-2: clearDraftAndSend aborts auto-send when mutationSeq advances via insert()
+  //    - P1-3: hidden tab transcription reads live draft via readLiveDraft (no putBack overwrite)
+  //            and keeps tab protected from LRU eviction via onProtectedChange
+  //    - P1-4: canUpgradePaneLessDraftKey rejects pane %1 -> %2 mismatch
+  // ============================================================================
+  {
+    const { canUpgradePaneLessDraftKey } = composerControllerMod
+    const convoPerfMod = await import(
+      transpileToDataUrl(readSrc('src/terminal/convoPerf.ts').replace(/^import type .*$/gm, '')),
+    )
+
+    // 7a (R2 P1-1) & 7c (R2 P1-3): Real useDictation with shortcutsEnabled, readLiveDraft, onProtectedChange.
+    const dictBox2 = keptBox(false)
+    let latestDict2 = null
+    let setHost2 = null
+    const draftKey2 = 'agents dict-r2'
+    draftsMod.keepDraft(draftKey2, '')
+    let protectedFlag = false
+    const protectedTabs = new Set()
+
+    function DictHost2() {
+      const [st, setSt] = useState({ hidden: false, shortcutsEnabled: true })
+      setHost2 = setSt
+      return React.createElement(
+        KeptView.Provider,
+        { value: dictBox2 },
+        React.createElement(
+          Activity,
+          { mode: st.hidden ? 'hidden' : 'visible' },
+          React.createElement(DictInner2, { shortcutsEnabled: st.shortcutsEnabled }),
+        ),
+      )
+    }
+    function DictInner2({ shortcutsEnabled }) {
+      const fieldRef = useRef(null)
+      const [renderDraft, setRenderDraft] = useState('')
+      const d = useDictationMod.useDictation({
+        target: 'chat',
+        enabled: true,
+        shortcutsEnabled,
+        userId: 1,
+        draftKey: draftKey2,
+        draft: renderDraft,
+        readLiveDraft: () => draftsMod.getDraft(draftKey2),
+        setDraft: (v) => {
+          draftsMod.keepDraft(draftKey2, v)
+          setRenderDraft(v)
+        },
+        fieldRef,
+        onProtectedChange: (held) => {
+          protectedFlag = held
+          if (held) protectedTabs.add('tab-dict')
+          else protectedTabs.delete('tab-dict')
+        },
+      })
+      latestDict2 = d
+      return React.createElement('div', { 'data-phase': d.state.phase })
+    }
+
+    const c2 = dom.document.createElement('div')
+    dom.document.body.appendChild(c2)
+    const r2 = createRoot(c2)
+    flushSync(() => r2.render(React.createElement(DictHost2)))
+
+    const cancelBeforeEsc = cancelCount
+    flushSync(() => latestDict2.toggle())
+    await settle()
+    assert.equal(latestDict2.state.phase, 'recording')
+    assert.equal(protectedFlag, true, 'recording tab must enter eviction protection')
+    assert.equal(protectedTabs.has('tab-dict'), true)
+
+    // Switch to inline terminal (composerHidden=true -> shortcutsEnabled=false):
+    // pressing Escape on document must NOT be prevented or cancel recording!
+    flushSync(() => setHost2((s) => ({ ...s, shortcutsEnabled: false })))
+    const escWhileHidden = new dom.MiniEvent('keydown', { key: 'Escape', cancelable: true, bubbles: true })
+    dom.document.dispatchEvent(escWhileHidden)
+    assert.equal(escWhileHidden.defaultPrevented, false, 'hidden composer must not swallow terminal Escape')
+    assert.equal(cancelCount, cancelBeforeEsc, 'terminal Escape must not cancel active recording')
+    assert.equal(latestDict2.state.phase, 'recording')
+
+    // Start transcription with a deferred gate, hide tab under <Activity mode="hidden">,
+    // simulate background putBack writing "failed message A" into drafts.ts, then resolve transcription!
+    let resolveTranscribe = null
+    globalThis.__STEP4_TRANSCRIBE_GATE__ = () =>
+      new Promise((resolve) => {
+        resolveTranscribe = resolve
+      })
+    flushSync(() => latestDict2.finish())
+    await settle()
+    assert.equal(latestDict2.state.phase, 'transcribing')
+    assert.equal(protectedTabs.has('tab-dict'), true, 'transcribing tab stays protected from eviction')
+
+    hideBox(dictBox2, true)
+    flushSync(() => setHost2((s) => ({ ...s, hidden: true })))
+    await settle()
+
+    // Background send failure putBack restores message A directly to drafts.ts while tab is hidden.
+    draftsMod.keepDraft(draftKey2, 'failed message A')
+    resolveTranscribe({ text: 'dictated transcript B' })
+    await settle()
+
+    // Because readLiveDraft reads drafts.ts synchronously, dictation MUST NOT overwrite "failed message A",
+    // MUST land in 'pending', and MUST stay in protectedTabs!
+    assert.equal(draftsMod.getDraft(draftKey2), 'failed message A', 'hidden transcription must not overwrite putBack draft A')
+    assert.equal(protectedFlag, true, 'pending transcript under hidden tab must keep eviction protection')
+    assert.equal(protectedTabs.has('tab-dict'), true)
+
+    // Opening a 4th tab must NOT evict tab-dict when passed as uploadingTabs / protected set.
+    const evictions = convoPerfMod.selectDrawnTabEvictions(
+      [
+        { tabId: 'tab-dict', seen: 1 },
+        { tabId: 'tab-old', seen: 2 },
+        { tabId: 'tab-mid', seen: 3 },
+        { tabId: 'tab-cur', seen: 4 },
+      ],
+      new Set(['tab-cur']),
+      new Set(),
+      3,
+      undefined,
+      protectedTabs,
+    )
+    assert.deepEqual(evictions, ['tab-old'], 'selectDrawnTabEvictions must spare background dictation/pending tab')
+
+    // Resume tab: state is 'pending' with transcript B intact, and Escape with shortcutsEnabled=true now works.
+    hideBox(dictBox2, false)
+    flushSync(() => setHost2({ hidden: false, shortcutsEnabled: true }))
+    assert.equal(latestDict2.state.phase, 'pending', 'resumed tab shows pending transcript instead of overwriting A')
+    assert.equal(latestDict2.state.text, 'dictated transcript B')
+    const escWhenVisible = new dom.MiniEvent('keydown', { key: 'Escape', cancelable: true, bubbles: true })
+    flushSync(() => dom.document.dispatchEvent(escWhenVisible))
+    assert.equal(escWhenVisible.defaultPrevented, true, 'visible composer Escape still handled by dictation')
+
+    globalThis.__STEP4_TRANSCRIBE_GATE__ = null
+    letGoBox(dictBox2)
+    flushSync(() => r2.unmount())
+    dom.document.body.removeChild(c2)
+
+    // 7b (R2 P1-2): clearDraftAndSend aborts auto-send when insert() bumps mutationSeq during in-flight clear.
+    let mutationSeq = 0
+    let stashedA = 'underlying draft A'
+    let historyOverlayB = 'history item B'
+    const mockCtl = {
+      getLatestDraft: () => historyOverlayB ?? stashedA,
+      getDraftMutationSeq: () => mutationSeq,
+      hasActiveUpload: () => false,
+      isDictationBusy: () => false,
+      insert: (path) => {
+        mutationSeq++
+        historyOverlayB = null
+        stashedA = stashedA + path
+      },
+    }
+    const startSeq = mockCtl.getDraftMutationSeq()
+    const startText = mockCtl.getLatestDraft()
+    assert.equal(startText, 'history item B')
+    // Async file upload finishes while box-draft clear POST is in flight -> calls insert().
+    mockCtl.insert(' /tmp/pic.png ')
+    assert.notEqual(mockCtl.getDraftMutationSeq(), startSeq, 'insert() must advance getDraftMutationSeq()')
+    let autoSent = false
+    if (mockCtl.getDraftMutationSeq() === startSeq && mockCtl.getLatestDraft() === startText) {
+      autoSent = true
+    }
+    assert.equal(autoSent, false, 'clearDraftAndSend must abort auto-send when mutationSeq advances during clear')
+    assert.match(
+      agentsChatSrc,
+      /const startMutationSeq = startCtl\.getDraftMutationSeq\(\)[\s\S]*?if \(liveCtl\.getDraftMutationSeq\(\) !== startMutationSeq\) return[\s\S]*?if \(!liveText\.trim\(\) \|\| liveText !== textToSend\) return/,
+      'AgentsChat.tsx clearDraftAndSend must check getDraftMutationSeq() and exact text equality',
+    )
+    assert.match(
+      agentsChatSrc,
+      /shortcutsEnabled:\s*kActive && !composerHidden[\s\S]*?readLiveDraft[\s\S]*?onProtectedChange:\s*handleDictationProtectedChange/,
+      'AgentsChat.tsx must pass shortcutsEnabled, readLiveDraft, and onProtectedChange to useDictation',
+    )
+
+    // 7d (R2 P1-4): tmux pane-less -> pane upgrade checks prevBoundPane identity.
+    assert.equal(
+      canUpgradePaneLessDraftKey({ prevSid: 's1', nextSid: 's1', prevPane: undefined, nextPane: '%1', prevBoundPane: undefined }),
+      true,
+      'unbound pane-less tmux session upgrading to %1 may migrate draft',
+    )
+    assert.equal(
+      canUpgradePaneLessDraftKey({ prevSid: 's1', nextSid: 's1', prevPane: undefined, nextPane: '%1', prevBoundPane: '%1' }),
+      true,
+      'pane-less tmux session bound to %1 upgrading to %1 may migrate draft',
+    )
+    assert.equal(
+      canUpgradePaneLessDraftKey({ prevSid: 's1', nextSid: 's1', prevPane: undefined, nextPane: '%2', prevBoundPane: '%1' }),
+      false,
+      'pane-less tmux session bound to %1 must NOT migrate draft when row upgrades to different pane %2',
+    )
+    const paneMismatchStore = new Map([['agents s1 %1', 'draft on pane 1']])
+    const movedMismatch = migrateDraftOnKeyChange({
+      prevKey: 'agents s1 %1',
+      nextKey: 'agents s1 %2 %1',
+      baseKey: 'agents s1 %2',
+      prevBaseKey: 'agents s1',
+      allowBaseKeyUpgrade: canUpgradePaneLessDraftKey({
+        prevSid: 's1',
+        nextSid: 's1',
+        prevPane: undefined,
+        nextPane: '%2',
+        prevBoundPane: '%1',
+      }),
+      read: (k) => paneMismatchStore.get(k) ?? '',
+      write: (k, v) => { paneMismatchStore.set(k, v) },
+    })
+    assert.equal(movedMismatch, false, 'mismatched bound pane %1 -> %2 must not migrate draft')
+    assert.equal(paneMismatchStore.get('agents s1 %1'), 'draft on pane 1', 'original %1 draft must remain untouched')
+    assert.equal(paneMismatchStore.get('agents s1 %2 %1') ?? '', '', 'wrong intermediate key must stay empty')
+
+    console.log('[step4] 7. Review R2 regressions (P1-1..P1-4): PASS')
+  }
 }
 
 console.log(JSON.stringify({ status: 'pass', metrics }, null, 2))

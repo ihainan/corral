@@ -39,6 +39,8 @@ export interface ComposerController {
   hasActiveUpload: () => boolean
   /** True while voice dictation is starting, recording, or transcribing. */
   isDictationBusy: () => boolean
+  /** Monotonic mutation sequence incremented on every draft, history-overlay, or draftKey change. */
+  getDraftMutationSeq: () => number
 }
 
 /**
@@ -47,6 +49,22 @@ export interface ComposerController {
  */
 export function resolveComposerNonEmpty(draftKey: string): boolean {
   return getDraft(draftKey).trim().length > 0
+}
+
+/**
+ * Whether a tmux pane-less -> concrete pane row transition on the same mounted
+ * AgentChat represents the SAME pane identity (matching `shouldCarryConvo`)
+ * and may safely migrate the unsent draft across the changing `baseKey`.
+ */
+export function canUpgradePaneLessDraftKey(opts: {
+  prevSid: string
+  nextSid: string
+  prevPane: string | undefined
+  nextPane: string | undefined
+  prevBoundPane: string | undefined
+}): boolean {
+  const { prevSid, nextSid, prevPane, nextPane, prevBoundPane } = opts
+  return prevSid === nextSid && prevPane === undefined && nextPane !== undefined && (!prevBoundPane || prevBoundPane === nextPane)
 }
 
 /**
