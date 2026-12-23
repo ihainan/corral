@@ -618,6 +618,59 @@ export function clearDrawnViewPool<TEl, TBox>(pool: Map<string, DrawnViewSlot<TE
   return gone
 }
 
+// Order kept `<Activity>` entries for React's keyed child reconciliation:
+// 1. All currently visible slots precede all hidden slots so `document.querySelector`
+//    always hits visible panes before hidden warm-pool views.
+// 2. Existing visible slots (`committedDomOrder`) are sorted by their previous
+//    committed index ascending, preserving strictly increasing `oldIndex` across
+//    every visible existing fiber so React's `reconcileChildrenArray` (`lastPlacedIndex`)
+//    performs ZERO `insertBefore` DOM moves on still-visible or promoted panes
+//    (preventing browser scrollTop=0 resets on untouched split panes). Visual
+//    placement is governed solely by `.is-slot-0` / `.is-slot-1` CSS Grid rules.
+// 3. Brand-new visible slots follow existing visible slots sorted by `slotIndex`
+//    (new fibers never advance `lastPlacedIndex`).
+// 4. Hidden slots follow all visible slots, with existing hidden slots sorted by
+//    previous committed index ascending and brand-new hidden slots in iteration order.
+export function orderDrawnSlotEntries<T>(
+  entries: Iterable<[string, T]>,
+  visibleSlotBySlotId: ReadonlyMap<string, { slotIndex: number }>,
+  committedDomOrder: readonly string[],
+): [string, T][] {
+  const prevIdx = new Map<string, number>()
+  for (let i = 0; i < committedDomOrder.length; i++) {
+    prevIdx.set(committedDomOrder[i], i)
+  }
+
+  const visExisting: Array<{ entry: [string, T]; prev: number }> = []
+  const visNew: Array<{ entry: [string, T]; slotIndex: number }> = []
+  const hidExisting: Array<{ entry: [string, T]; prev: number }> = []
+  const hidNew: [string, T][] = []
+
+  for (const entry of entries) {
+    const id = entry[0]
+    const vis = visibleSlotBySlotId.get(id)
+    const pi = prevIdx.get(id)
+    if (vis !== undefined) {
+      if (pi !== undefined) visExisting.push({ entry, prev: pi })
+      else visNew.push({ entry, slotIndex: vis.slotIndex })
+    } else {
+      if (pi !== undefined) hidExisting.push({ entry, prev: pi })
+      else hidNew.push(entry)
+    }
+  }
+
+  visExisting.sort((a, b) => a.prev - b.prev)
+  visNew.sort((a, b) => a.slotIndex - b.slotIndex)
+  hidExisting.sort((a, b) => a.prev - b.prev)
+
+  const out: [string, T][] = []
+  for (const x of visExisting) out.push(x.entry)
+  for (const x of visNew) out.push(x.entry)
+  for (const x of hidExisting) out.push(x.entry)
+  for (const entry of hidNew) out.push(entry)
+  return out
+}
+
 // Maintain the mounted terminal tabs list (oldest first, current at end),
 // evicting oldest non-current tabs beyond `maxMounted` while skipping any tab
 // currently protected (e.g. an active file upload).
