@@ -3,21 +3,33 @@ import { ExternalLink, Globe, RotateCw, Trash2 } from 'lucide-react'
 import { api, ApiError, errorText, type Forward, type ListeningPort } from '../api'
 import { t } from '../i18n'
 import { Confirm, Dialog, LoadError, useToast } from '../components/ui'
+import { getStandaloneNavEnv, openInNewTab } from '../components/AppLink'
+import { isIosStandaloneSafariBreakoutSupported } from '../linkPolicy'
 import { needsPortShareConfirm } from '../pages/pageText'
 
 // openForward opens a port of a host in a new tab. The tab is opened during the
 // tap (so it is not treated as a pop-up) and pointed at the address once known.
+// On iOS/iPadOS 17+ standalone PWAs, opening about:blank spawns a trapped modal
+// sheet (or returns null and navigates the PWA away with no back button), so we
+// fetch first and hand off via x-safari-http(s):// to the external Safari app.
 // `hash` is appended to the redirect URL: browsers carry a fragment across
 // redirects, while the server never sees it.
 export async function openForward(hostId: number, port: number, path = '/', toast?: (m: string, e?: boolean) => void, hash = '') {
-  const win = window.open('about:blank', '_blank')
+  const iosStandalone = isIosStandaloneSafariBreakoutSupported(getStandaloneNavEnv())
+  const win = iosStandalone ? null : window.open('about:blank', '_blank')
   // The forwarded site must not be able to navigate this tab.
   if (win) win.opener = null
   try {
     const f = await api<Forward>('POST', '/api/forwards', { host_id: hostId, port })
     const url = f.url + '?return=' + encodeURIComponent(path.startsWith('/') ? path : '/') + (hash.startsWith('#') ? hash : '')
-    if (win) win.location.href = url
-    else window.location.href = url
+    if (iosStandalone) {
+      const fullUrl = new URL(url, window.location.href).href
+      openInNewTab(fullUrl)
+    } else if (win) {
+      win.location.href = url
+    } else {
+      window.location.href = url
+    }
     return f
   } catch (e) {
     win?.close()

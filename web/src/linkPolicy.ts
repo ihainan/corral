@@ -147,3 +147,49 @@ export function linkTargetProps(
 export function isPlainPrimaryClick(e: ClickLike): boolean {
   return !e.defaultPrevented && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey
 }
+
+export interface StandaloneNavEnv {
+  standalone?: boolean
+  userAgent?: string
+  maxTouchPoints?: number
+}
+
+// On iOS/iPadOS 17+ standalone Home-Screen PWAs (navigator.standalone === true),
+// cross-origin target="_blank" and window.open() are trapped inside an in-PWA modal
+// SFSafariViewController sheet. Navigating to x-safari-http(s):// hands the URL
+// directly to the external Safari browser app.
+export function isIosStandaloneSafariBreakoutSupported(env?: StandaloneNavEnv): boolean {
+  if (env?.standalone !== true) return false
+  const ua = env.userAgent ?? ''
+  if (/Android|Windows|Linux/i.test(ua)) return false
+  if (/(?:iPhone|iPad|iPod)/i.test(ua)) {
+    const m = /\bOS (\d+)[_.]/.exec(ua)
+    return m !== null && Number(m[1]) >= 17
+  }
+  if (/Macintosh/i.test(ua) && (env.maxTouchPoints ?? 0) > 1) {
+    const m = /\bVersion\/(\d+)\./.exec(ua) ?? /\bOS (\d+)[_.]/.exec(ua)
+    return m === null || Number(m[1]) >= 17
+  }
+  return false
+}
+
+export function iosStandaloneSafariBreakoutUrl(
+  href: string,
+  baseUrl: string,
+  forceNewTab = false,
+  env?: StandaloneNavEnv,
+): string | null {
+  if (!isIosStandaloneSafariBreakoutSupported(env)) return null
+  const info = classifyLink(href, baseUrl)
+  if (!info.safe || !info.normalizedHref || info.kind === 'hash' || !shouldOpenInNewTab(href, baseUrl, forceNewTab)) {
+    return null
+  }
+  let abs: string
+  try {
+    abs = new URL(info.normalizedHref, baseUrl).href
+  } catch {
+    return null
+  }
+  if (!/^https?:\/\//i.test(abs)) return null
+  return abs.replace(/^http(s?):\/\//i, (_, s: string) => 'x-safari-http' + s.toLowerCase() + '://')
+}
