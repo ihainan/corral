@@ -476,7 +476,19 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
         body,
         action: {
           label: t('corrald.changelogLink'),
-          run: () => setChangelogVersion(ver),
+          run: () => {
+            const shownEntry = shownToastsRef.current.get(qKey)
+            if (shownEntry) {
+              shownToastsRef.current.delete(qKey)
+              shownEntry.dismiss()
+            }
+            const queuedEntry = queuedToastsRef.current.get(qKey)
+            if (queuedEntry) {
+              queuedToastsRef.current.delete(qKey)
+              queuedEntry.dismiss()
+            }
+            setChangelogVersion(ver)
+          },
         },
         onShown: () => {
           const entry = queuedToastsRef.current.get(qKey)

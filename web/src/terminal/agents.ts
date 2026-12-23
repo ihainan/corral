@@ -344,13 +344,78 @@ export function listAgents(
 // HIDDEN_EVERY while the page is behind another). null until the first answer.
 export const HIDDEN_EVERY = 30000
 
-// The page's title says how many agents wait for an answer (n), so a tab
-// behind others tells it.
+// The page's title says where the user currently is and how many agents wait
+// for an answer (n), so a browser tab or standalone PWA window always reflects
+// both location and attention state.
 // The app icon (where installed and allowed) says it too. null: no longer
 // known here (the page left): the title plain, the icon as it was (alerts
 // keep it, see sw.js).
+const MAX_PAGE_LOCATION_TITLE_LEN = 60
+let lastWaitingCount: number | null = null
+let directLocationTitle: string | null = null
+let activeRouteScope: string | null = null
+let routeFallbackTitle: string | null = null
+const scopedLocationTitles = new Map<string, string>()
+
+function normalizeTitlePart(title: string | null | undefined): string | null {
+  if (!title) return null
+  const clean = title.replace(/\s+/g, ' ').trim()
+  return clean || null
+}
+
+export function formatWindowTitle(waitingCount: number | null, locationTitle: string | null): string {
+  const clean = normalizeTitlePart(locationTitle)
+  const clipped =
+    clean && clean.length > MAX_PAGE_LOCATION_TITLE_LEN
+      ? clean.slice(0, MAX_PAGE_LOCATION_TITLE_LEN - 1).trimEnd() + '…'
+      : clean
+  const base = clipped && clipped !== 'Corral' ? `${clipped} — Corral` : 'Corral'
+  return waitingCount ? `(${waitingCount}) ${base}` : base
+}
+
+function effectiveLocationTitle(): string | null {
+  if (directLocationTitle !== null) return directLocationTitle
+  if (activeRouteScope && scopedLocationTitles.has(activeRouteScope)) {
+    return scopedLocationTitles.get(activeRouteScope) ?? routeFallbackTitle
+  }
+  return routeFallbackTitle
+}
+
+function syncDocumentTitle() {
+  if (typeof document === 'undefined') return
+  document.title = formatWindowTitle(lastWaitingCount, effectiveLocationTitle())
+}
+
+export function setPageLocationTitle(title: string | null) {
+  const next = normalizeTitlePart(title)
+  directLocationTitle = next
+  if (next === null) {
+    activeRouteScope = null
+    routeFallbackTitle = null
+    scopedLocationTitles.clear()
+  }
+  syncDocumentTitle()
+}
+
+export function setRouteLocationTitle(scope: string | null, fallbackTitle: string | null) {
+  directLocationTitle = null
+  activeRouteScope = scope
+  routeFallbackTitle = normalizeTitlePart(fallbackTitle)
+  syncDocumentTitle()
+}
+
+export function setScopedLocationTitle(scope: string, title: string | null) {
+  const next = normalizeTitlePart(title)
+  if (next === null) scopedLocationTitles.delete(scope)
+  else scopedLocationTitles.set(scope, next)
+  if (directLocationTitle === null && activeRouteScope === scope) {
+    syncDocumentTitle()
+  }
+}
+
 export function waitingTitle(n: number | null, list?: SessionInfo[] | null) {
-  document.title = n ? `(${n}) Corral` : 'Corral'
+  lastWaitingCount = n && n > 0 ? n : null
+  syncDocumentTitle()
   if (n !== null) appBadge(n, (list && listReadAt.get(list)) || 0)
 }
 

@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { forgetConversations } from './terminal/conversation'
-import { appBadge, applySessionStatePush, forgetSessions, knownSession, setExitedAgentsEnabled, useWaitingCount, useWaitingTitle } from './terminal/agents'
+import { appBadge, applySessionStatePush, forgetSessions, knownSession, setExitedAgentsEnabled, setPageLocationTitle, setRouteLocationTitle, useWaitingCount, useWaitingTitle } from './terminal/agents'
 import { clearPlainHintMemory } from './terminal/accessHint'
 import { AUTH_EVENT, clearUserStorage, readLastStoredUserId, setStorageUser, storageUser } from './storage'
 import { onPushSessionState, setPushEventsActive } from './terminal/pushEvents'
@@ -366,6 +366,7 @@ export function App() {
         <CorraldUpdateNotices userId={activeUserId} />
         <InPageAlerts userId={activeUserId} />
         <UpdateNotice loaded={loadedVersion.current} signedIn={Boolean(activeUserId)} />
+        <PageTitleSync path={path} signedIn={Boolean(activeUserId)} />
         {activeUserId && <WaitingTitleSync />}
         {activeUserId && <SettingsModalHost />}
         {activeUserId && <PaletteHost />}
@@ -392,6 +393,78 @@ function PrefsErrorNotices() {
 
 function WaitingTitleSync() {
   useWaitingTitle()
+  return null
+}
+
+export function resolveRouteTitle(
+  pathname: string,
+  search: string,
+  signedIn: boolean,
+  tr: (k: Parameters<typeof t>[0]) => string = t,
+): { scope: string | null; title: string | null } {
+  if (!signedIn) return { scope: null, title: null }
+  if (pathname === '/agents') return { scope: 'agents', title: tr('nav.agents') }
+  if (pathname === '/t' || match('/t/:id', pathname) || match('/w/:id', pathname)) {
+    return { scope: 'terminal', title: tr('nav.terminals') }
+  }
+  if (pathname === '/' || pathname === '/hosts' || match('/hosts/:id/edit', pathname) || match('/hosts/:id/diagnostics', pathname)) {
+    return { scope: 'hosts', title: tr('nav.hosts') }
+  }
+  if (pathname === '/hosts/new') return { scope: 'hosts', title: tr('hosts.add') }
+  if (pathname === '/keys') return { scope: 'keys', title: tr('nav.keys') }
+  if (pathname === '/recordings' || match('/recordings/:id', pathname)) {
+    return { scope: 'recordings', title: tr('nav.recordings') }
+  }
+  if (
+    pathname === '/settings' ||
+    match('/settings/:cat', pathname) ||
+    match('/settings/:cat/:sub', pathname) ||
+    pathname === '/admin/settings'
+  ) {
+    return { scope: 'settings', title: tr('nav.settings') }
+  }
+  if (pathname === '/subscriptions') return { scope: 'subscriptions', title: tr('nav.subscriptions') }
+  if (pathname === '/admin/users' || match('/admin/users/:id', pathname)) {
+    return { scope: 'admin', title: tr('admin.users') }
+  }
+  if (pathname === '/admin/audit') {
+    let tab = ''
+    try {
+      tab = new URLSearchParams(search).get('tab') ?? ''
+    } catch {
+      tab = ''
+    }
+    if (tab === 'refusals') return { scope: 'admin', title: tr('admin.auditTabRefusals') }
+    if (tab === 'fallbacks') return { scope: 'admin', title: tr('admin.auditTabFallbacks') }
+    return { scope: 'admin', title: tr('admin.audit') }
+  }
+  return { scope: null, title: null }
+}
+
+function PageTitleSync({ path, signedIn }: { path: string; signedIn: boolean }) {
+  const [search, setSearch] = useState(() => (typeof location !== 'undefined' ? location.search : ''))
+  const [langTick, setLangTick] = useState(0)
+  useEffect(() => {
+    const syncSearch = () => {
+      const next = typeof location !== 'undefined' ? location.search : ''
+      setSearch((prev) => (prev === next ? prev : next))
+    }
+    syncSearch()
+    const offNav = onNavigate(syncSearch)
+    const offLang = subscribeLang(() => setLangTick((n) => n + 1))
+    return () => {
+      offNav()
+      offLang()
+    }
+  }, [path])
+  useEffect(() => {
+    if (!signedIn) {
+      setPageLocationTitle(null)
+      return
+    }
+    const { scope, title } = resolveRouteTitle(path, search, true, t)
+    setRouteLocationTitle(scope, title)
+  }, [path, search, signedIn, langTick])
   return null
 }
 

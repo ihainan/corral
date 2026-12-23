@@ -278,15 +278,29 @@ export function swallowNextClick() {
 }
 
 let openDialogs = 0
+const modalOpenListeners = new Set<() => void>()
+
+export function isModalBackdropOpen(): boolean {
+  if (openDialogs > 0) return true
+  return typeof document !== 'undefined' && Boolean(document.documentElement?.classList?.contains('modal-open'))
+}
+
+function notifyModalOpenListeners() {
+  for (const fn of [...modalOpenListeners]) fn()
+}
 
 function useModalBackdrop() {
   useEffect(() => {
-    if (++openDialogs === 1) document.documentElement.classList.add('modal-open')
+    if (++openDialogs === 1) {
+      document.documentElement.classList.add('modal-open')
+      notifyModalOpenListeners()
+    }
     return () => {
       if (--openDialogs <= 0) {
         openDialogs = 0
         document.documentElement.classList.remove('modal-open')
         refreshChromeColor()
+        notifyModalOpenListeners()
       }
     }
   }, [])
@@ -1068,6 +1082,52 @@ const TOAST_STACK_GAP = 8
 const TOAST_OVERFLOW_PILL_H = 30
 
 const isProtectedToast = (x: ToastItem): boolean => Boolean(x.sticky || x.error || x.action || x.link || x.notice)
+export const isBackgroundToast = (x: Pick<ToastItem, 'sticky' | 'notice'>): boolean => Boolean(x.sticky || x.notice)
+
+export interface ToastAnchorRect {
+  top: number
+  right: number
+  bottom: number
+  left: number
+  width: number
+  height: number
+}
+
+// Computes the toast stack anchor inside one or more visible conversation panes
+// (.convo-body). In side-by-side split view, spans the horizontal union of all
+// visible panes so global notices center across the whole workspace rather than
+// hugging the left pane, and clears every visible top bar and composer dock.
+export function computeConvoToastAnchor(
+  bodyRects: readonly ToastAnchorRect[],
+  barRects: readonly ToastAnchorRect[],
+  dockRects: readonly ToastAnchorRect[],
+  opts: { vw: number; vvTop: number; vvH: number; vvBottom: number },
+): { topBottom: number; centerX: number | undefined; safeBottom: number } {
+  const { vw, vvTop, vvH, vvBottom } = opts
+  let minLeft = Number.POSITIVE_INFINITY
+  let maxRight = Number.NEGATIVE_INFINITY
+  let minTop = Number.POSITIVE_INFINITY
+  for (const r of bodyRects) {
+    if (r.left < minLeft) minLeft = r.left
+    if (r.right > maxRight) maxRight = r.right
+    if (r.top < minTop) minTop = r.top
+  }
+  const unionW = Number.isFinite(minLeft) && Number.isFinite(maxRight) ? Math.max(0, maxRight - minLeft) : 0
+  let topBottom = Math.max(Math.round(vvTop), Number.isFinite(minTop) ? Math.round(minTop) : Math.round(vvTop))
+  for (const r of barRects) {
+    if (r.top < vvTop + vvH * 0.45 && r.bottom > topBottom) topBottom = Math.round(r.bottom)
+  }
+  const halfMax = Math.min(560, vw - 24) / 2
+  const centerX =
+    unionW >= 360
+      ? Math.round(Math.max(halfMax + 12, Math.min(vw - halfMax - 12, minLeft + unionW / 2)))
+      : undefined
+  let safeBottom = Math.round(vvBottom) - 8
+  for (const dr of dockRects) {
+    if (dr.top > vvTop + vvH * 0.35) safeBottom = Math.min(safeBottom, Math.round(dr.top) - 8)
+  }
+  return { topBottom, centerX, safeBottom }
+}
 
 // Appends a new toast/notice to the unified queue. Sticky, error, actionable,
 // notice, and currently visible items are never silently dropped from the queue;
@@ -1271,6 +1331,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const [focused, setFocused] = useState(false)
   const [focusedToastId, setFocusedToastId] = useState<number | null>(null)
   const [held, setHeld] = useState(isToastTimerHeld)
+  const [modalOpen, setModalOpen] = useState(isModalBackdropOpen)
   const [pageVisible, setPageVisible] = useState(
     () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
   )
@@ -1352,6 +1413,21 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     onDismissRef.current.delete(id)
     setItems((xs) => xs.filter((x) => x.id !== id))
     if (!silent) onDismiss?.()
+  }, [])
+
+  useEffect(() => {
+    const syncModal = () => setModalOpen(isModalBackdropOpen())
+    modalOpenListeners.add(syncModal)
+    syncModal()
+    let mo: MutationObserver | null = null
+    if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' && document.documentElement) {
+      mo = new MutationObserver(syncModal)
+      mo.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
+    }
+    return () => {
+      modalOpenListeners.delete(syncModal)
+      mo?.disconnect()
+    }
   }, [])
 
   useEffect(() => {
@@ -1448,7 +1524,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     ),
     [clear, drop, updateNotice],
   )
-  const hasItems = items.length > 0
+  const displayItems = modalOpen ? items.filter((x) => !isBackgroundToast(x)) : items
+  const hasItems = displayItems.length > 0
   const [toastAnchor, setToastAnchor] = useState<{
     place: 'top' | 'bottom'
     offset: number
@@ -1565,30 +1642,29 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       }
       // Inside an active conversation: anchor below every visible top bar / chat header so the
       // stack sits inside the thread and never covers .convo-bar, .agent-tabs, or the composer.
-      const convoBody = [...document.querySelectorAll('.term-root:not(.inactive) .convo-body')].find(isVis)
-      if (convoBody) {
-        const cbRect = convoBody.getBoundingClientRect()
-        let topBottom = Math.max(Math.round(vvTop), Math.round(cbRect.top))
-        for (const bar of document.querySelectorAll('.term-root:not(.inactive) :is(.term-bar, .agent-tabs, .convo-bar, .convo-lineage-bar, .convo-nudge)')) {
-          if (!isVis(bar)) continue
-          const r = bar.getBoundingClientRect()
-          if (r.top < vvTop + vvH * 0.45 && r.bottom > topBottom) topBottom = Math.round(r.bottom)
-        }
-        const halfMax = Math.min(560, vw - 24) / 2
-        const centerX =
-          cbRect.width >= 360
-            ? Math.round(Math.max(halfMax + 12, Math.min(vw - halfMax - 12, cbRect.left + cbRect.width / 2)))
-            : undefined
-        const cleared = clearTopObstructions(topBottom, centerX)
-        const dock = [...document.querySelectorAll('.term-root:not(.inactive) .convo-dock')].find(isVis)
-        let safeBottom = Math.round(vvBottom) - 8
-        if (dock) {
-          const dr = dock.getBoundingClientRect()
-          if (dr.top > vvTop + vvH * 0.35) safeBottom = Math.min(safeBottom, Math.round(dr.top) - 8)
-        }
+      const convoBodies = [...document.querySelectorAll('.term-root:not(.inactive) .convo-body')].filter(isVis)
+      if (convoBodies.length > 0) {
+        const bars = [...document.querySelectorAll('.term-root:not(.inactive) :is(.term-bar, .agent-tabs, .convo-bar, .convo-lineage-bar, .convo-nudge)')].filter(isVis)
+        const docks = [...document.querySelectorAll('.term-root:not(.inactive) .convo-dock')].filter(isVis)
+        const base = computeConvoToastAnchor(
+          convoBodies.map((el) => el.getBoundingClientRect()),
+          bars.map((el) => el.getBoundingClientRect()),
+          docks.map((el) => el.getBoundingClientRect()),
+          { vw, vvTop, vvH, vvBottom },
+        )
+        const centerX = modalOpen ? undefined : base.centerX
+        const cleared = clearTopObstructions(base.topBottom, centerX)
         const offset = cleared.topBottom + 8
-        const availableH = Math.max(0, safeBottom - offset)
-        syncObserved([toastsRef.current, convoBody, convoBody.closest('.agent-groups'), convoBody.closest('.term-root'), dock, ...cleared.extras])
+        const availableH = Math.max(0, base.safeBottom - offset)
+        syncObserved([
+          toastsRef.current,
+          ...convoBodies,
+          convoBodies[0].closest('.agent-groups'),
+          convoBodies[0].closest('.term-root'),
+          ...bars,
+          ...docks,
+          ...cleared.extras,
+        ])
         commitAnchor({ place: 'top', offset, left: centerX, availableH })
         return
       }
@@ -1674,12 +1750,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       ro?.disconnect()
       mo.disconnect()
     }
-  }, [hasItems])
+  }, [hasItems, modalOpen])
 
   const hasDom =
     typeof window !== 'undefined' && typeof document !== 'undefined' && typeof document.querySelectorAll === 'function'
   const anchorPlace: 'top' | 'bottom' = toastAnchor?.place ?? 'bottom'
-  const baseCandidates = selectVisibleToasts(items, anchorPlace, MAX_VISIBLE_TOASTS, prevVisibleIdsRef.current)
+  const baseCandidates = selectVisibleToasts(displayItems, anchorPlace, MAX_VISIBLE_TOASTS, prevVisibleIdsRef.current)
   const baseArrival = anchorPlace === 'top' ? [...baseCandidates].reverse() : baseCandidates
 
   // Clamp visible count to the available corridor between top obstacle and bottom obstacle/keyboard.
@@ -1725,7 +1801,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
   const clipped = awaitingAnchor
     ? { fitted: [] as ToastItem[], overflowPillCount: 0, collapsedAllCount: 0, promotedWaiting: false }
-    : selectHeightFittedToasts(items, baseArrival, availableH, estimateItemH, effectiveFocusedToastId, MAX_VISIBLE_TOASTS)
+    : selectHeightFittedToasts(displayItems, baseArrival, availableH, estimateItemH, effectiveFocusedToastId, MAX_VISIBLE_TOASTS)
   const fittedArrival = clipped.fitted
   const overflowPillCount = clipped.overflowPillCount
   const collapsedAllCount = clipped.collapsedAllCount
@@ -1740,8 +1816,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const probeWaiting =
     clipped.fitted.length < baseArrival.length &&
     clipped.fitted.length < MAX_VISIBLE_TOASTS &&
-    items.length > baseArrival.length
-  const probePool = probeWaiting ? items : baseArrival
+    displayItems.length > baseArrival.length
+  const probePool = probeWaiting ? displayItems : baseArrival
   const unmeasuredToProbe =
     hasDom && !awaitingAnchor && Number.isFinite(availableH)
       ? probePool.filter((item) => {
@@ -1781,7 +1857,16 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   // renderedVisibleIdsRef protects every currently displayed toast (including
   // promoted waiting items) from ephemeral queue-cap eviction.
   useLayoutEffect(() => {
-    prevVisibleIdsRef.current = baseCandidates.map((x) => x.id)
+    if (!modalOpen) {
+      prevVisibleIdsRef.current = baseCandidates.map((x) => x.id)
+    } else {
+      const liveIds = new Set(items.map((x) => x.id))
+      const kept = prevVisibleIdsRef.current.filter((id) => liveIds.has(id))
+      for (const x of baseCandidates) {
+        if (!kept.includes(x.id)) kept.push(x.id)
+      }
+      prevVisibleIdsRef.current = kept
+    }
     renderedVisibleIdsRef.current = visible.map((x) => x.id)
     const root = toastsRef.current
     if (!root || typeof root.querySelectorAll !== 'function') {

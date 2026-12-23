@@ -69,7 +69,7 @@ import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { notifyAgentClosed } from '../terminal/agentTabPolicy'
 import { matchesRenamedTmuxSession, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
-import { beginSessionsFetch, countSummaryAgents, currentSessionsReqSeq, noteSessions, paneName, readAt, readSessionsNow, sessionAgents, useSessionsFeed, waitingAgents } from '../terminal/agents'
+import { beginSessionsFetch, countSummaryAgents, currentSessionsReqSeq, noteSessions, paneName, readAt, readSessionsNow, sessionAgents, setScopedLocationTitle, useSessionsFeed, waitingAgents } from '../terminal/agents'
 import { sameJsonValue } from '../terminal/conversation'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
 import { NewTabDialog } from '../terminal/NewSessionDialog'
@@ -272,6 +272,18 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
 
   // (Known at once when the list of agents had it: the conversation view shows without the terminal first.)
   const [info, setInfo] = useState<SessionInfo | null>(() => (watch ? null : knownSession(id)))
+  const standaloneTermTitle =
+    !tabs && active && info?.host_name
+      ? `${info.host_name} · ${sessionWhich(info, [info])}`
+      : null
+  useEffect(() => {
+    if (tabs || !active) return
+    setScopedLocationTitle('terminal', standaloneTermTitle)
+  }, [tabs, active, standaloneTermTitle])
+  useEffect(() => {
+    if (tabs) return
+    return () => setScopedLocationTitle('terminal', null)
+  }, [tabs])
   // (For the sounds, terminal/chime.ts: whose agents these are; when the
   // person last pressed a key here, the key bar's too.)
   const infoRef = useRef(info)
