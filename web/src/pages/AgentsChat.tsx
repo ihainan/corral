@@ -28,7 +28,7 @@ import { chromeVars, corralDark, corralLight } from '../terminal/themes'
 import { HostHistoryDialog, hostHistorySupported } from '../terminal/hostHistory'
 import { CardNotice, useClaudeCard, type ClaudeCard } from '../terminal/cardNotice'
 import { attachedIn, getDraft, keepDraft, keepPaste, keepSent, keptSent, showDraft, subscribeDraftKey, unsendable } from '../terminal/drafts'
-import { migrateDraftOnKeyChange, resolveComposerNonEmpty, selectPrefetchTargets, type ComposerController } from '../terminal/composerController'
+import { canUpgradePaneLessDraftKey, migrateDraftOnKeyChange, resolveComposerNonEmpty, selectPrefetchTargets, type ComposerController } from '../terminal/composerController'
 import { buildAgentHistory, composerHistoryKeyDirection, stepComposerHistory } from '../terminal/composerHistory'
 import { geminiPath, shellPath, type LineSpan } from '../terminal/paths'
 import type { DockSink } from '../terminal/dock'
@@ -6784,6 +6784,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     const startCtl = composerRef.current
     if (!b || !curBlocker || !curBlocker.digest || draftActionBusy || !startCtl) return
     const startDraftKey = draftKeyNow.current
+    const startMutationSeq = startCtl.getDraftMutationSeq()
     const textToSend = startCtl.getLatestDraft()
     if (!textToSend.trim() || startCtl.hasActiveUpload() || startCtl.isDictationBusy()) return
     const startBind = bindKey
@@ -6806,9 +6807,10 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         if (!activeNow.current) return
         const liveCtl = composerRef.current
         if (!liveCtl || liveCtl !== startCtl || draftKeyNow.current !== startDraftKey) return
+        if (liveCtl.getDraftMutationSeq() !== startMutationSeq) return
         if (liveCtl.hasActiveUpload() || liveCtl.isDictationBusy() || panelOpenNow.current) return
         const liveText = liveCtl.getLatestDraft()
-        if (!liveText.trim()) return
+        if (!liveText.trim() || liveText !== textToSend) return
         void sendMessageRef.current(liveText, {
           fromComposer: true,
           ignoreClearedDraftBlocker: true,
@@ -7924,6 +7926,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       hostId={cur.s.host_id}
       curKey={cur.key}
       curPane={cur.pane}
+      boundPane={convo.bind?.pane}
       tabId={tabId}
       baseKey={baseKey}
       draftKey={draftKey}
@@ -9431,6 +9434,7 @@ interface ComposerBoxProps {
   hostId: number
   curKey: string
   curPane?: string
+  boundPane?: string
   tabId?: string
   baseKey: string
   draftKey: string
@@ -9519,6 +9523,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     hostId,
     curKey,
     curPane,
+    boundPane,
     tabId,
     baseKey,
     draftKey,
@@ -9610,8 +9615,13 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
 
   const draftKeyNow = useRef(draftKey)
   draftKeyNow.current = draftKey
+  const mutationSeqRef = useRef(0)
   const subscribeStoredDraft = useCallback(
-    (onChange: () => void) => subscribeDraftKey(draftKey, onChange),
+    (onChange: () => void) =>
+      subscribeDraftKey(draftKey, () => {
+        mutationSeqRef.current++
+        onChange()
+      }),
     [draftKey],
   )
   const getStoredDraft = useCallback(() => getDraft(draftKey), [draftKey])
@@ -9635,6 +9645,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
   const histPos = useRef<string | null>(null)
   const setDraft = useCallback((s: string) => {
     const k = draftKeyNow.current
+    mutationSeqRef.current++
     histPos.current = null
     draftNow.current = s
     setHistoryDraft(null)
@@ -9642,6 +9653,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
   }, [])
   const showSent = useCallback((h: string | null) => {
     const k = draftKeyNow.current
+    mutationSeqRef.current++
     if (h === null) {
       histPos.current = null
       draftNow.current = getDraft(k)
@@ -9664,16 +9676,26 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
   onInteractRef.current = onInteract
   const onToastRef = useRef(onToast)
   onToastRef.current = onToast
+  const dictationProtectedRef = useRef(false)
+  const syncTabProtectionRef = useRef<() => void>(() => {})
+  const readLiveDraft = useCallback(() => histPos.current ?? getDraft(draftKeyNow.current), [])
+  const handleDictationProtectedChange = useCallback((held: boolean) => {
+    dictationProtectedRef.current = held
+    syncTabProtectionRef.current()
+  }, [])
   const dictation = useDictation({
     target: 'chat',
     enabled: !pi,
+    shortcutsEnabled: active && !composerHidden,
     userId,
     draftKey,
     draft,
+    readLiveDraft,
     setDraft,
     fieldRef: field,
     onBeforeInsert: () => onInteractRef.current?.(),
     onToast,
+    onProtectedChange: handleDictationProtectedChange,
   })
   const dictationBusyRef = useRef(dictation.busy)
   dictationBusyRef.current = dictation.busy
@@ -9776,6 +9798,21 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
   onUploadingChangeRef.current = onUploadingChange
   const composerAlive = useRef(true)
   const upAbort = useRef<AbortController | null>(null)
+  const isTabProtected = useCallback(
+    () =>
+      composerAlive.current &&
+      (upsRef.current.some((u) => u.state === 'wait' || u.state === 'going') || dictationProtectedRef.current),
+    [],
+  )
+  syncTabProtectionRef.current = () => {
+    const tid = tabIdRef.current
+    if (!tid) return
+    const held = isTabProtected()
+    if (held) onUploadingChangeRef.current?.(tid, true)
+    queueMicrotask(() => {
+      onUploadingChangeRef.current?.(tid, isTabProtected())
+    })
+  }
   const setUps = useCallback((nextOrFn: UploadItem[] | ((prev: UploadItem[]) => UploadItem[])) => {
     // Compute against upsRef synchronously so multi-file queue progression
     // keeps advancing even while React defers state updaters under <Activity mode="hidden">.
@@ -9784,13 +9821,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     setUpsRaw(next)
     const hasActive = next.some((u) => u.state === 'wait' || u.state === 'going')
     onHasActiveUploadChangeRef.current(hasActive)
-    const tid = tabIdRef.current
-    if (tid) {
-      queueMicrotask(() => {
-        onUploadingChangeRef.current?.(tid, composerAlive.current && upsRef.current.some((u) => u.state === 'wait' || u.state === 'going'))
-      })
-      if (hasActive) onUploadingChangeRef.current?.(tid, true)
-    }
+    syncTabProtectionRef.current()
   }, [])
   useEffect(() => {
     const prevTid = tabIdRef.current
@@ -9799,9 +9830,9 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
       onUploadingChangeRef.current?.(prevTid, false)
     }
     if (tabId) {
-      onUploadingChangeRef.current?.(tabId, upsRef.current.some((u) => u.state === 'wait' || u.state === 'going'))
+      onUploadingChangeRef.current?.(tabId, isTabProtected())
     }
-  }, [tabId])
+  }, [tabId, isTabProtected])
   const up = ups.find((u) => u.state !== 'failed') ?? null // (still to go up: sending waits)
   const upN = useRef(0)
   const fileRef = useRef<HTMLInputElement>(null)
@@ -9828,16 +9859,20 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
   const lastBaseKey = useRef(baseKey)
   const lastSid = useRef(sid)
   const lastPane = useRef(curPane)
+  const lastBoundPane = useRef(boundPane)
   useEffect(() => {
     const was = lastKey.current
     const wasBase = lastBaseKey.current
     const wasSid = lastSid.current
     const wasPane = lastPane.current
+    const wasBoundPane = lastBoundPane.current
     lastBaseKey.current = baseKey
     lastSid.current = sid
     lastPane.current = curPane
+    lastBoundPane.current = boundPane
     if (was === draftKey) return
     lastKey.current = draftKey
+    mutationSeqRef.current++
     histPos.current = null
     setHistoryDraft(null)
     const hadSlash = slashPut.current
@@ -9850,14 +9885,20 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
       nextKey: draftKey,
       baseKey,
       prevBaseKey: wasBase,
-      allowBaseKeyUpgrade: wasSid === sid && wasPane === undefined && curPane !== undefined,
+      allowBaseKeyUpgrade: canUpgradePaneLessDraftKey({
+        prevSid: wasSid,
+        nextSid: sid,
+        prevPane: wasPane,
+        nextPane: curPane,
+        prevBoundPane: wasBoundPane,
+      }),
       read: getDraft,
       write: keepDraft,
       clearSlash: unslash,
       hadSlashPut: hadSlash,
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftKey, baseKey, sid, curPane])
+  }, [draftKey, baseKey, sid, curPane, boundPane])
   useEffect(
     () => () => {
       // (Another agent shown: drop only the history browsing overlay; stored
@@ -9955,11 +9996,18 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
       },
       showSent,
       clearHistoryOverlay: () => {
+        mutationSeqRef.current++
         histPos.current = null
         setHistoryDraft(null)
       },
       clearEmptyHistoryOverlay: (forKey: string) => {
-        setHistoryDraft((prev) => (prev && prev.key === forKey && !prev.text.trim() ? null : prev))
+        setHistoryDraft((prev) => {
+          if (prev && prev.key === forKey && !prev.text.trim()) {
+            mutationSeqRef.current++
+            return null
+          }
+          return prev
+        })
       },
       getHistoryPos: () => histPos.current,
       focus: (opts?: FocusOptions) => {
@@ -9999,6 +10047,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
       uploadFiles: upload,
       hasActiveUpload: () => upsRef.current.some((u) => u.state !== 'failed'),
       isDictationBusy: () => dictationBusyRef.current,
+      getDraftMutationSeq: () => mutationSeqRef.current,
     }),
     [setDraft, showSent, upload],
   )
