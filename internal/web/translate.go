@@ -406,21 +406,50 @@ func indexFoldASCII(s, substr string) int {
 	return -1
 }
 
-func stripLeadingThinkBlocks(s string) (after string, unclosed bool) {
-	cur := strings.TrimSpace(s)
-	for hasPrefixFoldASCII(cur, "<think>") {
-		end := indexFoldASCII(cur, "</think>")
-		if end < 0 {
-			// Unclosed <think> block (e.g. truncated reasoning with no final summary).
+func isASCIILetterOrDigit(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func stripAllThinkBlocks(s string) (cleaned string, unclosed bool) {
+	cur := s
+	for {
+		start := indexFoldASCII(cur, "<think>")
+		if start < 0 {
+			break
+		}
+		afterOpen := start + len("<think>")
+		endRel := indexFoldASCII(cur[afterOpen:], "</think>")
+		if endRel < 0 {
+			// Unclosed <think> block anywhere in the response (truncated reasoning).
 			return "", true
 		}
-		cur = strings.TrimSpace(cur[end+len("</think>"):])
+		afterClose := afterOpen + endRel + len("</think>")
+		sep := ""
+		if start > 0 && afterClose < len(cur) && isASCIILetterOrDigit(cur[start-1]) && isASCIILetterOrDigit(cur[afterClose]) {
+			sep = " "
+		}
+		cur = cur[:start] + sep + cur[afterClose:]
+	}
+	for {
+		idx := indexFoldASCII(cur, "</think>")
+		if idx < 0 {
+			break
+		}
+		afterClose := idx + len("</think>")
+		sep := ""
+		if idx > 0 && afterClose < len(cur) && isASCIILetterOrDigit(cur[idx-1]) && isASCIILetterOrDigit(cur[afterClose]) {
+			sep = " "
+		}
+		cur = cur[:idx] + sep + cur[afterClose:]
 	}
 	return cur, false
 }
 
 func stripLeadingListMarker(line string) string {
 	s := strings.TrimSpace(line)
+	if s == "-" || s == "*" || s == "•" {
+		return ""
+	}
 	for _, bullet := range []string{"- ", "* ", "• ", "-\t", "*\t", "•\t"} {
 		if strings.HasPrefix(s, bullet) {
 			return strings.TrimSpace(s[len(bullet):])
@@ -428,6 +457,9 @@ func stripLeadingListMarker(line string) string {
 	}
 	// Only match single-digit numbered list prefixes ("1. ", "1) ", ..., "9. ", "9) ").
 	// Do not strip multi-digit numbers or Chinese "、" enumeration (e.g. "401、403 均需重试。").
+	if len(s) == 2 && s[0] >= '1' && s[0] <= '9' && (s[1] == '.' || s[1] == ')') {
+		return ""
+	}
 	if len(s) >= 3 && s[0] >= '1' && s[0] <= '9' {
 		rest := s[1:]
 		if strings.HasPrefix(rest, ". ") || strings.HasPrefix(rest, ".\t") ||
@@ -446,16 +478,25 @@ func stripOuterMatchingQuotes(s string) string {
 		{`『`, `』`},
 	}
 	for _, p := range pairs {
-		if strings.HasPrefix(s, p[0]) && strings.HasSuffix(s, p[1]) && len(s) > len(p[0])+len(p[1]) {
+		if strings.HasPrefix(s, p[0]) && strings.HasSuffix(s, p[1]) && len(s) >= len(p[0])+len(p[1]) {
 			inner := s[len(p[0]) : len(s)-len(p[1])]
 			if !strings.Contains(inner, p[1]) {
-				if trimmed := strings.TrimSpace(inner); trimmed != "" {
-					return trimmed
-				}
+				return strings.TrimSpace(inner)
 			}
 		}
 	}
 	return s
+}
+
+func stripAllOuterQuotes(s string) string {
+	cur := strings.TrimSpace(s)
+	for {
+		next := stripOuterMatchingQuotes(cur)
+		if next == cur {
+			return cur
+		}
+		cur = next
+	}
 }
 
 var (
@@ -560,23 +601,13 @@ func stripBystanderSubject(s, targetLang string) string {
 }
 
 func cleanThoughtSummary(raw, targetLang string) (string, bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
+	s, unclosed := stripAllThinkBlocks(raw)
+	if unclosed {
 		return "", false
 	}
-	for {
-		prev := s
-		s = stripOuterMatchingQuotes(s)
-		if hasPrefixFoldASCII(s, "<think>") {
-			var unclosed bool
-			s, unclosed = stripLeadingThinkBlocks(s)
-			if unclosed || s == "" {
-				return "", false
-			}
-		}
-		if s == prev {
-			break
-		}
+	s = stripAllOuterQuotes(s)
+	if s == "" {
+		return "", false
 	}
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
@@ -585,23 +616,7 @@ func cleanThoughtSummary(raw, targetLang string) (string, bool) {
 	lines := make([]string, 0, len(rawLines))
 	for _, ln := range rawLines {
 		cleaned := stripLeadingListMarker(ln)
-		for {
-			prev := cleaned
-			cleaned = stripOuterMatchingQuotes(cleaned)
-			if hasPrefixFoldASCII(cleaned, "<think>") {
-				var unclosed bool
-				cleaned, unclosed = stripLeadingThinkBlocks(cleaned)
-				if unclosed {
-					return "", false
-				}
-				if cleaned == "" {
-					break
-				}
-			}
-			if cleaned == prev {
-				break
-			}
-		}
+		cleaned = stripAllOuterQuotes(cleaned)
 		if cleaned == "" {
 			continue
 		}
@@ -613,33 +628,41 @@ func cleanThoughtSummary(raw, targetLang string) (string, bool) {
 	if len(lines) == 0 {
 		return "", false
 	}
+
+	var res string
 	if len(lines) == 1 {
-		return lines[0], true
+		res = lines[0]
+	} else {
+		isCJK := targetLang == "zh-CN" || targetLang == "zh-TW" || targetLang == "ja"
+		joined := make([]string, 0, len(lines))
+		for i, ln := range lines {
+			if i < len(lines)-1 {
+				if isCJK {
+					ln = strings.TrimRight(ln, "。；;.")
+				} else {
+					ln = strings.TrimRight(ln, ";.")
+				}
+				ln = strings.TrimSpace(ln)
+			}
+			if ln != "" {
+				joined = append(joined, ln)
+			}
+		}
+		if len(joined) == 0 {
+			return "", false
+		}
+		sep := "; "
+		if isCJK {
+			sep = "；"
+		}
+		res = strings.Join(joined, sep)
 	}
 
-	isCJK := targetLang == "zh-CN" || targetLang == "zh-TW" || targetLang == "ja"
-	joined := make([]string, 0, len(lines))
-	for i, ln := range lines {
-		if i < len(lines)-1 {
-			if isCJK {
-				ln = strings.TrimRight(ln, "。；;.")
-			} else {
-				ln = strings.TrimRight(ln, ";.")
-			}
-			ln = strings.TrimSpace(ln)
-		}
-		if ln != "" {
-			joined = append(joined, ln)
-		}
-	}
-	if len(joined) == 0 {
+	res = stripAllOuterQuotes(res)
+	if strings.TrimSpace(res) == "" {
 		return "", false
 	}
-	sep := "; "
-	if isCJK {
-		sep = "；"
-	}
-	return strings.Join(joined, sep), true
+	return res, true
 }
 
 func (s *Server) callTranslateLLM(ctx context.Context, target *auxLLMTarget, targetLang, mode, text string) (string, error) {

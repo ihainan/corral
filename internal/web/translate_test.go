@@ -515,6 +515,27 @@ func TestCleanThoughtSummaryAndZeroSubjectContract(t *testing.T) {
 			wantOK: true,
 		},
 		{
+			name:   "reject cross-line nested bullet+quote think block",
+			raw:    "- 「<think>第一行\n第二行</think>」",
+			lang:   "zh-CN",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "reject cross-line nested bullet+quote unclosed think block",
+			raw:    "- 「<think>第一行\n第二行",
+			lang:   "zh-CN",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "reject empty quote shell",
+			raw:    "「」",
+			lang:   "zh-CN",
+			want:   "",
+			wantOK: false,
+		},
+		{
 			name:   "strip outer quotes and bystander subject",
 			raw:    "「它目前正在排查缓存失效原因。」",
 			lang:   "zh-CN",
