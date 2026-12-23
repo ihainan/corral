@@ -733,13 +733,17 @@ async function runBrowserChecks(bin) {
             sw: Math.ceil(th.scrollWidth),
             cw: Math.floor(th.clientWidth),
           }))
-          const rows = [...document.querySelectorAll('.desk-fallbacks tbody tr')].map((tr) =>
-            [...tr.querySelectorAll('td .desk-ellipsis')].map((s) => ({
+          const rows = [...document.querySelectorAll('.desk-fallbacks tbody tr')].map((tr) => ({
+            cols: [...tr.querySelectorAll('td .desk-ellipsis')].map((s) => ({
               text: s.textContent.trim(),
               sw: Math.ceil(s.scrollWidth),
               cw: Math.floor(s.clientWidth),
             })),
-          )
+            ver: (() => {
+              const v = tr.querySelector('.fallback-agent-ver')
+              return v ? { text: v.textContent.trim(), sw: Math.ceil(v.scrollWidth), cw: Math.floor(v.clientWidth) } : null
+            })(),
+          }))
           const aside = document.querySelector('.desk-aside.fallback-aside')
           const h2 = aside?.querySelector('h2')
           const h2Overflow = h2 ? Math.ceil(h2.scrollWidth) - Math.floor(h2.clientWidth) : 0
@@ -751,8 +755,16 @@ async function runBrowserChecks(bin) {
           assert.ok(th.sw <= th.cw + 1, `fallbacks ${lang} ${vp.w}: th truncated "${th.text}" sw=${th.sw} cw=${th.cw}`)
         }
         let fbSawCrossYear = false
-        for (const [idx, cols] of fbAudit.rows.entries()) {
-          // cols: [0]=Agent, [1]=Reason, [2]=First seen, [3]=Last seen
+        for (const [idx, row] of fbAudit.rows.entries()) {
+          const cols = row.cols
+          // cols: [0]=Agent name, [1]=Reason, [2]=First seen, [3]=Last seen; row.ver=second-line version
+          if (idx === 0) {
+            assert.equal(cols[0].text, 'Claude Code', `fallbacks ${lang} ${vp.w}: expected product name on line 1`)
+            assert.ok(row.ver && row.ver.text === '2.1.346-beta.20261215', `fallbacks ${lang} ${vp.w}: desktop table should show full beta version on line 2, got ${JSON.stringify(row.ver)}`)
+          }
+          if (row.ver) {
+            assert.ok(row.ver.sw <= row.ver.cw + 1, `fallbacks ${lang} ${vp.w} row ${idx} version overflowed "${row.ver.text}" sw=${row.ver.sw} cw=${row.ver.cw}`)
+          }
           if (/^\d{4}-12-31 /.test(cols[2].text)) fbSawCrossYear = true
           for (const [cIdx, col] of cols.entries()) {
             assert.ok(col.sw <= col.cw + 1, `fallbacks ${lang} ${vp.w} row ${idx} col ${cIdx} truncated "${col.text}" sw=${col.sw} cw=${col.cw}`)

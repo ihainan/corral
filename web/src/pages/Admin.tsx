@@ -3546,10 +3546,15 @@ export function AdminAuditPage() {
                             }
                           }}
                         >
-                          <td>
+                          <td className="fallback-agent-cell">
                             <span className="desk-ellipsis" title={agentFull}>
-                              {agentFull}
+                              {formatDiagnosticAgentName(r.agent)}
                             </span>
+                            {r.agent_version && (
+                              <span className="fallback-agent-ver mono" title={r.agent_version}>
+                                {r.agent_version}
+                              </span>
+                            )}
                           </td>
                           <td>
                             <span className="desk-ellipsis" title={`${reasonText} (${r.rule})`}>
