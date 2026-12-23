@@ -617,22 +617,28 @@ export function useDictation(opts: UseDictationOptions): DictationController {
     return () => document.removeEventListener('keydown', onKey, true)
   }, [state, handleEscape])
 
-  // Cleanup on unmount: always stop tracks, close AudioContext, abort in-flight request.
+  // Cleanup on real unmount or KeptBox disposal only: hiding an agent tab under
+  // React <Activity mode="hidden"> keeps active capture / in-flight transcription
+  // intact instead of cancelling handles behind a stale 'recording' reducer state.
+  const keptAudio = useWhenGone()
   useEffect(() => {
     aliveRef.current = true
-    return () => {
-      aliveRef.current = false
-      genRef.current++
-      clearTickTimer()
-      clearHintTimer()
-      startAbortRef.current?.abort()
-      startAbortRef.current = null
-      captureRef.current?.cancel()
-      captureRef.current = null
-      abortRef.current?.abort()
-      abortRef.current = null
-    }
-  }, [])
+    keptAudio.back()
+    return () =>
+      keptAudio.gone(() => {
+        aliveRef.current = false
+        genRef.current++
+        clearTickTimer()
+        clearHintTimer()
+        startAbortRef.current?.abort()
+        startAbortRef.current = null
+        captureRef.current?.cancel()
+        captureRef.current = null
+        abortRef.current?.abort()
+        abortRef.current = null
+        dispatch({ type: 'CANCEL' })
+      })
+  }, [keptAudio])
 
   return {
     config,

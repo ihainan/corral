@@ -4605,12 +4605,13 @@ export function ConversationView({
           </button>
         )}
       </div>
-      {!termShown && (() => {
-        const showTasks = convo.status === 'ready' && hasVisibleTasks(convo.tasks)
+      {(() => {
+        const showTasks = !termShown && convo.status === 'ready' && hasVisibleTasks(convo.tasks)
         const isAgy = convo.bind?.agent === 'agy'
         const isAgyPausedQueue = isAgy && (agent?.status === 'idle' || agent?.status === 'done')
         const hasAgyNoLogQueue = isAgy && convo.status === 'none' && (convo.queued?.length ?? 0) > 0
         const showQueue =
+          !termShown &&
           (convo.status === 'ready' || hasAgyNoLogQueue) &&
           shouldShowConvoQueue({
             convoStatus: convo.status,
@@ -4620,25 +4621,32 @@ export function ConversationView({
             queuedCount: convo.queued?.length ?? 0,
             queueHandoffActive,
           })
-        const showWaiting = !!(waits && !ask && convo.status === 'ready')
-        const showWaitingChildren = waitingChildren.length > 0
-        const hasScrollStrips = showTasks || showRunning || showQueue
-        const stripCount =
-          Number(showTasks) +
-          Number(showRunning) +
-          Number(showQueue) +
-          Number(showWaiting) +
-          Number(showWaitingChildren) +
-          Number(!!sendError) +
-          Number(!!model?.switchError)
+        const showWaiting = !termShown && !!(waits && !ask && convo.status === 'ready')
+        const showWaitingChildren = !termShown && waitingChildren.length > 0
+        const hasScrollStrips = !termShown && (showTasks || showRunning || showQueue)
+        const stripCount = termShown
+          ? 0
+          : Number(showTasks) +
+            Number(showRunning) +
+            Number(showQueue) +
+            Number(showWaiting) +
+            Number(showWaitingChildren) +
+            Number(!!sendError) +
+            Number(!!model?.switchError)
         const availH = paneH || (typeof window !== 'undefined' ? window.innerHeight : 900)
         const availW = paneW || (typeof window !== 'undefined' ? window.innerWidth : 1024)
-        const compactStrips = shouldCompactDockStrips(stripCount, availH, availW)
+        const compactStrips = !termShown && shouldCompactDockStrips(stripCount, availH, availW)
         const toggleStrip = (id: 'tasks' | 'running' | 'queue' | 'subwait') => (next: boolean) =>
           setOpenStrip(next ? id : null)
         return (
-      <div className={'convo-dock' + (compactStrips ? ' has-tight-strips' : '')}>
-        {away && convo.status === 'ready' && !isStandaloneEmptyState && (
+      <div
+        className={'convo-dock' + (compactStrips ? ' has-tight-strips' : '')}
+        hidden={termShown || undefined}
+        style={termShown ? { display: 'none' } : undefined}
+        inert={termShown || undefined}
+        aria-hidden={termShown || undefined}
+      >
+        {!termShown && away && convo.status === 'ready' && !isStandaloneEmptyState && (
           <div className="convo-latest-row">
             <button
               type="button"
@@ -4723,7 +4731,7 @@ export function ConversationView({
           />
         )}
         {/* Persistent error banners stay outside the scrollable strip stack directly above the composer so opening WaitingSubagentsBar never hides them. */}
-        {sendError && (
+        {!termShown && sendError && (
           <div className="convo-model-err-banner convo-send-err-banner" role="alert">
             <span>
               <TriangleAlert size={14} aria-hidden="true" />
@@ -4752,7 +4760,7 @@ export function ConversationView({
             )}
           </div>
         )}
-        {model?.switchError && (
+        {!termShown && model?.switchError && (
           <div className="convo-model-err-banner" role="alert">
             <span>
               <TriangleAlert size={14} aria-hidden="true" />
@@ -4766,7 +4774,7 @@ export function ConversationView({
           </div>
         )}
         {/* (Asked from the screen: also where its log is not read.) */}
-        {(convo.status === 'ready' || convo.status === 'none') && ask && (
+        {!termShown && (convo.status === 'ready' || convo.status === 'none') && ask && (
           <ShowTerminal.Provider value={onShowTerminal}>
             <AskDock>{ask}</AskDock>
           </ShowTerminal.Provider>
@@ -4781,8 +4789,10 @@ export function ConversationView({
             turnTokens={convo.meta?.turn_out}
           />
         )}
-        <ComposerSlotOf.Provider value={inWb ? setModelSlot : null}>{composer}</ComposerSlotOf.Provider>
-        {!inWb && runsAt(false)}
+        <ComposerHiddenCtx.Provider value={termShown}>
+          <ComposerSlotOf.Provider value={inWb && !termShown ? setModelSlot : null}>{composer}</ComposerSlotOf.Provider>
+        </ComposerHiddenCtx.Provider>
+        {!termShown && !inWb && runsAt(false)}
       </div>
         )
       })()}
@@ -6289,6 +6299,9 @@ function compactThreshold(window: number, agentKind?: string, observedPre?: numb
 // The composer's place for its pane's model (the workbench's): the page
 // builds the composer, the conversation it is put in fills this.
 const ComposerSlotOf = createContext<((el: HTMLElement | null) => void) | null>(null)
+// True while the inline terminal view hides the composer dock without
+// unmounting <ComposerBox> so uploads, dictation, and history overlays survive.
+export const ComposerHiddenCtx = createContext<boolean>(false)
 export function ComposerModelSlot({ shown }: { shown: boolean }) {
   const set = useContext(ComposerSlotOf)
   return set && shown ? <span className="composer-model" ref={set} /> : null // (hidden, as by is-held, is-asked, is-paneled: none)

@@ -328,6 +328,10 @@ export function StatusBar({ children }: { children?: ReactNode }) {
         if (visible) seen = true
       }
     }
+    const syncNow = () => {
+      if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
+      sync()
+    }
     const scheduleSync = () => {
       if (raf) return
       if (typeof requestAnimationFrame === 'function') {
@@ -337,7 +341,10 @@ export function StatusBar({ children }: { children?: ReactNode }) {
       }
     }
     sync()
-    const mo = new MutationObserver(scheduleSync)
+    // MutationObserver runs in a microtask right after React commits DOM changes
+    // (before paint), so running syncNow() eliminates 1-frame divider flashes.
+    // attributeFilter ignores data-wb-sep, preventing self-triggered loops.
+    const mo = new MutationObserver(syncNow)
     mo.observe(left, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] })
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleSync) : null
     ro?.observe(left)

@@ -1097,9 +1097,13 @@ export function __tickSideClockForTest(nextMs) {
   assert.equal(extraPrefetches, 0, 'PREFETCH_MOST=3 must not waterfall past top 3 on subsequent re-renders')
   assert.equal(prefetched.size, 3, 'total prefetched across 15 candidates stays capped at 3')
 
-  // Verify AgentsChat.tsx wires selectPrefetchTargets with focusedWorking guard.
+  // Verify AgentsChat.tsx wires selectPrefetchTargets with expanded focusedWorking guard.
   const agentsChatSrc = readSrc('src/pages/AgentsChat.tsx')
-  assert.match(agentsChatSrc, /const focusedWorking = !listing && cur\?\.row\?\.status === 'working'/)
+  assert.match(
+    agentsChatSrc,
+    /const focusedWorking =[\s\S]*?cur\.row\?\.status === 'working'[\s\S]*?curLive\?\.agentStatus === 'busy'[\s\S]*?curKept\?\.agentStatus === 'busy'/,
+    'focusedWorking must cover herdr row status, active live status, and kept convo status (tmux)',
+  )
   assert.match(agentsChatSrc, /selectPrefetchTargets\(\{[\s\S]*?focusedWorking,[\s\S]*?limit:\s*PREFETCH_MOST/)
 
   metrics.prefetch = {
@@ -1219,15 +1223,23 @@ ${statusItemCode}
   assert.equal(moDisconnects, 0)
   assert.equal(roDisconnects, 0)
 
-  // Add a middle item + fire multiple ResizeObserver bursts -> coalesced into 1 rAF!
+  // Add a middle item: MutationObserver calls syncNow() immediately (0-frame flash, before rAF)!
   rafQueue.clear()
   flushSync(() => setShowMid(true))
+  items = container.querySelectorAll('.wb-status-item')
+  assert.equal(items.length, 3)
+  assert.equal(items[0].hasAttribute('data-wb-sep'), false, 'first item has no sep immediately after DOM mutation')
+  assert.equal(items[1].hasAttribute('data-wb-sep'), true, 'new middle item gets data-wb-sep immediately before rAF')
+  assert.equal(items[2].hasAttribute('data-wb-sep'), true, 'last item keeps data-wb-sep immediately before rAF')
+  assert.equal(rafQueue.size, 0, 'MutationObserver syncNow does not queue a redundant rAF')
+
+  // Multiple ResizeObserver bursts coalesce into a single rAF!
   for (const ro of activeROs) {
     ro.trigger()
     ro.trigger()
     ro.trigger()
   }
-  assert.equal(rafQueue.size, 1, 'multiple MO + RO triggers coalesce into a single rAF')
+  assert.equal(rafQueue.size, 1, 'multiple ResizeObserver triggers coalesce into a single rAF')
   flushRafs()
   items = container.querySelectorAll('.wb-status-item')
   assert.equal(items.length, 3)
@@ -1465,6 +1477,31 @@ export const watchPushHosts = () => () => {}
     assert.ok(stringifyCalls >= 1, 'substantive fact change recomputes kept summary')
     assert.equal(convoMod.keptConvoState('sess-1', 'w1:p1')?.agentStatus, 'busy')
 
+    // P2-2: sameMeta must detect changes in model_name, version, auto_compact, auto_compact_by.
+    const metaBase = { model: 'claude-sonnet', model_name: 'Sonnet 4', version: '1.0', context: 1200, auto_compact: 180000, auto_compact_by: 'server' }
+    convoMod.remember('sess-1 w1:p1', 1, 10, merged.byseq, makeAnswer({ agent_status: 'idle', meta: metaBase }), snap)
+    for (const [field, nextVal] of [
+      ['model_name', 'Sonnet 4.5'],
+      ['version', '2.0'],
+      ['auto_compact', 150000],
+      ['auto_compact_by', 'default'],
+    ]) {
+      stringifyCalls = 0
+      convoMod.remember('sess-1 w1:p1', 1, 10, merged.byseq, makeAnswer({ agent_status: 'idle', meta: { ...metaBase, [field]: nextVal } }), snap)
+      assert.ok(stringifyCalls >= 1, `sameMeta must invalidate fast-path when meta.${field} changes`)
+      convoMod.remember('sess-1 w1:p1', 1, 10, merged.byseq, makeAnswer({ agent_status: 'idle', meta: metaBase }), snap)
+    }
+
+    // P2-3: noteOptimisticConvoTitle + empty-delta poll persists renamed title on first poll,
+    // then resumes 0 JSON.stringify on subsequent empty-delta polls.
+    convoMod.noteOptimisticConvoTitle('sess-1', 'w1:p1', 'Renamed Optimistically', 's-abc', Date.now())
+    stringifyCalls = 0
+    convoMod.remember('sess-1 w1:p1', 1, 10, merged.byseq, makeAnswer({ agent_status: 'idle', meta: metaBase }), snap)
+    assert.equal(agentsMod.readPersistedAgentTitle('s-abc'), 'Renamed Optimistically', 'empty-delta fast-path must persist optimistic renamed title')
+    stringifyCalls = 0
+    convoMod.remember('sess-1 w1:p1', 1, 10, merged.byseq, makeAnswer({ agent_status: 'idle', meta: metaBase }), snap)
+    assert.equal(stringifyCalls, 0, 'subsequent empty-delta poll after title persisted still does 0 JSON.stringify')
+
     metrics.conversationRemember = {
       empty_delta_polls: 20,
       empty_delta_json_stringify_calls: emptyDeltaStringify,
@@ -1473,7 +1510,221 @@ export const watchPushHosts = () => () => {}
     JSON.stringify = origStringify
   }
 
-  console.log('[step4] 5. agents.ts caching & conversation.ts empty-delta 0 JSON.stringify: PASS')
+  console.log('[step4] 5. agents.ts caching & conversation.ts empty-delta 0 JSON.stringify (+ P2-2/P2-3): PASS')
+}
+
+// ============================================================================
+// 6. Review R1 regressions: termShown preservation, clearDraftAndSend binding,
+//    useDictation KeptBox lifecycle, multi-file upload under Activity hidden,
+//    tmux baseKey+draftKey upgrade, Rewind authGen guard, P2-1 history askHides
+// ============================================================================
+{
+  const convoSrc = readSrc('src/terminal/Conversation.tsx')
+  const agentsChatSrc = readSrc('src/pages/AgentsChat.tsx')
+  const { migrateDraftOnKeyChange } = composerControllerMod
+  const { KeptView, keptBox, hideBox, letGoBox } = shownMod
+
+  // 6a. P1-1 & P1-2: Conversation keeps .convo-dock + ComposerHiddenCtx mounted under termShown,
+  // and clearDraftAndSend binds startCtl + startDraftKey + isDictationBusy without getDraft fallback.
+  assert.match(convoSrc, /export const ComposerHiddenCtx = createContext<boolean>\(false\)/, 'Conversation must export ComposerHiddenCtx')
+  assert.match(
+    convoSrc,
+    /<div\s+className=\{'convo-dock'[\s\S]*?hidden=\{termShown \|\| undefined\}[\s\S]*?inert=\{termShown \|\| undefined\}[\s\S]*?<ComposerHiddenCtx\.Provider value=\{termShown\}>[\s\S]*?<ComposerSlotOf\.Provider value=\{inWb && !termShown \? setModelSlot : null\}>\{composer\}<\/ComposerSlotOf\.Provider>/,
+    'Conversation must keep ComposerBox mounted inside hidden/inert .convo-dock when termShown is true',
+  )
+  assert.match(
+    agentsChatSrc,
+    /const clearDraftAndSend = \(\) => \{[\s\S]*?const startCtl = composerRef\.current[\s\S]*?const startDraftKey = draftKeyNow\.current[\s\S]*?startCtl\.isDictationBusy\(\)[\s\S]*?const liveCtl = composerRef\.current[\s\S]*?if \(!liveCtl \|\| liveCtl !== startCtl \|\| draftKeyNow\.current !== startDraftKey\) return[\s\S]*?liveCtl\.isDictationBusy\(\)/,
+    'clearDraftAndSend must bind controller instance + draftKey + dictation state without getDraft fallback',
+  )
+  assert.match(agentsChatSrc, /\{!composerHidden && panelOpen && \(\s*<PanelWindow/, 'hidden ComposerBox must not keep PanelWindow mounted')
+  assert.match(agentsChatSrc, /\{!composerHidden && showInlineLive && \(\s*<PanelWindow/, 'hidden ComposerBox must not keep inline live PanelWindow mounted')
+
+  // 6b. P1-3: Real useDictation.ts preserves active recording across <Activity mode="hidden">
+  // and cancels + resets cleanly on real letGoBox disposal.
+  let cancelCount = 0
+  let stopCount = 0
+  let transcribeCalls = 0
+  const fakeApiUrl = transpileToDataUrl(`
+export class ApiError extends Error {
+  constructor(status, code, message) { super(message || code); this.status = status; this.code = code }
+}
+`)
+  const fakeSpeechApiUrl = transpileToDataUrl(`
+export function useSpeechConfig() { return { available: true, language: 'auto', max_seconds: 120 } }
+export async function transcribeAudio() {
+  globalThis.__STEP4_TRANSCRIBE_CALLS__++
+  return { text: 'dictated after resume' }
+}
+`)
+  globalThis.__STEP4_TRANSCRIBE_CALLS__ = 0
+  globalThis.__STEP4_CAPTURE_CANCEL__ = () => { cancelCount++ }
+  globalThis.__STEP4_CAPTURE_STOP__ = () => { stopCount++ }
+  const fakeCaptureUrl = transpileToDataUrl(`
+export class CaptureError extends Error { constructor(c) { super(c); this.code = c } }
+export function classifyCaptureError() { return 'capture_failed' }
+export function isSpeechCaptureSupported() { return true }
+export async function startCapture() {
+  return {
+    samples: () => 16000,
+    onLevel: () => {},
+    onLimitReached: () => {},
+    onInterrupted: () => {},
+    stop: async () => {
+      globalThis.__STEP4_CAPTURE_STOP__()
+      return { blob: new Blob(['wav']), durationMs: 1800, isSilent: false }
+    },
+    cancel: () => { globalThis.__STEP4_CAPTURE_CANCEL__() },
+  }
+}
+`)
+  const speechLogicUrl = transpileToDataUrl(
+    readSrc('src/speech/logic.ts').replace(`from '../terminal/sendText'`, `from '${sendTextUrl}'`),
+  )
+  const speechWavUrl = transpileToDataUrl(readSrc('src/speech/wav.ts'))
+  const shownBridgeUrl = transpileToDataUrl(`
+export const useWhenGone = globalThis.__STEP4_SHOWN__.useWhenGone
+`)
+  globalThis.__STEP4_SHOWN__ = shownMod
+  const useDictationSrc = readSrc('src/speech/useDictation.ts')
+    .replace(/import\s+\{[^}]+\}\s+from\s+'react'/, `const { useCallback, useEffect, useReducer, useRef, useState } = globalThis.__STEP4_REACT__`)
+    .replace(`from '../api'`, `from '${fakeApiUrl}'`)
+    .replace(`from '../leaveGuard'`, `from '${leaveGuardStubUrl}'`)
+    .replace(`from '../shown'`, `from '${shownBridgeUrl}'`)
+    .replace(`from './api'`, `from '${fakeSpeechApiUrl}'`)
+    .replace(`from './capture'`, `from '${fakeCaptureUrl}'`)
+    .replace(`from './logic'`, `from '${speechLogicUrl}'`)
+    .replace(`from './wav'`, `from '${speechWavUrl}'`)
+  const useDictationMod = await import(transpileToDataUrl(useDictationSrc))
+
+  const dictBox = keptBox(false)
+  let latestDict = null
+  let insertedText = ''
+  let setDictHidden = null
+  function DictHost() {
+    const [hidden, setHidden] = useState(false)
+    setDictHidden = setHidden
+    return React.createElement(
+      KeptView.Provider,
+      { value: dictBox },
+      React.createElement(
+        Activity,
+        { mode: hidden ? 'hidden' : 'visible' },
+        React.createElement(DictInner),
+      ),
+    )
+  }
+  function DictInner() {
+    const fieldRef = useRef(null)
+    const d = useDictationMod.useDictation({
+      target: 'chat',
+      enabled: true,
+      userId: 1,
+      draftKey: 'agents dict-1',
+      draft: insertedText,
+      setDraft: (v) => { insertedText = v },
+      fieldRef,
+    })
+    latestDict = d
+    return React.createElement('div', { 'data-phase': d.state.phase })
+  }
+  const dictContainer = dom.document.createElement('div')
+  dom.document.body.appendChild(dictContainer)
+  const dictRoot = createRoot(dictContainer)
+  flushSync(() => dictRoot.render(React.createElement(DictHost)))
+
+  const settle = () => new Promise((r) => setTimeout(r, 25))
+  // Start recording -> let React 19 commit startCapture resolution -> verify recording.
+  flushSync(() => latestDict.toggle())
+  await settle()
+  assert.equal(latestDict.state.phase, 'recording', 'dictation enters recording phase')
+  assert.equal(latestDict.busy, true)
+
+  // Hide under <Activity mode="hidden">: must NOT cancel capture handle!
+  hideBox(dictBox, true)
+  flushSync(() => setDictHidden(true))
+  await settle()
+  assert.equal(cancelCount, 0, '<Activity mode="hidden"> must not cancel active recording handle')
+
+  // Resume and finish: handle is still intact, stop() and transcription succeed!
+  hideBox(dictBox, false)
+  flushSync(() => setDictHidden(false))
+  assert.equal(latestDict.state.phase, 'recording', 'resumed tab stays consistently in recording phase')
+  flushSync(() => latestDict.finish())
+  await settle()
+  assert.equal(stopCount, 1, 'finish() after Activity resume invokes intact capture handle stop()')
+  assert.equal(globalThis.__STEP4_TRANSCRIBE_CALLS__, 1, 'transcription completes after Activity resume')
+  assert.equal(insertedText, 'dictated after resume')
+
+  // Start another recording, hide, then dispose via letGoBox -> must cancel capture!
+  flushSync(() => latestDict.toggle())
+  await settle()
+  assert.equal(latestDict.state.phase, 'recording')
+  hideBox(dictBox, true)
+  flushSync(() => setDictHidden(true))
+  await settle()
+  assert.equal(cancelCount, 0)
+  letGoBox(dictBox)
+  assert.equal(cancelCount, 1, 'letGoBox disposal must cancel active capture handle')
+  flushSync(() => dictRoot.unmount())
+  dom.document.body.removeChild(dictContainer)
+
+  // Verify ComposerBox uses imperative pumpUploadsRef for multi-file uploads while hidden.
+  assert.match(agentsChatSrc, /const pumpUploadsRef = useRef<\(\) => void>\(\(\) => \{\}\)/, 'ComposerBox must pump queued uploads imperatively')
+  assert.match(agentsChatSrc, /queueMicrotask\(\(\) => pumpUploadsRef\.current\(\)\)/, 'completed upload must pump next queued file via microtask')
+
+  // 6c. P1-4: Simultaneous baseKey + draftKey upgrade (tmux pane-less -> concrete pane).
+  {
+    const store = new Map([['agents s1', 'unsent tmux draft']])
+    const moved = migrateDraftOnKeyChange({
+      prevKey: 'agents s1',
+      nextKey: 'agents s1 %3 %3',
+      baseKey: 'agents s1 %3',
+      prevBaseKey: 'agents s1',
+      allowBaseKeyUpgrade: true,
+      read: (k) => store.get(k) ?? '',
+      write: (k, v) => { store.set(k, v) },
+    })
+    assert.equal(moved, true, 'simultaneous baseKey+draftKey upgrade must migrate draft')
+    assert.equal(store.get('agents s1 %3 %3'), 'unsent tmux draft')
+    assert.equal(store.get('agents s1'), '')
+
+    // When allowBaseKeyUpgrade is false, unrelated baseKey switch must NOT leak drafts across agents.
+    const store2 = new Map([['agents s1', 'agent A draft']])
+    const blocked = migrateDraftOnKeyChange({
+      prevKey: 'agents s1',
+      nextKey: 'agents s2 %9',
+      baseKey: 'agents s2',
+      prevBaseKey: 'agents s1',
+      allowBaseKeyUpgrade: false,
+      read: (k) => store2.get(k) ?? '',
+      write: (k, v) => { store2.set(k, v) },
+    })
+    assert.equal(blocked, false, 'allowBaseKeyUpgrade=false must never migrate draft across unrelated agents')
+    assert.equal(store2.get('agents s2 %9') ?? '', '')
+    assert.equal(store2.get('agents s1'), 'agent A draft')
+  }
+
+  // 6d. P1-5: Rewind captures authGen() and guards onDone + Toast restore callback.
+  assert.match(
+    agentsChatSrc,
+    /const \[rewinding, setRewinding\] = useState<\(RewindTarget & \{ account: number \}\) \| null>\(null\)/,
+    'rewinding state must store account authGen snapshot',
+  )
+  assert.match(
+    agentsChatSrc,
+    /const accountAtRewind = rewinding\.account\s+if \(authGen\(\) !== accountAtRewind\) return[\s\S]*?run: \(\) => \{\s*if \(authGen\(\) !== accountAtRewind\) return/,
+    'Rewind onDone and Toast restore.run must both guard authGen() !== accountAtRewind',
+  )
+
+  // 6e. P2-1: Empty storedDraft + non-empty historyDraft keeps askHides false.
+  assert.match(
+    agentsChatSrc,
+    /const hasVisibleDraft = hasNonEmptyDraft \|\| hasHistoryOnlyDraft[\s\S]*?const askHides = !!\(waits && replyTo && !answered && \(convo\.status === 'ready' \|\| convo\.status === 'none'\) && !hasVisibleDraft && !hasActiveUpload\)/,
+    'askHides must account for non-empty historyDraft when storedDraft is empty',
+  )
+
+  console.log('[step4] 6. Review R1 regressions (P1-1..P1-5, P2-1..P2-3, P2-6): PASS')
 }
 
 console.log(JSON.stringify({ status: 'pass', metrics }, null, 2))

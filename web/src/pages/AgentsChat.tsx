@@ -1,5 +1,5 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
-import { memo, useCallback, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { memo, useCallback, useContext, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Unlink } from 'lucide-react'
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
@@ -51,7 +51,7 @@ import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDi
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
 import { agentWho, ChimeCounter, chime, countsOf } from '../terminal/chime'
-import { AgentList, AgentSidePane, BROADCAST_AGENTS, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, showConvoSidebar, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
+import { AgentList, AgentSidePane, BROADCAST_AGENTS, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerHiddenCtx, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, showConvoSidebar, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
 import { BroadcastDialog, type BroadcastTargetOption } from '../terminal/BroadcastDialog'
 import {
   broadcastIdentityFromBind,
@@ -2143,10 +2143,19 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // what is kept: opened, each shows at once. Once the one in front has had
   // its turn (a phone's list: none is in front). Each once a status: not
   // again while it stays so. Not a view of it: nothing is marked seen.
+  const [liveStatuses, setLiveStatuses] = useState<Record<string, ActivePaneLiveStatus>>({})
   const prefetched = useRef(new Set<string>())
   const curKey = cur?.key
   const listing = stack && screen === 'list'
-  const focusedWorking = !listing && cur?.row?.status === 'working'
+  const curKept = cur ? keptConvoState(cur.s.id, cur.pane) : undefined
+  const curLive = cur ? liveStatuses[cur.key] : undefined
+  const focusedWorking =
+    !listing &&
+    !!cur &&
+    (cur.row?.status === 'working' ||
+      curLive?.agentStatus === 'busy' ||
+      curKept?.agentStatus === 'busy' ||
+      !!sendingBy[cur.key])
   const mark = (e: Entry) => `${e.key} ${e.s.id} ${e.row?.status} ${e.row?.a.round ?? 0}`
   const want = selectPrefetchTargets({
     active,
@@ -2254,7 +2263,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return at !== undefined && Date.now() - at >= MISSING_MS
   }
   const [liveMarks, setLiveMarks] = useState<Record<string, LiveTabMark>>({})
-  const [liveStatuses, setLiveStatuses] = useState<Record<string, ActivePaneLiveStatus>>({})
   const onLiveStatus = useCallback((v: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => {
     if (!v) return
     setLiveStatuses((was) => {
@@ -6291,6 +6299,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const hasNonEmptyDraft = useSyncExternalStore(subscribeHasDraft, getHasNonEmptyDraft, getHasNonEmptyDraft)
   const composerRef = useRef<ComposerController | null>(null)
   const [hasActiveUpload, setHasActiveUpload] = useState(false)
+  const [hasHistoryOnlyDraft, setHasHistoryOnlyDraft] = useState(false)
   const alive = useRef(true)
   const kept = useWhenGone()
   useEffect(() => {
@@ -6772,9 +6781,11 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const clearDraftAndSend = () => {
     const b = convo.bind
     const curBlocker = activeBlocker
-    if (!b || !curBlocker || !curBlocker.digest || draftActionBusy) return
-    const textToSend = composerRef.current ? composerRef.current.getLatestDraft() : getDraft(draftKeyNow.current)
-    if (!textToSend.trim() || composerRef.current?.hasActiveUpload()) return
+    const startCtl = composerRef.current
+    if (!b || !curBlocker || !curBlocker.digest || draftActionBusy || !startCtl) return
+    const startDraftKey = draftKeyNow.current
+    const textToSend = startCtl.getLatestDraft()
+    if (!textToSend.trim() || startCtl.hasActiveUpload() || startCtl.isDictationBusy()) return
     const startBind = bindKey
     const startAccount = authGen()
     const expectedIdentity = broadcastIdentityFromBind(b, { terminalId: cur.row?.a.terminal_id })
@@ -6793,8 +6804,11 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         setBlocker((prev) => (prev && prev.bind === startBind ? null : prev))
         setDraftActionBusy('')
         if (!activeNow.current) return
-        const liveText = composerRef.current ? composerRef.current.getLatestDraft() : getDraft(draftKeyNow.current)
-        if (composerRef.current?.hasActiveUpload() || panelOpenNow.current || !liveText.trim()) return
+        const liveCtl = composerRef.current
+        if (!liveCtl || liveCtl !== startCtl || draftKeyNow.current !== startDraftKey) return
+        if (liveCtl.hasActiveUpload() || liveCtl.isDictationBusy() || panelOpenNow.current) return
+        const liveText = liveCtl.getLatestDraft()
+        if (!liveText.trim()) return
         void sendMessageRef.current(liveText, {
           fromComposer: true,
           ignoreClearedDraftBlocker: true,
@@ -7263,14 +7277,15 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     return () => clearTimeout(timer)
   }, [sentAt])
   // (The question's card in the box's place: the box, its stop too, out of sight.)
-  const askHides = !!(waits && replyTo && !answered && (convo.status === 'ready' || convo.status === 'none') && !hasNonEmptyDraft && !hasActiveUpload)
+  const hasVisibleDraft = hasNonEmptyDraft || hasHistoryOnlyDraft
+  const askHides = !!(waits && replyTo && !answered && (convo.status === 'ready' || convo.status === 'none') && !hasVisibleDraft && !hasActiveUpload)
   const stopPlacement = resolveComposerStopPlacement({
     pi,
     canPress,
     askHides,
     sending,
     sentAt,
-    hasDraft: hasNonEmptyDraft,
+    hasDraft: hasVisibleDraft,
     hasUpload: hasActiveUpload,
   })
   const stopNote = said?.what === 'stop' && said.bind === bindKey ? said.text : undefined
@@ -7908,6 +7923,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       sid={sid}
       hostId={cur.s.host_id}
       curKey={cur.key}
+      curPane={cur.pane}
       tabId={tabId}
       baseKey={baseKey}
       draftKey={draftKey}
@@ -7998,6 +8014,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       onOpenAttachment={(a) => (a.image ? (setViewSet(null), setViewing(a.path)) : setFilesAt(a.path))}
       onUploadingChange={onUploadingChange}
       onHasActiveUploadChange={setHasActiveUpload}
+      onHasHistoryOnlyDraftChange={setHasHistoryOnlyDraft}
     />
   )
 
@@ -8047,7 +8064,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   // tells it. While it is at rest (as the list says it): not a turn in
   // the middle (a check when asked, not a hold on it).
   const [forking, setForking] = useState<{ s: SessionInfo; kind: 'claude' | 'codex'; source: string; at?: string; rewind?: CodexRewind; dir: string; name: string; key: string } | null>(null)
-  const [rewinding, setRewinding] = useState<RewindTarget | null>(null)
+  const [rewinding, setRewinding] = useState<(RewindTarget & { account: number }) | null>(null)
   // (All of it: asked again as it is sent, of the list now — another
   // window may have set it to work meanwhile — review585-11.)
   const entriesNow = useRef(entries)
@@ -8729,6 +8746,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         messageId: entry.id,
         text,
         files: rewindEditedFiles(convo.entries, entry.id),
+        account: authGen(),
       })
     } else if (b?.agent === 'agy' && b.session && b.session !== NO_SESSION) {
       void sendMessage('/rewind', { fromComposer: false, putBackOnFail: false, queueIfBusy: false })
@@ -9288,6 +9306,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         hasDraft={shouldWarnRewindDraft(rewinding.draftKey === draftKey ? (composerRef.current ? composerRef.current.getLatestDraft() : getDraft(rewinding.draftKey)) : getDraft(rewinding.draftKey), rewinding.text)}
         onRefresh={() => convo.refresh()}
         onDone={(text, warning, restoredFiles, images, missingImages, origin) => {
+          const accountAtRewind = rewinding.account
+          if (authGen() !== accountAtRewind) return
           onInteract?.()
           const key = origin.draftKey
           const imgBatch = (images ?? [])
@@ -9312,6 +9332,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
               ? {
                   label: t('rewind.restoreDraft'),
                   run: () => {
+                    if (authGen() !== accountAtRewind) return
                     keepDraft(key, prevDraft)
                     if (draftKeyNow.current === key) {
                       composerRef.current?.clearHistoryOverlay()
@@ -9409,6 +9430,7 @@ interface ComposerBoxProps {
   sid: string
   hostId: number
   curKey: string
+  curPane?: string
   tabId?: string
   baseKey: string
   draftKey: string
@@ -9483,6 +9505,7 @@ interface ComposerBoxProps {
   onOpenAttachment: (a: { path: string; image: boolean }) => void
   onUploadingChange?: (tabId: string, active: boolean) => void
   onHasActiveUploadChange: (hasActive: boolean) => void
+  onHasHistoryOnlyDraftChange: (hasHistoryOnly: boolean) => void
 }
 
 // Isolated composer subtree: owns high-frequency draft text subscription,
@@ -9495,6 +9518,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     sid,
     hostId,
     curKey,
+    curPane,
     tabId,
     baseKey,
     draftKey,
@@ -9569,7 +9593,20 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     onOpenAttachment,
     onUploadingChange,
     onHasActiveUploadChange,
+    onHasHistoryOnlyDraftChange,
   } = props
+
+  const composerHidden = useContext(ComposerHiddenCtx)
+  const composerHiddenNow = useRef(composerHidden)
+  composerHiddenNow.current = composerHidden
+  const activeNow = useRef(active)
+  activeNow.current = active
+  const sidRef = useRef(sid)
+  sidRef.current = sid
+  const hostIdRef = useRef(hostId)
+  hostIdRef.current = hostId
+  const onHasActiveUploadChangeRef = useRef(onHasActiveUploadChange)
+  onHasActiveUploadChangeRef.current = onHasActiveUploadChange
 
   const draftKeyNow = useRef(draftKey)
   draftKeyNow.current = draftKey
@@ -9586,6 +9623,10 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
   const draft = historyDraft && historyDraft.key === draftKey ? historyDraft.text : storedDraft
   const draftNow = useRef(draft)
   draftNow.current = draft
+  const hasHistoryOnlyDraft = Boolean(!storedDraft.trim() && historyDraft && historyDraft.key === draftKey && historyDraft.text.trim())
+  useEffect(() => {
+    onHasHistoryOnlyDraftChange(hasHistoryOnlyDraft)
+  }, [hasHistoryOnlyDraft, onHasHistoryOnlyDraftChange])
   useEffect(() => {
     showDraft(draftKey, draft)
     return () => showDraft(draftKey, '')
@@ -9687,34 +9728,35 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
   // where the focus has gone somewhere since.)
   const panelWas = useRef(false)
   useEffect(() => {
-    if (panelWas.current && !panelOpen && hasKeyboardPointer() && (document.activeElement === document.body || !document.activeElement)) field.current?.focus({ preventScroll: true })
+    if (panelWas.current && !panelOpen && !composerHidden && hasKeyboardPointer() && (document.activeElement === document.body || !document.activeElement)) field.current?.focus({ preventScroll: true })
     panelWas.current = panelOpen
-  }, [panelOpen])
+  }, [panelOpen, composerHidden])
   // (Another agent picked with the keyboard, or the page back in front: its
   // box takes the keys, as the terminal's does. Not from a dialog over it.)
   useEffect(() => {
-    if (!kActive || !hasKeyboardPointer()) return
+    if (!kActive || composerHidden || !hasKeyboardPointer()) return
     const frame = requestAnimationFrame(() => {
       const at = document.activeElement
       if ((!at || at === document.body) && !modalShown()) field.current?.focus()
     })
     return () => cancelAnimationFrame(frame)
-  }, [kActive])
+  }, [kActive, composerHidden])
 
   // (From what finishes later — a file gone up, behind or not —: the box as it is now, not as it was when it began — review 8.)
   const insertNow = useRef<{ key: string; insert: (text: string) => void } | null>(null)
   const insert = (text: string) => {
     const el = field.current
-    // (No box — its tab behind —: the draft as kept, not as last drawn — one gone through history then shown — review 10.)
-    const d = el ? el.value : getDraft(draftKeyNow.current)
+    const canUseField = !!el && !composerHiddenNow.current && activeNow.current
+    // (No box — its tab behind or inline terminal in front —: the draft as kept, not as last drawn — one gone through history then shown — review 10.)
+    const d = canUseField ? el.value : getDraft(draftKeyNow.current)
     // (Where the person is typing; else — a file come up after a tap elsewhere, a retry — at its end.)
-    const typing = !!el && document.activeElement === el
+    const typing = canUseField && document.activeElement === el
     const a = typing ? el.selectionStart : d.length
     const b = typing ? el.selectionEnd : a
     setDraft(d.slice(0, a) + text + d.slice(b))
     requestAnimationFrame(() => {
       const f = field.current
-      if (!f) return
+      if (!f || composerHiddenNow.current || !activeNow.current) return
       // (Not taken from where the person went meanwhile, an answer's box say: only from the composer, or nowhere.)
       const at = document.activeElement
       if (at && at !== document.body && !f.closest('.composer')?.contains(at)) return
@@ -9726,28 +9768,29 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
 
   // Files (picked, pasted, dropped) go up to the host one at a time, each
   // path then put in the draft for the agent to read.
-  const [ups, setUpsRaw] = useState<(Going & { file: File; forKey: string; abort?: AbortController })[]>([])
-  const upsRef = useRef(ups)
-  upsRef.current = ups
+  type UploadItem = Going & { file: File; forKey: string; abort?: AbortController }
+  const [ups, setUpsRaw] = useState<UploadItem[]>([])
+  const upsRef = useRef<UploadItem[]>(ups)
   const tabIdRef = useRef(tabId)
   const onUploadingChangeRef = useRef(onUploadingChange)
   onUploadingChangeRef.current = onUploadingChange
   const composerAlive = useRef(true)
   const upAbort = useRef<AbortController | null>(null)
-  const setUps = useCallback((nextOrFn: (Going & { file: File; forKey: string; abort?: AbortController })[] | ((prev: (Going & { file: File; forKey: string; abort?: AbortController })[]) => (Going & { file: File; forKey: string; abort?: AbortController })[])) => {
-    setUpsRaw((prev) => {
-      const next = typeof nextOrFn === 'function' ? nextOrFn(prev) : nextOrFn
-      upsRef.current = next
-      const tid = tabIdRef.current
-      if (tid) {
-        const hasActive = next.some((u) => u.state === 'wait' || u.state === 'going')
-        queueMicrotask(() => {
-          onUploadingChangeRef.current?.(tid, composerAlive.current && upsRef.current.some((u) => u.state === 'wait' || u.state === 'going'))
-        })
-        if (hasActive) onUploadingChangeRef.current?.(tid, true)
-      }
-      return next
-    })
+  const setUps = useCallback((nextOrFn: UploadItem[] | ((prev: UploadItem[]) => UploadItem[])) => {
+    // Compute against upsRef synchronously so multi-file queue progression
+    // keeps advancing even while React defers state updaters under <Activity mode="hidden">.
+    const next = typeof nextOrFn === 'function' ? nextOrFn(upsRef.current) : nextOrFn
+    upsRef.current = next
+    setUpsRaw(next)
+    const hasActive = next.some((u) => u.state === 'wait' || u.state === 'going')
+    onHasActiveUploadChangeRef.current(hasActive)
+    const tid = tabIdRef.current
+    if (tid) {
+      queueMicrotask(() => {
+        onUploadingChangeRef.current?.(tid, composerAlive.current && upsRef.current.some((u) => u.state === 'wait' || u.state === 'going'))
+      })
+      if (hasActive) onUploadingChangeRef.current?.(tid, true)
+    }
   }, [])
   useEffect(() => {
     const prevTid = tabIdRef.current
@@ -9760,12 +9803,6 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     }
   }, [tabId])
   const up = ups.find((u) => u.state !== 'failed') ?? null // (still to go up: sending waits)
-  const hasUp = !!up
-  const upNow = useRef(up)
-  upNow.current = up
-  useEffect(() => {
-    onHasActiveUploadChange(hasUp)
-  }, [hasUp, onHasActiveUploadChange])
   const upN = useRef(0)
   const fileRef = useRef<HTMLInputElement>(null)
   const kept = useWhenGone()
@@ -9781,14 +9818,24 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
       kept.gone(() => {
         composerAlive.current = false
         upAbort.current?.abort()
+        upsRef.current = []
         if (tabIdRef.current) onUploadingChangeRef.current?.(tabIdRef.current, false)
         offTransferRef.current?.()
         offTransferRef.current = null
       })
   }, [kept])
   const lastKey = useRef(draftKey)
+  const lastBaseKey = useRef(baseKey)
+  const lastSid = useRef(sid)
+  const lastPane = useRef(curPane)
   useEffect(() => {
     const was = lastKey.current
+    const wasBase = lastBaseKey.current
+    const wasSid = lastSid.current
+    const wasPane = lastPane.current
+    lastBaseKey.current = baseKey
+    lastSid.current = sid
+    lastPane.current = curPane
     if (was === draftKey) return
     lastKey.current = draftKey
     histPos.current = null
@@ -9802,13 +9849,15 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
       prevKey: was,
       nextKey: draftKey,
       baseKey,
+      prevBaseKey: wasBase,
+      allowBaseKeyUpgrade: wasSid === sid && wasPane === undefined && curPane !== undefined,
       read: getDraft,
       write: keepDraft,
       clearSlash: unslash,
       hadSlashPut: hadSlash,
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftKey])
+  }, [draftKey, baseKey, sid, curPane])
   useEffect(
     () => () => {
       // (Another agent shown: drop only the history browsing overlay; stored
@@ -9818,6 +9867,49 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     },
     [],
   )
+  // Imperative upload queue pump so queued files #2..N keep advancing even while
+  // React defers useEffect under <Activity mode="hidden"> or inline terminal view.
+  const pumpUploadsRef = useRef<() => void>(() => {})
+  pumpUploadsRef.current = () => {
+    if (!composerAlive.current) return
+    const curUps = upsRef.current
+    if (curUps.some((u) => u.state === 'going')) return
+    const u = curUps.find((x) => x.state === 'wait')
+    if (!u) return
+    if (lastKey.current !== u.forKey) {
+      setUps((l) => l.filter((x) => x.forKey === lastKey.current))
+      queueMicrotask(() => pumpUploadsRef.current())
+      return
+    }
+    const abort = new AbortController()
+    upAbort.current = abort
+    const mine = (f: (x: UploadItem) => UploadItem | null) => setUps((l) => l.flatMap((x) => (x.id === u.id ? (f(x) ?? []) : [x])))
+    mine((x) => ({ ...x, state: 'going', p: 0, error: undefined, abort }))
+    const uploadSid = sidRef.current
+    const uploadHostId = hostIdRef.current
+    uploadFile(uploadSid, u.file, (p) => mine((x) => ({ ...x, p })), abort.signal).then(
+      (r) => {
+        if (!composerAlive.current) return
+        mine(() => null)
+        const quoted = r.prefix === '@' ? geminiPath(r.path) : shellPath(r.path)
+        if (lastKey.current === u.forKey) {
+          // (In the draft as a label, a chip over the box; sent as the path.)
+          const into = insertNow.current
+          if (into && into.key === u.forKey) {
+            if (quoted) into.insert(attach(u.file, r.path, quoted, uploadHostId) + ' ')
+            else onToastRef.current(r.path)
+          }
+        }
+        queueMicrotask(() => pumpUploadsRef.current())
+      },
+      (e) => {
+        if (!composerAlive.current) return
+        if (e instanceof ApiError && e.code === 'aborted') mine(() => null) // (taken out, or another agent shown)
+        else mine((x) => ({ ...x, state: 'failed', error: errorText(e), abort: undefined }))
+        queueMicrotask(() => pumpUploadsRef.current())
+      },
+    )
+  }
   const upload = useCallback((files: File[]) => {
     if (files.length) onInteractRef.current?.()
     const forKey = draftKeyNow.current // (its path is for this agent's draft only)
@@ -9828,55 +9920,35 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
         return { id: ++upN.current, name, image: /^image\//.test(f.type) || PICTURE_PATH.test(name), size: f.size, p: 0, state: 'wait' as const, file: f, forKey }
       }),
     ])
+    queueMicrotask(() => pumpUploadsRef.current())
   }, [setUps])
-  // (The next one up, once none is going.)
   useEffect(() => {
-    if (ups.some((u) => u.state === 'going')) return
-    const u = ups.find((x) => x.state === 'wait')
-    if (!u) return
-    if (lastKey.current !== u.forKey) return setUps((l) => l.filter((x) => x.forKey === lastKey.current))
-    const abort = new AbortController()
-    upAbort.current = abort
-    const mine = (f: (x: (typeof ups)[number]) => (typeof ups)[number] | null) => setUps((l) => l.flatMap((x) => (x.id === u.id ? (f(x) ?? []) : [x])))
-    mine((x) => ({ ...x, state: 'going', p: 0, error: undefined, abort }))
-    uploadFile(sid, u.file, (p) => mine((x) => ({ ...x, p })), abort.signal).then(
-      (r) => {
-        if (!composerAlive.current) return
-        mine(() => null)
-        const quoted = r.prefix === '@' ? geminiPath(r.path) : shellPath(r.path)
-        if (lastKey.current !== u.forKey) return
-        // (In the draft as a label, a chip over the box; sent as the path.)
-        const into = insertNow.current
-        if (!into || into.key !== u.forKey) return
-        if (quoted) into.insert(attach(u.file, r.path, quoted, hostId) + ' ')
-        else onToastRef.current(r.path)
-      },
-      (e) => {
-        if (!composerAlive.current) return
-        if (e instanceof ApiError && e.code === 'aborted') return mine(() => null) // (taken out, or another agent shown)
-        mine((x) => ({ ...x, state: 'failed', error: errorText(e), abort: undefined }))
-      },
-    )
-  }, [ups, sid, hostId, setUps])
-  const retryUp = (id: number) => setUps((l) => l.map((x) => (x.id === id ? { ...x, state: 'wait', p: 0, error: undefined } : x)))
-  const cancelUp = (id: number) =>
+    pumpUploadsRef.current()
+  }, [ups, sid, hostId])
+  const retryUp = (id: number) => {
+    setUps((l) => l.map((x) => (x.id === id ? { ...x, state: 'wait', p: 0, error: undefined } : x)))
+    queueMicrotask(() => pumpUploadsRef.current())
+  }
+  const cancelUp = (id: number) => {
     setUps((l) => {
       l.find((x) => x.id === id)?.abort?.abort()
       return l.filter((x) => x.id !== id)
     })
+    queueMicrotask(() => pumpUploadsRef.current())
+  }
 
   // Expose imperative controller so AgentChat can read/update/focus drafts
   // without subscribing to high-frequency draft text.
   useImperativeHandle(
     controllerRef,
     () => ({
-      getLatestDraft: () => (field.current ? field.current.value : draftNow.current),
+      getLatestDraft: () => (field.current && !composerHiddenNow.current ? field.current.value : draftNow.current),
       setDraft,
       setDraftAndFocusEnd: (text: string) => {
         setDraft(text)
         requestAnimationFrame(() => {
           const el = field.current
-          if (!el) return
+          if (!el || composerHiddenNow.current) return
           el.focus()
           el.selectionStart = el.selectionEnd = text.length
         })
@@ -9891,12 +9963,13 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
       },
       getHistoryPos: () => histPos.current,
       focus: (opts?: FocusOptions) => {
+        if (composerHiddenNow.current) return
         field.current?.focus(opts)
       },
       focusAt: (pos: number, expectedKey?: string) => {
         requestAnimationFrame(() => {
           const el = field.current
-          if (!el || (expectedKey !== undefined && draftKeyNow.current !== expectedKey)) return
+          if (!el || composerHiddenNow.current || (expectedKey !== undefined && draftKeyNow.current !== expectedKey)) return
           el.focus()
           el.selectionStart = el.selectionEnd = pos
         })
@@ -9904,16 +9977,17 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
       focusAtEnd: () => {
         requestAnimationFrame(() => {
           const f = field.current
-          if (!f) return
+          if (!f || composerHiddenNow.current) return
           f.focus()
           f.setSelectionRange(f.value.length, f.value.length)
         })
       },
       focusIfUnfocused: () => {
+        if (composerHiddenNow.current) return
         const at = document.activeElement
         if (!at || at === document.body || at === field.current) field.current?.focus()
       },
-      isFocused: () => document.activeElement === field.current,
+      isFocused: () => !composerHiddenNow.current && document.activeElement === field.current,
       insert: (text: string) => {
         const into = insertNow.current
         if (into) into.insert(text)
@@ -9923,7 +9997,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
         }
       },
       uploadFiles: upload,
-      hasActiveUpload: () => !!upNow.current,
+      hasActiveUpload: () => upsRef.current.some((u) => u.state !== 'failed'),
       isDictationBusy: () => dictationBusyRef.current,
     }),
     [setDraft, showSent, upload],
@@ -9964,7 +10038,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
   // (With a keyboard and room for it, the keys of what its two buttons did — gone there: T3 Code's way, the person's ask of 11-23.)
   const keysSaid = !steers && fieldW >= 480 && matchMedia(KEYED_COMPOSER).matches // (as the buttons go: the same query — a touch laptop used with its trackpad too)
   const placeholder = suggestion ?? (to ? t(steers ? 'convo.toPlaceholderSteer' : keysSaid ? 'convo.toPlaceholderKeys' : 'convo.toPlaceholder') : t('term.composerPlaceholder'))
-  useComposerFit(field, draft, placeholder, !!fieldEl)
+  useComposerFit(field, draft, placeholder, !!fieldEl && !composerHidden)
 
   const hasComposerText = Boolean(draft.trim() && !up)
   const stopPlacement = resolveComposerStopPlacement({
@@ -10015,7 +10089,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
       )}
       {/* (Something written while it works: what will become of it, said while it is typed — the placeholder that said so is gone by then.) */}
       {!blocked && draft.trim() && agentStatus === 'working' && <p className="agents-chat-why is-note is-queue-hint">{t(steers ? 'convo.steerNote' : 'convo.queueNote')}</p>}
-      {panelOpen && (
+      {!composerHidden && panelOpen && (
         <PanelWindow
           key={bindKey}
           sid={sid}
@@ -10042,7 +10116,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           onClose={onDismissBlocker}
         />
       )}
-      {showInlineLive && (
+      {!composerHidden && showInlineLive && (
         <PanelWindow
           key={'live ' + bindKey}
           sid={sid}

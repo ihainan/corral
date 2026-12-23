@@ -58,12 +58,14 @@ export function migrateDraftOnKeyChange(opts: {
   prevKey: string
   nextKey: string
   baseKey: string
+  prevBaseKey?: string
+  allowBaseKeyUpgrade?: boolean
   read: (k: string) => string
   write: (k: string, text: string) => void
   clearSlash?: (text: string) => string | null
   hadSlashPut?: boolean
 }): boolean {
-  const { prevKey, nextKey, baseKey, read, write, clearSlash, hadSlashPut } = opts
+  const { prevKey, nextKey, baseKey, prevBaseKey, allowBaseKeyUpgrade, read, write, clearSlash, hadSlashPut } = opts
   if (prevKey === nextKey) return false
   if (hadSlashPut && clearSlash) {
     const left = clearSlash(read(prevKey))
@@ -78,6 +80,17 @@ export function migrateDraftOnKeyChange(opts: {
     write(nextKey, read(prevKey))
     write(prevKey, '')
     return true
+  }
+  // Same mounted AgentChat carried across a tmux pane-less -> concrete pane
+  // upgrade (convoCarry / nextViewIdentity) where both baseKey and draftKey
+  // advance simultaneously.
+  if (allowBaseKeyUpgrade && prevBaseKey && prevBaseKey !== baseKey && !read(nextKey)) {
+    const srcKey = read(prevKey) ? prevKey : read(prevBaseKey) ? prevBaseKey : ''
+    if (srcKey) {
+      write(nextKey, read(srcKey))
+      write(srcKey, '')
+      return true
+    }
   }
   return false
 }

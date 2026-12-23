@@ -690,6 +690,9 @@ function remember(
   ) {
     prev.at = at
     prev.summary.at = at
+    if (prev.summary.title && prev.summary.bind?.session) {
+      persistAgentTitle(prev.summary.bind.session, prev.summary.title)
+    }
     kept.delete(key)
     kept.set(key, prev)
     return
@@ -929,7 +932,29 @@ const sameBind = (a?: ConvoBind, b?: ConvoBind) =>
   a === b || (!!a && !!b && a.pane === b.pane && a.terminal_id === b.terminal_id && a.pid === b.pid && a.start === b.start && a.session === b.session && a.session_name === b.session_name && a.title === b.title && a.agent === b.agent && a.via === b.via && a.auth === b.auth)
 
 const sameMeta = (a?: ConvoMeta, b?: ConvoMeta) =>
-  a === b || (!!a && !!b && a.model === b.model && a.model_source === b.model_source && a.mode === b.mode && a.collab === b.collab && a.approvals_reviewer === b.approvals_reviewer && a.effort === b.effort && a.branch === b.branch && a.forked === b.forked && a.history_partial === b.history_partial && a.context === b.context && a.window === b.window && a.window_by === b.window_by && sameJsonValue(a.cost, b.cost) && sameJsonValue(a.quota, b.quota) && sameJsonValue(a.answer, b.answer) && a.turn_out === b.turn_out)
+  a === b ||
+  (!!a &&
+    !!b &&
+    a.model === b.model &&
+    a.model_name === b.model_name &&
+    a.model_source === b.model_source &&
+    a.version === b.version &&
+    a.mode === b.mode &&
+    a.collab === b.collab &&
+    a.approvals_reviewer === b.approvals_reviewer &&
+    a.effort === b.effort &&
+    a.branch === b.branch &&
+    a.forked === b.forked &&
+    a.history_partial === b.history_partial &&
+    a.context === b.context &&
+    a.window === b.window &&
+    a.window_by === b.window_by &&
+    a.auto_compact === b.auto_compact &&
+    a.auto_compact_by === b.auto_compact_by &&
+    sameJsonValue(a.cost, b.cost) &&
+    sameJsonValue(a.quota, b.quota) &&
+    sameJsonValue(a.answer, b.answer) &&
+    a.turn_out === b.turn_out)
 
 const POLL = 2000
 const RETRY = 5000
