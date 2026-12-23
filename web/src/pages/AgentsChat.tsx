@@ -26,7 +26,7 @@ import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { CorraldSideBannerContext, useCorraldHintController } from '../components/CorraldHintBanner'
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
 import { HostHistoryDialog, hostHistorySupported } from '../terminal/hostHistory'
-import { CardNotice, useClaudeCard, type ClaudeCard } from '../terminal/cardNotice'
+import { CardNotice, invalidateClaudeCardScope, useClaudeCard, type ClaudeCard } from '../terminal/cardNotice'
 import { attachedIn, getDraft, keepDraft, keepPaste, keepSent, keptSent, showDraft, subscribeDraftKey, unsendable } from '../terminal/drafts'
 import { canUpgradePaneLessDraftKey, migrateDraftOnKeyChange, resolveComposerNonEmpty, selectPrefetchTargets, type ComposerController } from '../terminal/composerController'
 import { buildAgentHistory, composerHistoryKeyDirection, stepComposerHistory } from '../terminal/composerHistory'
@@ -73,7 +73,7 @@ import { useCode } from '../terminal/CodeDialog'
 import { isLogPic, logPic, lookAt, PictureDialog, useDownload } from '../terminal/picture'
 import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
 import { attach, ATTACH_LABEL, attachHostImages, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
-import { answerable, asking, callOut, fetchConversationBind, keptConvoState, keptEndedCmds, keptScreen, noteOptimisticConvoTitle, useConversation, useKeptConvoVersion, type ConvoBind, type ConvoEntry, type ConvoPermissionRequest } from '../terminal/conversation'
+import { answerable, asking, callOut, fetchConversationBind, keptConvoState, keptEndedCmds, keptScreen, noteOptimisticConvoTitle, onForgetConversations, useConversation, useKeptConvoVersion, type ConvoBind, type ConvoEntry, type ConvoPermissionRequest } from '../terminal/conversation'
 import { questionText, waitKindLabel } from '../terminal/askText'
 import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
@@ -86,7 +86,7 @@ import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { isCommand, matchMergedSent, queueRows, recentUserEntrySlice, sameMessage, sameSubmissionMessage } from '../terminal/sentSeen'
-import { DRAWN_MAX, selectDrawnTabEvictions } from '../terminal/convoPerf'
+import { clearDrawnViewPool, DRAWN_MAX, PREVIEW_POOL_MAX, reconcileDrawnViewPool, type DrawnViewSlot, type VisibleViewRequest } from '../terminal/convoPerf'
 import { buildTerminalUrlFromChat } from '../terminal/viewSwitch'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
 import { classifyConvoExit, isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
@@ -1671,22 +1671,47 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, unresolved, pickIsFront, pick?.explicit])
-  type Drawn = { tabId: string; el: ReactNode; key: string; seen: number; box: KeptBox }
-  // (The kept views as last put on the page, keyed strictly by `tabId` (never groupId)
-  // so splitting, cross-group moves, and collapsing preserve live React state & in-flight uploads.)
+  type Drawn = DrawnViewSlot<ReactNode, KeptBox>
+  // (The kept views as last put on the page, keyed by stable `slotId` across
+  // visible tabs, hidden pinned tabs, and the small-capacity preview warm pool
+  // so preview A <-> B toggling, splits, cross-group moves, and convoCarry
+  // pane upgrades preserve live React state, in-flight uploads, and dictation.)
   const drawn = useRef(new Map<string, Drawn>())
-  const drawing = useRef<{ next: Map<string, Drawn>; gone: KeptBox[]; visibleIds: Set<string> } | null>(null)
+  const drawnSlotSeq = useRef(0)
+  const drawnAuthSig = useRef(`${user}\0${authGen()}`)
+  const drawing = useRef<{ next: Map<string, Drawn>; gone: KeptBox[]; visibleIds: Set<string>; removedSlotIds: string[] } | null>(null)
   useLayoutEffect(() => {
     const w = drawing.current
     if (!w) return
     drawn.current = w.next
+    for (const slotId of w.removedSlotIds) {
+      protectedSlotIdsRef.current.delete(slotId)
+      viewIdentity.current.delete(slotId)
+    }
     for (const [k, v] of w.next) hideBox(v.box, !w.visibleIds.has(k))
     for (const b of w.gone) letGoBox(b)
   })
+  // Immediately dispose every kept view & warm-pool slot on auth change / logout / forgetConversations.
+  useEffect(() => {
+    const clearPool = () => {
+      const gone = clearDrawnViewPool(drawn.current)
+      protectedSlotIdsRef.current.clear()
+      viewIdentity.current.clear()
+      for (const b of gone) letGoBox(b)
+    }
+    const offAuth = onAuthChange(clearPool)
+    const offForget = onForgetConversations(clearPool)
+    return () => {
+      offAuth()
+      offForget()
+    }
+  }, [])
   // (The page itself going — wider or narrower than 700, a sign-out —: each kept view let go with it.)
   useLayoutEffect(
     () => () => {
-      for (const v of drawn.current.values()) letGoBox(v.box)
+      const gone = clearDrawnViewPool(drawn.current)
+      protectedSlotIdsRef.current.clear()
+      for (const b of gone) letGoBox(b)
     },
     [],
   )
@@ -3279,20 +3304,20 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
   }
 
-  const uploadingTabIdsRef = useRef(new Set<string>())
+  const protectedSlotIdsRef = useRef(new Set<string>())
   const [, bumpUploadEvict] = useReducer((x: number) => x + 1, 0)
-  const handleTabUploadingChange = useCallback((tabId: string, uploading: boolean) => {
-    const set = uploadingTabIdsRef.current
-    const had = set.has(tabId)
-    if (uploading === had) return
-    if (uploading) {
-      set.add(tabId)
+  const handleTabUploadingChange = useCallback((protectId: string, protectedNow: boolean) => {
+    const set = protectedSlotIdsRef.current
+    const had = set.has(protectId)
+    if (protectedNow === had) return
+    if (protectedNow) {
+      set.add(protectId)
     } else {
-      set.delete(tabId)
+      set.delete(protectId)
       if (drawn.current.size > DRAWN_MAX) bumpUploadEvict()
     }
   }, [])
-  const renderGroupContent = (g: AgentTabGroup<AgentTab>, gEntry: Entry | undefined, gFrontTab: AgentTab | undefined): ReactNode => {
+  const renderGroupContent = (g: AgentTabGroup<AgentTab>, gEntry: Entry | undefined, gFrontTab: AgentTab | undefined, viewSlotId?: string): ReactNode => {
     const isFocused = g.id === focusedGroup.id
     const ownsSidebar = g.id === sidebarOwnerGroupId
     const gView = gFrontTab ? tabViewById.get(gFrontTab.id) : undefined
@@ -3618,17 +3643,19 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       )
     }
     const k = gEntry.key
-    const ident = nextViewIdentity(viewIdentity.current.get(g.id), gEntry.s.id, gEntry.pane, k)
-    viewIdentity.current.set(g.id, ident)
+    const identKey = viewSlotId ?? g.id
+    const ident = nextViewIdentity(viewIdentity.current.get(identKey), gEntry.s.id, gEntry.pane, k)
+    viewIdentity.current.set(identKey, ident)
     const siblingGroup = isSplitVisible ? visibleGroups.find((x) => x.id !== g.id) : undefined
     const siblingEntry = siblingGroup ? groupEntries.get(siblingGroup.id) : undefined
     const siblingFrontTab = siblingGroup?.tabs.find((x) => x.id === siblingGroup.front)
     const chatTabId = !stack && gFrontTab && gEntry ? (g.tabs.find((x) => x.key === gEntry.key)?.id ?? gFrontTab.id) : gFrontTab?.id
+    const chatProtectId = viewSlotId ?? chatTabId
     return (
       <AgentChat
         key={ident.view + ' ' + gEntry.s.id}
         cur={gEntry}
-        tabId={chatTabId}
+        tabId={chatProtectId}
         onUploadingChange={handleTabUploadingChange}
         entries={entries}
         all={sessions ?? []}
@@ -3693,63 +3720,80 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     )
   }
 
-  // Kept conversation views (<Activity>), keyed strictly by `tabId` and rendered
+  // Kept conversation views (<Activity>), keyed by stable `slotId` and rendered
   // in a single flat pool inside `.agent-groups` (positioned into slot 0 or slot 1
-  // via CSS Grid). Moving a tab across groups, splitting, or collapsing never
-  // unmounts the view or cancels in-flight uploads.
-  const next = new Map(drawn.current)
-  const goneBoxes: KeptBox[] = []
-  const visibleIds = new Set<string>()
-  const visibleSlotByTabId = new Map<string, { slotIndex: number; groupId: string; isFocused: boolean; node: ReactNode }>()
-  const activeBodyByGroup = new Map<string, { tabId: string | null; node: ReactNode }>()
-  const letGo = (tabId: string) => {
-    const d = next.get(tabId)
-    if (d) goneBoxes.push(d.box)
-    next.delete(tabId)
-    uploadingTabIdsRef.current.delete(tabId)
+  // via CSS Grid). Includes a small-capacity LRU warm pool (PREVIEW_POOL_MAX = 2)
+  // for preview-replaced views while preserving convoCarry upgrades, split/pin
+  // claims, upload/dictation protection, and full auth-switch reset.
+  const curAuthSig = `${user}\0${authGen()}`
+  const authResetBoxes: KeptBox[] = []
+  if (drawnAuthSig.current !== curAuthSig) {
+    drawnAuthSig.current = curAuthSig
+    authResetBoxes.push(...clearDrawnViewPool(drawn.current))
+    protectedSlotIdsRef.current.clear()
+    viewIdentity.current.clear()
   }
+
+  const activeBodyByGroup = new Map<string, { tabId: string | null; node: ReactNode }>()
+  const visibleRequests: VisibleViewRequest<ReactNode>[] = []
+  const visibleGroupMetaByTabId = new Map<string, { slotIndex: number; groupId: string; isFocused: boolean }>()
 
   for (let idx = 0; idx < visibleGroups.length; idx++) {
     const g = visibleGroups[idx]
     const gEntry = groupEntries.get(g.id)
     const gFrontTab = g.tabs.find((x) => x.id === g.front)
-    const node = renderGroupContent(g, gEntry, gFrontTab)
     const matchedTabId = !stack && gFrontTab && gEntry ? (g.tabs.find((x) => x.key === gEntry.key)?.id ?? gFrontTab.id) : null
-    activeBodyByGroup.set(g.id, { tabId: matchedTabId, node })
     if (matchedTabId && gEntry) {
-      visibleIds.add(matchedTabId)
-      visibleSlotByTabId.set(matchedTabId, { slotIndex: idx, groupId: g.id, isFocused: g.id === focusedGroup.id, node })
-      const d = next.get(matchedTabId)
-      const entrySig = gEntry.key + ' ' + gEntry.s.id
-      const same = !!d && d.key === entrySig
-      if (d && !same) letGo(matchedTabId)
-      const box = same ? d!.box : keptBox()
-      next.set(matchedTabId, { tabId: matchedTabId, el: node, key: entrySig, seen: Date.now(), box })
+      visibleGroupMetaByTabId.set(matchedTabId, { slotIndex: idx, groupId: g.id, isFocused: g.id === focusedGroup.id })
+      visibleRequests.push({
+        tabId: matchedTabId,
+        entryKey: gEntry.key,
+        sid: gEntry.s.id,
+        pane: gEntry.pane,
+        isPreview: !!gFrontTab?.preview,
+        renderEl: (slotId) => renderGroupContent(g, gEntry, gFrontTab, slotId),
+      })
+    } else {
+      const node = renderGroupContent(g, gEntry, gFrontTab)
+      activeBodyByGroup.set(g.id, { tabId: null, node })
     }
   }
 
-  // Prune kept views ONLY for tabs actually closed (not present in any group) or
-  // reused for a different agent (preview replacement). Cross-group moves keep `tabId`.
-  for (const [tabId, v] of [...next.entries()]) {
-    const found = findTabInWorkspace(workspace, tabId)
-    if (!found || (!visibleIds.has(tabId) && !v.key.startsWith(found.tab.key + ' '))) letGo(tabId)
+  const workspaceTabsMap = new Map<string, { key: string; preview?: boolean }>()
+  for (const tTab of tabs) workspaceTabsMap.set(tTab.id, { key: tTab.key, preview: tTab.preview })
+  const waitingEntryKeys = new Set<string>()
+  for (const e of entries) {
+    if (e.row?.status === 'blocked') waitingEntryKeys.add(e.key)
   }
 
-  if (next.size > DRAWN_MAX) {
-    const blocked = (k?: string) => !!k && entries.find((e) => e.key === k)?.row?.status === 'blocked'
-    const waitingTabIds = new Set(tabs.filter((x) => blocked(x.key)).map((x) => x.id))
-    const evictIds = selectDrawnTabEvictions(
-      [...next].map(([tabId, v]) => ({ tabId, seen: v.seen })),
-      visibleIds,
-      waitingTabIds,
-      DRAWN_MAX,
-      undefined,
-      uploadingTabIdsRef.current,
-    )
-    for (const tabId of evictIds) letGo(tabId)
+  const reconciled = reconcileDrawnViewPool<ReactNode, KeptBox>({
+    prev: drawn.current,
+    visible: visibleRequests,
+    workspaceTabs: workspaceTabsMap,
+    closedEntryKeys: gone,
+    waitingEntryKeys,
+    protectedSlotIds: protectedSlotIdsRef.current,
+    now: Date.now(),
+    makeSlotId: () => `v-${++drawnSlotSeq.current}`,
+    makeBox: () => keptBox(),
+    maxDrawn: DRAWN_MAX,
+    maxPreviewPool: PREVIEW_POOL_MAX,
+  })
+
+  const next = reconciled.next
+  const goneBoxes = [...authResetBoxes, ...reconciled.goneBoxes]
+  const visibleIds = reconciled.visibleSlotIds
+  const visibleSlotBySlotId = new Map<string, { slotIndex: number; groupId: string; isFocused: boolean; node: ReactNode }>()
+  for (const [tabId, slotId] of reconciled.visibleSlotByTabId) {
+    const meta = visibleGroupMetaByTabId.get(tabId)
+    const slot = next.get(slotId)
+    if (meta && slot) {
+      visibleSlotBySlotId.set(slotId, { ...meta, node: slot.el })
+      activeBodyByGroup.set(meta.groupId, { tabId, node: slot.el })
+    }
   }
 
-  drawing.current = { next, gone: goneBoxes, visibleIds }
+  drawing.current = { next, gone: goneBoxes, visibleIds, removedSlotIds: reconciled.removedSlotIds }
 
   // (The workbench's rail and status bar: with the tabs, 760 and up.)
   const banners = (
@@ -4004,6 +4048,18 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     </div>
   ) : null
 
+  // Place visible slots FIRST in DOM order (slotIndex 0 -> 1) and hidden warm-pool
+  // / background tabs AFTER, keeping stable `key={slotId}` so React moves DOM nodes
+  // without unmounting while document.querySelector always hits the active visible pane.
+  const orderedDrawnEntries = [...next.entries()].sort(([idA], [idB]) => {
+    const sa = visibleSlotBySlotId.get(idA)
+    const sb = visibleSlotBySlotId.get(idB)
+    if (sa && sb) return sa.slotIndex - sb.slotIndex
+    if (sa) return -1
+    if (sb) return 1
+    return 0
+  })
+
   const groupsContent = (
     <div
       className={'agent-groups' + (isSplitVisible ? ' is-split' : '') + (isSplitVisible && splitIsCol ? ' is-split-col' : '')}
@@ -4013,14 +4069,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       {renderGroupHeader(visibleGroups[0], 0)}
       {isSplitVisible && visibleGroups[1] && renderGroupHeader(visibleGroups[1], 1)}
       {splitGrip}
-      {[...next].map(([tabId, v]) => {
-        const slot = visibleSlotByTabId.get(tabId)
+      {orderedDrawnEntries.map(([slotId, v]) => {
+        const slot = visibleSlotBySlotId.get(slotId)
         const isVis = !!slot
         const slotCls = slot
           ? ` is-slot-${slot.slotIndex}` + (isSplitVisible && slot.isFocused ? ' is-focused' : '')
           : ''
         return (
-          <Activity key={tabId} mode={isVis ? 'visible' : 'hidden'}>
+          <Activity key={slotId} mode={isVis ? 'visible' : 'hidden'}>
             <div
               className={'term-body agent-pane-view' + slotCls}
               onPointerDownCapture={slot ? (e) => handleGroupFocusEvent(slot.groupId, e) : undefined}
@@ -6371,7 +6427,14 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const [, told] = useReducer((n: number) => n + 1, 0)
   // Claude Code's card above its box (Heads up, You should know): looked
   // for on its own times, besides what the suggestion's looks bring.
-  const claudeCard = useClaudeCard(sid, bound && !notClaude && active ? `${bindKey} ${convo.gen}` : '', askKey, () => (convo.bind ? pressBody() : null))
+  const claudeCardRevSig = `${endSeq}:${goneN}:${agent?.status ?? ''}`
+  const claudeCard = useClaudeCard(
+    sid,
+    bound && !notClaude && active ? `${bindKey} ${convo.gen}` : '',
+    askKey,
+    () => (convo.bind ? pressBody() : null),
+    { gen: convo.gen, revSig: claudeCardRevSig },
+  )
   const hideClaudeCard = shouldHideClaudeCard({ sending, pendingCount: shownSent.length, agentStatus: agent?.status })
   const claudeCardClearRef = useRef(claudeCard.clear)
   claudeCardClearRef.current = claudeCard.clear
@@ -6593,6 +6656,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const handlePermDone = useCallback(
     (requestId: string, resolvedBy?: string, doneCtx?: { sessionId: string; pane?: string; agentSession?: string }) => {
       if (doneCtx && !sameStructuredSessionCtx(doneCtx, receiptCtxRef.current)) return
+      invalidateClaudeCardScope(sid, convo.bind ? pressBody() : null, convo.gen)
       const finishedReq = structuredPerms.find((r) => r.id === requestId)
       if (finishedReq?.agent_kind === 'devin' && resolvedBy && resolvedBy !== 'corral') {
         const now = Date.now()
@@ -8702,9 +8766,10 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   }, [waitSinceKey])
   const handleReceiptConfirmed = useCallback((rec: PushApprovalReceipt) => {
     if (!applyConfirmedReceiptForLiveContext([], rec, receiptCtxRef.current).accepted) return
+    invalidateClaudeCardScope(sid, convo.bind ? pressBody() : null, convo.gen)
     setReceipts((prev) => applyConfirmedReceiptForLiveContext(prev, rec, receiptCtxRef.current).next)
     setLiveReceipt(rec)
-  }, [])
+  }, [sid, convo.bind, convo.gen])
   const recentReceiptsNode =
     receiptAgentSession && receipts.length > 0 ? (
       <div className="convo-ask-receipts" role="log" aria-label={t('reply.receiptsTitle')}>
@@ -8894,6 +8959,11 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   pressRef.current = press
   const stableStop = useCallback(() => pressRef.current('stop'), [])
 
+  const handleApprovalAct = useCallback(() => {
+    const b = convo.bind ? { pane: convo.bind.pane, pid: convo.bind.pid, start: convo.bind.start, session: convo.bind.session } : null
+    invalidateClaudeCardScope(sid, b, convo.gen)
+    onInteract?.()
+  }, [sid, convo.bind, convo.gen, onInteract])
   const renderSubAskRef = useRef<(subAgentId: string, subExtra?: readonly ConvoPermissionRequest[]) => ReactNode>(() => null)
   renderSubAskRef.current = (subAgentId: string, subExtra?: readonly ConvoPermissionRequest[]) => {
     const merged = mergeSubagentPermRequests(structuredPerms, subExtra, subAgentId, releasedPermIds)
@@ -8908,7 +8978,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         latestEntryMs={latestEntryMs}
         agentRunning={agentRunningForOutcome}
         onReceiptConfirmed={handleReceiptConfirmed}
-        onAct={onInteract}
+        onAct={handleApprovalAct}
         onDone={handlePermDone}
       />
     )
@@ -9001,7 +9071,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             latestEntryMs={latestEntryMs}
             agentRunning={agentRunningForOutcome}
             onReceiptConfirmed={handleReceiptConfirmed}
-            onAct={onInteract}
+            onAct={handleApprovalAct}
             onDone={handlePermDone}
           />
         ) : waits && replyTo ? (
@@ -9021,12 +9091,13 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
               agentRunning={agentRunningForOutcome}
               resizedAt={0}
               active={kActive}
+              visible={active}
               held={() => false}
               call={asked}
               pending={pendingCall}
               agentVersion={convo.meta?.version}
-              onTyped={onInteract}
-              onAct={onInteract}
+              onTyped={handleApprovalAct}
+              onAct={handleApprovalAct}
               onRefreshStatus={() => {
                 readSessionsNow()
                 convo.refresh()
@@ -9041,6 +9112,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
                 convo.refresh()
               }}
               onAnswered={(yes) => {
+                invalidateClaudeCardScope(sid, convo.bind ? pressBody() : null, convo.gen)
                 setAnswered(yes)
                 // (Answered: not waiting in the list and the title either, at once — not at its next read. 11-14.)
                 const pane = cur.pane
@@ -9681,13 +9753,15 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
   const syncTabProtectionRef = useRef<() => void>(() => {})
   const readLiveDraft = useCallback(() => histPos.current ?? getDraft(draftKeyNow.current), [])
   const handleDictationProtectedChange = useCallback((held: boolean) => {
+    const wasHeld = dictationProtectedRef.current
     dictationProtectedRef.current = held
+    if (!wasHeld && held) onInteractRef.current?.()
     syncTabProtectionRef.current()
   }, [])
   const dictation = useDictation({
     target: 'chat',
     enabled: !pi,
-    shortcutsEnabled: active && !composerHidden,
+    shortcutsEnabled: kActive && !composerHidden,
     userId,
     draftKey,
     draft,
@@ -9861,7 +9935,11 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
   const lastSid = useRef(sid)
   const lastPane = useRef(curPane)
   const lastBoundPane = useRef(boundPane)
-  useEffect(() => {
+  // Run in useLayoutEffect (same commit phase as `insertNow.current`) so `lastKey`,
+  // `upsRef` `forKey` migration, `insertNow`, and `migrateDraftOnKeyChange` stay
+  // strictly atomic and an upload resolving in a microtask right after commit can
+  // never drop its attachment path.
+  useLayoutEffect(() => {
     const was = lastKey.current
     const wasBase = lastBaseKey.current
     const wasSid = lastSid.current
@@ -9878,21 +9956,31 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     setHistoryDraft(null)
     const hadSlash = slashPut.current
     slashPut.current = false
-    upAbort.current?.abort() // (what goes up has its path for the agent before)
-    setUps([])
+    const allowBaseKeyUpgrade = canUpgradePaneLessDraftKey({
+      prevSid: wasSid,
+      nextSid: sid,
+      prevPane: wasPane,
+      nextPane: curPane,
+      prevBoundPane: wasBoundPane,
+    })
+    const migrateUploads =
+      allowBaseKeyUpgrade ||
+      (wasSid === sid && wasBase === baseKey && was === wasBase && draftKey !== baseKey)
+    if (migrateUploads) {
+      // Same mounted agent upgraded from pane-less -> concrete pane (convoCarry) or
+      // resolved its initial bind pane: preserve in-flight uploads and re-home `forKey`.
+      setUps((l) => (l.length ? l.map((x) => (x.forKey === was || x.forKey === wasBase ? { ...x, forKey: draftKey } : x)) : l))
+    } else {
+      upAbort.current?.abort() // (what goes up has its path for the agent before)
+      setUps([])
+    }
     // (Its pane first known: what was typed before was for it.)
     migrateDraftOnKeyChange({
       prevKey: was,
       nextKey: draftKey,
       baseKey,
       prevBaseKey: wasBase,
-      allowBaseKeyUpgrade: canUpgradePaneLessDraftKey({
-        prevSid: wasSid,
-        nextSid: sid,
-        prevPane: wasPane,
-        nextPane: curPane,
-        prevBoundPane: wasBoundPane,
-      }),
+      allowBaseKeyUpgrade,
       read: getDraft,
       write: keepDraft,
       clearSlash: unslash,
@@ -9932,12 +10020,13 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     uploadFile(uploadSid, u.file, (p) => mine((x) => ({ ...x, p })), abort.signal).then(
       (r) => {
         if (!composerAlive.current) return
+        const effectiveForKey = upsRef.current.find((x) => x.id === u.id)?.forKey ?? u.forKey
         mine(() => null)
         const quoted = r.prefix === '@' ? geminiPath(r.path) : shellPath(r.path)
-        if (lastKey.current === u.forKey) {
+        if (lastKey.current === effectiveForKey) {
           // (In the draft as a label, a chip over the box; sent as the path.)
           const into = insertNow.current
-          if (into && into.key === u.forKey) {
+          if (into && into.key === effectiveForKey) {
             if (quoted) into.insert(attach(u.file, r.path, quoted, uploadHostId) + ' ')
             else onToastRef.current(r.path)
           }
@@ -10145,6 +10234,8 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           sid={sid}
           agent={convoBindAgent}
           active={active}
+          keys={kActive}
+          visible={active && !composerHidden}
           allowPty={herdr}
           press={pressBody}
           onSettled={onPanelSettled}
@@ -10172,6 +10263,8 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           sid={sid}
           agent={convoBindAgent}
           active={active}
+          keys={kActive}
+          visible={active && !composerHidden}
           allowPty={herdr}
           press={pressBody}
           onSettled={onLiveSettled}

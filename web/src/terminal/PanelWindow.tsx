@@ -100,8 +100,9 @@ const runStyle = (r: AnsiRun): React.CSSProperties => {
 export type PanelLive = { onClose?: () => void; onFull?: () => void; note?: string; letters?: boolean; onLeave?: () => void; who?: string; onComposer?: () => void; canNotice?: boolean; onNoticeSent?: () => void; onBlocker?: (b: ScreenBlocker | null) => void; main?: boolean; bare?: boolean }
 const PTY_TRIES = 2
 // active: in sight (its screen read, said when old); keys: whether it may take the keys as it comes — not so the side
-// of a split without them (review of 36e1069). Unsaid, as active.
-export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast, live, onFull, onInput, allowPty = true }: { live?: PanelLive; sid: string; agent?: string; active: boolean; keys?: boolean; press: () => Record<string, unknown>; onSettled: () => void; toast: (s: string, bad?: boolean) => void; onFull?: () => void; onInput?: () => void; allowPty?: boolean }) {
+// of a split without them (review of 36e1069). Unsaid, as active. visible: explicit layout visibility for PaneTerminal
+// resize observation (decoupled from keyboard focus `keys`).
+export function PanelWindow({ sid, agent, active, keys, visible, press, onSettled, toast, live, onFull, onInput, allowPty = true }: { live?: PanelLive; sid: string; agent?: string; active: boolean; keys?: boolean; visible?: boolean; press: () => Record<string, unknown>; onSettled: () => void; toast: (s: string, bad?: boolean) => void; onFull?: () => void; onInput?: () => void; allowPty?: boolean }) {
   const [screen, setScreen] = useState({ text: '', digest: '', look: '' })
   const [loaded, setLoaded] = useState(false)
   const [pumping, setPumping] = useState(false)
@@ -475,6 +476,7 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
         pane={paneId}
         agent={agent}
         active={keys ?? active}
+        visible={visible ?? active}
         live={live}
         fullAction={fullAction}
         backToCard={allowNotice && notice && rawView ? () => setRawView(false) : undefined}

@@ -934,8 +934,8 @@ assert.equal(shouldHideClaudeCard({ sending: false, pendingCount: 0, agentStatus
 assert.equal(shouldHideClaudeCard({ sending: true, pendingCount: 0, agentStatus: 'idle' }), true)
 assert.equal(shouldHideClaudeCard({ sending: false, pendingCount: 1, agentStatus: 'done' }), true)
 assert.equal(shouldHideClaudeCard({ sending: false, pendingCount: 0, agentStatus: 'working' }), true)
-assert.match(cardNoticeSrc, /const refresh = useCallback\(\(\) => looker\.look\(\), \[looker\]\)/)
-assert.match(cardNoticeSrc, /const clear = useCallback\(\(\) => commit\(resetCardState\(viewRef\.current\)\), \[commit\]\)/)
+assert.match(cardNoticeSrc, /const refresh = useCallback\(\(\) => \{\s*invalidateClaudeCardScope\([^\n]+\)\s*looker\.look\(\)\s*\}, \[looker\]\)/)
+assert.match(cardNoticeSrc, /const clear = useCallback\(\(\) => \{\s*invalidateClaudeCardScope\([^\n]+\)\s*commit\(resetCardState\(viewRef\.current\)\)\s*\}, \[commit\]\)/)
 assert.match(agentsChatSrc, /\{claudeCard\.card && !hideClaudeCard && \(/)
 
 // ---------------------------------------------------------------------------

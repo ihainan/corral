@@ -23,6 +23,13 @@ export interface OrderOpts {
   // Optional full (pre-search) live agent keys so subagent identity is preserved
   // even when a search filter excludes the parent row.
   allKeys?: Set<string> | string[]
+  // Optional explicitly collapsed group IDs (SIDE_FOLD_KEY) and explicitly
+  // expanded default-collapsed group IDs (SIDE_UNFOLD_KEY).
+  collapsedGroups?: ReadonlySet<string> | readonly string[]
+  expandedDefaultCollapsedGroups?: ReadonlySet<string> | readonly string[]
+  // Set true during active keyword search so default-collapsed groups (e.g. Exited)
+  // auto-expand and matched historical exited rows are immediately reachable.
+  searching?: boolean
 }
 
 export interface ConvoListRow {
@@ -241,6 +248,32 @@ export function visibleChildTasks(r: ConvoListRow, query: string, collapsed: boo
   return all.filter((x) => match(query, x.name, x.cmd, x.agent))
 }
 
+export const EXITED_GROUP_ID = 'convo.group.exited'
+export const DEFAULT_COLLAPSED_GROUP_IDS: ReadonlySet<string> = new Set([EXITED_GROUP_ID])
+
+export function isGroupCollapsedByDefault(groupId: string): boolean {
+  return DEFAULT_COLLAPSED_GROUP_IDS.has(groupId)
+}
+
+export function isGroupCollapsed(
+  group: Pick<AgentGroup, 'id' | 'collapsible' | 'legacyIds' | 'defaultCollapsed'>,
+  folded?: ReadonlySet<string> | readonly string[] | null,
+  expandedDefaults?: ReadonlySet<string> | readonly string[] | null,
+  searching = false,
+): boolean {
+  if (!group.collapsible || searching) return false
+  const has = (src: ReadonlySet<string> | readonly string[] | null | undefined, id: string): boolean => {
+    if (!src) return false
+    return Array.isArray(src) ? src.includes(id) : (src as ReadonlySet<string>).has(id)
+  }
+  const matchAny = (src: ReadonlySet<string> | readonly string[] | null | undefined): boolean =>
+    has(src, group.id) || !!group.legacyIds?.some((lid) => has(src, lid))
+  if (group.defaultCollapsed || isGroupCollapsedByDefault(group.id)) {
+    return !matchAny(expandedDefaults)
+  }
+  return matchAny(folded)
+}
+
 export interface AgentGroup {
   id: string
   /** Legacy display-text group IDs that map to this canonical group ID (for migrating persisted fold state). */
@@ -248,12 +281,13 @@ export interface AgentGroup {
   label?: string
   labelKey?: I18nKey
   sub?: string
-  kind: 'pinned' | 'todo' | 'working' | 'idle' | 'other' | 'project' | 'session'
+  kind: 'pinned' | 'todo' | 'working' | 'idle' | 'exited' | 'other' | 'project' | 'session'
   mux?: MuxKind
   rows: ConvoListRow[]
   /** Count shown in the group header: own-status members for todo/working, top-level rows for other groups. */
   headerCount: number
   collapsible?: boolean
+  defaultCollapsed?: boolean
   tree?: boolean
   blockedCount?: number
   workingCount?: number
@@ -269,6 +303,7 @@ const groupStatus = (r: ConvoListRow): ConvoListRow['status'] =>
   (r.lost || r.reconnecting) && r.status === 'unknown' && r.lastStatus ? r.lastStatus : r.status
 const isStaleBlocked = (r: ConvoListRow) => !!(r.lost || r.reconnecting) && r.status === 'unknown' && r.lastStatus === 'blocked'
 const isDone = (r: ConvoListRow) => groupStatus(r) === 'done'
+export const isUnreadAbnormalExit = (r: ConvoListRow): boolean => isDone(r) && !!r.exited && !!r.exitAbnormal
 const isIdleMember = (r: ConvoListRow) => ((r.lost || r.reconnecting) && r.status === 'unknown' ? r.lastStatus === 'idle' : (r.since ?? 0) > 0)
 
 // A confirmed subagent whose parent is present in the full live agent list.
@@ -282,7 +317,7 @@ function groupCounts(rows: ConvoListRow[], liveKeys: { has(key: string): boolean
   for (const r of rows) {
     if (r.lost || r.reconnecting) continue
     if (isLiveBlocked(r)) blockedCount++
-    else if (r.status === 'done' && !isLiveSubagent(r, liveKeys)) doneCount++
+    else if (r.status === 'done' && (!isLiveSubagent(r, liveKeys) || isUnreadAbnormalExit(r))) doneCount++
     else if (working(r)) workingCount++
   }
   return { blockedCount, workingCount, doneCount }
@@ -306,7 +341,7 @@ const working = (r: ConvoListRow) =>
 export const isWorkingRow = working
 export const isWaitingForUserRow = (r: ConvoListRow): boolean => isLiveBlocked(r) || isStaleBlocked(r)
 export const isUnseenDoneRow = (r: ConvoListRow, liveKeys: { has(key: string): boolean }): boolean =>
-  !isWaitingForUserRow(r) && isDone(r) && !isLiveSubagent(r, liveKeys)
+  !isWaitingForUserRow(r) && isDone(r) && (!isLiveSubagent(r, liveKeys) || isUnreadAbnormalExit(r))
 export const isTodoRow = (r: ConvoListRow, liveKeys: { has(key: string): boolean }): boolean =>
   isWaitingForUserRow(r) || isUnseenDoneRow(r, liveKeys)
 const forYou = (r: ConvoListRow) => isLiveBlocked(r) || isStaleBlocked(r) || isDone(r)
@@ -531,11 +566,23 @@ export function sliceFoldedGroup(
 ): { visible: ConvoListRow[]; long: boolean; shut: boolean; restTopCount: number; folds: boolean } {
   const limit = opts.limit ?? foldAt
   const topAll = all.filter((r) => r.nestDepth !== 1).length
+  const effectiveCollapsed = opts.collapsed && !opts.searching
   const long = !opts.tree && opts.labelKey !== undefined && FOLDED.includes(opts.labelKey) && topAll > limit && !opts.searching
   const shut = long && !opts.opened
   let visible: ConvoListRow[]
-  if (opts.collapsed) {
-    visible = all.filter(isLiveBlocked)
+  if (effectiveCollapsed) {
+    if (opts.labelKey === 'convo.group.exited') {
+      const kept = new Set<string>()
+      for (const r of all) {
+        if (r.current || r.inSplit || isLiveBlocked(r)) {
+          kept.add(r.key)
+          if (r.nestedParentKey) kept.add(r.nestedParentKey)
+        }
+      }
+      visible = all.filter((r) => kept.has(r.key))
+    } else {
+      visible = all.filter(isLiveBlocked)
+    }
   } else if (shut) {
     const kept = new Set<string>()
     let topCount = 0
@@ -559,7 +606,7 @@ export function sliceFoldedGroup(
   }
   const topVisible = visible.filter((r) => r.nestDepth !== 1).length
   const restTopCount = Math.max(0, topAll - topVisible)
-  const folds = !opts.collapsed && shut && restTopCount > 0
+  const folds = !effectiveCollapsed && shut && restTopCount > 0
   return { visible, long, shut, restTopCount, folds }
 }
 // (Those pinned first, whatever their status; in no other group.)
@@ -1296,8 +1343,10 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
 
   if (groupMode === 'status') {
     if (!nestChildren) {
-      // Flat Status-mode behavior; subagent completion does not enter "For you".
-      const doneForYou = (r: ConvoListRow) => (isStaleBlocked(r) || (isDone(r) && !isLiveSubagent(r, liveParentKeys))) && !working(r)
+      // Flat Status-mode behavior; normal subagent completion does not enter "For you",
+      // while unread abnormal exits ALWAYS surface in "For you" (never buried in collapsed Exited).
+      const doneForYou = (r: ConvoListRow) =>
+        (isStaleBlocked(r) || (isDone(r) && (!isLiveSubagent(r, liveParentKeys) || isUnreadAbnormalExit(r)))) && !working(r)
       const blockedRows = sortRows(remaining.filter(isLiveBlocked), sort).map((r) => stripNestMeta(r, allByKey, false))
       const nonBlocked = remaining.filter((r) => !isLiveBlocked(r))
       const doneRows = sortRows(nonBlocked.filter(doneForYou), sort).map((r) => stripNestMeta(r, allByKey, false))
@@ -1310,9 +1359,12 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
         out.push({ id: 'convo.group.working', labelKey: 'convo.group.working', kind: 'working', rows: workRows, headerCount: groupHeaderCount({ kind: 'working', rows: workRows }, liveParentKeys), collapsible: true, ...groupCounts(workRows, liveParentKeys) })
       }
       const recentRows = sortRows(nonBlocked.filter((r) => !doneForYou(r) && !working(r)), sort).map((r) => stripNestMeta(r, allByKey, false))
-      const idle = recentRows.filter(isIdleMember)
-      const other = recentRows.filter((p) => !isIdleMember(p))
+      const exited = recentRows.filter((r) => !!r.exited)
+      const nonExited = recentRows.filter((r) => !r.exited)
+      const idle = nonExited.filter(isIdleMember)
+      const other = nonExited.filter((p) => !isIdleMember(p))
       if (idle.length) out.push({ id: 'convo.group.idle', labelKey: 'convo.group.idle', kind: 'idle', rows: idle, headerCount: groupHeaderCount({ kind: 'idle', rows: idle }, liveParentKeys), collapsible: true, ...groupCounts(idle, liveParentKeys) })
+      if (exited.length) out.push({ id: EXITED_GROUP_ID, labelKey: 'convo.group.exited', kind: 'exited', rows: exited, headerCount: groupHeaderCount({ kind: 'exited', rows: exited }, liveParentKeys), collapsible: true, defaultCollapsed: true, ...groupCounts(exited, liveParentKeys) })
       if (other.length) out.push({ id: 'convo.group.other', labelKey: 'convo.group.other', kind: 'other', rows: other, headerCount: groupHeaderCount({ kind: 'other', rows: other }, liveParentKeys), collapsible: true, ...groupCounts(other, liveParentKeys) })
       return out
     }
@@ -1327,17 +1379,24 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
     const doneTrees: ConvoListRow[] = []
     const workTrees: ConvoListRow[] = []
     const idleTrees: ConvoListRow[] = []
+    const exitedTrees: ConvoListRow[] = []
     const otherTrees: ConvoListRow[] = []
 
     for (const t of forest.trees) {
       const members = [t.root, ...t.children]
       const hasBlocked = members.some(isLiveBlocked)
-      const hasDone = (isStaleBlocked(t.root) || (isDone(t.root) && !isLiveSubagent(t.root, liveParentKeys))) && !working(t.root)
+      const hasUnreadAbnormal = members.some(isUnreadAbnormalExit)
+      const hasDone =
+        ((isStaleBlocked(t.root) || (isDone(t.root) && !isLiveSubagent(t.root, liveParentKeys))) && !working(t.root)) ||
+        hasUnreadAbnormal
       const hasWorking = members.some(working)
+      const hasUnreadMember = members.some(isDone)
+      const isExitedTree = !!t.root.exited && !hasUnreadMember
       const hasIdle = members.some(isIdleMember)
       if (hasBlocked) blockedTrees.push(...members)
       else if (hasDone) doneTrees.push(...members)
       else if (hasWorking) workTrees.push(...members)
+      else if (isExitedTree) exitedTrees.push(...members)
       else if (hasIdle) idleTrees.push(...members)
       else otherTrees.push(...members)
     }
@@ -1351,6 +1410,9 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
     }
     if (idleTrees.length) {
       out.push({ id: 'convo.group.idle', labelKey: 'convo.group.idle', kind: 'idle', rows: idleTrees, headerCount: groupHeaderCount({ kind: 'idle', rows: idleTrees }, liveParentKeys), collapsible: true, ...groupCounts(idleTrees, liveParentKeys) })
+    }
+    if (exitedTrees.length) {
+      out.push({ id: EXITED_GROUP_ID, labelKey: 'convo.group.exited', kind: 'exited', rows: exitedTrees, headerCount: groupHeaderCount({ kind: 'exited', rows: exitedTrees }, liveParentKeys), collapsible: true, defaultCollapsed: true, ...groupCounts(exitedTrees, liveParentKeys) })
     }
     if (otherTrees.length) {
       out.push({ id: 'convo.group.other', labelKey: 'convo.group.other', kind: 'other', rows: otherTrees, headerCount: groupHeaderCount({ kind: 'other', rows: otherTrees }, liveParentKeys), collapsible: true, ...groupCounts(otherTrees, liveParentKeys) })
@@ -1565,10 +1627,20 @@ export function visibleNavEntries(rows: ConvoListRow[], opts?: OrderOpts): NavEn
       : new Set(opts.expandedIdleParents)
     : null
   const foldIdle = opts?.foldIdleChildren !== false
+  const searching = !!opts?.searching
   const seen = new Set<string>()
   const out: NavEntry[] = []
   for (const g of buildAgentGroups(rows.map(asHeld), opts)) {
-    const list = g.rows
+    const groupCollapsed = isGroupCollapsed(g, opts?.collapsedGroups, opts?.expandedDefaultCollapsedGroups, searching)
+    const list = groupCollapsed
+      ? sliceFoldedGroup(g.rows, {
+          tree: g.tree,
+          labelKey: g.labelKey,
+          collapsed: true,
+          opened: false,
+          searching,
+        }).visible
+      : g.rows
     for (let i = 0; i < list.length; i++) {
       const r = list[i]
       if (seen.has(r.key)) continue

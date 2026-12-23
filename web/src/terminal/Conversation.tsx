@@ -4,7 +4,7 @@ import { createContext, Fragment, memo, useCallback, useContext, useEffect, useI
 import { createPortal } from 'react-dom'
 import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, X } from 'lucide-react'
 import { effortName, t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
-import { api, errorText, onAuthChange } from '../api'
+import { api, authGen, errorText, onAuthChange } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind } from './subscriptions'
@@ -13,7 +13,7 @@ import { openPalette, PALETTE_CMD_KEY, PALETTE_KEY } from '../palette'
 import { NEW_AGENT_KEY } from './newAgentPolicy'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { ReconnectBanner } from './ReconnectBanner'
-import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask, visibleChildTasks, waitingBannerTarget } from './agentOrder'
+import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isGroupCollapsed, isGroupCollapsedByDefault, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask, visibleChildTasks, waitingBannerTarget } from './agentOrder'
 import { attachFilterStrip, revealFocusedFilterChip } from './filterStrip'
 import { resolvePaneHeader } from './agentTabPolicy'
 import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, reconcileBgSummaryWithRunning, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, resolveHeaderBgBadge, shouldKeepBgSheetOpen, shouldShowHeaderBgNote, shouldShowRunningStrip, shouldSuppressHeaderBgStatus, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
@@ -54,7 +54,7 @@ import { exportMarkdown } from './convoExport'
 import { AgentIcon, AgentIconBadge, agentMark, ModelGlyph } from './agentIcons'
 import { MuxBadge } from './muxIcons'
 import { isPi, matchQuery } from './agents'
-import { callOut, keptEntries } from './conversation'
+import { callOut, keptEntries, onForgetConversations } from './conversation'
 import { convoNoneCopy, convoNoneTitleKey, convoReadyEmptyCopy, shouldHideConvoNoneForAsk } from './convoLocateState'
 import { shouldRenderPendingStreamForConvoNone, shouldTriggerReturnFromTerminal } from './uxStaleTransitions'
 import { shouldShowConvoQueue } from './uxQueueProvisional'
@@ -69,10 +69,11 @@ import { shouldShowSwarmCard, SwarmCard } from './SwarmCard'
 import { deduplicateToolCalls, taskEventMeta, toolObjectIsCode, type FoldStepSummary } from './stepFormat'
 import { computeFolds } from './convoFolds'
 import { BgTasksList, SessionCard, type CardActs, type CardData } from './sessionCard'
-import type { Convo, ConvoAnswer, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
+import type { Convo, ConvoAnswer, ConvoBind, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
 import { agentName } from './askText'
 import { duration, hhmm, when } from './convoTime'
-import { category, createItemsCache, describeEditsBadge, getPartKey, isDeleteWithoutLines, isNote, items, ms, partTime, sameEdits, toolName, toolRunningVerbLabel, toolVerbLabel, underWay, verbOf, VERB_SAID, type Category, type Edits, type Item } from './convoItems'
+import { category, clearSharedItemsCachePool, createItemsCache, describeEditsBadge, getOrCreateSessionItemsCache, getPartKey, isDeleteWithoutLines, isNote, items, ms, partTime, sameEdits, toolName, toolRunningVerbLabel, toolVerbLabel, underWay, verbOf, VERB_SAID, type Category, type Edits, type Item } from './convoItems'
+import { clearAllSwrCaches, formatSwrKey, GIT_SWR_FRESH_MS, gitSwrCache, type GitSwrSnapshot } from './swrCache'
 import { selectActiveStep, waitKindOfTool } from './activeStep'
 import { collectVisibleWorkSteps, resolveWorkHeaderText, toolShownStorageKey, type VisibleStepEntry } from './workGroup'
 import { resolveWorkRunningState } from './workState'
@@ -1140,6 +1141,9 @@ export function ConversationView({
           ...orderRef.current,
           collapsedParents: q.trim() ? undefined : keptNames(SIDE_PARENT_FOLD_KEY),
           expandedIdleParents: q.trim() ? undefined : idleExpandedForScope(idleScopeRef.current),
+          collapsedGroups: q.trim() ? undefined : keptNames(SIDE_FOLD_KEY),
+          expandedDefaultCollapsedGroups: q.trim() ? undefined : keptNames(SIDE_UNFOLD_KEY),
+          searching: !!q.trim(),
           foldIdleChildren: !q.trim(),
         },
       )
@@ -1166,16 +1170,17 @@ export function ConversationView({
     [convoScope, convoAgent, waitingToolName],
   )
   const itemsCacheRef = useRef<ReturnType<typeof createItemsCache> | null>(null)
-  if (!itemsCacheRef.current) itemsCacheRef.current = createItemsCache()
-  const list = useMemo(
-    () =>
-      itemsCacheRef.current!.compute(convo.entries, working || waits, working, {
-        claudeBang: isClaude,
-        agent: convoAgent,
-        waitingToolName,
-      }),
-    [convo.entries, working, waits, isClaude, convoAgent, waitingToolName],
-  )
+  const sessionItemsKey = convoScope ? `${convoScope}\0${convo.gen}` : ''
+  const list = useMemo(() => {
+    const cache = sessionItemsKey
+      ? getOrCreateSessionItemsCache(authGen(), sessionItemsKey)
+      : (itemsCacheRef.current ?? (itemsCacheRef.current = createItemsCache()))
+    return cache.compute(convo.entries, working || waits, working, {
+      claudeBang: isClaude,
+      agent: convoAgent,
+      waitingToolName,
+    })
+  }, [sessionItemsKey, convo.entries, working, waits, isClaude, convoAgent, waitingToolName])
   // A compaction and the summary it wrote, next to each other: one line, the
   // summary opened from it (not a line for each).
   const compactSum = useMemo(() => {
@@ -1198,7 +1203,8 @@ export function ConversationView({
   // showed its way there in full, a step quieter than the answer.
   const [unfolded, setUnfolded] = useState<Record<string, boolean>>({})
   const langKey = getLang()
-  const folds = useMemo(() => computeFolds(list, t, { foldLatest: !(working || waits), lang: langKey }), [list, working, waits, langKey])
+  const foldLatest = !(working || waits)
+  const folds = useMemo(() => cachedComputeFolds(list, foldLatest, langKey), [list, foldLatest, langKey])
   const heldNow = useRef({ compactSum, folds })
   heldNow.current = { compactSum, folds }
   // The rail's turns, and where each is in the list: of the same turns as
@@ -4808,6 +4814,7 @@ export function ConversationView({
             agent={convo.bind?.agent}
             active={active && termKeep.visible}
             keys={kActive && termKeep.visible}
+            visible={active && termKeep.visible}
             press={dockTerminal.press}
             onSettled={dockTerminal.onSettled ?? convo.refresh}
             onInput={dockTerminal.onInput}
@@ -4848,7 +4855,7 @@ export function ConversationView({
       )}
       </div>
       {/* (The pane the keys go to says its branch and quota on the status bar — in its terminal view too.) */}
-      {inWb && kActive && wbSlot && createPortal(<StatusFacts runsRef={setRunsSlot} of={convo.status === 'ready' ? convo.of : undefined} meta={convo.status === 'ready' ? convo.meta : undefined} via={convo.bind?.via} auth={convo.bind?.auth} quota={convo.status === 'ready' ? quotaOf : undefined} />, wbSlot)}
+      {inWb && kActive && wbSlot && createPortal(<StatusFacts runsRef={setRunsSlot} of={convo.status === 'ready' ? convo.of : undefined} meta={convo.status === 'ready' ? convo.meta : undefined} bind={convo.status === 'ready' ? convo.bind : undefined} gen={convo.gen} agentStatus={agent?.status} via={convo.bind?.via} auth={convo.bind?.auth} quota={convo.status === 'ready' ? quotaOf : undefined} />, wbSlot)}
       </div>
       {splitShown && splitPane && (
         <>
@@ -7956,44 +7963,183 @@ export const failedWhy = (kind: string) => {
   return t(Object.hasOwn(FAILED_KINDS, kind) ? FAILED_KINDS[kind] : 'convo.failed.unknown')
 }
 
+// Clear Step 5 SWR & ItemsCache pools on auth changes and forgetConversations()
+// (registered outside the `quotaSeen..askQuota` slice extracted by test-quota-polling.mjs).
+onAuthChange(() => {
+  clearSharedItemsCachePool()
+  clearAllSwrCaches()
+})
+onForgetConversations(() => {
+  clearSharedItemsCachePool()
+  clearAllSwrCaches()
+})
+
+// WeakMap cache for computeFolds keyed by the exact Item[] reference returned
+// by the per-session ItemsCache LRU, so remounting a cached conversation skips
+// both items() and computeFolds() work.
+const foldsByList = new WeakMap<Item[], Map<string, ReturnType<typeof computeFolds>>>()
+function cachedComputeFolds(list: Item[], foldLatest: boolean, lang: string): ReturnType<typeof computeFolds> {
+  let byOpts = foldsByList.get(list)
+  const optKey = (foldLatest ? '1' : '0') + '\0' + lang
+  const hit = byOpts?.get(optKey)
+  if (hit) return hit
+  const computed = computeFolds(list, t, { foldLatest, lang })
+  if (!byOpts) {
+    byOpts = new Map()
+    foldsByList.set(list, byOpts)
+  }
+  byOpts.set(optKey, computed)
+  return computed
+}
+
 // The branch's commits its upstream has not, and it has not of its upstream
 // (GET …/git, read on the host: kept 5 s by the gateway), for the status
-// bar: read as the branch changes, and once a minute while in sight.
+// bar: backed by an account/bind/gen-isolated SWR memory cache so switching
+// back to a cached conversation renders immediately without flicker and skips
+// redundant requests inside the 4s fresh window when rev/status has not changed.
 type Upstream = { upstream: string; ahead: number; behind: number }
 const UPSTREAM_EVERY = 60_000
-function useUpstream(of: string | undefined, branch: string | undefined): Upstream | null {
-  const [got, setGot] = useState<{ key: string; up: Upstream | null } | null>(null)
-  const key = of && branch ? of + ' ' + branch : ''
+function upstreamFromGit(g: GitSwrSnapshot | undefined, branch: string | undefined): Upstream | null {
+  if (!g || !branch) return null
+  return g.repo && g.upstream && g.branch === branch ? { upstream: g.upstream, ahead: g.ahead ?? 0, behind: g.behind ?? 0 } : null
+}
+function useUpstream(
+  of: string | undefined,
+  branch: string | undefined,
+  bind?: ConvoBind,
+  gen = 0,
+  agentStatus?: string,
+): Upstream | null {
+  const hasOf = Boolean(of)
+  const [sid, ofPane] = of ? of.split(' ') : ['', '']
+  const effectivePane = ofPane || bind?.pane || ''
+  const swrKey =
+    hasOf && branch
+      ? formatSwrKey({
+          accountGen: authGen(),
+          sessionId: sid,
+          pane: effectivePane,
+          pid: bind?.pid,
+          start: bind?.start,
+          agentSession: bind?.session,
+          gen,
+        })
+      : ''
+  const readCached = (key: string, br: string | undefined): { hit: boolean; up: Upstream | null; fresh: boolean } => {
+    if (!key) return { hit: false, up: null, fresh: false }
+    const res = gitSwrCache.read(key, Date.now(), { freshMs: GIT_SWR_FRESH_MS, revSig: br ?? '' })
+    return { hit: res.hit, up: res.hit ? upstreamFromGit(res.value, br) : null, fresh: res.fresh }
+  }
+  const [got, setGot] = useState<{ key: string; up: Upstream | null } | null>(() => {
+    if (!swrKey) return null
+    const cached = readCached(swrKey, branch)
+    return cached.hit ? { key: swrKey, up: cached.up } : null
+  })
+  const refreshRef = useRef<((force: boolean) => void) | null>(null)
+  // Identity / scope / branch effect: depends on normalized identity (never raw `of` or streaming `rev`),
+  // so upgrading `of` from paneless to the same `effectivePane` or streaming messages never aborts in-flight /git.
   useEffect(() => {
-    if (!key || !of) return
-    const [sid, pane] = of.split(' ')
-    let ctl: AbortController | null = null
-    const read = () => {
-      if (document.hidden) return
-      ctl?.abort()
-      const c = (ctl = new AbortController())
-      api<{ repo: boolean; branch?: string; upstream?: string; ahead?: number; behind?: number }>('GET', `/api/sessions/${sid}/git` + (pane ? '?pane=' + encodeURIComponent(pane) : ''), undefined, { signal: c.signal, timeoutMs: 20000 }).then(
-        (g) => !c.signal.aborted && setGot({ key, up: g.repo && g.upstream && g.branch === branch ? { upstream: g.upstream, ahead: g.ahead ?? 0, behind: g.behind ?? 0 } : null }),
-        () => {},
+    if (!swrKey || !hasOf) {
+      refreshRef.current = null
+      return
+    }
+    const cached = readCached(swrKey, branch)
+    if (cached.hit) {
+      setGot((cur) =>
+        cur?.key === swrKey &&
+        cur.up?.upstream === cached.up?.upstream &&
+        cur.up?.ahead === cached.up?.ahead &&
+        cur.up?.behind === cached.up?.behind
+          ? cur
+          : { key: swrKey, up: cached.up },
       )
     }
-    read()
-    const timer = window.setInterval(read, UPSTREAM_EVERY)
-    document.addEventListener('visibilitychange', read)
+    let alive = true
+    let inFlight = false
+    let pendingRefresh = false
+    let ctl: AbortController | null = null
+    const read = (force = false) => {
+      if (!alive) return
+      if (document.hidden) {
+        if (force) pendingRefresh = true
+        return
+      }
+      if (inFlight) {
+        if (force) pendingRefresh = true
+        return
+      }
+      if (!force) {
+        const snap = gitSwrCache.read(swrKey, Date.now(), { freshMs: GIT_SWR_FRESH_MS, revSig: branch ?? '' })
+        if (snap.hit && snap.fresh) return
+      }
+      pendingRefresh = false
+      inFlight = true
+      const c = (ctl = new AbortController())
+      const reqAccount = authGen()
+      const writeToken = gitSwrCache.beginRequest(swrKey)
+      api<GitSwrSnapshot>(
+        'GET',
+        `/api/sessions/${sid}/git` + (effectivePane ? '?pane=' + encodeURIComponent(effectivePane) : ''),
+        undefined,
+        { signal: c.signal, timeoutMs: 20000 },
+      )
+        .then(
+          (g) => {
+            if (!alive || c.signal.aborted || authGen() !== reqAccount) return
+            let resolved: GitSwrSnapshot = g
+            if (!gitSwrCache.commit(writeToken, g, Date.now(), branch ?? '')) {
+              const latest = gitSwrCache.read(swrKey, Date.now(), { freshMs: GIT_SWR_FRESH_MS })
+              if (!latest.hit || !latest.value) return
+              resolved = latest.value
+            }
+            setGot({ key: swrKey, up: upstreamFromGit(resolved, branch) })
+          },
+          () => {},
+        )
+        .finally(() => {
+          if (ctl === c) ctl = null
+          inFlight = false
+          if (alive && pendingRefresh && !document.hidden) {
+            read(true)
+          }
+        })
+    }
+    refreshRef.current = read
+    if (!cached.hit || !cached.fresh) read(false)
+    const timer = window.setInterval(() => read(true), UPSTREAM_EVERY)
+    const onVis = () => {
+      if (document.hidden) return
+      read(pendingRefresh)
+    }
+    document.addEventListener('visibilitychange', onVis)
     return () => {
+      alive = false
+      if (refreshRef.current === read) refreshRef.current = null
       ctl?.abort()
       window.clearInterval(timer)
-      document.removeEventListener('visibilitychange', read)
+      document.removeEventListener('visibilitychange', onVis)
     }
-  }, [key, of, branch])
-  return got && got.key === key ? got.up : null
+  }, [hasOf, swrKey, sid, effectivePane, branch])
+  // Coalesced refresh when a working turn finishes (working -> idle/done), without aborting in-flight reads.
+  const prevStatusRef = useRef<{ key: string; status?: string }>({ key: swrKey, status: agentStatus })
+  useEffect(() => {
+    const prev = prevStatusRef.current
+    prevStatusRef.current = { key: swrKey, status: agentStatus }
+    if (prev.key === swrKey && prev.status === 'working' && (agentStatus === 'idle' || agentStatus === 'done')) {
+      refreshRef.current?.(true)
+    }
+  }, [swrKey, agentStatus])
+  if (!swrKey) return null
+  if (got && got.key === swrKey) return got.up
+  const fallback = readCached(swrKey, branch)
+  return fallback.hit ? fallback.up : null
 }
 
 // What the pane in front says on the workbench's status bar: its branch,
 // where its requests go, the subscription's quota.
-function StatusFacts({ runsRef, of, meta, via, auth, quota }: { runsRef?: (el: HTMLElement | null) => void; of?: string; meta?: ConvoMeta; via?: string; auth?: string; quota?: QuotaOf }) {
+function StatusFacts({ runsRef, of, meta, bind, gen, agentStatus, via, auth, quota }: { runsRef?: (el: HTMLElement | null) => void; of?: string; meta?: ConvoMeta; bind?: ConvoBind; gen?: number; agentStatus?: string; via?: string; auth?: string; quota?: QuotaOf }) {
   const where = via || (auth === 'bedrock' ? 'Amazon Bedrock' : auth === 'vertex' ? 'Google Vertex AI' : '')
-  const up = useUpstream(of, meta?.branch)
+  const up = useUpstream(of, meta?.branch, bind, gen, agentStatus)
   const ab = up ? [up.ahead ? '↑' + up.ahead : '', up.behind ? '↓' + up.behind : ''].filter(Boolean).join(' ') : ''
   return (
     <>
@@ -8566,8 +8712,9 @@ export const SidebarRow = memo(function SidebarRow({
   // "Background" said in its hover card, not in the line — workbench 11-23, plan 2.)
   const bgWords = flat ? '' : bgSaid
   const iconDot = flat ? mark : ''
-  const reasonTag = groupKind === 'todo' ? todoReasonOf(r) : null
-  const exitedTag = groupKind !== 'todo' && exited
+  const todoReason = todoReasonOf(r)
+  const reasonTag = groupKind === 'todo' || (todoReason?.key === 'convo.reason.error' && exited && exitAbnormal) ? todoReason : null
+  const exitedTag = !reasonTag && groupKind !== 'todo' && exited
   const subLabels = sub ? parentToggleLabels(sub.counts, sub.collapsed, t) : null
   const showAge = (bgWords || hasSince || drafted) && !reasonTag
   const whenEl =
@@ -9163,6 +9310,7 @@ function SidebarRowTip({
 // reload keeps them so.
 const SIDE_OPEN_KEY = 'corral.convo.sideOpen'
 const SIDE_FOLD_KEY = 'corral.convo.sideFold'
+const SIDE_UNFOLD_KEY = 'corral.convo.sideUnfold'
 const SIDE_PARENT_FOLD_KEY = 'corral.convo.parentFold'
 // Legacy localStorage key cleared once on page load; idle-fold expansion now
 // lives strictly in memory and collapses automatically when the page's
@@ -9316,6 +9464,8 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
   const [open, setOpenNow] = useState<string[]>(() => keptNames(SIDE_OPEN_KEY))
   // Which dynamic (project/session) groups the user folded shut.
   const [folded, setFoldedNow] = useState<string[]>(() => keptNames(SIDE_FOLD_KEY))
+  // Which default-collapsed groups (e.g. Exited) the user explicitly expanded.
+  const [unfoldedDefaults, setUnfoldedDefaultsNow] = useState<string[]>(() => keptNames(SIDE_UNFOLD_KEY))
   // Which parent rows have their nested children folded shut.
   const [parentFolded, setParentFoldedNow] = useState<string[]>(() => keptNames(SIDE_PARENT_FOLD_KEY))
   // Which parent/nested rows have their finished children expanded out (memory only;
@@ -9326,6 +9476,7 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
   useEffect(() => {
     const unsubs = [
       subscribeKeptNames(SIDE_FOLD_KEY, setFoldedNow),
+      subscribeKeptNames(SIDE_UNFOLD_KEY, setUnfoldedDefaultsNow),
       subscribeKeptNames(SIDE_PARENT_FOLD_KEY, setParentFoldedNow),
     ]
     return () => {
@@ -9382,6 +9533,17 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
       return now
     })
   const toggleFolded = (id: string, legacyIds?: readonly string[]) => {
+    if (isGroupCollapsedByDefault(id)) {
+      const nextUnfolded = toggleKeptName(SIDE_UNFOLD_KEY, id)
+      setUnfoldedDefaultsNow(nextUnfolded)
+      const curFolded = keptNames(SIDE_FOLD_KEY)
+      if (curFolded.includes(id)) {
+        const cleanedFolded = curFolded.filter((x) => x !== id)
+        keepNames(SIDE_FOLD_KEY, cleanedFolded)
+        setFoldedNow(cleanedFolded)
+      }
+      return
+    }
     const migrated = migrateLegacyGroupIds(keptNames(SIDE_FOLD_KEY), groups)
     if (migrated.changed) keepNames(SIDE_FOLD_KEY, migrated.next)
     const next = toggleKeptName(SIDE_FOLD_KEY, id)
@@ -9412,7 +9574,7 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
   const query = given ?? own
   const setQuery = onQuery ?? setOwn
   // (Not a group opened or shut by a tap, nor a search typed or order switched: the change is the person's own.)
-  useFlip(groupsEl, query.trim() + '|' + open.join() + '|' + folded.join() + '|' + parentFolded.join() + '|' + idleExpanded.join() + '|' + prefs.sidebarGroup + '|' + prefs.sidebarSort + '|' + (prefs.pinFixedOrder ? '1' : '0') + '|' + (prefs.sidebarNestChildren ? '1' : '0'))
+  useFlip(groupsEl, query.trim() + '|' + open.join() + '|' + folded.join() + '|' + unfoldedDefaults.join() + '|' + parentFolded.join() + '|' + idleExpanded.join() + '|' + prefs.sidebarGroup + '|' + prefs.sidebarSort + '|' + (prefs.pinFixedOrder ? '1' : '0') + '|' + (prefs.sidebarNestChildren ? '1' : '0'))
   // (Held as it was when the switcher opened: its status and time; whether it
   // is pinned, as it is now; liveStatus stays real-time so approvals always surface.)
   const at = (r: ConvoListRow): ConvoListRow => {
@@ -9804,10 +9966,7 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
           .filter((r): r is ConvoListRow => !!r)
         if (!all.length) return null
         const label = g.labelKey ? t(g.labelKey) : (g.label ?? g.id)
-        const isCollapsed =
-          !!g.collapsible &&
-          !query.trim() &&
-          (folded.includes(g.id) || !!g.legacyIds?.some((lid) => folded.includes(lid)))
+        const isCollapsed = isGroupCollapsed(g, folded, unfoldedDefaults, !!query.trim())
         // The old ones are many and seldom wanted: a few of them are shown
         // and the rest wait behind a tap. The one being read stays shown
         // wherever in the group it is, so going to it never hides it, and
@@ -10226,6 +10385,9 @@ function cardData(
     sid,
     pane,
     hostId,
+    pid: convo.bind?.pid,
+    start: convo.bind?.start,
+    gen: convo.gen,
     sessionId: convo.bind?.session,
     agent: convo.bind?.agent,
     sessionName: convo.bind?.agent === 'claude' || convo.bind?.agent === 'agy' ? convo.bind?.session_name : undefined,

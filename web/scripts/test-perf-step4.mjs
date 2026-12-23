@@ -1903,7 +1903,7 @@ export const useWhenGone = globalThis.__STEP4_SHOWN__.useWhenGone
     )
     assert.match(
       agentsChatSrc,
-      /shortcutsEnabled:\s*active && !composerHidden[\s\S]*?readLiveDraft[\s\S]*?onProtectedChange:\s*handleDictationProtectedChange/,
+      /shortcutsEnabled:\s*kActive && !composerHidden[\s\S]*?readLiveDraft[\s\S]*?onProtectedChange:\s*handleDictationProtectedChange/,
       'AgentsChat.tsx must pass shortcutsEnabled, readLiveDraft, and onProtectedChange to useDictation',
     )
 

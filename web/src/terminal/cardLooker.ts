@@ -12,9 +12,11 @@ export const RECENT = 2500
 export const EVERY = 60000
 export const AFTER_PRESS = [500, 1500, 4000, 9000, 15000]
 
-export interface LookerEnv<C> {
+export interface LookerEnv<C, M = undefined> {
+  // Optional snapshot captured synchronously when a look begins (for SWR write tokens & scope isolation).
+  capture?: () => M
   // One look: the card there, or null for none; a throw is a failed look.
-  fetch: () => Promise<C | null>
+  fetch: (meta?: M) => Promise<C | null>
   // (Not to look now: the page not in front, say.)
   away: () => boolean
   setTimeout: (f: () => void, ms: number) => unknown
@@ -24,13 +26,13 @@ export interface LookerEnv<C> {
   now: () => number
   // What a look found (the card, or null), or that it failed (stale: the
   // card shown as it was, not to be answered).
-  found: (card: C | null) => void
+  found: (card: C | null, meta?: M) => void
   failed: () => void
 }
 
 export interface CardLooker<C> {
   // Another conversation ('' none): nothing of the last one's, looked for now.
-  bind: (key: string) => void
+  bind: (key: string, opts?: { skipImmediateLook?: boolean }) => void
   // A turn ended (the suggestion's looks done): looked for later too.
   turnEnded: () => void
   // A key was pressed: followed while it takes effect.
@@ -45,7 +47,7 @@ export interface CardLooker<C> {
   stop: () => void
 }
 
-export function cardLooker<C>(env: LookerEnv<C>): CardLooker<C> {
+export function cardLooker<C, M = undefined>(env: LookerEnv<C, M>): CardLooker<C> {
   let key = ''
   let n = 0 // (each look's number: only the latest one's answer is taken)
   let every: unknown = null
@@ -57,10 +59,12 @@ export function cardLooker<C>(env: LookerEnv<C>): CardLooker<C> {
   const begin = () => {
     const k = key
     const m = ++n
+    const meta = env.capture?.()
     began = env.now()
     return {
+      meta,
       took: (c: C | null) => {
-        if (key === k && n === m) env.found(c)
+        if (key === k && n === m) env.found(c, meta)
       },
       failed: () => {
         if (key === k && n === m) env.failed()
@@ -70,7 +74,7 @@ export function cardLooker<C>(env: LookerEnv<C>): CardLooker<C> {
   const look = () => {
     if (!key || env.away()) return
     const b = begin()
-    env.fetch().then(b.took, b.failed)
+    env.fetch(b.meta).then(b.took, b.failed)
   }
   // (On a time of its own: not where another look began a moment ago.)
   const lookUnlessRecent = () => {
@@ -85,12 +89,12 @@ export function cardLooker<C>(env: LookerEnv<C>): CardLooker<C> {
     press = []
   }
   return {
-    bind(k) {
+    bind(k, opts) {
       stop()
       key = k
       n++
       if (!k) return
-      look()
+      if (!opts?.skipImmediateLook) look()
       every = env.setInterval(lookUnlessRecent, EVERY)
     },
     turnEnded() {
