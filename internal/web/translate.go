@@ -406,20 +406,24 @@ func indexFoldASCII(s, substr string) int {
 	return -1
 }
 
-func stripLeadingThinkBlock(s string) string {
-	cur := strings.TrimSpace(s)
+func extractSummaryAfterThink(raw string) (string, bool) {
+	cur := strings.TrimSpace(raw)
+	if cur == "" {
+		return "", false
+	}
 	for hasPrefixFoldASCII(cur, "<think>") {
 		end := indexFoldASCII(cur, "</think>")
 		if end < 0 {
-			break
+			// Unclosed <think> block (e.g. truncated reasoning with no final summary).
+			return "", false
 		}
-		after := strings.TrimSpace(cur[end+len("</think>"):])
-		if after == "" {
-			break
+		cur = strings.TrimSpace(cur[end+len("</think>"):])
+		if cur == "" {
+			// Pure <think>...</think> output with no summary text after it.
+			return "", false
 		}
-		cur = after
 	}
-	return cur
+	return cur, true
 }
 
 func stripLeadingListMarker(line string) string {
@@ -429,18 +433,13 @@ func stripLeadingListMarker(line string) string {
 			return strings.TrimSpace(s[len(bullet):])
 		}
 	}
-	i := 0
-	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-		i++
-	}
-	if i > 0 && i < len(s) {
-		rest := s[i:]
+	// Only match single-digit numbered list prefixes ("1. ", "1) ", ..., "9. ", "9) ").
+	// Do not strip multi-digit numbers or Chinese "、" enumeration (e.g. "401、403 均需重试。").
+	if len(s) >= 3 && s[0] >= '1' && s[0] <= '9' {
+		rest := s[1:]
 		if strings.HasPrefix(rest, ". ") || strings.HasPrefix(rest, ".\t") ||
 			strings.HasPrefix(rest, ") ") || strings.HasPrefix(rest, ")\t") {
 			return strings.TrimSpace(rest[2:])
-		}
-		if strings.HasPrefix(rest, "、") {
-			return strings.TrimSpace(rest[len("、"):])
 		}
 	}
 	return s
@@ -467,23 +466,20 @@ func stripOuterMatchingQuotes(s string) string {
 }
 
 var (
-	zhBystanderProgSubjects = []string{
+	zhBystanderSubjects = []string{
 		"AI 编程助手", "AI编程助手", "AI 程式助手", "AI程式助手",
-		"该助手", "該助手", "该模型", "該模型", "它",
+		"该助手", "該助手", "它",
 	}
 	zhBystanderTimes = []string{"", "目前", "此刻", "现在", "現在"}
-	zhBystanderProgs = []string{"正在", "正", "在"}
-
-	zhBystanderVerbSubjects = []string{
-		"AI 编程助手", "AI编程助手", "AI 程式助手", "AI程式助手",
-		"该助手", "該助手", "该模型", "該模型", "它",
-	}
 	zhBystanderVerbs = []string{
 		"发现", "發現", "确认", "確認", "判断", "判斷", "认为", "認為",
 		"决定", "決定", "准备", "準備", "打算", "计划", "計劃", "需要",
-		"先", "已经", "已經", "已", "排查", "检查", "檢查", "评估", "評估",
-		"分析", "定位", "核对", "核對", "尝试", "嘗試", "对比", "對比",
-		"梳理", "整理",
+		"先", "已经", "已經", "已",
+		"排查", "检查", "檢查", "评估", "評估", "分析", "定位", "核对", "核對",
+		"尝试", "嘗試", "对比", "對比", "梳理", "整理",
+		"读取", "讀取", "查看", "修改", "更新", "调整", "調整", "验证", "驗證",
+		"测试", "測試", "构建", "構建", "编译", "編譯", "运行", "運行",
+		"处理", "處理", "修复", "修復", "查找", "搜索", "筛选", "篩選",
 	}
 
 	enBystanderProgPrefixes = []string{
@@ -497,6 +493,15 @@ var (
 	}
 )
 
+func startsWithZhBystanderVerb(s string) bool {
+	for _, verb := range zhBystanderVerbs {
+		if strings.HasPrefix(s, verb) {
+			return true
+		}
+	}
+	return false
+}
+
 func uppercaseLeadingASCII(s string) string {
 	if len(s) == 0 {
 		return s
@@ -509,7 +514,7 @@ func uppercaseLeadingASCII(s string) string {
 
 func stripBystanderSubject(s, targetLang string) string {
 	if targetLang == "zh-CN" || targetLang == "zh-TW" {
-		for _, subj := range zhBystanderProgSubjects {
+		for _, subj := range zhBystanderSubjects {
 			if !strings.HasPrefix(s, subj) {
 				continue
 			}
@@ -519,29 +524,21 @@ func stripBystanderSubject(s, targetLang string) string {
 					continue
 				}
 				afterTime := afterSubj[len(tm):]
-				for _, prog := range zhBystanderProgs {
-					if !strings.HasPrefix(afterTime, prog) {
-						continue
-					}
-					rest := strings.TrimSpace(afterTime[len(prog):])
+				if strings.HasPrefix(afterTime, "正在") {
+					rest := strings.TrimSpace(afterTime[len("正在"):])
 					if utf8.RuneCountInString(rest) >= 2 {
 						return rest
 					}
 				}
-			}
-		}
-		for _, subj := range zhBystanderVerbSubjects {
-			if !strings.HasPrefix(s, subj) {
-				continue
-			}
-			rest := strings.TrimSpace(s[len(subj):])
-			if utf8.RuneCountInString(rest) < 2 {
-				continue
-			}
-			for _, verb := range zhBystanderVerbs {
-				if strings.HasPrefix(rest, verb) {
-					return rest
+				if strings.HasPrefix(afterTime, "在") {
+					rest := strings.TrimSpace(afterTime[len("在"):])
+					if utf8.RuneCountInString(rest) >= 2 && startsWithZhBystanderVerb(rest) {
+						return rest
+					}
 				}
+			}
+			if utf8.RuneCountInString(afterSubj) >= 2 && startsWithZhBystanderVerb(afterSubj) {
+				return afterSubj
 			}
 		}
 		return s
@@ -569,12 +566,12 @@ func stripBystanderSubject(s, targetLang string) string {
 	return s
 }
 
-func cleanThoughtSummary(raw, targetLang string) string {
-	orig := strings.TrimSpace(raw)
-	if orig == "" {
-		return ""
+func cleanThoughtSummary(raw, targetLang string) (string, bool) {
+	s, ok := extractSummaryAfterThink(raw)
+	if !ok {
+		return "", false
 	}
-	s := stripLeadingThinkBlock(orig)
+	s = stripOuterMatchingQuotes(s)
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
 
@@ -582,49 +579,45 @@ func cleanThoughtSummary(raw, targetLang string) string {
 	lines := make([]string, 0, len(rawLines))
 	for _, ln := range rawLines {
 		cleaned := stripLeadingListMarker(ln)
-		if cleaned != "" {
-			lines = append(lines, cleaned)
+		cleaned = stripOuterMatchingQuotes(cleaned)
+		if cleaned == "" {
+			continue
 		}
+		if stripped := strings.TrimSpace(stripBystanderSubject(cleaned, targetLang)); stripped != "" {
+			cleaned = stripped
+		}
+		lines = append(lines, cleaned)
 	}
 	if len(lines) == 0 {
-		return orig
+		return "", false
 	}
 	if len(lines) == 1 {
-		s = lines[0]
-	} else {
-		isCJK := targetLang == "zh-CN" || targetLang == "zh-TW" || targetLang == "ja"
-		joined := make([]string, 0, len(lines))
-		for i, ln := range lines {
-			if i < len(lines)-1 {
-				if isCJK {
-					ln = strings.TrimRight(ln, "。；;.")
-				} else {
-					ln = strings.TrimRight(ln, ";.")
-				}
-				ln = strings.TrimSpace(ln)
-			}
-			if ln != "" {
-				joined = append(joined, ln)
-			}
-		}
-		if len(joined) == 0 {
-			return orig
-		}
-		sep := "; "
-		if isCJK {
-			sep = "；"
-		}
-		s = strings.Join(joined, sep)
+		return lines[0], true
 	}
 
-	s = stripOuterMatchingQuotes(s)
-	if stripped := strings.TrimSpace(stripBystanderSubject(s, targetLang)); stripped != "" {
-		s = stripped
+	isCJK := targetLang == "zh-CN" || targetLang == "zh-TW" || targetLang == "ja"
+	joined := make([]string, 0, len(lines))
+	for i, ln := range lines {
+		if i < len(lines)-1 {
+			if isCJK {
+				ln = strings.TrimRight(ln, "。；;.")
+			} else {
+				ln = strings.TrimRight(ln, ";.")
+			}
+			ln = strings.TrimSpace(ln)
+		}
+		if ln != "" {
+			joined = append(joined, ln)
+		}
 	}
-	if s == "" {
-		return orig
+	if len(joined) == 0 {
+		return "", false
 	}
-	return s
+	sep := "; "
+	if isCJK {
+		sep = "；"
+	}
+	return strings.Join(joined, sep), true
 }
 
 func (s *Server) callTranslateLLM(ctx context.Context, target *auxLLMTarget, targetLang, mode, text string) (string, error) {
@@ -634,7 +627,11 @@ func (s *Server) callTranslateLLM(ctx context.Context, target *auxLLMTarget, tar
 		if err != nil {
 			return "", err
 		}
-		return cleanThoughtSummary(out, targetLang), nil
+		cleaned, ok := cleanThoughtSummary(out, targetLang)
+		if !ok {
+			return "", &auxLLMCallError{Kind: "empty_response"}
+		}
+		return cleaned, nil
 	}
 	return s.callAuxChatLLM(ctx, target, translateSystemPrompt(targetLang), text, 0.1)
 }

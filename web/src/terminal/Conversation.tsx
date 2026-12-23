@@ -13847,7 +13847,7 @@ function Thinking({ text, live, streaming }: { text: string; live?: boolean; str
 }
 
 export function thoughtTitle(text: string): string {
-  return firstLine(text).replace(/^\s*(?:Thinking\s*:?\s*)?/i, '').replace(/^#{1,6}\s+/, '').replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1').trim()
+  return firstLine(text).replace(/^\s*(?:Thinking\s*:?\s*)?/i, '').replace(/^#{1,6}\s+/, '').replace(/^\s*(?:[-*•]|[1-9][.)])\s+/, '').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1').trim()
 }
 
 // Of a command that failed, its exit code (Claude Code's result begins so).

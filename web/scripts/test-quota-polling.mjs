@@ -859,12 +859,14 @@ assert.equal(picked?.window.used, 82)
   })
   const ui = await import(`data:text/javascript;base64,${Buffer.from(uiOut).toString('base64')}`)
 
-  // thoughtTitle strips leading bullet and numbered list markers cleanly.
+  // thoughtTitle strips leading bullet and single-digit list markers without corrupting status codes or multi-digit numbers.
   assert.equal(ui.thoughtTitle('- 排查协议隔离\n- 核对独立端点'), '排查协议隔离')
   assert.equal(ui.thoughtTitle('* 检查读取屏幕接口'), '检查读取屏幕接口')
   assert.equal(ui.thoughtTitle('• 核对缓存隔离'), '核对缓存隔离')
   assert.equal(ui.thoughtTitle('1. 定位宽度计算缺陷'), '定位宽度计算缺陷')
   assert.equal(ui.thoughtTitle('2) 补齐回归测试'), '补齐回归测试')
+  assert.equal(ui.thoughtTitle('401、403 均需重试。'), '401、403 均需重试。')
+  assert.equal(ui.thoughtTitle('401. Unauthorized 需要重新登录'), '401. Unauthorized 需要重新登录')
 
   // P2-C: ToolRow asks in unfinished / queued states must NOT render convo-ask-ans is-pending ("waiting").
   const askTool = {
