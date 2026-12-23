@@ -460,7 +460,11 @@ func (s *Server) populateHerdrScreenV2(
 	}
 	if agentKind == "agy" {
 		agySID, _, _, agyPID, agyStart, _ := s.resolveAgyHerdrBinding(sess, pane, hp)
-		if (agyPID <= 0 || agyStart <= 0) && sess != nil {
+		if agySID == "" && sess != nil && sess.Client() != nil {
+			s.refreshAgyPaneBinding(ctx, sess, pane)
+			agySID, _, _, agyPID, agyStart, _ = s.resolveAgyHerdrBinding(sess, pane, hp)
+		}
+		if (agySID == "" || agyPID <= 0 || agyStart <= 0) && sess != nil {
 			if loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane); hasLoc && loc.agent == "agy" {
 				if agySID == "" {
 					agySID = normalizeRealSID(loc.sid)

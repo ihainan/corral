@@ -1,15 +1,19 @@
 package web
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
@@ -341,6 +345,61 @@ func TestAgyBlockersContractNuxResizeAndSubagentGuard(t *testing.T) {
 			t.Fatalf("P1-6 r2 AWK: 3-divider '> esc deny' draft must NOT return waiting")
 		}
 
+		// P1-9: Assistant prose indented continuation mentioning "Allow once" and "Deny"
+		// MUST NOT trigger unbound approval lock; real unnumbered cursor approval MUST still block!
+		asstProseAllowDeny := "● 权限设置说明\n  可选 Allow once 和 Deny 两项。\n" + idleBox
+		if agyHasSubagentApprovalOrUnboundApproval([]byte(asstProseAllowDeny), 80) {
+			t.Fatal("P1-9 Go: assistant prose mentioning Allow once & Deny must NOT trigger approval guard")
+		}
+		if _, okBox := agyBoxWithCols([]byte(asstProseAllowDeny), 80); !okBox {
+			t.Fatal("P1-9 Go: agyBoxWithCols MUST parse empty input box below assistant prose mentioning Allow once & Deny")
+		}
+		if got := runGuard(asstProseAllowDeny, true); got != "dialog" {
+			t.Fatalf("P1-9 AWK guard: assistant prose got %q, want dialog", got)
+		}
+		boxCmdProse := exec.Command("sh", "-c", agyBoxPipe)
+		boxCmdProse.Env = append(boxCmdProse.Environ(), "pcols=80")
+		boxCmdProse.Stdin = strings.NewReader(asstProseAllowDeny)
+		if boxOutProse, err := boxCmdProse.CombinedOutput(); err != nil || len(bytes.TrimSpace(boxOutProse)) == 0 {
+			t.Fatalf("P1-9 AWK agyBoxPipe MUST parse empty box below assistant prose, got err=%v out=%q", err, string(boxOutProse))
+		}
+
+		realCursorApprAbove := "Run this command?\n  > Yes, run command\n    No, cancel\nEnter confirm · Esc cancel\n" + idleBox
+		if !agyHasSubagentApprovalOrUnboundApproval([]byte(realCursorApprAbove), 80) {
+			t.Fatal("P1-9 Go: real unnumbered cursor tool approval above box MUST return true")
+		}
+		if _, okBox := agyBoxWithCols([]byte(realCursorApprAbove), 80); okBox {
+			t.Fatal("P1-9 Go: agyBoxWithCols MUST reject real unnumbered cursor tool approval above box")
+		}
+		if got := runGuard(realCursorApprAbove, true); got != "waiting" {
+			t.Fatalf("P1-9 AWK guard: real unnumbered cursor tool approval got %q, want waiting", got)
+		}
+		boxCmdReal := exec.Command("sh", "-c", agyBoxPipe)
+		boxCmdReal.Env = append(boxCmdReal.Environ(), "pcols=80")
+		boxCmdReal.Stdin = strings.NewReader(realCursorApprAbove)
+		if boxOutReal, err := boxCmdReal.CombinedOutput(); err != nil || len(bytes.TrimSpace(boxOutReal)) != 0 {
+			t.Fatalf("P1-9 AWK agyBoxPipe MUST return empty for real unnumbered cursor tool approval, got err=%v out=%q", err, string(boxOutReal))
+		}
+
+		// P1-7 r3: 3-divider ActiveItemsModel with finished background task row
+		// ("● [00:01:02] Background tests finished" or indented / check mark) + stale esc to cancel
+		// MUST return "dialog" (NOT "running") in SSH AWK (aligned with corrald)!
+		for _, row := range []string{
+			"● [00:01:02] Background tests finished",
+			"  ● [00:01:02] Background tests finished",
+			"  ✓ [00:01:02] Background tests passed",
+			"  ✗ [00:01:02] Background tests failed",
+		} {
+			scrFin := r80 + "\n> \n" + r80 + "\n" + row + "\n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"
+			if got := runGuard(scrFin, true); got != "dialog" {
+				t.Fatalf("P1-7 r3 AWK (%q): got %q, want dialog", row, got)
+			}
+		}
+		scrActiveBg := r80 + "\n> \n" + r80 + "\n  ⠋ [00:01:02] Running background tests\n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"
+		if got := runGuard(scrActiveBg, true); got != "running" {
+			t.Fatalf("P1-7 r3 AWK active spinner bg task: got %q, want running", got)
+		}
+
 		// P0-4: Unbound tool approval above survey MUST beat survey in BOTH Go and AWK.
 		apprPlusSurvey := strings.Join([]string{
 			"Run this command?",
@@ -541,14 +600,124 @@ func TestAgyBlockersContractNuxResizeAndSubagentGuard(t *testing.T) {
 			})
 		}
 
-		// P1-8 r2: close-dialog with empty session + valid pid/start/16-hex screen_digest must NOT fail 400!
-		_, admin2, _, _, id2 := setupHerdrAgyEnv(t, subDetailScr, func() []byte { return nil })
-		resCloseNoSess := admin2.do("POST", "/api/sessions/"+id2+"/conversation/close-dialog", map[string]any{
-			"pane": "w1:p1", "pid": 501, "start": 601, "screen_digest": agyScreenDigest16([]byte(subDetailScr)),
+		// P1-8 r3 end-to-end: herdr has NO cached AgentSession, host agy process has a real SID:
+		// 1) GET /herdr/panes/w1:p1/screen backfills the real verified session SID via refreshAgyPaneBinding;
+		// 2) POST /conversation/close-dialog using /screen's fields returns 200 OK and sends 1 esc;
+		// 3) POST /conversation/close-dialog with empty/zero session (stale pre-session snapshot) STILL
+		//    returns 200 OK and sends 1 esc (passing real SID to host gate);
+		// 4) POST /conversation/close-dialog with a DIFFERENT non-zero UUID STILL returns 409 agent_changed (0 keys).
+		t.Run("p1_8_e2e_uncached_herdr_session_screen_and_close_dialog", func(t *testing.T) {
+			const realSID = "11111111-1111-4111-8111-111111111111"
+			const otherSID = "22222222-2222-4222-8222-222222222222"
+			wantDig16 := agyScreenDigest16([]byte(subDetailScr))
+
+			h2 := newHarness(t)
+			admin2 := h2.admin()
+			hd2 := newFakeHerdr(t)
+			hd2.setScreen(subDetailScr)
+			hd2.setRecent(subDetailScr)
+			hd2.mu.Lock()
+			hd2.paneCols = 80
+			// Deliberately omit agent_session in herdr snapshot!
+			hd2.panes = []any{map[string]any{"pane_id": "w1:p1", "tab_id": "t1", "workspace_id": "w1", "agent": "agy", "agent_status": "idle", "cwd": "/repo"}}
+			hd2.agents = hd2.panes
+			hd2.procInfo = map[string]herdr.PaneProcessInfoResult{
+				"w1:p1": {
+					PaneID:              "w1:p1",
+					ShellPID:            50,
+					ForegroundProcesses: []herdr.ProcessEntry{{PID: 501, Name: "agy", Cmdline: "agy"}},
+				},
+			}
+			hd2.mu.Unlock()
+
+			locateOut := convoRec(
+				"pid=501", "start=601", "fg=1", "procstart=601", "sid="+realSID,
+				"log=/home/user/.gemini/antigravity-cli/brain/"+realSID+"/.system_generated/logs/transcript_full.jsonl",
+				"anc=50:zsh,40:herdr,", "agent=agy",
+				"HERDR_PANE_ID=w1:p1", "HERDR_SOCKET_PATH="+hd2.path,
+			)
+			id2 := herdrExecEnv(t, h2, admin2, hd2, t.TempDir(), func(cmd string) func(ssh.Channel) {
+				if strings.Contains(cmd, "'tree:50:501'") || strings.HasSuffix(cmd, ` corral 'herdr' '' '' '' ''`) {
+					return sshExecReply(locateOut, 0)
+				}
+				if strings.Contains(cmd, "'aescp:"+wantDig16+"'") {
+					return func(ch ssh.Channel) {
+						if !strings.Contains(cmd, "'"+realSID+"'") || !strings.Contains(cmd, "'esc'") {
+							_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 23})
+							return
+						}
+						if c, err := net.Dial("unix", hd2.path); err == nil {
+							_, _ = c.Write([]byte(`{"id":"1","method":"pane.send_keys","params":{"pane_id":"w1:p1","keys":["esc"]}}` + "\n"))
+							_, _ = bufio.NewReader(c).ReadBytes('\n')
+							_ = c.Close()
+						}
+						_ = ch.CloseWrite()
+						_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+					}
+				}
+				return nil
+			})
+			eventually(t, "herdr agy pane discovered", func() bool {
+				hp, ok := h2.srv.herdrSocks.paneOf(id2, "w1:p1")
+				return ok && hp.Agent == "agy" && hp.AgentSession == nil
+			})
+
+			// 1) GET /screen backfills realSID even though herdr snapshot has AgentSession == nil.
+			resScr := admin2.do("GET", "/api/sessions/"+id2+"/herdr/panes/w1:p1/screen", nil)
+			if resScr.Status != http.StatusOK {
+				t.Fatalf("GET /screen status=%d body=%s", resScr.Status, string(resScr.Body))
+			}
+			scrBody := resScr.json()
+			if scrBody["session"] != realSID {
+				t.Fatalf("GET /screen did not backfill realSID: got session=%v, want %q (body=%v)", scrBody["session"], realSID, scrBody)
+			}
+			if scrBody["screen_digest"] != wantDig16 {
+				t.Fatalf("GET /screen screen_digest=%v, want %q", scrBody["screen_digest"], wantDig16)
+			}
+
+			// 2) POST /conversation/close-dialog with /screen's fields -> 200 OK + 1 esc!
+			resClose1 := admin2.do("POST", "/api/sessions/"+id2+"/conversation/close-dialog", map[string]any{
+				"pane": "w1:p1", "pid": scrBody["pid"], "start": scrBody["start"], "session": scrBody["session"], "screen_digest": scrBody["screen_digest"],
+			})
+			if resClose1.Status != http.StatusOK {
+				t.Fatalf("close-dialog with backfilled SID: status=%d body=%s, want 200", resClose1.Status, string(resClose1.Body))
+			}
+			if got := hd2.typed(); len(got) != 1 {
+				t.Fatalf("close-dialog (backfilled SID) sent %d events, want 1 esc (%v)", len(got), got)
+			} else if ks, _ := got[0]["keys"].([]any); len(ks) != 1 || ks[0] != "esc" {
+				t.Fatalf("close-dialog (backfilled SID) keys=%v, want [esc]", ks)
+			}
+
+			// 3) POST /conversation/close-dialog with empty/zero session (pre-session snapshot) -> STILL 200 OK + 1 esc!
+			hd2.mu.Lock()
+			hd2.sent = nil
+			hd2.mu.Unlock()
+			resCloseZero := admin2.do("POST", "/api/sessions/"+id2+"/conversation/close-dialog", map[string]any{
+				"pane": "w1:p1", "pid": 501, "start": 601, "session": "", "screen_digest": wantDig16,
+			})
+			if resCloseZero.Status != http.StatusOK {
+				t.Fatalf("close-dialog with empty/zero session -> real front.sid: status=%d body=%s, want 200", resCloseZero.Status, string(resCloseZero.Body))
+			}
+			if got := hd2.typed(); len(got) != 1 {
+				t.Fatalf("close-dialog (zero session) sent %d events, want 1 esc (%v)", len(got), got)
+			} else if ks, _ := got[0]["keys"].([]any); len(ks) != 1 || ks[0] != "esc" {
+				t.Fatalf("close-dialog (zero session) keys=%v, want [esc]", ks)
+			}
+
+			// 4) POST /conversation/close-dialog with a DIFFERENT non-zero UUID -> 409 agent_changed + 0 keys!
+			hd2.mu.Lock()
+			hd2.sent = nil
+			hd2.mu.Unlock()
+			resCloseOther := admin2.do("POST", "/api/sessions/"+id2+"/conversation/close-dialog", map[string]any{
+				"pane": "w1:p1", "pid": 501, "start": 601, "session": otherSID, "screen_digest": wantDig16,
+			})
+			if resCloseOther.Status != http.StatusConflict || resCloseOther.code() != "agent_changed" {
+				t.Fatalf("close-dialog with mismatched non-zero SID: status=%d code=%q body=%s, want 409 agent_changed", resCloseOther.Status, resCloseOther.code(), string(resCloseOther.Body))
+			}
+			if got := hd2.typed(); len(got) != 0 {
+				t.Fatalf("close-dialog (mismatched SID) must send 0 keys, got %v", got)
+			}
 		})
-		if resCloseNoSess.Status == http.StatusBadRequest {
-			t.Fatalf("close-dialog with empty session + valid pid/start/screen_digest must not return 400: body=%s", string(resCloseNoSess.Body))
-		}
 
 		// Mandatory (pid, start) enforcement on agy-trust and agy-dismiss-survey: missing pid/start MUST return 400!
 		_, admin, _, _, id := setupHerdrAgyEnv(t, subDetailScr, func() []byte { return nil })

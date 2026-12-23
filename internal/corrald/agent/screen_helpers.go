@@ -1352,10 +1352,15 @@ func stripAgyCardBorders(s string) string {
 var (
 	agyCloseFenceLineRe       = regexp.MustCompile("^[ \t]*(?:```|~~~)[ \t]*$")
 	agyApprovalOptionOrCueRe  = regexp.MustCompile(`(?i)(?:^[ \t]*(?:[>›❯][ \t]*)?[0-9]+\.[ \t]+\S|^[ \t]*[>›❯][ \t]+(?:allow|approve|deny|reject|yes|no)\b|\b(?:allow once|allow always|deny|reject|confirm|cancel|1-[2-9][ \t]+select|enter[ \t]+confirm|esc(?:ape)?[ \t]+(?:to[ \t]+)?deny)\b)`)
-	agyToolApprOptionRe       = regexp.MustCompile(`(?i)^[ \t]*(?:[>›❯][ \t]*)?(?:[0-9]+\.[ \t]+\S|(?:yes|no|allow|deny|approve|reject)\b)`)
-	agyToolApprFooterCueRe    = regexp.MustCompile(`(?i)\b(?:enter[ \t]+confirm|esc(?:ape)?[ \t]+cancel|esc(?:ape)?[ \t]+(?:to[ \t]+)?deny|esc[ \t]+skip|esc[ \t]+later|tab[ \t]+amend)\b`)
+	agyToolApprNumOptRe       = regexp.MustCompile(`^[ \t]*(?:[>›❯][ \t]*)?[1-9][.)][ \t]+\S`)
+	agyToolApprCurOptRe       = regexp.MustCompile(`^[ \t]*[>›❯][ \t]+\S`)
+	agyToolApprWordOptRe      = regexp.MustCompile(`(?i)^[ \t]*(?:yes|no|allow|deny|approve|reject)\b`)
+	agyToolApprFooterCueRe    = regexp.MustCompile(`(?i)\b(?:enter[ \t]+confirm|esc(?:ape)?[ \t]+cancel|esc(?:ape)?[ \t]+(?:to[ \t]+)?deny|esc[ \t]+skip|esc[ \t]+later|tab[ \t]+amend)\b|(?:↑/?↓|↑↓)[ \t]+navigate\b`)
 	agyToolApprQuestionRe     = regexp.MustCompile(`(?i)^[ \t]*question[ \t]+[0-9]+/[0-9]+`)
 	agyPositiveRunStrictTimRe = regexp.MustCompile(`(?i)^[ \t]*(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◑◒◓✽✢✳✶✻✼]|[○◐▸►▶][ \t]+)?(?:running|thinking|working|generating|searching|reading|writing|editing|analyzing|planning|compacting|executing|calling|fetching|building|testing|streaming|waiting[ \t]+for)\b.*(?:\([0-9]+s\)|\([0-9]+m[ \t]*[0-9]+s\))`)
+	agyActiveItemGlyphRe      = regexp.MustCompile(`(?i)^[ \t]*[◐◑◒◓○◌▸►▶][ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|.*[ \t]+(?:running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ \t]*$)`)
+	agyCompletedItemPrefixRe  = regexp.MustCompile(`^[ \t]*[●✓✔✗✘](?:[ \t]|$)`)
+	agyCompletedItemWordRe    = regexp.MustCompile(`(?i)\b(?:finished|completed|done|failed|error|cancelled|canceled|stopped|exited|passed)\b`)
 )
 
 func agyTextHasSubagentApprovalActionBar(s string) bool {
@@ -1616,10 +1621,12 @@ func agyHasUnboundToolApprovalAboveBox(plainLines []string, top int) bool {
 	}
 	scanned := 0
 	hasAskHdr := false
-	hasOpt := false
 	hasFooter := false
-	hasAllowOnce := false
-	hasAllowPeer := false
+	hasCursorOpt := false
+	numOptCount := 0
+	curOptCount := 0
+	wordOptCount := 0
+	hitAsst := false
 	prevClean := ""
 	prevIdx := -1
 	for ; i >= 0 && scanned < 24; i-- {
@@ -1629,7 +1636,11 @@ func agyHasUnboundToolApprovalAboveBox(plainLines []string, top int) bool {
 			prevIdx = -1
 			continue
 		}
-		if agyCol0AssistantRe.MatchString(raw) || strings.HasPrefix(raw, "• ") {
+		if agyCol0AssistantRe.MatchString(raw) {
+			hitAsst = true
+			break
+		}
+		if strings.HasPrefix(raw, "• ") {
 			break
 		}
 		if agyFenceLineRe.MatchString(raw) {
@@ -1638,7 +1649,7 @@ func agyHasUnboundToolApprovalAboveBox(plainLines []string, top int) bool {
 			}
 			continue
 		}
-		if strings.HasPrefix(raw, "> ") || strings.HasPrefix(raw, ">\t") {
+		if !hasFooter && (strings.HasPrefix(raw, "> ") || strings.HasPrefix(raw, ">\t")) {
 			continue
 		}
 		scanned++
@@ -1666,25 +1677,34 @@ func agyHasUnboundToolApprovalAboveBox(plainLines []string, top int) bool {
 				}
 			}
 		}
-		if agyToolApprOptionRe.MatchString(clean) {
-			hasOpt = true
+		if agyToolApprNumOptRe.MatchString(clean) {
+			numOptCount++
+			if agyToolApprCurOptRe.MatchString(clean) {
+				hasCursorOpt = true
+			}
+		} else if agyToolApprCurOptRe.MatchString(clean) {
+			curOptCount++
+			hasCursorOpt = true
+		} else if agyToolApprWordOptRe.MatchString(clean) && len(clean) <= 48 && !strings.Contains(clean, "。") && !strings.Contains(clean, ". ") {
+			wordOptCount++
 		}
 		if agyToolApprFooterCueRe.MatchString(clean) {
 			hasFooter = true
 		}
-		if strings.Contains(low, "allow once") {
-			hasAllowOnce = true
-		}
-		if strings.Contains(low, "allow always") || strings.Contains(low, "deny") || strings.Contains(low, "reject") || strings.Contains(low, "confirm") || strings.Contains(low, "skip") {
-			hasAllowPeer = true
-		}
 		prevClean = clean
 		prevIdx = i
 	}
-	if hasAllowOnce && hasAllowPeer {
-		return true
+	totalOpts := numOptCount
+	if hasCursorOpt {
+		totalOpts = numOptCount + curOptCount + wordOptCount
 	}
-	return hasOpt && (hasAskHdr || hasFooter) && (hasAskHdr && hasFooter || hasAllowOnce)
+	if totalOpts < 2 {
+		return false
+	}
+	if hitAsst && !hasFooter {
+		return false
+	}
+	return hasFooter || hasAskHdr
 }
 
 // agyDetectFeedbackSurvey reports whether plainLines ends with agy 1.6.3's
@@ -2652,9 +2672,19 @@ func agyTailLooksLikePicker(tail []string) bool {
 	return hasNav && hasEsc
 }
 
+func agyIsActiveRunningItemRow(l string) bool {
+	if agyCompletedItemPrefixRe.MatchString(l) {
+		return false
+	}
+	if agyCompletedItemWordRe.MatchString(l) {
+		return false
+	}
+	return agyPositiveRunSpinnerRe.MatchString(l) || agyActiveItemGlyphRe.MatchString(l)
+}
+
 func agyHasPositiveRunningEvidence(bodyLines, footerLines []string) bool {
 	for _, l := range footerLines {
-		if agyPositiveRunQueuedRe.MatchString(l) || agyActiveItemRowRe.MatchString(l) || agyActiveSummaryRe.MatchString(l) {
+		if agyPositiveRunQueuedRe.MatchString(l) || agyIsActiveRunningItemRow(l) || agyActiveSummaryRe.MatchString(l) {
 			return true
 		}
 	}
@@ -2668,18 +2698,19 @@ func agyHasPositiveRunningEvidence(bodyLines, footerLines []string) bool {
 		if agyWorkingCancelRe.MatchString(l) || isAgyDivider(l) {
 			continue
 		}
-		// Never treat completed assistant bullets ("● ..."), user message bullets
-		// ("• ..."), or prompt lines ("> ...", "! ...", ": ...") as active running
-		// indicators (prevents "● Running tests is now complete." + stale cancel
-		// footer from passing strict astop).
-		if agyCol0AssistantRe.MatchString(l) || strings.HasPrefix(l, "• ") || agyHasCol0Chevron(l) {
+		// Never treat completed assistant/task bullets ("● ...", "✓ ...", "✗ ..."),
+		// user message bullets ("• ..."), or prompt lines ("> ...", "! ...", ": ...")
+		// as active running indicators (prevents "● Running tests is now complete."
+		// or "● [00:01:02] Background tests finished" + stale cancel footer from
+		// passing strict astop).
+		if agyCompletedItemPrefixRe.MatchString(l) || strings.HasPrefix(l, "• ") || agyHasCol0Chevron(l) {
 			continue
 		}
 		if agyPositiveRunSpinnerRe.MatchString(l) ||
 			agyPositiveRunVerbRe.MatchString(l) ||
 			agyPositiveRunStrictTimRe.MatchString(l) ||
 			agyPositiveRunQueuedRe.MatchString(l) ||
-			agyActiveItemRowRe.MatchString(l) ||
+			agyIsActiveRunningItemRow(l) ||
 			agyActiveSummaryRe.MatchString(l) {
 			return true
 		}

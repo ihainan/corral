@@ -368,4 +368,53 @@ func TestPaneSendAgySurveyTrustStrictStopAndSubagentGuard(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("p1_9_assistant_prose_allow_once_deny_not_blocked_and_p1_7_finished_bg_task_not_running", func(t *testing.T) {
+		// P1-9: Assistant prose indented continuation mentioning "Allow once" and "Deny"
+		// above an empty PromptModel box MUST NOT trigger unbound approval lock!
+		asstProse := "● 权限设置说明\n  可选 Allow once 和 Deny 两项。\n" + idleBox
+		if _, ok := agyBoxWithCols(asstProse, 80); !ok {
+			t.Fatal("P1-9 corrald: assistant prose mentioning Allow once & Deny MUST allow empty input box")
+		}
+		if st := agyStopGateState(asstProse, 80); st == "waiting" {
+			t.Fatalf("P1-9 corrald: assistant prose MUST NOT classify as waiting, got %q", st)
+		}
+		// Real unnumbered cursor tool approval above box MUST STILL be blocked!
+		realUnnumberedAppr := "Run this command?\n  > Yes, run command\n    No, cancel\nEnter confirm · Esc cancel\n" + idleBox
+		if _, ok := agyBoxWithCols(realUnnumberedAppr, 80); ok {
+			t.Fatal("P1-9 corrald: real unnumbered cursor tool approval above box MUST still be rejected")
+		}
+		if st := agyStopGateState(realUnnumberedAppr, 80); st != "waiting" {
+			t.Fatalf("P1-9 corrald: real unnumbered cursor tool approval above box = %q, want waiting", st)
+		}
+
+		// P1-7: 3-divider ActiveItemsModel with finished background task row
+		// ("● [00:01:02] Background tests finished" or "✓ ...") + stale "esc to cancel"
+		// MUST classify as "dialog" (NOT "running") and refuse astop with 0 keys!
+		for _, tc := range []struct {
+			name string
+			row  string
+		}{
+			{"col0_solid_dot_finished", "● [00:01:02] Background tests finished"},
+			{"indented_solid_dot_finished", "  ● [00:01:02] Background tests finished"},
+			{"check_mark_passed", "  ✓ [00:01:02] Background tests passed"},
+			{"cross_mark_failed", "  ✗ [00:01:02] Background tests failed"},
+		} {
+			scr := r80 + "\n> \n" + r80 + "\n" + tc.row + "\n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"
+			if st := agyStopGateState(scr, 80); st != "dialog" {
+				t.Fatalf("P1-7 corrald (%s): agyStopGateState = %q, want dialog", tc.name, st)
+			}
+			setState(scr, nil)
+			res := send("astop", "keys", []string{"esc"}, "")
+			sk, st := getSent()
+			if res.Exit == 0 || len(sk) != 0 || len(st) != 0 {
+				t.Fatalf("P1-7 corrald (%s): astop MUST refuse finished bg task with 0 keys: res=%+v keys=%v text=%v", tc.name, res, sk, st)
+			}
+		}
+		// Active spinner task row + esc to cancel MUST still allow astop ("running").
+		activeBg := r80 + "\n> \n" + r80 + "\n  ⠋ [00:01:02] Running background tests\n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"
+		if st := agyStopGateState(activeBg, 80); st != "running" {
+			t.Fatalf("P1-7 corrald active spinner bg task: agyStopGateState = %q, want running", st)
+		}
+	})
 }

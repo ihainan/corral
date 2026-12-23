@@ -9778,7 +9778,8 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		writeApprovalTerminalOnly(w)
 		return
 	}
-	if front == nil || front.pid != b.PID || front.start != b.Start || (front.sid != b.Session && !(lookOnly && front.sid == "")) {
+	agyCloseInitialSID := what == "close_dialog" && front != nil && front.agent == "agy" && b.Session == convoNoSession && hex16Digest.MatchString(b.ScreenDigest)
+	if front == nil || front.pid != b.PID || front.start != b.Start || (front.sid != b.Session && !(lookOnly && front.sid == "") && !(agyCloseInitialSID && front.sid != "")) {
 		reason = "agent_changed"
 		if what == "send" && !b.RequireInitialSession && s.isInitialSessionCreated(ctx, sess, b, front) {
 			writeErrorExtra(w, http.StatusConflict, "agent_changed", "that pane no longer runs this agent", map[string]any{
@@ -9789,6 +9790,9 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		}
 		writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this agent")
 		return
+	}
+	if agyCloseInitialSID && front.sid != "" {
+		b.Session = front.sid
 	}
 	// P0-1: When the frontend auto-continues with require_initial_session=true,
 	// re-verify right before typing that the target session is STILL a 0-turn
