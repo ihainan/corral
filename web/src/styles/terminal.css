@@ -3108,10 +3108,30 @@ button.gch-ut:hover { background: var(--term-hover); }
 .convo-ask-ro-cmd { margin: 0; max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .convo-ask-ro-incomplete { padding: 10px 12px; border: 1px solid var(--term-line, var(--line)); border-radius: var(--r); background: var(--term-hover, var(--bg-subtle)); }
 .convo-ask-ro-incomplete-text { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-2, var(--fg-2)); overflow-wrap: anywhere; }
-.convo-ask-ro-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.convo-ask-ro-actions { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; }
 .convo-ask-ro-open { min-height: 36px; min-width: 96px; }
+.convo-ask-ro-actions .btn-ghost { border: 1px solid var(--term-line, var(--line)); color: var(--term-fg, var(--fg)); }
 @media (pointer: coarse), (any-pointer: coarse) {
   .convo-ask-ro-open { min-height: 44px; padding: 0 16px; }
+}
+/* Native interactive Antigravity CLI cards (AgyWorkspaceTrustCard, AgyProactiveFeedbackCard). */
+.convo-agy-card-head { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.convo-agy-trust { gap: 12px; }
+.convo-agy-trust.is-dialog { display: flex; flex-direction: column; gap: 12px; min-width: 0; max-width: 100%; }
+.convo-agy-trust.is-above-composer { margin: 0 0 8px; box-shadow: none; }
+.convo-agy-trust.is-dialog .convo-agy-trust-opts { margin-inline: 0; border: 1px solid var(--term-line, var(--line)); border-radius: var(--r); overflow: clip; }
+.convo-agy-trust-path-wrap { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.convo-agy-trust-path-label { font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 600; color: var(--term-fg-3, var(--fg-3)); }
+.convo-agy-trust-path { display: block; min-width: 0; max-width: 100%; padding: 8px 10px; border: 1px solid var(--term-line, var(--line)); border-radius: var(--r); background: var(--term-chrome, var(--bg-subtle)); color: var(--term-fg, var(--fg)); font-family: var(--font-mono); font-size: var(--fs-sub); line-height: var(--lh-sub); overflow-wrap: anywhere; word-break: break-word; }
+.convo-agy-survey { display: flex; flex-direction: column; gap: 10px; min-width: 0; max-width: 100%; font-family: var(--font-ui); }
+.convo-agy-survey.is-above-composer { margin: 0 0 8px; padding: 12px 14px; border: 1px solid var(--term-line); border-radius: var(--r-lg); background: var(--term-bg); animation: fade 0.1s var(--ease); }
+.convo-agy-survey.is-dialog { padding: 0; }
+.convo-agy-survey-acts { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; }
+.convo-agy-survey-btn { flex: none; min-width: 96px; min-height: 36px; white-space: nowrap; }
+.convo-agy-survey-btn.btn-ghost { border: 1px solid var(--term-line, var(--line)); color: var(--term-fg, var(--fg)); }
+.convo-agy-survey-err { margin: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-warn-text, var(--warn)); overflow-wrap: anywhere; }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .convo-agy-survey-btn { min-height: 44px; padding: 8px 16px; }
 }
 /* What it said before asking, as its screen shows it (its log has it only once answered) */
 .convo-ask-lead {

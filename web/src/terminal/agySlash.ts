@@ -11,6 +11,7 @@ export type AgySlashRoute =
   | { tier: 'A'; action: 'pick_mode'; mode: 'auto' | 'plan' | 'default' | 'acceptEdits' }
   | { tier: 'A'; action: 'invalid_mode'; rawArg: string }
   | { tier: 'A'; action: 'host_history' }
+  | { tier: 'A'; action: 'rewind_hint' }
   | { tier: 'B'; command: string; commandName: '/clear' | '/new' | '/compact' | '/rename'; rebindAfter: boolean }
   | { tier: 'C' }
   | { tier: 'passthrough' }
@@ -41,7 +42,7 @@ export function classifyAgySlashCommand(rawText: string): AgySlashRoute {
   const cmd = (spaceIdx < 0 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase()
   const arg = spaceIdx < 0 ? '' : trimmed.slice(spaceIdx).trim()
 
-  if (cmd === '/model') {
+  if (cmd === '/model' || cmd === '/switch') {
     if (!arg) return { tier: 'A', action: 'open_runs', kind: 'model' }
     return { tier: 'A', action: 'pick_model', model: arg }
   }
@@ -74,6 +75,18 @@ export function classifyAgySlashCommand(rawText: string): AgySlashRoute {
     return { tier: 'passthrough' }
   }
 
+  if (!arg && cmd === '/auto') {
+    return { tier: 'A', action: 'pick_mode', mode: 'auto' }
+  }
+
+  if (!arg && cmd === '/default') {
+    return { tier: 'A', action: 'pick_mode', mode: 'default' }
+  }
+
+  if (!arg && cmd === '/accept-edits') {
+    return { tier: 'A', action: 'pick_mode', mode: 'acceptEdits' }
+  }
+
   if (!arg && TIER_A_CTX_COMMANDS.has(cmd)) {
     return { tier: 'A', action: 'open_runs', kind: 'ctx' }
   }
@@ -82,8 +95,12 @@ export function classifyAgySlashCommand(rawText: string): AgySlashRoute {
     return { tier: 'A', action: 'open_runs', kind: 'side' }
   }
 
-  if (!arg && cmd === '/resume') {
+  if (!arg && (cmd === '/resume' || cmd === '/conversations')) {
     return { tier: 'A', action: 'host_history' }
+  }
+
+  if (!arg && cmd === '/undo') {
+    return { tier: 'A', action: 'rewind_hint' }
   }
 
   // Tier B: Headless command + immediate session rebind for /clear and /new.

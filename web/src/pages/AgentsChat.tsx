@@ -35,6 +35,7 @@ import type { DockSink } from '../terminal/dock'
 import { useCompletion } from '../terminal/Completion'
 import { PanelWindow } from '../terminal/PanelWindow'
 import { DraftCard } from '../terminal/DraftCard'
+import { AgyProactiveFeedbackCard, AgyWorkspaceTrustCard } from '../terminal/AgyNativeCards'
 import { convoTarget, herdrTarget, InlineReply } from '../terminal/ReplyDialog'
 import { classifyAgySlashCommand, type AgyRunsKind } from '../terminal/agySlash'
 import { resolveOpenTerminalPane } from '../terminal/readonlyApprovalLogic'
@@ -151,12 +152,14 @@ import { composeRewindDraft, mergeResendDraft, shouldWarnRewindDraft, stashRewin
 import { needsTerminalActionOnSendError, shouldToastSendError } from '../terminal/sendView'
 import {
   canUseDraftCard,
+  closeMenuButtonLabelKey,
   composerBlockKey,
   decideLiveTerminal,
   isLiveReason,
   liveFor,
   liveTerminalNoteKey,
   normalizeLiveReason,
+  normalizeScreenBlocker,
   reduceBlockerOnScreen,
   resolveBlockedBannerActions,
   sameBlockerReason,
@@ -5572,6 +5575,10 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     const extraObj = extra as Record<string, unknown> | undefined
     const draftText = typeof extraObj?.draft === 'string' ? extraObj.draft : undefined
     const digest = typeof extraObj?.digest === 'string' ? extraObj.digest : undefined
+    const screenDigest = typeof extraObj?.screen_digest === 'string' ? extraObj.screen_digest : undefined
+    const workspacePath = typeof extraObj?.workspace_path === 'string' ? extraObj.workspace_path : undefined
+    const trustDigest = typeof extraObj?.trust_digest === 'string' ? extraObj.trust_digest : undefined
+    const surveyDigest = typeof extraObj?.survey_digest === 'string' ? extraObj.survey_digest : undefined
     const complete = extraObj?.complete === true
     const truncated = extraObj?.truncated === true
     const chevron = typeof extraObj?.chevron === 'string' ? extraObj.chevron : undefined
@@ -5613,12 +5620,35 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       panelOpen: liveUiNow.current.panelOpen,
       draft: draftText,
       digest,
+      screenDigest,
+      workspacePath,
+      trustDigest,
+      surveyDigest,
       complete: typeof extraObj?.complete === 'boolean' ? extraObj.complete : undefined,
       truncated,
       dismissedReason,
     })
     if (decision === 'refresh') convo.refresh()
-    else if (decision === 'draft_card' && isLiveReason(code)) {
+    else if (decision === 'survey_card' && code === 'proactive_feedback') {
+      setBlocker({
+        bind: bindKey,
+        reason: 'proactive_feedback',
+        mode: 'survey_card',
+        surveyDigest,
+        screenDigest,
+        openedEndSeq: endSeqNow.current,
+      })
+    } else if (decision === 'trust_card' && code === 'workspace_trust') {
+      setBlocker({
+        bind: bindKey,
+        reason: 'workspace_trust',
+        mode: 'trust_card',
+        workspacePath,
+        trustDigest,
+        screenDigest,
+        openedEndSeq: endSeqNow.current,
+      })
+    } else if (decision === 'draft_card' && isLiveReason(code)) {
       setDraftCardError('')
       setBlocker({
         bind: bindKey,
@@ -5626,6 +5656,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         mode: 'draft_card',
         draft: draftText,
         digest,
+        screenDigest,
         draftComplete,
         openedEndSeq: endSeqNow.current,
       })
@@ -5636,6 +5667,10 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         mode: 'terminal',
         draft: draftText,
         digest,
+        screenDigest,
+        workspacePath,
+        trustDigest,
+        surveyDigest,
         draftComplete,
         openedEndSeq: endSeqNow.current,
       })
@@ -5644,8 +5679,25 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         setBlocker((cur) =>
           cur && cur.bind === bindKey && sameBlockerReason(cur.reason, code)
             ? cur
-            : { bind: bindKey, reason: code, mode: 'dismissed', draft: draftText, digest, draftComplete, openedEndSeq: endSeqNow.current },
+            : {
+                bind: bindKey,
+                reason: code,
+                mode: 'dismissed',
+                draft: draftText,
+                digest,
+                screenDigest,
+                workspacePath,
+                trustDigest,
+                surveyDigest,
+                draftComplete,
+                openedEndSeq: endSeqNow.current,
+              },
         )
+      }
+      if (code === 'proactive_feedback') {
+        convo.refresh()
+        checkBlockerNow.current?.()
+        return { decision }
       }
       return {
         decision,
@@ -5680,7 +5732,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   }
   const toastRefusal = (e: unknown, forModel = false) => {
     const res = e instanceof ApiError ? applyLive(e.code, convo.bind?.agent, e.extra) : undefined
-    if (res?.decision === 'draft_card') return
+    if (res?.decision === 'draft_card' || res?.decision === 'survey_card' || res?.decision === 'trust_card') return
     toast(refusal(e, false, forModel), true, res?.action)
   }
   const [recentInterrupt, setRecentInterrupt] = useState<RecentInterrupt | null>(null)
@@ -5758,6 +5810,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const closeDialog = () => {
     const b = convo.bind
     if (!b || shutting) return
+    const screenDigest =
+      activeBlockerNow.current?.bind === bindKey ? activeBlockerNow.current.screenDigest : undefined
     onInteract?.()
     setShutting(true)
     // (Its session file says so a moment after: read then, not at the next
@@ -5767,7 +5821,18 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       checkBlockerNow.current?.()
       setTimeout(() => setShutting(false), 1500)
     }, 700)
-    api('POST', `/api/sessions/${sid}/conversation/close-dialog`, { pane: b.pane, pid: b.pid, start: b.start, session: b.session }, { timeoutMs: PRESS_MS })
+    api(
+      'POST',
+      `/api/sessions/${sid}/conversation/close-dialog`,
+      {
+        pane: b.pane,
+        pid: b.pid,
+        start: b.start,
+        session: b.session,
+        ...(screenDigest ? { screen_digest: screenDigest } : {}),
+      },
+      { timeoutMs: PRESS_MS },
+    )
       .then(settle)
       .catch((e) => {
         if (!(e instanceof ApiError && e.code === 'no_dialog')) toastRefusal(e) // (closed already: the read says so)
@@ -6756,8 +6821,10 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const activeBlocker = blocker && blocker.bind === bindKey && !panelOpen && !waits ? blocker : null
   activeBlockerNow.current = activeBlocker
   const showDraftCard = activeBlocker?.mode === 'draft_card' && !!activeBlocker.draft && !!activeBlocker.digest
+  const showSurveyCard = activeBlocker?.mode === 'survey_card' && !!activeBlocker.surveyDigest
+  const showTrustCard = activeBlocker?.mode === 'trust_card' && !!activeBlocker.workspacePath && !!activeBlocker.trustDigest
   const showBlockerTerminal = activeBlocker?.mode === 'terminal'
-  const showManualTerminal = !panelOpen && !waits && !showDraftCard && !showBlockerTerminal && liveOf === bindKey
+  const showManualTerminal = !panelOpen && !waits && !showDraftCard && !showSurveyCard && !showTrustCard && !showBlockerTerminal && liveOf === bindKey
   const showInlineLive = showBlockerTerminal || showManualTerminal
 
   const applyBlockerObs = useCallback(
@@ -6952,6 +7019,69 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         if (alive.current && authGen() === startAccount && bindKeyNow.current === startBind) setDraftActionBusy('')
       })
   }
+  const dismissAgySurvey = async () => {
+    const b = convo.bind
+    const curBlocker = activeBlockerNow.current
+    if (!b || !curBlocker || !curBlocker.surveyDigest) return
+    const startBind = bindKey
+    const startAccount = authGen()
+    const stillHere = () => mountedVisible.current && alive.current && authGen() === startAccount && bindKeyNow.current === startBind
+    onInteract?.()
+    await api<{ ok?: boolean }>(
+      'POST',
+      `/api/sessions/${sid}/conversation/agy-dismiss-survey`,
+      { ...pressBody(), survey_digest: curBlocker.surveyDigest },
+      { timeoutMs: PRESS_MS },
+    )
+    if (!stillHere()) return
+    dismissedLiveRef.current.delete(startBind)
+    setBlocker((prev) => (prev && prev.bind === startBind ? null : prev))
+    setSendErr((prev) => (prev && prev.bind === startBind ? null : prev))
+    convo.refresh()
+    readSessionsNow()
+    checkBlockerNow.current?.()
+    setTimeout(() => {
+      if (stillHere()) {
+        convo.refresh()
+        readSessionsNow()
+        checkBlockerNow.current?.()
+      }
+    }, 400)
+  }
+  const submitAgyTrust = async (action: 'trust' | 'exit') => {
+    const b = convo.bind
+    const curBlocker = activeBlockerNow.current
+    if (!b || !curBlocker || !curBlocker.workspacePath || !curBlocker.trustDigest) return
+    const startBind = bindKey
+    const startAccount = authGen()
+    const stillHere = () => mountedVisible.current && alive.current && authGen() === startAccount && bindKeyNow.current === startBind
+    onInteract?.()
+    await api<{ ok?: boolean; action?: 'trust' | 'exit' }>(
+      'POST',
+      `/api/sessions/${sid}/conversation/agy-trust`,
+      {
+        ...pressBody(),
+        workspace_path: curBlocker.workspacePath,
+        trust_digest: curBlocker.trustDigest,
+        action,
+      },
+      { timeoutMs: PRESS_MS },
+    )
+    if (!stillHere()) return
+    dismissedLiveRef.current.delete(startBind)
+    setBlocker((prev) => (prev && prev.bind === startBind ? null : prev))
+    setSendErr((prev) => (prev && prev.bind === startBind ? null : prev))
+    convo.refresh()
+    readSessionsNow()
+    checkBlockerNow.current?.()
+    setTimeout(() => {
+      if (stillHere()) {
+        convo.refresh()
+        readSessionsNow()
+        checkBlockerNow.current?.()
+      }
+    }, 450)
+  }
   useEffect(() => {
     if (shouldClearLiveTerminal({ waits, panelOpen })) {
       if (liveOf === bindKey) setLiveOf(null)
@@ -6983,13 +7113,13 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     const check = () => {
       if (!alive || busy || document.hidden || !convo.bind) return
       busy = true
-      api<{ blocker?: ScreenBlocker }>('POST', `/api/sessions/${sid}/conversation/panel-screen`, compactNow.current.body(), { timeoutMs: 12000, signal: gone.signal })
+      api<Record<string, unknown>>('POST', `/api/sessions/${sid}/conversation/panel-screen`, compactNow.current.body(), { timeoutMs: 12000, signal: gone.signal })
         .then(
           (r) => {
             if (!alive) return
             fails = 0
             const cur = activeBlockerNow.current
-            const rb = r.blocker as (ScreenBlocker & { complete?: boolean; truncated?: boolean; chevron?: string }) | undefined
+            const rb = normalizeScreenBlocker(r)
             const curBindKey = interruptBindKeyNow.current
             if (
               agentKindNow.current === 'agy' &&
@@ -7030,7 +7160,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
               agentStatus: agentStatusNow.current,
               logAdvanced,
               screenChecked: true,
-              screenBlocker: r.blocker ?? { code: '' },
+              screenBlocker: rb ?? { code: '' },
             })
           },
           () => {
@@ -7512,6 +7642,11 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             // Fall through to Tier C when host history dialog is unavailable.
             break
           }
+          case 'rewind_hint': {
+            const msg = t('convo.agyUndoHint')
+            toast(msg)
+            return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+          }
         }
       } else if (agyRoute.tier === 'B') {
         if (isWorkingNow) {
@@ -7905,7 +8040,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           }
           drop()
           putBack() // (it never went: what was typed comes back, to be sent again)
-          if (liveRes?.decision === 'draft_card') {
+          if (liveRes?.decision === 'draft_card' || liveRes?.decision === 'survey_card' || liveRes?.decision === 'trust_card') {
             return { ok: false, status: 'rejected', error: refusal(e, false) }
           }
           // (A Codex read with no log, which has begun one since — its first
@@ -8075,6 +8210,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       convoBindAgent={convo.bind?.agent}
       pressBody={pressBody}
       showDraftCard={showDraftCard}
+      showSurveyCard={showSurveyCard}
+      showTrustCard={showTrustCard}
       activeBlocker={activeBlocker}
       draftActionBusy={draftActionBusy}
       draftCardError={draftCardError}
@@ -8111,6 +8248,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       }
       onActOnDraft={actOnDraft}
       onClearDraftAndSend={clearDraftAndSend}
+      onDismissAgySurvey={dismissAgySurvey}
+      onSubmitAgyTrust={submitAgyTrust}
       onHostHistoryOpenChange={setHostHistory}
       onOpenAttachment={(a) => (a.image ? (setViewSet(null), setViewing(a.path)) : setFilesAt(a.path))}
       onUploadingChange={onUploadingChange}
@@ -9591,6 +9730,8 @@ interface ComposerBoxProps {
   convoBindAgent?: string
   pressBody: () => { pane: string; pid: number; start: number; session: string }
   showDraftCard: boolean
+  showSurveyCard: boolean
+  showTrustCard: boolean
   activeBlocker: TerminalBlockerState | null
   draftActionBusy: '' | 'send' | 'clear' | 'clear_and_send'
   draftCardError: string
@@ -9602,7 +9743,7 @@ interface ComposerBoxProps {
   onPress: (what: 'stop' | 'now') => void
   onOpenTerminal: () => void
   onCloseDialog: () => void
-  onSetBlockerMode: (mode: 'draft_card' | 'terminal') => void
+  onSetBlockerMode: (mode: 'draft_card' | 'survey_card' | 'trust_card' | 'terminal') => void
   onOpenLive: () => void
   onCloseInlineLive: () => void
   onDismissBlocker: () => void
@@ -9611,6 +9752,8 @@ interface ComposerBoxProps {
   onBlockerScreenObs: (b?: ScreenBlocker | null) => void
   onActOnDraft: (action: 'send' | 'clear') => void
   onClearDraftAndSend: () => void
+  onDismissAgySurvey: () => Promise<void>
+  onSubmitAgyTrust: (action: 'trust' | 'exit') => Promise<void>
   onHostHistoryOpenChange: (open: boolean) => void
   onOpenAttachment: (a: { path: string; image: boolean }) => void
   onUploadingChange?: (tabId: string, active: boolean) => void
@@ -9680,6 +9823,8 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     convoBindAgent,
     pressBody,
     showDraftCard,
+    showSurveyCard,
+    showTrustCard,
     activeBlocker,
     draftActionBusy,
     draftCardError,
@@ -9700,6 +9845,8 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     onBlockerScreenObs,
     onActOnDraft,
     onClearDraftAndSend,
+    onDismissAgySurvey,
+    onSubmitAgyTrust,
     onHostHistoryOpenChange,
     onOpenAttachment,
     onUploadingChange,
@@ -10290,6 +10437,25 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           onClose={onDismissBlocker}
         />
       )}
+      {showSurveyCard && activeBlocker?.surveyDigest && (
+        <AgyProactiveFeedbackCard
+          surveyDigest={activeBlocker.surveyDigest}
+          onDismiss={onDismissAgySurvey}
+          onOpenTerminal={onOpenTerminal}
+          onRefresh={onLiveSettled}
+          aboveComposer
+        />
+      )}
+      {showTrustCard && activeBlocker?.workspacePath && activeBlocker?.trustDigest && (
+        <AgyWorkspaceTrustCard
+          workspacePath={activeBlocker.workspacePath}
+          trustDigest={activeBlocker.trustDigest}
+          onSubmit={onSubmitAgyTrust}
+          onOpenTerminal={onOpenTerminal}
+          onRefresh={onLiveSettled}
+          aboveComposer
+        />
+      )}
       {!composerHidden && showInlineLive && (
         <PanelWindow
           key={'live ' + bindKey}
@@ -10321,7 +10487,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
             <span className="composer-blocked-text">{blocked}</span>
             {blockedBannerActions.showCloseMenu && (
               <button type="button" className="btn btn-ghost btn-sm composer-blocked-act" disabled={shutting} onClick={onCloseDialog}>
-                {t('agents.closeMenu')}
+                {t(closeMenuButtonLabelKey(activeBlocker?.reason))}
               </button>
             )}
             {blockedBannerActions.dismissedAction && (

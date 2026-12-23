@@ -77,6 +77,8 @@ const expectedNotes = {
   agent_waiting: ['panel.why.agentWaiting', 'agents.blocked.agentWaiting'],
   picker: ['panel.why.picker', 'agents.blocked.picker'],
   subagent_view: ['panel.why.subagentView', 'agents.blocked.subagentView'],
+  subagent_detail: ['panel.why.subagentDetail', 'agents.blocked.subagentDetail'],
+  transcript_view: ['panel.why.transcriptView', 'agents.blocked.transcriptView'],
   other_view: ['panel.why.otherView', 'agents.blocked.otherView'],
   workspace_trust: ['panel.why.workspaceTrust', 'agents.blocked.workspaceTrust'],
   auth_required: ['panel.why.authRequired', 'agents.blocked.authRequired'],
