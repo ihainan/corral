@@ -82,8 +82,8 @@ export interface BroadcastSummary {
 }
 
 const ANSWERABLE_WAIT = new Set(['permission prompt', 'input needed', 'sandbox request', 'worker request'])
-const NO_INPUT_BLOCKERS = new Set(['no_input', 'subagent_view', 'other_view', 'no_screen', 'cannot_verify'])
-const DIALOG_BLOCKERS = new Set(['dialog_open', 'picker', 'opencode_picker_open'])
+const NO_INPUT_BLOCKERS = new Set(['no_input', 'subagent_view', 'subagent_detail', 'transcript_view', 'other_view', 'no_screen', 'cannot_verify'])
+const DIALOG_BLOCKERS = new Set(['dialog_open', 'picker', 'opencode_picker_open', 'proactive_feedback'])
 const DRAFT_BLOCKERS = new Set(['draft', 'box_draft'])
 
 export function isAnswerableWaitingFor(waitingFor?: string): boolean {

@@ -30,6 +30,7 @@ import { trimPlainLines } from './ansi'
 import { foldCommandLines, formatReceiptText, receiptMatchesActivePrompt, resolveAuthoritativeCommand } from './approvalReceiptLogic'
 import { ReadonlyApprovalCard } from './ReadonlyApprovalCard'
 import { shouldShowReadonlyApproval, type ReadonlyApprovalSummary } from './readonlyApprovalLogic'
+import { AgyProactiveFeedbackCard, AgyWorkspaceTrustCard } from './AgyNativeCards'
 import { extractAgySecurityWarning, isAgyIntermediateReply, isAgySteerChoice, isAgyWriteInOpen } from './agySlash'
 import type { PushApprovalReceipt } from './pushEventsLogic'
 import { relTime } from '../i18n'
@@ -60,43 +61,92 @@ export function escActionLabel(action: EscAction, fallbackRejectKey: 'reply.esc'
 
 function AgySpecialReadonlyCard({
   reason,
+  screenDigest,
+  onCloseDialog,
   onOpenTerminal,
   fresh = false,
   inDialog = false,
 }: {
-  reason: 'subagent_view' | 'workspace_trust'
+  reason: 'subagent_view' | 'workspace_trust' | 'subagent_detail' | 'transcript_view'
+  screenDigest?: string
+  onCloseDialog?: (screenDigest: string) => void | Promise<void>
   onOpenTerminal?: () => void
   fresh?: boolean
   inDialog?: boolean
 }) {
+  const [closing, setClosing] = useState(false)
+  const [closeErr, setCloseErr] = useState('')
   const isZh = /[\u4e00-\u9fff]/.test(t('approval.readonlyIncomplete'))
+  const validDigest = typeof screenDigest === 'string' && /^[0-9a-fA-F]{16,}$/.test(screenDigest.trim()) ? screenDigest.trim() : ''
+  const canCloseEsc = (reason === 'subagent_detail' || reason === 'transcript_view') && !!validDigest && !!onCloseDialog
   const heading =
-    reason === 'subagent_view'
-      ? isZh
-        ? '正在查看子智能体轨迹'
-        : 'Viewing subagent trajectory'
-      : isZh
-        ? '需要确认工作区信任'
-        : 'Workspace trust confirmation required'
+    reason === 'subagent_detail'
+      ? t('agy.view.subagentDetailTitle')
+      : reason === 'transcript_view'
+        ? t('agy.view.transcriptTitle')
+        : reason === 'subagent_view'
+          ? t('agy.view.subagentBotTitle')
+          : isZh
+            ? '需要确认工作区信任'
+            : 'Workspace trust confirmation required'
   const desc =
-    reason === 'subagent_view'
-      ? isZh
-        ? '当前终端正处于 Antigravity 只读子智能体轨迹视图，无法在对话卡片中执行工具审批。请打开终端并使用 /bots 返回主会话。'
-        : 'This terminal is displaying a read-only Antigravity subagent trajectory view. Open the terminal and use /bots to return to the main session.'
-      : isZh
-        ? 'Antigravity CLI 正在询问是否信任当前项目工作区，请打开终端确认后再继续。'
-        : 'Antigravity CLI is asking whether to trust this workspace. Open the terminal to confirm and continue.'
+    reason === 'subagent_detail'
+      ? t('agy.view.subagentDetailDesc')
+      : reason === 'transcript_view'
+        ? t('agy.view.transcriptDesc')
+        : reason === 'subagent_view'
+          ? t('agy.view.subagentBotDesc')
+          : isZh
+            ? 'Antigravity CLI 正在询问是否信任当前项目工作区，请打开终端确认后再继续。'
+            : 'Antigravity CLI is asking whether to trust this workspace. Open the terminal to confirm and continue.'
+  const closeLabel =
+    reason === 'subagent_detail' ? t('agents.closeSubagentDetail') : t('agents.closeTranscriptView')
+  const handleClose = async () => {
+    if (!canCloseEsc || closing || !onCloseDialog) return
+    setClosing(true)
+    setCloseErr('')
+    try {
+      await onCloseDialog(validDigest)
+    } catch (e) {
+      setCloseErr(errorText(e))
+    } finally {
+      setClosing(false)
+    }
+  }
   const inner = (
     <>
+      {closeErr && (
+        <p className="convo-agy-survey-err" role="alert">
+          {closeErr}
+        </p>
+      )}
       <div className="convo-ask-ro-head">
         <div className="convo-ask-q">{heading}</div>
         <p className="convo-ask-ro-desc">{desc}</p>
       </div>
-      {onOpenTerminal && (
+      {(canCloseEsc || onOpenTerminal) && (
         <div className="convo-ask-ro-actions">
-          <button type="button" className="btn btn-primary convo-ask-ro-open" onClick={() => onOpenTerminal()}>
-            {t('convo.openTerminal')}
-          </button>
+          {canCloseEsc && (
+            <button
+              type="button"
+              className="btn btn-primary convo-ask-ro-open"
+              disabled={closing}
+              data-close-dialog-reason={reason}
+              onClick={() => void handleClose()}
+            >
+              {closeLabel}
+            </button>
+          )}
+          {onOpenTerminal && (
+            <button
+              type="button"
+              className={'btn ' + (canCloseEsc ? 'btn-ghost' : 'btn-primary') + ' convo-ask-ro-open'}
+              disabled={closing}
+              onClick={() => onOpenTerminal()}
+            >
+              {t('convo.openTerminal')}
+            </button>
+          )}
         </div>
       )}
     </>
@@ -120,9 +170,15 @@ interface Screen {
   ansi_text?: string // (ANSI-preserved visible screen for OpenCode v2 horizontal focus parsing; never rendered in <ScreenText>)
   digest: string
   cut?: boolean // (its start was cut: longer than the gateway keeps)
+  waiting?: boolean
   instance_id?: string
   instance_status?: string
   prompt_kind?: string
+  workspace_path?: string
+  trust_digest?: string
+  proactive_feedback?: boolean
+  survey_digest?: string
+  screen_digest?: string
   log_tool_name?: string
   log_command_kind?: string
   log_command?: string
@@ -197,12 +253,17 @@ export interface ReplyTarget {
   // (A text only pasted into a prompt's row that takes words, no Enter:
   // the conversation's only — see ownWords.ts.)
   fill?: (body: { digest: string; text: string; instance_id?: string }) => Promise<unknown>
+  agyTrust?: (body: { workspace_path: string; trust_digest: string; action: 'trust' | 'exit' }) => Promise<{ ok?: boolean; action?: 'trust' | 'exit' }>
+  agyDismissSurvey?: (body: { survey_digest: string }) => Promise<{ ok?: boolean }>
+  agyCloseDialog?: (body: { screen_digest: string }) => Promise<unknown>
   host?: { id: number; name: string } // (the host it runs on, where known: for AskHookHint)
   live?: { sid: string; allowPty?: boolean; press: () => Record<string, unknown> } // (Claude Code's / OpenCode's in the conversation: its terminal can be shown here: PanelWindow)
 }
 
 export function herdrTarget(sessionId: string, agent: HerdrAgent): ReplyTarget {
   const base = `/api/sessions/${sessionId}/herdr/panes/${encodeURIComponent(agent.pane_id)}`
+  const convoBase = `/api/sessions/${sessionId}/conversation`
+  const convoWho = { pane: agent.pane_id, ...(agent.session ? { session: agent.session } : {}) }
   const screen = async () => {
     const s = keepShown(await api<Screen>('GET', base + '/screen'))
     noteKeptScreen(sessionId, agent.pane_id, s.text, agent.agent)
@@ -217,6 +278,9 @@ export function herdrTarget(sessionId: string, agent: HerdrAgent): ReplyTarget {
       clearKeptScreen(sessionId, agent.pane_id)
       return res
     },
+    agyTrust: (b) => api<{ ok?: boolean; action?: 'trust' | 'exit' }>('POST', convoBase + '/agy-trust', { ...convoWho, ...b }),
+    agyDismissSurvey: (b) => api<{ ok?: boolean }>('POST', convoBase + '/agy-dismiss-survey', { ...convoWho, ...b }),
+    agyCloseDialog: (b) => api('POST', convoBase + '/close-dialog', { ...convoWho, ...b }),
   }
 }
 
@@ -244,6 +308,9 @@ export function convoTarget(sessionId: string, bind: { pane: string; pid: number
     // (Claude Code's, in tmux and herdr: as tried — plans/5-claude-own-words.md.
     // Its tries made by ownWords.)
     fill: canFill && bind.agent === 'claude' ? (b) => api('POST', base + '/reply', { ...who, ...b, fill: true }) : undefined,
+    agyTrust: (b) => api<{ ok?: boolean; action?: 'trust' | 'exit' }>('POST', base + '/agy-trust', { ...who, ...b }),
+    agyDismissSurvey: (b) => api<{ ok?: boolean }>('POST', base + '/agy-dismiss-survey', { ...who, ...b }),
+    agyCloseDialog: (b) => api('POST', base + '/close-dialog', { ...who, ...b }),
     live: (bind.agent ?? 'claude') === 'claude' ? { sid: sessionId, press: () => who } : undefined,
   }
 }
@@ -634,15 +701,36 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   const region = screen ? promptRegion(screen.text) : { lines: [], found: false }
   const dialogLines = trimPlainLines(whole || region.found ? region.lines : region.lines.slice(-shownLines))
   const title = agent.agent || t('reply.terminal')
+  const agyProactiveSurvey =
+    agent.agent === 'agy' &&
+    !!screen &&
+    screen.proactive_feedback === true &&
+    typeof screen.survey_digest === 'string' &&
+    screen.survey_digest.trim().length > 0
+  const agyWorkspaceTrustReady =
+    agent.agent === 'agy' &&
+    !!screen &&
+    screen.prompt_kind === 'agy_workspace_trust' &&
+    !screen.approval_readonly &&
+    typeof screen.workspace_path === 'string' &&
+    screen.workspace_path.trim().length > 0 &&
+    typeof screen.trust_digest === 'string' &&
+    screen.trust_digest.trim().length > 0
   const readonlyReason = screen?.approval_readonly_reason
   const agySpecialReadonlyReason =
-    readonlyReason === 'subagent_view' || readonlyReason === 'workspace_trust' ? readonlyReason : null
+    readonlyReason === 'subagent_view' || readonlyReason === 'workspace_trust'
+      ? readonlyReason
+      : readonlyReason === 'subagent_detail' || readonlyReason === 'transcript_view'
+        ? readonlyReason
+        : null
   const readonlyApproval =
-    forcedReadonly ||
-    refusalCode === 'approval_terminal_only' ||
-    agySpecialReadonlyReason !== null ||
-    shouldShowReadonlyApproval(agent.agent, screen)
-  const serverScreenNotReady = !readonlyApproval && !!screen && screen.screen_not_ready === true && !failed
+    !agyProactiveSurvey &&
+    !agyWorkspaceTrustReady &&
+    (forcedReadonly ||
+      refusalCode === 'approval_terminal_only' ||
+      agySpecialReadonlyReason !== null ||
+      shouldShowReadonlyApproval(agent.agent, screen))
+  const serverScreenNotReady = !agyProactiveSurvey && !agyWorkspaceTrustReady && !readonlyApproval && !!screen && screen.screen_not_ready === true && !failed
   const loadModalNow = useRef(load)
   loadModalNow.current = load
   useEffect(() => {
@@ -749,11 +837,60 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   return (
     <Dialog title={t('reply.title', { agent: title })} onClose={onClose} className="reply-dialog" icon={<MessageCircleReply size={18} />} dialogProps={{ 'aria-busy': busy }}>
       {agent.title && <p className="hint reply-sub">{agent.title}</p>}
-      {readonlyApproval ? (
+      {agyProactiveSurvey && screen?.survey_digest ? (
+        <AgyProactiveFeedbackCard
+          surveyDigest={screen.survey_digest}
+          onDismiss={async () => {
+            await target.agyDismissSurvey?.({ survey_digest: screen.survey_digest! })
+            readSessionsNow()
+            await load()
+          }}
+          onOpenTerminal={openTerminal}
+          onRefresh={() => {
+            readSessionsNow()
+            void load()
+          }}
+          inDialog
+        />
+      ) : agyWorkspaceTrustReady && screen?.workspace_path && screen?.trust_digest ? (
+        <AgyWorkspaceTrustCard
+          workspacePath={screen.workspace_path}
+          trustDigest={screen.trust_digest}
+          onSubmit={async (action) => {
+            await target.agyTrust?.({
+              workspace_path: screen.workspace_path!,
+              trust_digest: screen.trust_digest!,
+              action,
+            })
+            readSessionsNow()
+            onClose()
+          }}
+          onOpenTerminal={openTerminal}
+          onRefresh={() => {
+            readSessionsNow()
+            void load()
+          }}
+          inDialog
+        />
+      ) : readonlyApproval ? (
         !screen && !failed ? (
           <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
         ) : agySpecialReadonlyReason ? (
-          <AgySpecialReadonlyCard reason={agySpecialReadonlyReason} onOpenTerminal={openTerminal} inDialog />
+          <AgySpecialReadonlyCard
+            reason={agySpecialReadonlyReason}
+            screenDigest={screen?.screen_digest}
+            onCloseDialog={
+              target.agyCloseDialog
+                ? async (sd) => {
+                    await target.agyCloseDialog!({ screen_digest: sd })
+                    readSessionsNow()
+                    void load()
+                  }
+                : undefined
+            }
+            onOpenTerminal={openTerminal}
+            inDialog
+          />
         ) : (
           <ReadonlyApprovalCard
             agent={agent.agent}
@@ -1731,16 +1868,39 @@ export function InlineReply({
       clearTimeout(timer)
     }
   }, [pollActive])
+  const agyProactiveSurvey =
+    target.agent === 'agy' &&
+    !!screen &&
+    screen.proactive_feedback === true &&
+    typeof screen.survey_digest === 'string' &&
+    screen.survey_digest.trim().length > 0
+  const agyWorkspaceTrustReady =
+    target.agent === 'agy' &&
+    !!screen &&
+    screen.prompt_kind === 'agy_workspace_trust' &&
+    !screen.approval_readonly &&
+    typeof screen.workspace_path === 'string' &&
+    screen.workspace_path.trim().length > 0 &&
+    typeof screen.trust_digest === 'string' &&
+    screen.trust_digest.trim().length > 0
   const inlineReadonlyReason = screen?.approval_readonly_reason
   const inlineAgySpecialReadonlyReason =
-    inlineReadonlyReason === 'subagent_view' || inlineReadonlyReason === 'workspace_trust' ? inlineReadonlyReason : null
+    inlineReadonlyReason === 'subagent_view' || inlineReadonlyReason === 'workspace_trust'
+      ? inlineReadonlyReason
+      : inlineReadonlyReason === 'subagent_detail' || inlineReadonlyReason === 'transcript_view'
+        ? inlineReadonlyReason
+        : null
   const readonlyApproval =
-    Boolean(forcedReadonly) ||
-    sendRefusalCode === 'approval_terminal_only' ||
-    driven.refusalCode === 'approval_terminal_only' ||
-    inlineAgySpecialReadonlyReason !== null ||
-    shouldShowReadonlyApproval(target.agent, screen)
+    !agyProactiveSurvey &&
+    !agyWorkspaceTrustReady &&
+    (Boolean(forcedReadonly) ||
+      sendRefusalCode === 'approval_terminal_only' ||
+      driven.refusalCode === 'approval_terminal_only' ||
+      inlineAgySpecialReadonlyReason !== null ||
+      shouldShowReadonlyApproval(target.agent, screen))
   const serverScreenNotReady =
+    !agyProactiveSurvey &&
+    !agyWorkspaceTrustReady &&
     !readonlyApproval &&
     !!screen &&
     screen.screen_not_ready === true &&
@@ -1900,6 +2060,8 @@ export function InlineReply({
   const agyMovedOn =
     target.agent === 'agy' &&
     !!screen &&
+    !agyProactiveSurvey &&
+    !agyWorkspaceTrustReady &&
     !readonlyApproval &&
     !serverScreenNotReady &&
     opts.length === 0 &&
@@ -2029,6 +2191,8 @@ export function InlineReply({
     return tail.join('\n')
   })()
   const waitingPaint =
+    !agyProactiveSurvey &&
+    !agyWorkspaceTrustReady &&
     !readonlyApproval &&
     !!screen &&
     !failed &&
@@ -2046,7 +2210,7 @@ export function InlineReply({
   useEffect(() => {
     setPaintGaveUp(false)
   }, [paintKey])
-  const settlingAsk = !readonlyApproval && waitingPaint && !paintGaveUp
+  const settlingAsk = !agyProactiveSurvey && !agyWorkspaceTrustReady && !readonlyApproval && waitingPaint && !paintGaveUp
   const loadNow = useRef(load)
   loadNow.current = load
   useEffect(() => {
@@ -2068,6 +2232,8 @@ export function InlineReply({
   // (Shown as the terminal: read quickly at first, then every 3s, so a screen
   // half drawn when first read turns back into the card without a 3s lag.)
   const liveNow =
+    !agyProactiveSurvey &&
+    !agyWorkspaceTrustReady &&
     !readonlyApproval &&
     !ocV2BoundReady &&
     !agyV2BoundReady &&
@@ -2113,7 +2279,7 @@ export function InlineReply({
   const cardRef = useRef<HTMLDivElement>(null)
   // (Not while the terminal itself is shown for it: its keys are the terminal's
   // — taken here first, a digit or Esc pressed there went nowhere.)
-  const shownLive = !readonlyApproval && !serverScreenNotReady && !ocV2BoundReady && !agyV2BoundReady && !agyMovedOn && needScreen && !!target.live && !failed && !structured && !settlingAsk
+  const shownLive = !agyProactiveSurvey && !agyWorkspaceTrustReady && !readonlyApproval && !serverScreenNotReady && !ocV2BoundReady && !agyV2BoundReady && !agyMovedOn && needScreen && !!target.live && !failed && !structured && !settlingAsk
   // Record structural shape telemetry (never raw text) when falling back to the
   // live terminal view (`panel.waiting`) for an unrecognized waiting screen.
   useEffect(() => {
@@ -2128,7 +2294,7 @@ export function InlineReply({
     refreshStatusRef.current?.()
   }, [agyMovedOn, active, screen?.digest])
   useAnswerKeys(
-    active && !readonlyApproval && !serverScreenNotReady && !structured && !shownLive && !settlingAsk,
+    active && !agyProactiveSurvey && !agyWorkspaceTrustReady && !readonlyApproval && !serverScreenNotReady && !structured && !shownLive && !settlingAsk,
     ready,
     opts.filter((o) => !o.truncated).map((o) => o.key),
     held,
@@ -2161,10 +2327,80 @@ export function InlineReply({
     }
     return <ApprovalStatusRow text={t('convo.answeredHere')} />
   }
+  if (agyProactiveSurvey && screen?.survey_digest) {
+    return (
+      <AgyProactiveFeedbackCard
+        surveyDigest={screen.survey_digest}
+        onDismiss={async () => {
+          act?.()
+          await target.agyDismissSurvey?.({ survey_digest: screen.survey_digest! })
+          onRefreshStatus?.()
+          onRefreshConvo?.()
+          await load()
+          window.setTimeout(() => {
+            onRefreshStatus?.()
+            void loadRef.current()
+          }, 350)
+        }}
+        onOpenTerminal={showTerminal}
+        onRefresh={() => {
+          onRefreshStatus?.()
+          onRefreshConvo?.()
+          void load()
+        }}
+        fresh={fresh}
+      />
+    )
+  }
+  if (agyWorkspaceTrustReady && screen?.workspace_path && screen?.trust_digest) {
+    return (
+      <AgyWorkspaceTrustCard
+        workspacePath={screen.workspace_path}
+        trustDigest={screen.trust_digest}
+        onSubmit={async (action) => {
+          act?.()
+          await target.agyTrust?.({
+            workspace_path: screen.workspace_path!,
+            trust_digest: screen.trust_digest!,
+            action,
+          })
+          onRefreshStatus?.()
+          onRefreshConvo?.()
+          onNotWaiting?.()
+          void load()
+        }}
+        onOpenTerminal={showTerminal}
+        onRefresh={() => {
+          onRefreshStatus?.()
+          onRefreshConvo?.()
+          void load()
+        }}
+        fresh={fresh}
+      />
+    )
+  }
   if (readonlyApproval) {
     if (!screen && !failed) return <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
     if (inlineAgySpecialReadonlyReason) {
-      return <AgySpecialReadonlyCard reason={inlineAgySpecialReadonlyReason} onOpenTerminal={showTerminal} fresh={fresh} />
+      return (
+        <AgySpecialReadonlyCard
+          reason={inlineAgySpecialReadonlyReason}
+          screenDigest={screen?.screen_digest}
+          onCloseDialog={
+            target.agyCloseDialog
+              ? async (sd) => {
+                  act?.()
+                  await target.agyCloseDialog!({ screen_digest: sd })
+                  onRefreshStatus?.()
+                  onRefreshConvo?.()
+                  void load()
+                }
+              : undefined
+          }
+          onOpenTerminal={showTerminal}
+          fresh={fresh}
+        />
+      )
     }
     return (
       <ReadonlyApprovalCard
