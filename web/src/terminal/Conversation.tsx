@@ -8,7 +8,7 @@ import { api, authGen, errorText, onAuthChange } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/settingsModal'
 import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind } from './subscriptions'
-import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
+import { dropPickInTab, OPEN_PICKER, type OpenPickerDetail } from '../pages/agentTabs'
 import { openPalette, PALETTE_CMD_KEY, PALETTE_KEY } from '../palette'
 import { NEW_AGENT_KEY } from './newAgentPolicy'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
@@ -1082,7 +1082,8 @@ export function ConversationView({
       drag.current = null // (its edge gone mid-drag: what was dragged is let go)
     }
   }, [sideShown])
-  const [picking, setPicking] = useState<boolean | 'search'>(false) // ('search': by ⌘K, its search box first)
+  const [pickerState, setPickerState] = useState<PickerOpenState | null>(null) // (search: by ⌘K/⌘P/⌘T, its search box first)
+  const picking: boolean | 'search' = pickerState ? (pickerState.search ? 'search' : true) : false
   const [bgCmd, setBgCmd] = useState<ConvoRunning | null>(null) // (a background command's details, open)
   // (Another agent shown: its own commands, none of the one before's open.)
   const agentOf = convo.bind ? `${convo.bind.pane}|${convo.bind.pid}|${convo.bind.start}|${convo.bind.session}` : ''
@@ -1091,10 +1092,10 @@ export function ConversationView({
   // is not beside the thread, the switcher, its box first. (A count: each
   // press puts the focus there again.)
   const [searchAsked, setSearchAsked] = useState(0)
-  const unpick = useCallback(() => setPicking(false), [])
+  const unpick = useCallback(() => setPickerState(null), [])
   // (Its view sent to a tab behind — kept, its props as they were: the switcher closed, and ⌘T's ask with it.)
   useOnHide(() => {
-    setPicking(false)
+    setPickerState(null)
     dropPickInTab()
     if (!termShownNow.current) {
       setKeptTermKey(null)
@@ -1103,7 +1104,7 @@ export function ConversationView({
   const pickingNow = useRef(picking)
   pickingNow.current = picking
   useEffect(() => {
-    if (sideShown || !active) setPicking(false) // (a tab sent to the back keeps no dialog open)
+    if (sideShown || !active) setPickerState(null) // (a tab sent to the back keeps no dialog open)
   }, [sideShown, active])
   // What the side list is searched for (the page's, else kept here: the keys below go by it).
   const [ownQuery, setOwnQuery] = useState('')
@@ -2936,7 +2937,7 @@ export function ConversationView({
       if (sideShownNow.current) {
         if (externalSide) window.dispatchEvent(new Event(SIDE_SEARCH_EVENT))
         else setSearchAsked((n) => n + 1)
-      } else setPicking('search')
+      } else setPickerState({ search: true })
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -2955,11 +2956,11 @@ export function ConversationView({
       if (!e.repeat && !mac) takenFromTerminal(e, 'Ctrl+P', (m) => toast(m), (key) => t('keys.taken', { key }))
       const others = [...document.querySelectorAll('[aria-modal="true"]')].some((d) => isShown(d) && !d.classList.contains('convo-picker')) || (!pickingNow.current && document.documentElement.classList.contains('modal-open'))
       if (others) return
-      if (pickingNow.current) setPicking(false)
+      if (pickingNow.current) setPickerState(null)
       else if (sideShownNow.current) {
         if (externalSide) window.dispatchEvent(new Event(SIDE_SEARCH_EVENT))
         else setSearchAsked((n) => n + 1)
-      } else setPicking('search')
+      } else setPickerState({ search: true })
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
@@ -2968,7 +2969,10 @@ export function ConversationView({
   // pick, the ask goes with it.
   useEffect(() => {
     if (!active || !side) return
-    const on = () => setPicking('search') // (the dialog, even with the list beside open: its pick is the new tab's)
+    const on = (e: Event) => {
+      const detail = e instanceof CustomEvent ? (e.detail as OpenPickerDetail | undefined) : undefined
+      setPickerState({ search: true, groupId: detail?.groupId, anchorEl: detail?.anchorEl ?? null })
+    } // (the dialog, even with the list beside open: its pick is the new tab's)
     window.addEventListener(OPEN_PICKER, on)
     return () => window.removeEventListener(OPEN_PICKER, on)
   }, [active, side])
@@ -4094,12 +4098,12 @@ export function ConversationView({
           {/* (Too narrow for the list beside, on the workbench — a tablet upright: the same button where it was, the
               list as the picker — turned, it does not go from under the finger. 11-23) */}
           {side && !wide && inWb && (
-            <button type="button" className="icon-btn convo-side-btn" aria-haspopup="dialog" aria-expanded={!!picking} onClick={() => setPicking(true)} aria-label={t('convo.pick')} title={t('convo.pick')}>
+            <button type="button" className="icon-btn convo-side-btn" aria-haspopup="dialog" aria-expanded={!!picking} onClick={(e) => setPickerState({ search: false, anchorEl: e.currentTarget })} aria-label={t('convo.pick')} title={t('convo.pick')}>
               <PanelLeft size={16} strokeWidth={1.75} aria-hidden="true" />
             </button>
           )}
           {side && !sideShown ? (
-            <button type="button" className="convo-bar-pick" aria-haspopup="dialog" aria-expanded={!!picking} aria-label={t('convo.pick')} title={[barTip, t('convo.pickKey', { key: keySearch(wbWide) })].filter(Boolean).join('\n')} onClick={() => setPicking(true)}>
+            <button type="button" className="convo-bar-pick" aria-haspopup="dialog" aria-expanded={!!picking} aria-label={t('convo.pick')} title={[barTip, t('convo.pickKey', { key: keySearch(wbWide) })].filter(Boolean).join('\n')} onClick={(e) => setPickerState({ search: false, anchorEl: e.currentTarget })}>
               {label}
             </button>
           ) : (
@@ -5025,7 +5029,7 @@ export function ConversationView({
         />
       )}
       </div>
-      {picking && side && <Picker rows={rows} onClose={unpick} searchFirst={picking === 'search'} showHintBanner={!sideShown} openTaskIds={openTaskIds} />}
+      {picking && side && <Picker rows={rows} onClose={unpick} searchFirst={picking === 'search'} trigger={pickerState} portalHost={root.current?.closest<HTMLElement>('.agents-chat') ?? null} showHintBanner={!sideShown} openTaskIds={openTaskIds} />}
     </div>
     </FileLinkOf.Provider>
     </CodeSpanOf.Provider>
@@ -10595,9 +10599,196 @@ export function ListSearch({ value, onChange, focus, onLeft, hint, onNav }: { va
 // bottom on a phone. Its rows stay where they were when it opened: statuses
 // changing meanwhile do not move them under the finger (what they say is
 // current; one gone goes, one new comes in).
-function Picker({ rows, onClose, searchFirst, showHintBanner = true, openTaskIds }: { rows: ConvoListRow[]; onClose: () => void; searchFirst?: boolean; showHintBanner?: boolean; openTaskIds?: ReadonlySet<string> }) {
+type PickerOpenState = OpenPickerDetail & { search: boolean }
+
+export type PickerRect = { left: number; top: number; right: number; bottom: number; width: number; height: number }
+
+export type PickerPlacementInput = {
+  hostRect: PickerRect
+  boundsRect: PickerRect
+  paneRect?: PickerRect | null
+  paneBodyRect?: PickerRect | null
+  anchorRect?: PickerRect | null
+  vAnchorRect?: PickerRect | null
+  pickerWidth: number
+  preferredMaxHeight: number
+  pad?: number
+  gap?: number
+}
+
+export type PickerPlacement = { left: number; top: number; maxHeight: number }
+
+export function computePickerPlacement({
+  hostRect,
+  boundsRect,
+  paneRect,
+  paneBodyRect,
+  anchorRect,
+  vAnchorRect,
+  pickerWidth,
+  preferredMaxHeight,
+  pad = 12,
+  gap = 6,
+}: PickerPlacementInput): PickerPlacement {
+  const effW = Math.min(pickerWidth, Math.max(200, boundsRect.width - pad * 2))
+  const minGlobalLeft = boundsRect.left + pad
+  const maxGlobalLeft = Math.max(minGlobalLeft, boundsRect.right - effW - pad)
+
+  let rawLeft: number
+  if (paneRect && paneRect.width > 0) {
+    const paneFits = paneRect.width >= effW + pad * 2
+    const isRightPane = paneRect.left - boundsRect.left > boundsRect.right - paneRect.right + 4
+    if (anchorRect && paneFits) {
+      const minPaneLeft = paneRect.left + pad
+      const maxPaneLeft = paneRect.right - effW - pad
+      rawLeft = Math.min(Math.max(anchorRect.left, minPaneLeft), maxPaneLeft)
+    } else if (!paneFits && isRightPane) {
+      rawLeft = paneRect.right - effW - pad
+    } else {
+      rawLeft = paneRect.left + pad
+    }
+  } else if (anchorRect) {
+    rawLeft = anchorRect.left
+  } else {
+    rawLeft = boundsRect.left + pad
+  }
+
+  const absLeft = Math.min(Math.max(rawLeft, minGlobalLeft), maxGlobalLeft)
+  const left = Math.round(absLeft - hostRect.left)
+
+  const vRef = vAnchorRect ?? anchorRect ?? paneRect ?? null
+  const belowTop = vRef ? vRef.bottom + gap : boundsRect.top + 44
+  const availBelow = boundsRect.bottom - belowTop - 8
+  const availAbove = vRef ? vRef.top - boundsRect.top - gap - 8 : 0
+
+  let absTop: number
+  let maxHeight: number
+  if (availBelow >= 220 || availBelow >= availAbove) {
+    absTop = Math.max(boundsRect.top + 8, belowTop)
+    const paneBottom = paneBodyRect?.bottom ?? (paneRect && paneRect.bottom > absTop ? paneRect.bottom : undefined)
+    const paneAvailBelow =
+      paneBottom !== undefined && paneBottom < boundsRect.bottom - 16 ? Math.floor(paneBottom - absTop - 8) : null
+    const effectiveAvailBelow =
+      paneAvailBelow !== null && paneAvailBelow >= 220 ? paneAvailBelow : Math.floor(boundsRect.bottom - absTop - 8)
+    maxHeight = Math.max(160, Math.min(preferredMaxHeight, effectiveAvailBelow))
+  } else {
+    maxHeight = Math.max(160, Math.min(preferredMaxHeight, Math.floor(availAbove)))
+    absTop = Math.max(boundsRect.top + 8, (vRef?.top ?? boundsRect.bottom) - gap - maxHeight)
+  }
+
+  const top = Math.round(absTop - hostRect.top)
+  return { left, top, maxHeight }
+}
+
+function findAgentGroupAttr(root: ParentNode, attr: string, groupId: string): HTMLElement | null {
+  for (const el of root.querySelectorAll<HTMLElement>(`[${attr}]`)) {
+    if (el.getAttribute(attr) === groupId) return el
+  }
+  return null
+}
+
+function findAgentGroupBar(root: ParentNode, groupId: string): HTMLElement | null {
+  return findAgentGroupAttr(root, 'data-agent-group', groupId)
+}
+
+function findAgentGroupBody(root: ParentNode, groupId: string): HTMLElement | null {
+  return findAgentGroupAttr(root, 'data-agent-group-body', groupId)
+}
+
+function Picker({
+  rows,
+  onClose,
+  searchFirst,
+  trigger,
+  portalHost,
+  showHintBanner = true,
+  openTaskIds,
+}: {
+  rows: ConvoListRow[]
+  onClose: () => void
+  searchFirst?: boolean
+  trigger?: OpenPickerDetail | null
+  portalHost?: HTMLElement | null
+  showHintBanner?: boolean
+  openTaskIds?: ReadonlySet<string>
+}) {
   const [first] = useState(() => new Map(rows.map((r) => [r.key, asHeld(r)])))
   const box = useRef<HTMLDivElement>(null)
+  const [placement, setPlacement] = useState<PickerPlacement | null>(null)
+
+  useLayoutEffect(() => {
+    const update = () => {
+      if (typeof window === 'undefined' || window.innerWidth <= 640) {
+        setPlacement(null)
+        return
+      }
+      const el = box.current
+      const host = portalHost ?? ((el?.offsetParent as HTMLElement | null) ?? null)
+      if (!el || !host) {
+        setPlacement(null)
+        return
+      }
+      const hostRect = host.getBoundingClientRect()
+      if (hostRect.width <= 0 || hostRect.height <= 0) return
+      const boundsEl = host.querySelector<HTMLElement>('.agent-groups') ?? host.querySelector<HTMLElement>('.wb-agent-main') ?? host
+      const boundsRect = boundsEl.getBoundingClientRect()
+      const anchorEl = trigger?.anchorEl && trigger.anchorEl.isConnected && trigger.anchorEl.getClientRects().length > 0 ? trigger.anchorEl : null
+      const anchorBar = anchorEl?.closest<HTMLElement>('.agent-group-bar') ?? null
+      const paneEl =
+        anchorBar ??
+        anchorEl?.closest<HTMLElement>('.agent-pane-view') ??
+        (trigger?.groupId ? findAgentGroupBar(host, trigger.groupId) : null) ??
+        host.querySelector<HTMLElement>('.agent-group-bar.is-focused') ??
+        host.querySelector<HTMLElement>('.agent-group-bar')
+      const paneRect = paneEl && paneEl.getClientRects().length > 0 ? paneEl.getBoundingClientRect() : null
+      const targetGroupId = paneEl?.getAttribute('data-agent-group') ?? trigger?.groupId ?? null
+      const paneBodyEl =
+        (targetGroupId ? findAgentGroupBody(host, targetGroupId) : null) ??
+        anchorEl?.closest<HTMLElement>('.agent-pane-view') ??
+        null
+      const paneBodyRect = paneBodyEl && paneBodyEl.getClientRects().length > 0 ? paneBodyEl.getBoundingClientRect() : null
+      const anchorRect = anchorEl ? anchorEl.getBoundingClientRect() : null
+      const vAnchorRect = anchorBar ? anchorBar.getBoundingClientRect() : anchorRect ?? paneRect
+      const measuredW = el.offsetWidth || el.getBoundingClientRect().width || (isTouchOnly ? 360 : 420)
+      const preferredMaxH = Math.min(600, Math.max(200, Math.floor(hostRect.height * 0.72)))
+      const next = computePickerPlacement({
+        hostRect,
+        boundsRect,
+        paneRect,
+        paneBodyRect,
+        anchorRect,
+        vAnchorRect,
+        pickerWidth: measuredW,
+        preferredMaxHeight: preferredMaxH,
+      })
+      setPlacement((prev) => (prev && prev.left === next.left && prev.top === next.top && prev.maxHeight === next.maxHeight ? prev : next))
+    }
+    update()
+    window.addEventListener('resize', update)
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null
+    const observeRoot = portalHost ?? ((box.current?.offsetParent as HTMLElement | null) ?? null)
+    if (ro && observeRoot) {
+      ro.observe(observeRoot)
+      const groupsEl = observeRoot.querySelector<HTMLElement>('.agent-groups')
+      if (groupsEl) ro.observe(groupsEl)
+      const mainEl = observeRoot.querySelector<HTMLElement>('.wb-agent-main')
+      if (mainEl) ro.observe(mainEl)
+      for (const bar of observeRoot.querySelectorAll<HTMLElement>('[data-agent-group]')) {
+        ro.observe(bar)
+      }
+      for (const body of observeRoot.querySelectorAll<HTMLElement>('[data-agent-group-body]')) {
+        ro.observe(body)
+      }
+      if (trigger?.anchorEl && trigger.anchorEl.isConnected) {
+        ro.observe(trigger.anchorEl)
+      }
+    }
+    return () => {
+      window.removeEventListener('resize', update)
+      ro?.disconnect()
+    }
+  }, [portalHost, trigger?.groupId, trigger?.anchorEl])
+
   // (Once, when it opens: focus moved on in it stays where it was moved.)
   useEffect(() => {
     const prev = document.activeElement as HTMLElement | null
@@ -10635,7 +10826,7 @@ function Picker({ rows, onClose, searchFirst, showHintBanner = true, openTaskIds
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [onClose])
-  return (
+  const content = (
     <>
       <div
         className="convo-picker-back"
@@ -10648,7 +10839,14 @@ function Picker({ rows, onClose, searchFirst, showHintBanner = true, openTaskIds
       {/* With a keyboard to hand, a quick switcher as the palette is (the person, 11-23: it looked a sidebar put in a
           box): its search the head, "new" and the order beside it, the rows as the side list's, the keys at its foot.
           A touch screen keeps its heading, its close and its big "new". */}
-      <div className={'convo-picker' + (isTouchOnly ? '' : ' is-keyed')} role="dialog" aria-modal="true" aria-label={t('convo.pick')} ref={box}>
+      <div
+        className={'convo-picker' + (isTouchOnly ? '' : ' is-keyed')}
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('convo.pick')}
+        ref={box}
+        style={placement ? { left: placement.left, top: placement.top, maxHeight: placement.maxHeight } : undefined}
+      >
         {isTouchOnly && (
           <div className="convo-picker-title">
             <span>{t('convo.pick')}</span>
@@ -10675,6 +10873,7 @@ function Picker({ rows, onClose, searchFirst, showHintBanner = true, openTaskIds
       </div>
     </>
   )
+  return portalHost ? createPortal(content, portalHost) : content
 }
 
 // Persistent agent sidebar used when no conversation view is mounted (no tabs
@@ -10705,7 +10904,8 @@ export function AgentSidePane({
   const [wide, setWide] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= SIDE_MIN : true))
   const [viewW, setViewW] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : SIDE_MIN))
   const [searchAsked, setSearchAsked] = useState(0)
-  const [picking, setPicking] = useState<boolean | 'search'>(false)
+  const [pickerState, setPickerState] = useState<PickerOpenState | null>(null)
+  const picking: boolean | 'search' = pickerState ? (pickerState.search ? 'search' : true) : false
   const openTaskIds = useVisibleOpenTaskIds()
 
   const sideWidth = sideWidthOf(sideW, viewW || SIDE_MIN)
@@ -10830,9 +11030,9 @@ export function AgentSidePane({
       e.stopPropagation()
       const others = [...document.querySelectorAll('[aria-modal="true"]')].some((d) => isShown(d) && !d.classList.contains('convo-picker')) || (!pickingNow.current && document.documentElement.classList.contains('modal-open'))
       if (others) return
-      if (pickingNow.current) setPicking(false)
+      if (pickingNow.current) setPickerState(null)
       else if (sideShownNow.current) setSearchAsked((n) => n + 1)
-      else setPicking('search')
+      else setPickerState({ search: true })
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
@@ -10840,7 +11040,10 @@ export function AgentSidePane({
 
   useEffect(() => {
     if (!active || hasConversation) return
-    const on = () => setPicking('search')
+    const on = (e: Event) => {
+      const detail = e instanceof CustomEvent ? (e.detail as OpenPickerDetail | undefined) : undefined
+      setPickerState({ search: true, groupId: detail?.groupId, anchorEl: detail?.anchorEl ?? null })
+    }
     window.addEventListener(OPEN_PICKER, on)
     return () => window.removeEventListener(OPEN_PICKER, on)
   }, [active, hasConversation])
@@ -10850,7 +11053,7 @@ export function AgentSidePane({
   }, [picking])
 
   useEffect(() => {
-    if (sideShown || !active || hasConversation) setPicking(false)
+    if (sideShown || !active || hasConversation) setPickerState(null)
   }, [sideShown, active, hasConversation])
 
   useEffect(() => {
@@ -10869,7 +11072,7 @@ export function AgentSidePane({
   }, [active, hasConversation])
 
   const handleSearchLeft = useCallback(() => setSearchAsked(0), [])
-  const handleClosePicker = useCallback(() => setPicking(false), [])
+  const handleClosePicker = useCallback(() => setPickerState(null), [])
 
   return (
     <>
@@ -10927,7 +11130,7 @@ export function AgentSidePane({
           />
         </>
       )}
-      {picking && <Picker rows={rows} searchFirst={picking === 'search'} onClose={handleClosePicker} showHintBanner={!sideShown} openTaskIds={openTaskIds} />}
+      {picking && <Picker rows={rows} searchFirst={picking === 'search'} trigger={pickerState} portalHost={anchorEl.current?.closest<HTMLElement>('.agents-chat') ?? null} onClose={handleClosePicker} showHintBanner={!sideShown} openTaskIds={openTaskIds} />}
     </>
   )
 }
