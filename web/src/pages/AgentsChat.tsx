@@ -2475,7 +2475,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             })
             const endedForRow = overlay.endedCmds
             const rowUnavailable = r.lost || r.reconnecting
-            const bgInfo = resolveAgentBgTasks({ herdrTasks: tasksOf(r), convoRunning: overlay.convoRunning, endedCmds: endedForRow, rawCmds: rawCmdsOf(r), lost: rowUnavailable })
+            const bgInfo = resolveAgentBgTasks({ herdrTasks: tasksOf(r), convoRunning: overlay.convoRunning, endedCmds: endedForRow, endedNativeAgents: overlay.endedNativeAgents, rawCmds: rawCmdsOf(r), lost: rowUnavailable })
             const mergedTasks = bgInfo.tasks
             const mergedCmds = liveRowCmds(mergedTasks, { rawCmds: cmdsOf(r), endedCmds: endedForRow, turnOver: rec.sideStatus === 'done' || rec.sideStatus === 'idle', blocked: rec.sideStatus === 'blocked', lost: rowUnavailable })
             const d = resolveAgentDisplayStatus({ status: rec.sideStatus, bg: rowUnavailable ? undefined : rec.bg, cmds: mergedCmds, tasks: mergedTasks, bgOverflow: bgInfo.overflowCount, failed: failedOf(r, rec.sideStatus), lost: r.lost, reconnecting: r.reconnecting })
@@ -4685,6 +4685,7 @@ function buildAgentListRows(opts: {
         herdrTasks: tasksOf(r),
         convoRunning,
         endedCmds: endedForRow,
+        endedNativeAgents: overlay.endedNativeAgents,
         rawCmds: rawCmdsOf(r),
         lost: rowUnavailable,
       })
@@ -4773,11 +4774,13 @@ function buildAgentListRows(opts: {
     const tmuxStatus: AgentStatus = asks ? 'blocked' : stFlag === 'busy' ? 'working' : stFlag === 'idle' || dialog ? 'idle' : 'unknown'
     const tmuxBg = keptFresh ? { cmds: kept.bgCmds, agents: kept.bgAgents } : tmuxBgOf(e)
     const endedForRow = keptFresh ? kept.endedCmds : undefined
+    const endedNativeForRow = keptFresh ? kept.endedNativeAgents : undefined
     const convoRunning = keptFresh && kept?.available ? kept.running : undefined
     const tmuxBgInfo = resolveAgentBgTasks({
       herdrTasks: rowTasks(tmuxBg.agents, tmuxBg.cmds),
       convoRunning,
       endedCmds: endedForRow,
+      endedNativeAgents: endedNativeForRow,
       rawCmds: tmuxBg.cmds,
     })
     const tmuxTasks = tmuxBgInfo.tasks
@@ -5071,7 +5074,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         const dialog = st === 'waiting' && !asks
         const status = convoEndedExited ? 'idle' : asks ? 'blocked' : st === 'busy' ? 'working' : st === 'idle' || dialog ? 'idle' : 'unknown'
         const rawCmds = st && st !== 'waiting' ? convo.bgCmds : undefined
-        const bgTasks = resolveAgentBgTasks({ herdrTasks: rowTasks(convo.bgAgents, convo.bgCmds), convoRunning: liveConvoRunning, endedCmds: liveConvoEndedCmds, rawCmds: convo.bgCmds, lost: sessReconnecting })
+        const bgTasks = resolveAgentBgTasks({ herdrTasks: rowTasks(convo.bgAgents, convo.bgCmds), convoRunning: liveConvoRunning, endedCmds: liveConvoEndedCmds, entries: !convo.failing ? convo.entries : undefined, rawCmds: convo.bgCmds, lost: sessReconnecting })
         const tasks = bgTasks.tasks
         const cmds = liveRowCmds(tasks, { rawCmds, endedCmds: liveConvoEndedCmds, turnOver: !!st && st !== 'waiting' && status !== 'working', blocked: status === 'blocked', lost: sessReconnecting })
         const interrupted = status === 'idle' && !convoEndedExited && convoEndedInterrupted
@@ -5090,7 +5093,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         dirName(starting?.dir) ||
         agentMark(fallbackProg)?.name ||
         fallbackProg
-      const bgTasks = resolveAgentBgTasks({ convoRunning: liveConvoRunning, endedCmds: liveConvoEndedCmds, lost: sessReconnecting })
+      const bgTasks = resolveAgentBgTasks({ convoRunning: liveConvoRunning, endedCmds: liveConvoEndedCmds, entries: !convo.failing ? convo.entries : undefined, lost: sessReconnecting })
       return {
         hostId: cur.s.host_id,
         title: fallbackTitle,
@@ -5132,6 +5135,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           : row.ws
     const rowUnavailable = row.lost || row.reconnecting
     const stConvo = !convo.failing && convo.agentStatus
+    const logBound = !rowUnavailable && !convo.failing && (!cur.pane || convo.bind?.pane === row.a.pane_id)
     const tmuxFallbackTasks = !herdr ? rowTasks(convo.bgAgents, convo.bgCmds) : undefined
     const tmuxFallbackRawCmds = !herdr ? convo.bgCmds : undefined
     const tmuxFallbackCmds = !herdr && stConvo && stConvo !== 'waiting' ? convo.bgCmds : undefined
@@ -5139,11 +5143,11 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       herdrTasks: tasksOf(row) ?? tmuxFallbackTasks,
       convoRunning: liveConvoRunning,
       endedCmds: liveConvoEndedCmds,
+      entries: logBound ? convo.entries : undefined,
       rawCmds: rawCmdsOf(row) ?? tmuxFallbackRawCmds,
       lost: rowUnavailable,
     })
     const tasks = bgTasks.tasks
-    const logBound = !rowUnavailable && !convo.failing && (!cur.pane || convo.bind?.pane === row.a.pane_id)
     const trailingTrouble = logBound ? trailingTroubleOf(convo.entries) : undefined
     const interrupted =
       !rowUnavailable &&
@@ -5195,10 +5199,10 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const liveRowDisplay = row
     ? (() => {
         const rowUnavailable = row.lost || row.reconnecting
-        const bgInfo = agent?.bgTasks ?? resolveAgentBgTasks({ herdrTasks: tasksOf(row), convoRunning: liveConvoRunning, endedCmds: liveConvoEndedCmds, rawCmds: rawCmdsOf(row), lost: rowUnavailable })
+        const liveLogBound = !rowUnavailable && !convo.failing && (!cur.pane || convo.bind?.pane === row.a.pane_id)
+        const bgInfo = agent?.bgTasks ?? resolveAgentBgTasks({ herdrTasks: tasksOf(row), convoRunning: liveConvoRunning, endedCmds: liveConvoEndedCmds, entries: liveLogBound ? convo.entries : undefined, rawCmds: rawCmdsOf(row), lost: rowUnavailable })
         const mergedTasks = agent ? agent.tasks : bgInfo.tasks
         const mergedCmds = agent ? agent.cmds : liveRowCmds(mergedTasks, { rawCmds: cmdsOf(row), endedCmds: liveConvoEndedCmds, turnOver: liveRowStatus === 'done' || liveRowStatus === 'idle', blocked: liveRowStatus === 'blocked', lost: rowUnavailable })
-        const liveLogBound = !rowUnavailable && !convo.failing && (!cur.pane || convo.bind?.pane === row.a.pane_id)
         const liveTrailingTrouble = liveLogBound && !agent?.interrupted ? trailingTroubleOf(convo.entries) : undefined
         const d = resolveAgentDisplayStatus({
           status: liveRowStatus,

@@ -327,6 +327,71 @@ func (c *Agy) Status() string {
 	return "idle"
 }
 
+// MaxStep returns the highest step_index observed so far in the transcript.
+func (c *Agy) MaxStep() int { return c.maxStep }
+
+// ReconcileScreenStopped reconciles an Antigravity CLI turn that stopped on
+// screen (e.g. Esc pressed mid-turn or mid-tool-call, returning agy to its idle
+// PromptModel box without writing a GENERIC or ERROR_MESSAGE row to
+// transcript_full.jsonl). Returns true iff parser state changed.
+func (c *Agy) ReconcileScreenStopped(interrupted bool, at time.Time) bool {
+	if !c.known || (!c.working && len(c.pending) == 0) {
+		return false
+	}
+	c.working = false
+	if len(c.pending) > 0 {
+		if c.hasPendingTaskUpdate() {
+			c.tasks = append([]Task(nil), c.confirmedTasks...)
+			c.hasTasks = c.hasConfirmedTasks
+		}
+		c.rev++
+		for _, p := range c.pending {
+			if p.tool != nil {
+				p.tool.Done = true
+				p.tool.Rejected = interrupted
+			}
+			if p.entry != nil {
+				p.entry.Rev = c.rev
+			}
+		}
+		c.pending = nil
+	} else {
+		c.rev++
+	}
+	if interrupted {
+		already := false
+		for i := len(c.entries) - 1; i >= 0; i-- {
+			e := c.entries[i]
+			if e.Gone {
+				continue
+			}
+			if e.Role == RoleNote {
+				for _, pt := range e.Parts {
+					if pt.Kind == KindText && pt.Text == "[Request interrupted by user]" {
+						already = true
+						break
+					}
+				}
+			}
+			break
+		}
+		if !already {
+			ts := ""
+			if !at.IsZero() {
+				ts = at.UTC().Format(time.RFC3339Nano)
+			}
+			c.appendEntry(&Entry{
+				ID:    fmt.Sprintf("step-%d-int", c.maxStep),
+				Role:  RoleNote,
+				Time:  clip(ts, 64),
+				Parts: []Part{{Kind: KindText, Text: "[Request interrupted by user]"}},
+			})
+			c.trim()
+		}
+	}
+	return true
+}
+
 func (c *Agy) First() int {
 	if len(c.entries) == 0 {
 		return 0
@@ -609,8 +674,14 @@ func (c *Agy) plannerResponse(r agyRow) {
 func (c *Agy) generic(r agyRow) {
 	body := agyStripTimestamps(r.Content)
 	if len(c.pending) == 0 {
-		// Tail-sliced mid-turn GENERIC chunk: mark status known/busy instead of unknown.
-		c.working, c.known = true, true
+		// Tail-sliced mid-turn GENERIC chunk: mark status known/busy instead of
+		// unknown ONLY before any real turn (USER_INPUT / PLANNER_RESPONSE /
+		// ERROR_MESSAGE) was observed; once sawRealTurn is true, an unmatched
+		// GENERIC after pending was cleared must not flip working back to true
+		// or pollute Prepend orphans.
+		if !c.sawRealTurn {
+			c.working, c.known = true, true
+		}
 		rejected := isAgyRejectedResult(r.Status, r.Error, body)
 		failed := r.Status == "ERROR" || rejected || strings.TrimSpace(r.Error) != ""
 		if !failed {
@@ -637,7 +708,7 @@ func (c *Agy) generic(r agyRow) {
 			}
 		}
 		// Read from the tail of a long log: keep for Prepend to pair.
-		if len(c.orphans) < maxAgyOrphans {
+		if !c.sawRealTurn && len(c.orphans) < maxAgyOrphans {
 			c.orphans = append(c.orphans, r)
 		}
 		return
@@ -947,6 +1018,7 @@ func (c *Agy) systemMessage(r agyRow) {
 			ev := &Event{
 				Kind:   EventTask,
 				Task:   "agent",
+				TaskID: clip(subID, maxID),
 				Status: "completed",
 				Text:   clip(clean(what), maxTitle),
 			}

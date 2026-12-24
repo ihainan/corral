@@ -2832,9 +2832,14 @@ type convoState struct {
 	agyQueuedFor  string
 	agyWaitFail   bool
 	agyWaitFailAt time.Time
-	agyMode       string
-	agyModeAt     time.Time
-	agyModeFor    string
+	agyMode            string
+	agyModeAt          time.Time
+	agyModeFor         string
+	agyIdleBox         bool
+	agyInterruptNotice bool
+	agyIdleBoxStreak   int
+	agyIdleBoxFor      string
+	agyIdleBoxStep     int
 	// (A Devin CLI pane: whether its live screen showed an approval menu or idle input.)
 	dvWaitAt     time.Time
 	dvWaitFor    string
@@ -3931,11 +3936,28 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	if st.agent == "agy" && st.bind != nil && !st.sub {
 		who := strings.Join([]string{st.bind.Pane, strconv.FormatInt(st.bind.PID, 10), strconv.FormatInt(st.bind.Start, 10), st.bind.Session}, "\x00")
 		firstIdleInit := st.agyWaitAt.IsZero() || st.agyWaitFor != who
+		var pressAt time.Time
 		recentPress := false
 		if pv, ok := s.agyPressedMap.Load(s.convoReplyKey(sess, st.bind.Pane)); ok {
-			if pt, ok2 := pv.(time.Time); ok2 && time.Since(pt) < 10*time.Second {
-				recentPress = true
+			if pt, ok2 := pv.(time.Time); ok2 {
+				pressAt = pt
+				if time.Since(pt) < 10*time.Second {
+					recentPress = true
+				}
 			}
+		}
+		curAgyStep := 0
+		if ag, ok := st.parser.(*convo.Agy); ok {
+			curAgyStep = ag.MaxStep()
+		}
+		if st.agyIdleBoxFor != who || st.agyIdleBoxStep != curAgyStep || grew || (!pressAt.IsZero() && time.Since(pressAt) < 500*time.Millisecond) {
+			st.agyIdleBox = false
+			st.agyInterruptNotice = false
+			st.agyIdleBoxStreak = 0
+			st.agyIdleBoxFor = who
+			st.agyIdleBoxStep = curAgyStep
+		} else if recentPress {
+			st.agyIdleBoxStreak = 0
 		}
 		needRefresh := sess.CurrentPersistence() == "herdr" ||
 			firstIdleInit ||
@@ -3944,6 +3966,44 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 		if needRefresh {
 			if s.agyWaits(ctx, sess, st) {
 				st.status = "waiting:permission prompt"
+			}
+		}
+		if grew && !st.grewAt.IsZero() && time.Since(st.grewAt) < 1500*time.Millisecond {
+			st.agyIdleBox = false
+			st.agyInterruptNotice = false
+			st.agyIdleBoxStreak = 0
+		} else if recentPress {
+			st.agyIdleBoxStreak = 0
+		}
+		if st.status == "busy" && !strings.HasPrefix(st.status, "waiting:") && st.agyIdleBox && st.agyIdleBoxFor == who && !grew {
+			if ag, ok := st.parser.(*convo.Agy); ok {
+				if st.agyInterruptNotice {
+					if !recentPress || pressAt.IsZero() || time.Since(pressAt) >= 500*time.Millisecond {
+						if ag.ReconcileScreenStopped(true, time.Now()) {
+							st.status = ag.Status()
+							st.agyDBWasBusy = false
+							if sess.CurrentPersistence() == "herdr" && st.bind.Pane != "" {
+								paneID := st.bind.Pane
+								roundAt := roundBeforeRead
+								ev := doneDecisionEvidence{
+									LiveRead: true,
+									Complete: true,
+									Positive: true,
+									Round:    roundAt,
+									Source:   "agy_convo_read",
+								}
+								postUnlock = append(postUnlock, func() {
+									s.mayMarkRoundInterrupted(sess.ID, paneID, roundAt, ev)
+								})
+							}
+						}
+					}
+				} else if !recentPress && !st.grewAt.IsZero() && time.Since(st.grewAt) >= 4*time.Second && st.agyIdleBoxStreak >= 2 {
+					if ag.ReconcileScreenStopped(false, time.Now()) {
+						st.status = ag.Status()
+						st.agyDBWasBusy = false
+					}
+				}
 			}
 		}
 	}
@@ -4078,6 +4138,36 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	}
 	var keptCLIs []bgAgent
 	ans.Running, keptCLIs = reconcileRunningWithCLIs(st.parser.Running(), cliAgents)
+	if sess.CurrentPersistence() == "tmux" && !st.sub && st.bind != nil && (st.agent == "agy" || st.agent == "claude") {
+		if p := s.tmuxCmdsOf(sess); p != nil {
+			skipNative := make(map[string]bool, len(ans.Running)+len(keptCLIs))
+			for _, r := range ans.Running {
+				if r.Kind == "agent" && r.ID != "" {
+					skipNative[strings.ToLower(r.ID)] = true
+				}
+			}
+			for _, a := range keptCLIs {
+				if a.ID != "" {
+					skipNative[strings.ToLower(a.ID)] = true
+				}
+			}
+			if ag, ok := st.parser.(*convo.Agy); ok {
+				for _, as := range ag.Subagents() {
+					if !as.Alive && as.ID != "" {
+						skipNative[strings.ToLower(as.ID)] = true
+					}
+				}
+			}
+			for _, ns := range p.nativeSubsOf(st.bind.Pane, st.bind.Session) {
+				lowID := strings.ToLower(strings.TrimSpace(ns.ID))
+				if lowID == "" || skipNative[lowID] {
+					continue
+				}
+				skipNative[lowID] = true
+				keptCLIs = append(keptCLIs, ns)
+			}
+		}
+	}
 	if len(keptCLIs) > 0 {
 		ans.BgAgentList = keptCLIs[:min(len(keptCLIs), maxCmdsShown)]
 	}
@@ -5248,6 +5338,7 @@ func (st *convoState) adopt(sid, log, agent, reason string) {
 		st.agyDBChecked, st.agyDBSize, st.agyDBMtime = false, 0, time.Time{}
 		st.agyDBWalExist, st.agyDBWalSize, st.agyDBWalMtime = false, 0, time.Time{}
 		st.agyDBWasBusy, st.agyDBWasGrew = false, false
+		st.agyIdleBox, st.agyInterruptNotice, st.agyIdleBoxStreak, st.agyIdleBoxFor, st.agyIdleBoxStep = false, false, 0, "", 0
 		st.clearAgyAnchors()
 		st.long, st.strip, st.ocCursor, st.ocCursorK, st.ocCursorID = nil, b64Strip{}, 0, 0, ""
 		st.dvTip = 0
@@ -5290,6 +5381,7 @@ func (st *convoState) resetForLogRewrite() {
 	st.olderLog, st.olderChecked, st.hops, st.olderSeen, st.chainStart = "", false, 0, nil, false
 	st.long, st.strip = nil, b64Strip{}
 	st.agyDBStatAt, st.agyDBQueriedAt, st.agyDBChecked = time.Time{}, time.Time{}, false
+	st.agyIdleBox, st.agyInterruptNotice, st.agyIdleBoxStreak, st.agyIdleBoxFor, st.agyIdleBoxStep = false, false, 0, "", 0
 	st.clearAgyAnchors()
 	if st.bind != nil {
 		st.parser.QueueSince(st.bind.started) // (as locateConvo says it)
@@ -11808,6 +11900,44 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			return
 		}
 		if what == "interrupt" && gate == "astop" {
+			scr := replyScreenText
+			paneCols := s.agyPaneCols(sess, b.Pane)
+			if scr == "" {
+				if cleanOut, pCols, _, serr := s.readAgyColorScreenWithCols(ctx, sess, b.Pane, socket); serr == nil {
+					scr = string(cleanOut)
+					paneCols = pCols
+				}
+			}
+			if scr != "" {
+				if isIdleBox, hasIntNotice := agyScreenIdleBoxState(scr, paneCols); isIdleBox {
+					st := s.convos.peek(convoStateKey(sess, b.Pane))
+					if st == nil && sess.CurrentPersistence() == "tmux" {
+						st = s.convos.peek(convoStateKey(sess, ""))
+					}
+					if st != nil {
+						st.mu.Lock()
+						if ag, ok := st.parser.(*convo.Agy); ok && st.bind != nil && st.bind.PID == b.PID && st.bind.Start == b.Start {
+							if ag.ReconcileScreenStopped(hasIntNotice, time.Now()) {
+								st.status = ag.Status()
+								st.agyDBWasBusy = false
+							}
+						}
+						st.mu.Unlock()
+					}
+					if hasIntNotice && b.Pane != "" {
+						s.mayMarkRoundInterrupted(sess.ID, b.Pane, roundBeforePress, doneDecisionEvidence{
+							LiveRead: true,
+							Complete: true,
+							Positive: true,
+							Round:    roundBeforePress,
+							Source:   "user_stop",
+						})
+					}
+					outcome = "already_stopped"
+					writeJSON(w, http.StatusOK, map[string]any{"ok": true, "already_stopped": true})
+					return
+				}
+			}
 			reason = "dialog_open"
 			writeError(w, http.StatusConflict, "dialog_open", "a dialog or panel is open in the terminal: close it first")
 			return

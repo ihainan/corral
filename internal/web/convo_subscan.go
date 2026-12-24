@@ -1171,6 +1171,16 @@ func (s *Server) apiConversationSubagents(w http.ResponseWriter, r *http.Request
 	main.mu.Lock()
 	root, agentKind, reason := main.log, main.agent, main.reason
 	sub := main.sub
+	mainSID := main.sid
+	mainPane := pane
+	if main.bind != nil {
+		if main.bind.Session != "" {
+			mainSID = main.bind.Session
+		}
+		if mainPane == "" {
+			mainPane = main.bind.Pane
+		}
+	}
 	var agySubs []convo.AgySubagent
 	var agyIdle bool
 	if agentKind == "agy" && !sub {
@@ -1183,6 +1193,35 @@ func (s *Server) apiConversationSubagents(w http.ResponseWriter, r *http.Request
 	if root == "" || reason != "" || (agentKind != "claude" && agentKind != "agy") || sub || !strings.HasSuffix(root, ".jsonl") {
 		writeJSON(w, http.StatusOK, map[string]any{"agents": []subScanAgent{}})
 		return
+	}
+	if agentKind == "agy" && !sub {
+		var p *cmdProber
+		if sess.CurrentPersistence() == "herdr" {
+			p = s.herdrSocks.cmdsOf(sess.ID)
+		} else if sess.CurrentPersistence() == "tmux" {
+			p = s.tmuxCmdsOf(sess)
+		}
+		if p != nil {
+			seen := make(map[string]bool, len(agySubs))
+			for _, as := range agySubs {
+				if id := strings.ToLower(strings.TrimSpace(as.ID)); id != "" {
+					seen[id] = true
+				}
+			}
+			for _, ns := range p.nativeSubsOf(mainPane, mainSID) {
+				id := strings.ToLower(strings.TrimSpace(ns.ID))
+				if !convoUUID.MatchString(id) || seen[id] {
+					continue
+				}
+				seen[id] = true
+				agySubs = append(agySubs, convo.AgySubagent{
+					ID:          id,
+					Title:       ns.What,
+					StartedUnix: ns.Since / 1000,
+					Alive:       true,
+				})
+			}
+		}
 	}
 	var (
 		list []subScanAgent

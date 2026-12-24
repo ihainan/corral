@@ -1342,11 +1342,15 @@ export function ConversationView({
         : resolveAgentBgTasks({
             convoRunning: convo.status === 'ready' && !convo.failing ? convo.running : undefined,
             endedCmds: convo.status === 'ready' && !convo.failing ? convo.endedCmds : undefined,
+            entries: convo.status === 'ready' && !convo.failing ? convo.entries : undefined,
             rawCmds: convo.status === 'ready' && !convo.failing ? convo.bgCmds : undefined,
           })),
-    [agent, convo.status, convo.failing, convo.running, convo.endedCmds, convo.bgCmds],
+    [agent, convo.status, convo.failing, convo.running, convo.endedCmds, convo.entries, convo.bgCmds],
   )
-  const runningItems = useMemo(() => conversationRunningItems(convo.running, agent?.tasks), [convo.running, agent?.tasks])
+  const runningItems = useMemo(
+    () => conversationRunningItems(convo.running, agent?.tasks, { entries: convo.entries }),
+    [convo.running, agent?.tasks, convo.entries],
+  )
   const bgSummary = useMemo(() => reconcileBgSummaryWithRunning(rawBgSummary, runningItems), [rawBgSummary, runningItems])
   const hostCmds = useMemo(
     () => (agent?.cmds && agent.status !== 'blocked' ? filterHostCmds(agent.cmds, runningItems) : undefined),
@@ -1484,7 +1488,7 @@ export function ConversationView({
   // (Subagents it sent off still out, as its log says: what it waits on —
   // unless a call of its own is out, a command it runs meanwhile.)
   const outCall = useMemo(() => callOut(convo.entries), [convo.entries])
-  const agentsOut = working && !outCall ? (convo.running?.filter((r) => r.kind === 'agent').length ?? 0) : 0
+  const agentsOut = working && !outCall ? runningItems.filter((r) => r.kind === 'agent').length : 0
   // (Quiet, waiting on those: the list over the composer says so in its head, not a line of the thread.)
   const waitingOn = convo.status === 'ready' && (quiet || quietLong > 0) && agentsOut > 0 ? agentsOut : 0
   // How long this turn has gone on: from the last user prompt OR the latest

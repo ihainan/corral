@@ -1225,6 +1225,50 @@ func (p *cmdProber) cliAgentsOf(pane, session string) []bgAgent {
 	return cliSubs
 }
 
+// nativeSubsOf returns fresh live native subagents currently active for
+// pane/session, filtering out any ID confirmed ended in p.endedSubs.
+func (p *cmdProber) nativeSubsOf(pane, session string) []bgAgent {
+	viewerAware, viewerActive := p.viewerState()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.at.IsZero() || p.nowLocked().Sub(p.at) > p.effectiveKeptLocked(viewerAware, viewerActive) {
+		return nil
+	}
+	e, ok := p.paneEntryLocked(pane, session)
+	if !ok {
+		if session == "" {
+			return nil
+		}
+		e = cmdPane{session: strings.ToLower(strings.TrimSpace(session))}
+	}
+	raw := p.subsForPaneLocked(e, p.subs, p.cmds)
+	if len(raw) == 0 {
+		return nil
+	}
+	var ended map[string]int64
+	for _, sid := range e.allSessions() {
+		if m := p.endedSubs[sid]; len(m) > 0 {
+			if ended == nil {
+				ended = make(map[string]int64, len(m))
+			}
+			for id, at := range m {
+				ended[strings.ToLower(id)] = at
+			}
+		}
+	}
+	if len(ended) == 0 {
+		return raw
+	}
+	out := make([]bgAgent, 0, len(raw))
+	for _, ns := range raw {
+		if _, isEnded := ended[strings.ToLower(ns.ID)]; isEnded {
+			continue
+		}
+		out = append(out, ns)
+	}
+	return out
+}
+
 // cliLog returns the host-verified log path for a background CLI subagent
 // discovered in a recent scan on this session's host.
 func (p *cmdProber) cliLog(agent, sid string) (string, bool) {
