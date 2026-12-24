@@ -88,7 +88,7 @@ import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { isCommand, matchMergedSent, queueRows, recentUserEntrySlice, sameMessage, sameSubmissionMessage } from '../terminal/sentSeen'
-import { clearDrawnViewPool, DRAWN_MAX, PREVIEW_POOL_MAX, reconcileDrawnViewPool, type DrawnViewSlot, type VisibleViewRequest } from '../terminal/convoPerf'
+import { clearDrawnViewPool, DRAWN_MAX, orderDrawnSlotEntries, PREVIEW_POOL_MAX, reconcileDrawnViewPool, type DrawnViewSlot, type VisibleViewRequest } from '../terminal/convoPerf'
 import { buildTerminalUrlFromChat } from '../terminal/viewSwitch'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
 import { classifyConvoExit, isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
@@ -1683,11 +1683,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const drawn = useRef(new Map<string, Drawn>())
   const drawnSlotSeq = useRef(0)
   const drawnAuthSig = useRef(`${user}\0${authGen()}`)
-  const drawing = useRef<{ next: Map<string, Drawn>; gone: KeptBox[]; visibleIds: Set<string>; removedSlotIds: string[] } | null>(null)
+  const committedDrawnOrderRef = useRef<string[]>([])
+  const drawing = useRef<{ next: Map<string, Drawn>; gone: KeptBox[]; visibleIds: Set<string>; removedSlotIds: string[]; orderedIds: string[] } | null>(null)
   useLayoutEffect(() => {
     const w = drawing.current
     if (!w) return
     drawn.current = w.next
+    committedDrawnOrderRef.current = w.orderedIds
     for (const slotId of w.removedSlotIds) {
       protectedSlotIdsRef.current.delete(slotId)
       viewIdentity.current.delete(slotId)
@@ -1699,6 +1701,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   useEffect(() => {
     const clearPool = () => {
       const gone = clearDrawnViewPool(drawn.current)
+      committedDrawnOrderRef.current = []
       protectedSlotIdsRef.current.clear()
       viewIdentity.current.clear()
       for (const b of gone) letGoBox(b)
@@ -1714,6 +1717,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   useLayoutEffect(
     () => () => {
       const gone = clearDrawnViewPool(drawn.current)
+      committedDrawnOrderRef.current = []
       protectedSlotIdsRef.current.clear()
       for (const b of gone) letGoBox(b)
     },
@@ -3964,6 +3968,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   if (drawnAuthSig.current !== curAuthSig) {
     drawnAuthSig.current = curAuthSig
     authResetBoxes.push(...clearDrawnViewPool(drawn.current))
+    committedDrawnOrderRef.current = []
     protectedSlotIdsRef.current.clear()
     viewIdentity.current.clear()
   }
@@ -4027,7 +4032,24 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
   }
 
-  drawing.current = { next, gone: goneBoxes, visibleIds, removedSlotIds: reconciled.removedSlotIds }
+  // Place visible slots FIRST in DOM order (preserving previous committed DOM
+  // index among existing visible slots so React never calls insertBefore on an
+  // untouched split pane and resets its scrollTop) and hidden warm-pool /
+  // background tabs AFTER. Visual slot placement is controlled by CSS Grid
+  // classes `.is-slot-0` / `.is-slot-1`, not DOM sibling order.
+  const orderedDrawnEntries = orderDrawnSlotEntries(
+    next.entries(),
+    visibleSlotBySlotId,
+    committedDrawnOrderRef.current,
+  )
+
+  drawing.current = {
+    next,
+    gone: goneBoxes,
+    visibleIds,
+    removedSlotIds: reconciled.removedSlotIds,
+    orderedIds: !wbOn && stack ? [] : orderedDrawnEntries.map(([id]) => id),
+  }
 
   // (The workbench's rail and status bar: with the tabs, 760 and up.)
   const banners = (
@@ -4281,18 +4303,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       <span className="convo-split-handle" aria-hidden="true" />
     </div>
   ) : null
-
-  // Place visible slots FIRST in DOM order (slotIndex 0 -> 1) and hidden warm-pool
-  // / background tabs AFTER, keeping stable `key={slotId}` so React moves DOM nodes
-  // without unmounting while document.querySelector always hits the active visible pane.
-  const orderedDrawnEntries = [...next.entries()].sort(([idA], [idB]) => {
-    const sa = visibleSlotBySlotId.get(idA)
-    const sb = visibleSlotBySlotId.get(idB)
-    if (sa && sb) return sa.slotIndex - sb.slotIndex
-    if (sa) return -1
-    if (sb) return 1
-    return 0
-  })
 
   const groupsContent = (
     <div

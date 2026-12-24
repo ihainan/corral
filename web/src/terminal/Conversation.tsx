@@ -1876,6 +1876,7 @@ export function ConversationView({
     const el = box.current
     const c = col.current
     if (!el || !c) return
+    if (el.clientHeight <= 0) return
     const view = el.getBoundingClientRect()
     const kids = [...c.children].filter((k) => !k.hasAttribute('data-aside'))
     const out: Anchor[] = []
@@ -2344,6 +2345,7 @@ export function ConversationView({
     let noting = 0
     const onScroll = () => {
       clearBottomCollapseTimer()
+      if (el.clientHeight <= 0) return
       const now = performance.now()
       const top = el.scrollTop
       const back = top < g.top - 0.5
