@@ -1861,6 +1861,10 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 }
 @media (hover: hover) { .convo-diag-link:hover { text-decoration-color: currentColor; } }
 .convo-diag-link:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--term-bg), 0 0 0 4px var(--term-accent-text); border-radius: var(--r-sm); }
+.convo-state-actions {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
+  gap: 8px; margin-top: 8px; max-width: 100%;
+}
 .convo-state .btn {
   position: relative;
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
@@ -1874,14 +1878,27 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
   white-space: normal;
   transition: background-color 0.12s var(--ease), border-color 0.12s var(--ease), color 0.12s var(--ease);
 }
+.convo-state-actions .btn { margin-top: 0; }
 .convo-state .btn svg { flex: none; color: var(--term-fg-3); transition: color 0.12s var(--ease); }
+.convo-state .btn.btn-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+.convo-state .btn.btn-primary svg { color: currentColor; }
 @media (hover: hover) {
-  .convo-state .btn:hover {
+  .convo-state .btn:not(.btn-primary):hover {
     background: var(--term-hover);
     border-color: color-mix(in srgb, var(--term-fg) 26%, transparent);
     color: var(--term-fg);
   }
-  .convo-state .btn:hover svg { color: var(--term-fg-2); }
+  .convo-state .btn:not(.btn-primary):hover svg { color: var(--term-fg-2); }
+  .convo-state .btn.btn-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+    color: var(--accent-fg);
+  }
+  .convo-state .btn.btn-primary:hover:not(:disabled) svg { color: currentColor; }
 }
 .convo-state .btn:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--term-bg), 0 0 0 4px var(--term-accent-text); }
 @media (pointer: coarse), (any-pointer: coarse) {
