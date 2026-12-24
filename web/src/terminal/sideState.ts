@@ -338,6 +338,128 @@ export function isHostCmdSupersededByEnded(
   return sameBgCmd(host, ended)
 }
 
+const TERMINAL_AGENT_TASK_STATUSES = new Set(['completed', 'done', 'failed', 'stopped'])
+
+// endedNativeSubagentsOf scans non-gone conversation log entries for terminal
+// native subagent completion events (kind === 'event', event.kind === 'task',
+// event.task === 'agent', non-empty task_id) and records the latest timestamp
+// (ms, or 0 when missing/unparseable) per lowercased task_id.
+export function endedNativeSubagentsOf(entries?: readonly LogEntryLike[]): Map<string, number> {
+  const ended = new Map<string, number>()
+  for (const e of entries ?? []) {
+    if (e.gone) continue
+    const parsed = e.ts ? Date.parse(e.ts) : NaN
+    const tsMs = Number.isFinite(parsed) && parsed > 0 ? parsed : 0
+    for (const p of e.parts ?? []) {
+      if (
+        p.kind === 'event' &&
+        p.event?.kind === 'task' &&
+        p.event.task === 'agent' &&
+        p.event.task_id &&
+        p.event.status &&
+        TERMINAL_AGENT_TASK_STATUSES.has(p.event.status)
+      ) {
+        const id = p.event.task_id.trim().toLowerCase()
+        if (!id) continue
+        const prev = ended.get(id)
+        if (prev === undefined || tsMs > prev) {
+          ended.set(id, tsMs)
+        }
+      }
+    }
+  }
+  return ended
+}
+
+function buildEndedNativeMap(
+  entries?: readonly LogEntryLike[],
+  endedNativeAgents?: Readonly<Record<string, number>>,
+): Map<string, number> {
+  const ended = endedNativeSubagentsOf(entries)
+  if (endedNativeAgents) {
+    for (const [rawId, ts] of Object.entries(endedNativeAgents)) {
+      const id = rawId.trim().toLowerCase()
+      if (!id) continue
+      const tsMs = typeof ts === 'number' && Number.isFinite(ts) && ts > 0 ? ts : 0
+      const prev = ended.get(id)
+      if (prev === undefined || tsMs > prev) {
+        ended.set(id, tsMs)
+      }
+    }
+  }
+  return ended
+}
+
+function isNativeSubagentSuperseded(
+  x: { id?: string; since?: number },
+  endedMap: ReadonlyMap<string, number>,
+): boolean {
+  if (endedMap.size === 0 || !x.id) return false
+  const endedAt = endedMap.get(x.id.trim().toLowerCase())
+  if (endedAt === undefined) return false
+  return endedAt === 0 || x.since === undefined || endedAt >= x.since
+}
+
+// Reconciles herdr's periodic bg / bgChecking / bgN summary against terminal
+// native subagent completion events already observed in the conversation log.
+// When the sole scrolled-out native subagent finishes in transcript entries
+// before herdr's next host scan, clears stale bg='running' / bgN=1 immediately.
+export function reconcileHerdrBgWithEndedNative(opts: {
+  bg?: 'running' | 'stale'
+  bgChecking?: boolean
+  bgN?: number
+  herdrTasks?: readonly RowTask[]
+  convoRunning?: readonly RunningTaskLike[]
+  entries?: readonly LogEntryLike[]
+  endedNativeAgents?: Readonly<Record<string, number>>
+}): { bg?: 'running' | 'stale'; bgChecking?: boolean; bgN?: number } {
+  const endedNative = buildEndedNativeMap(opts.entries, opts.endedNativeAgents)
+  if (endedNative.size === 0 || (!opts.bg && !opts.bgChecking && !opts.bgN)) {
+    return { bg: opts.bg, bgChecking: opts.bgChecking, bgN: opts.bgN }
+  }
+  const convoLiveAgentIds = new Set<string>()
+  let convoLiveNative = 0
+  const seenConvoNative = new Set<string>()
+  for (const r of opts.convoRunning ?? []) {
+    if (r.kind !== 'agent') continue
+    const idLow = r.id?.trim().toLowerCase() || ''
+    if (idLow) convoLiveAgentIds.add(idLow)
+    if (!r.agent) {
+      if (!idLow) {
+        convoLiveNative++
+      } else if (!seenConvoNative.has(idLow)) {
+        seenConvoNative.add(idLow)
+        convoLiveNative++
+      }
+    }
+  }
+  const seenSuppressed = new Set<string>()
+  const seenHerdrLiveNative = new Set<string>()
+  let herdrLiveNativeNoId = 0
+  for (const x of opts.herdrTasks ?? []) {
+    if (x.kind !== 'agent' || x.agent || x.live === false) continue
+    const idLow = x.id?.trim().toLowerCase() || ''
+    if (idLow && convoLiveAgentIds.has(idLow)) continue
+    if (isNativeSubagentSuperseded(x, endedNative)) {
+      if (idLow) seenSuppressed.add(idLow)
+    } else if (idLow) {
+      seenHerdrLiveNative.add(idLow)
+    } else {
+      herdrLiveNativeNoId++
+    }
+  }
+  const suppressedCount = seenSuppressed.size
+  if (suppressedCount === 0) {
+    return { bg: opts.bg, bgChecking: opts.bgChecking, bgN: opts.bgN }
+  }
+  const nextBgN = opts.bgN !== undefined ? Math.max(0, opts.bgN - suppressedCount) : undefined
+  const remainingLiveNative = convoLiveNative + seenHerdrLiveNative.size + herdrLiveNativeNoId
+  if (remainingLiveNative === 0 && (nextBgN ?? 0) === 0) {
+    return { bg: undefined, bgChecking: false, bgN: nextBgN !== undefined ? 0 : undefined }
+  }
+  return { bg: opts.bg, bgChecking: opts.bgChecking, bgN: nextBgN }
+}
+
 // mergeRowTasks combines herdr's periodic host-scan tasks with the live
 // conversation log's running tasks (subagents first, then commands).
 // This eliminates the up-to-60s gap where the conversation footer already
@@ -346,7 +468,13 @@ export function isHostCmdSupersededByEnded(
 export function mergeRowTasks(
   herdrTasks: RowTask[] | undefined,
   convoRunning: RunningTaskLike[] | undefined,
-  opts?: { blocked?: boolean; lost?: boolean; endedCmds?: readonly EndedCmdLike[] },
+  opts?: {
+    blocked?: boolean
+    lost?: boolean
+    endedCmds?: readonly EndedCmdLike[]
+    entries?: readonly LogEntryLike[]
+    endedNativeAgents?: Readonly<Record<string, number>>
+  },
 ): RowTask[] | undefined {
   if (opts?.lost || opts?.blocked) return undefined
   const agents: RowTask[] = []
@@ -361,8 +489,27 @@ export function mergeRowTasks(
   const convoAgentIds = new Set<string>()
   for (const r of convoRunning ?? []) {
     if (r.kind === 'agent') {
-      if (r.id) convoAgentIds.add(r.id)
+      if (r.id) {
+        convoAgentIds.add(r.id)
+        convoAgentIds.add(r.id.toLowerCase())
+      }
       if (r.agent && r.task) promotedTasks.add(r.task)
+    }
+  }
+  const endedNative = buildEndedNativeMap(opts?.entries, opts?.endedNativeAgents)
+  if (endedNative.size > 0) {
+    for (let i = agents.length - 1; i >= 0; i--) {
+      const a = agents[i]
+      if (
+        a.kind === 'agent' &&
+        !a.agent &&
+        a.live !== false &&
+        !convoAgentIds.has(a.id) &&
+        !convoAgentIds.has(a.id.toLowerCase()) &&
+        isNativeSubagentSuperseded(a, endedNative)
+      ) {
+        agents.splice(i, 1)
+      }
     }
   }
   // If convoRunning still has an unupgraded plain cmd whose full command is
@@ -500,6 +647,8 @@ export interface AgentBgTasksInput {
   herdrTasks?: RowTask[]
   convoRunning?: RunningTaskLike[]
   endedCmds?: readonly EndedCmdLike[]
+  entries?: readonly LogEntryLike[]
+  endedNativeAgents?: Readonly<Record<string, number>>
   rawCmds?: RowCmds
   lost?: boolean
 }
@@ -1027,6 +1176,8 @@ export function resolveAgentBgTasks(input: AgentBgTasksInput): AgentBgTasks {
   const merged = mergeRowTasks(input.herdrTasks, input.convoRunning, {
     lost: input.lost,
     endedCmds: input.endedCmds,
+    entries: input.entries,
+    endedNativeAgents: input.endedNativeAgents,
   })
   return summarizeBgTasks(merged, {
     rawCmds: input.rawCmds,
@@ -1156,14 +1307,18 @@ export function buildWorkItems(
 // for the conversation page's "background tasks" bar and session card:
 // - Upgrades/suppresses any plain cmd in convoRunning whose task ID is owned by
 //   a promoted CLI subagent in agentTasks.
-// - Appends promoted CLI subagents from agentTasks that are not already in
-//   convoRunning (e.g. when the parent agent is done/idle and its log moved on).
-// - Keeps subagents (including CLI subagents) before plain commands.
+// - Appends promoted CLI subagents AND live scrolled-out native subagents from
+//   agentTasks that are not already in convoRunning (skipping native subagents
+//   superseded by a terminal task event in opts.entries / opts.endedNativeAgents).
+// - Keeps subagents (native and CLI) before plain commands.
 export function conversationRunningItems(
   convoRunning: RunningTaskLike[] | undefined,
   agentTasks: RowTask[] | undefined,
+  opts?: { entries?: readonly LogEntryLike[]; endedNativeAgents?: Readonly<Record<string, number>> },
 ): RunningTaskLike[] {
   const cliFromTasks = (agentTasks ?? []).filter((x) => x.kind === 'agent' && !!x.agent && x.live !== false)
+  const nativeFromTasks = (agentTasks ?? []).filter((x) => x.kind === 'agent' && !x.agent && x.live !== false)
+  const endedNative = buildEndedNativeMap(opts?.entries, opts?.endedNativeAgents)
   const hintByCmdTask = new Map<string, string>()
   for (const x of agentTasks ?? []) {
     if (x.kind === 'cmd' && x.id && x.agentHint) hintByCmdTask.set(x.id, x.agentHint)
@@ -1176,21 +1331,26 @@ export function conversationRunningItems(
     promotedByTask.set(x.task, list)
   }
   const seenAgent = new Set<string>()
+  const markSeenAgent = (id: string) => {
+    seenAgent.add(id)
+    seenAgent.add(id.toLowerCase())
+  }
+  const hasSeenAgent = (id: string) => seenAgent.has(id) || seenAgent.has(id.toLowerCase())
   const agents: RunningTaskLike[] = []
   const cmds: RunningTaskLike[] = []
   let hasOpaqueCmd = false
   for (const r of convoRunning ?? []) {
     if (!r.id) continue
     if (r.kind === 'agent') {
-      seenAgent.add(r.id)
+      markSeenAgent(r.id)
       agents.push(r)
       continue
     }
     const promoted = promotedByTask.get(r.id)
     if (promoted && promoted.length > 0) {
       for (const x of promoted) {
-        if (seenAgent.has(x.id)) continue
-        seenAgent.add(x.id)
+        if (hasSeenAgent(x.id)) continue
+        markSeenAgent(x.id)
         agents.push({
           id: x.id,
           kind: 'agent',
@@ -1209,9 +1369,9 @@ export function conversationRunningItems(
     cmds.push(hint && !r.agent_hint ? { ...r, agent_hint: hint } : r)
   }
   for (const x of cliFromTasks) {
-    if (seenAgent.has(x.id)) continue
+    if (hasSeenAgent(x.id)) continue
     if (hasOpaqueCmd && x.task && isSyntheticHostCmd(x.task)) continue
-    seenAgent.add(x.id)
+    markSeenAgent(x.id)
     agents.push({
       id: x.id,
       kind: 'agent',
@@ -1221,6 +1381,17 @@ export function conversationRunningItems(
       out: x.out,
       agent: x.agent,
       task: x.task,
+    })
+  }
+  for (const x of nativeFromTasks) {
+    if (!x.id || hasSeenAgent(x.id)) continue
+    if (isNativeSubagentSuperseded(x, endedNative)) continue
+    markSeenAgent(x.id)
+    agents.push({
+      id: x.id,
+      kind: 'agent',
+      what: x.name || x.cmd || '',
+      ts: x.since ? new Date(x.since).toISOString() : undefined,
     })
   }
   return [...agents, ...cmds]
@@ -2774,6 +2945,7 @@ export interface KeptConvoOverlayLike {
   model?: string
   running?: RunningTaskLike[]
   endedCmds?: EndedCmdLike[]
+  endedNativeAgents?: Record<string, number>
   workingSince?: number
   interrupted?: boolean
   exited?: boolean
@@ -2806,6 +2978,7 @@ export interface HerdrKeptOverlayResult {
   exitReason?: string
   convoRunning?: RunningTaskLike[]
   endedCmds?: EndedCmdLike[]
+  endedNativeAgents?: Record<string, number>
   cachedTitle?: string
   cachedModel?: string
 }
@@ -2848,6 +3021,7 @@ export function resolveHerdrKeptOverlay(input: HerdrKeptOverlayInput): HerdrKept
     exitReason: kept.exitReason,
     convoRunning: kept.available ? kept.running : undefined,
     endedCmds: kept.endedCmds,
+    endedNativeAgents: kept.endedNativeAgents,
     cachedTitle: kept.title || undefined,
     cachedModel: kept.model || undefined,
   }

@@ -10,7 +10,7 @@ import { nextConvoPeers, type ConvoPeerInfo } from './peerSender'
 import { isPushHostCovered, onPushConvo, onPushStateChange, watchPushHosts } from './pushEvents'
 import { CONVO_POLL_COVERED, convoNextPollDelay, matchesConvoHint, type ConvoRequestSource } from './pushEventsLogic'
 import { convoNonePollDelay } from './convoLocateState'
-import { nextConvoReadAt, OPTIMISTIC_RENAME_TTL_MS, resolveKeptLogTitle, resolveWorkingSince, shouldKeepReadForSidebar, type PendingRenameTitle } from './sideState'
+import { endedNativeSubagentsOf, nextConvoReadAt, OPTIMISTIC_RENAME_TTL_MS, resolveKeptLogTitle, resolveWorkingSince, shouldKeepReadForSidebar, type PendingRenameTitle } from './sideState'
 import { carryDismissedPermissionOutcomes, clearDismissedPermissionOutcomes, latestConvoEntryMs, resolveActivePermissionOutcome } from './structuredPermLogic'
 
 // The conversation view's data: the agent's own log of the session in the
@@ -501,6 +501,7 @@ export interface KeptConvoState {
   model?: string
   running?: ConvoRunning[]
   endedCmds?: ConvoEndedCmd[]
+  endedNativeAgents?: Record<string, number>
   bgCmds?: RowCmds
   bgAgents?: { id: string; what?: string; since?: number; agent?: string; task?: string; cmd?: string }[]
   workingSince?: number
@@ -557,6 +558,7 @@ function keptSig(summary: KeptConvoState): string {
     model: summary.model,
     running: summary.running,
     endedCmds: summary.endedCmds,
+    endedNativeAgents: summary.endedNativeAgents,
     bgCmds: summary.bgCmds,
     bgAgents: summary.bgAgents,
     workingSince: summary.workingSince,
@@ -582,6 +584,8 @@ function buildKeptSummary(
   const bgAgents = facts.bg_agent_list?.length ? facts.bg_agent_list : undefined
   const running = facts.running?.length ? facts.running : undefined
   const endedCmds = facts.ended_cmds?.length ? facts.ended_cmds : undefined
+  const endedNativeMap = endedNativeSubagentsOf(allEntries)
+  const endedNativeAgents = endedNativeMap.size > 0 ? Object.fromEntries(endedNativeMap) : undefined
   const workingSince = resolveWorkingSince(allEntries, prev?.summary, facts.bind)
   const interrupted = isInterruptedTurn(tail)
   const exitInfo = classifyConvoExit(tail)
@@ -611,6 +615,7 @@ function buildKeptSummary(
     model: facts.meta?.model || undefined,
     running,
     endedCmds,
+    endedNativeAgents,
     bgCmds,
     bgAgents,
     workingSince,

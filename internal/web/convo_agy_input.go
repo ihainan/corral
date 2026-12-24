@@ -1824,6 +1824,152 @@ func agyIdleInput(screen string) error {
 	return agyIdleInputWithCols(screen, 0)
 }
 
+var (
+	agyPosRunCompletedBulletRe = regexp.MustCompile(`^[ \t]*(?:●|✓|✔|✗|✘)(?:[ \t]|$)`)
+	agyPosRunCompletedStepRe   = regexp.MustCompile(`^•[ \t]+(?:Explored|Ran|Edited|Created|Read|Searched|Wrote|Updated|Deleted)\b`)
+	agyPosRunUserBulletRe      = regexp.MustCompile(`^•[ \t]`)
+	agyIdleBoxActiveFooterRe   = regexp.MustCompile(`(?i)^[ \t]*esc[ \t]+to[ \t]+cancel\b|^[ \t]*[\x{2800}-\x{28FF}✽✢✳✶✻✼][ \t]+\S|^[ \t]*(?:working|thinking)\.{0,3}(?:[ \t]*\([0-9]+[smh][0-9smh ]*\)|[ \t]+·|[ \t]*$)`)
+	agyIdleBoxActiveAboveRe    = regexp.MustCompile(`(?i)^[ \t]*[\x{2800}-\x{28FF}◐◓◑◒✽✢✳✶✻✼][ \t]+\S|^[ \t]*[○◐◌][ \t]+(?:running|working|thinking|generating|executing|reading|writing|editing|searching)\b`)
+	agyIdleBoxStandaloneVerbRe = regexp.MustCompile(`(?i)^[ \t]{0,2}(?:thinking|working)(?:\.{3}|…)(?:[ \t]*\([0-9]+[smh][0-9smh ]*\))?[ \t]*$`)
+	agyAltMSendNowRe           = regexp.MustCompile(`(?i)\balt\+m[ \t]+to[ \t]+send[ \t]+immediately\b`)
+)
+
+func agyHasAuxInterruptNotice(lines []string, top, promptIdx int) bool {
+	for i := top + 1; i < promptIdx; i++ {
+		loc := agyAuxNoticeStartRe.FindStringIndex(lines[i])
+		if loc == nil {
+			continue
+		}
+		first := trimAgyASCIISpace(lines[i][loc[1]:])
+		if first == "" {
+			continue
+		}
+		maxEnd := min(promptIdx-1, i+3)
+		for end := maxEnd; end >= i; end-- {
+			valid := true
+			parts := make([]string, 0, end-i+1)
+			parts = append(parts, first)
+			for k := i + 1; k <= end; k++ {
+				if !isAgyAuxIndentedCont(lines[k]) {
+					valid = false
+					break
+				}
+				parts = append(parts, trimAgyASCIISpace(lines[k]))
+			}
+			if !valid {
+				continue
+			}
+			if agyJoinCombosMatch(parts, func(s string) bool {
+				return s == "Interrupted · What should Antigravity CLI do instead?" || s == "Interrupted"
+			}) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// agyScreenIdleBoxState classifies whether an Antigravity CLI live pane screen
+// currently displays an idle PromptModel input box (no working footer, no
+// approval/picker/search modal, and no active foreground running indicator),
+// and whether the box's auxiliary header contains AGY's explicit interrupt
+// notice ("Interrupted · What should Antigravity CLI do instead?" / "Interrupted").
+func agyScreenIdleBoxState(screen string, paneCols int) (isIdleBox bool, hasInterruptNotice bool) {
+	body, hdrCols := unwrapAgyScreenColsStr(screen)
+	if paneCols < 12 && hdrCols >= 12 {
+		paneCols = hdrCols
+	}
+	rawLines, plainLines := splitAgyScreenLines(body)
+	var inspectRaw []string
+	if strings.Contains(body, "\x1b[") {
+		inspectRaw = rawLines
+	}
+	info, ok := agyInspectBoxLines(inspectRaw, plainLines, paneCols)
+	if !ok || info.isSurvey || info.chevron == ':' {
+		return false, false
+	}
+	if agyHasSubagentApprovalAboveBox(plainLines, info.top) ||
+		agyHasUnboundToolApprovalAboveBox(plainLines, info.top) ||
+		agyHasSubagentApprovalCardExcluding(plainLines, info.top, info.bot) {
+		return false, false
+	}
+	hasQueuedCue := false
+	hasPausedCue := false
+	for _, fl := range plainLines[info.bot+1:] {
+		if trimAgyASCIISpace(fl) == "" {
+			continue
+		}
+		low := strings.ToLower(fl)
+		if agyWorkingCancelRe.MatchString(fl) ||
+			isAgyPickerHardCloseLine(fl) ||
+			strings.Contains(low, "tab complete") ||
+			strings.Contains(fl, "↑/↓") ||
+			strings.Contains(low, "reverse-i-search") ||
+			strings.Contains(low, "search mode") ||
+			agyAltMSendNowRe.MatchString(fl) ||
+			agyIdleBoxActiveFooterRe.MatchString(fl) {
+			return false, false
+		}
+		if agyTmuxQueuedCueRe.MatchString(fl) {
+			hasQueuedCue = true
+		}
+		if agyTmuxPausedCueRe.MatchString(fl) {
+			hasPausedCue = true
+		}
+	}
+	checked := 0
+	for i := info.top - 1; i >= 0 && checked < 24; i-- {
+		l := plainLines[i]
+		if trimAgyASCIISpace(l) == "" {
+			continue
+		}
+		checked++
+		if isAgyDivider(l) {
+			continue
+		}
+		// Stop upward scan at completed assistant/tool turn boundaries so
+		// historical "○ Running (...)" or "⠋ Thinking..." above a newer
+		// completed turn never poisons the current idle check.
+		if agyPosRunCompletedBulletRe.MatchString(l) ||
+			agyPosRunCompletedStepRe.MatchString(l) ||
+			agyCol0AssistantRe.MatchString(l) {
+			break
+		}
+		if agyQueuedPausedRe.MatchString(l) {
+			hasPausedCue = true
+			continue
+		}
+		if agyAltMSendNowRe.MatchString(l) {
+			return false, false
+		}
+		if agyTmuxQueuedCueRe.MatchString(l) {
+			if agyTmuxPausedCueRe.MatchString(l) {
+				hasPausedCue = true
+			} else {
+				hasQueuedCue = true
+			}
+			continue
+		}
+		if agyPosRunUserBulletRe.MatchString(l) || agyHasCol0Chevron(l) {
+			continue
+		}
+		low := strings.ToLower(l)
+		if strings.Contains(low, "tab complete") ||
+			strings.Contains(low, "reverse-i-search") ||
+			strings.Contains(low, "search mode") {
+			return false, false
+		}
+		if agyIdleBoxActiveAboveRe.MatchString(l) ||
+			agyIdleBoxStandaloneVerbRe.MatchString(l) {
+			return false, false
+		}
+	}
+	if hasQueuedCue && !hasPausedCue {
+		return false, false
+	}
+	return true, agyHasAuxInterruptNotice(plainLines, info.top, info.promptIdx)
+}
+
 func agyIdleInputWithCols(screen string, paneCols int) error {
 	body, hdrCols := unwrapAgyScreenColsStr(screen)
 	if paneCols < 12 && hdrCols >= 12 {
@@ -4702,6 +4848,13 @@ func (s *Server) agyWaits(ctx context.Context, sess *term.Session, st *convoStat
 		st.agyQueuedFor = ""
 		st.agyQueuedAt = time.Time{}
 	}
+	if st.agyIdleBoxFor != "" && st.agyIdleBoxFor != who {
+		st.agyIdleBox = false
+		st.agyInterruptNotice = false
+		st.agyIdleBoxStreak = 0
+		st.agyIdleBoxFor = ""
+		st.agyIdleBoxStep = 0
+	}
 	pressed, _ := s.agyPressedMap.Load(s.convoReplyKey(sess, b.Pane))
 	at, _ := pressed.(time.Time)
 	if waits, ok := st.agyWaitKept(who, at, time.Now()); ok {
@@ -4757,6 +4910,36 @@ func (s *Server) agyWaits(ctx context.Context, sess *term.Session, st *convoStat
 		if m := agyModeOnScreenWithCols(screen, paneCols); m != "" {
 			st.agyMode, st.agyModeAt, st.agyModeFor = m, began, who
 		}
+		curStep := 0
+		if ag, ok := st.parser.(*convo.Agy); ok {
+			curStep = ag.MaxStep()
+		}
+		if !waits {
+			isIdleBox, hasIntNotice := agyScreenIdleBoxState(screen, paneCols)
+			if isIdleBox {
+				if st.agyIdleBoxFor == who && st.agyIdleBox && st.agyIdleBoxStep == curStep {
+					st.agyIdleBoxStreak++
+				} else {
+					st.agyIdleBoxStreak = 1
+				}
+				st.agyIdleBox = true
+				st.agyInterruptNotice = hasIntNotice
+				st.agyIdleBoxFor = who
+				st.agyIdleBoxStep = curStep
+			} else {
+				st.agyIdleBox = false
+				st.agyInterruptNotice = false
+				st.agyIdleBoxStreak = 0
+				st.agyIdleBoxFor = who
+				st.agyIdleBoxStep = curStep
+			}
+		} else {
+			st.agyIdleBox = false
+			st.agyInterruptNotice = false
+			st.agyIdleBoxStreak = 0
+			st.agyIdleBoxFor = who
+			st.agyIdleBoxStep = curStep
+		}
 	} else {
 		// Transient read error: retain briefly for the same bind, then expire.
 		if st.agyQueuedFor != who || time.Since(st.agyQueuedAt) >= agyQueuedFailGrace {
@@ -4764,6 +4947,11 @@ func (s *Server) agyWaits(ctx context.Context, sess *term.Session, st *convoStat
 			st.agyQueuedFor = ""
 			st.agyQueuedAt = time.Time{}
 		}
+		st.agyIdleBox = false
+		st.agyInterruptNotice = false
+		st.agyIdleBoxStreak = 0
+		st.agyIdleBoxFor = who
+		st.agyIdleBoxStep = 0
 	}
 	st.agyWaitAt, st.agyWaitFor, st.agyWait, st.agyWaitFail, st.agyWaitFailAt = began, who, waits, err != nil, time.Now()
 	return waits

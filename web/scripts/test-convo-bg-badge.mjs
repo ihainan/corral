@@ -668,27 +668,31 @@ for (const state of ['working', 'blocked', 'idle']) {
     assert.equal(rLoadingDone.showBgNote, true, 'when neither strip nor badge is shown, done barBgNote must be visible')
   }
 
-  // (g) Native subagent present only in herdr tasks (absent from convo.running / runningItems) -> NOT covered, badge stays shown
+  // (g) Scrolled-out native subagent present in herdr tasks (absent from convo.running)
+  //     IS surfaced in conversationRunningItems so the running strip covers it and hides
+  //     the redundant header badge; partial coverage (e.g. a host-only command absent from
+  //     runningItems) still keeps the header badge visible.
   {
     const herdrTasks = rowTasks([{ id: 'native-herdr-only', what: 'Native subagent', since: 1700000100000 }])
     const r = evalHeaderAndStrip({ herdrTasks, convoRunning: [], barPrimary: 'bg' })
     assert.equal(r.bgSummary.count, 1)
-    assert.equal(r.runningItems.length, 0)
-    assert.equal(r.showRunning, false)
-    assert.equal(r.covered, false)
-    assert.equal(r.showBadge, true, 'native subagent missing from runningItems must keep header badge visible')
+    assert.equal(r.runningItems.length, 1)
+    assert.equal(r.runningItems[0].id, 'native-herdr-only')
+    assert.equal(r.showRunning, true)
+    assert.equal(r.covered, true)
+    assert.equal(r.showBadge, false, 'scrolled-out native subagent surfaced in runningItems must not duplicate in header badge')
 
-    // Partial coverage: 1 CLI subagent in strip + 1 native herdr-only subagent NOT in strip -> NOT covered!
-    const herdrPartial = rowTasks([
-      { id: 'codex-1', what: 'CLI subagent', since: 1700000100000, agent: 'codex' },
-      { id: 'native-herdr-only', what: 'Native subagent', since: 1700000110000 },
-    ])
+    // Partial coverage: 1 CLI subagent in strip + 1 host-only plain cmd NOT in strip -> NOT covered!
+    const herdrPartial = rowTasks(
+      [{ id: 'codex-1', what: 'CLI subagent', since: 1700000100000, agent: 'codex' }],
+      { n: 1, list: [{ task: 'host-cmd-only', title: 'sleep 99', since: 1700000110000 }] },
+    )
     const rPartial = evalHeaderAndStrip({ herdrTasks: herdrPartial, convoRunning: [], barPrimary: 'bg' })
     assert.equal(rPartial.bgSummary.count, 2)
     assert.equal(rPartial.runningItems.length, 1)
     assert.equal(rPartial.showRunning, true)
     assert.equal(rPartial.covered, false, 'partial strip coverage must NOT hide header badge')
-    assert.equal(rPartial.showBadge, true, 'header badge must stay visible when any live subagent is missing from strip')
+    assert.equal(rPartial.showBadge, true, 'header badge must stay visible when any live background item is missing from strip')
   }
 }
 
@@ -1088,15 +1092,24 @@ for (const state of ['working', 'blocked', 'idle']) {
     assert.equal(rEmpty.badge.count, 0)
   }
 
-  // Partial subagent coverage: 1 CLI in strip + 1 herdr-only native subagent NOT in strip -> live count=1 (only uncovered native)
+  // Scrolled-out native subagent with CLI subagent -> both covered by strip (badge hidden);
+  // partial coverage when a live host-only command is NOT in strip -> live count=1.
   {
-    const herdrPartial = rowTasks([
+    const herdrBothSubs = rowTasks([
       { id: '22222222-3333-4444-8555-666666666602', what: 'Codex CLI', since: startedMs, agent: 'codex', task: 'b-codex' },
       { id: 'native-herdr-only', what: 'Native subagent', since: startedMs + 1000 },
     ])
+    const rBothSubs = evalRound2({ herdrTasks: herdrBothSubs, convoRunning: [] })
+    assert.equal(rBothSubs.badge.mode, 'none', 'scrolled-out native subagent and CLI subagent are both covered by running strip')
+    assert.equal(rBothSubs.badge.count, 0)
+
+    const herdrPartial = rowTasks(
+      [{ id: '22222222-3333-4444-8555-666666666602', what: 'Codex CLI', since: startedMs, agent: 'codex', task: 'b-codex' }],
+      { n: 1, list: [{ task: 'host-cmd-only', title: 'sleep 99', since: startedMs + 1000 }] },
+    )
     const rPartial = evalRound2({ herdrTasks: herdrPartial, convoRunning: [] })
     assert.equal(rPartial.badge.mode, 'live')
-    assert.equal(rPartial.badge.count, 1, 'only the 1 uncovered herdr-only subagent is counted in header badge')
+    assert.equal(rPartial.badge.count, 1, 'only the 1 uncovered host-only command is counted in header badge')
   }
 
   // Loading / stop / no-convo gates hide badge even when ended or live exist
