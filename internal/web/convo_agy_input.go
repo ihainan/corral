@@ -1825,27 +1825,16 @@ func agyIdleInput(screen string) error {
 }
 
 var (
-	agyPosRunCompletedBulletRe = regexp.MustCompile(`^[ \t]*(?:●|✓|✔|✗|✘)(?:[ \t]|$)`)
-	agyPosRunDoneWordRe        = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:finished|completed|done|failed|error|cancelled|canceled|stopped|exited|passed)(?:[^a-z0-9_]|$)`)
-	agyPosRunSpinnerRe         = regexp.MustCompile(`^[ \t]*[\x{2800}-\x{28FF}◐◓◑◒✽✢✳✶✻✼][ \t]*\S`)
-	agyPosRunActiveItemRe      = regexp.MustCompile(`(?i)^[ \t]*[◐◓◑◒○◌▸►▶][ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|.*[ \t]+(?:running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ \t]*$)`)
-	agyPosRunVerbTimerRe       = regexp.MustCompile(`(?i)(?:^|[ \t◐○▸►▶])(?:running|thinking|working|generating|searching|reading|writing|editing|analyzing|planning|compacting|executing|calling|fetching|building|testing|streaming|waiting[ \t]+for)(?:[^a-z0-9_]|$).*(?:\.\.\.|…|\([0-9]+[smh]|\([0-9]+m[ \t]*[0-9]+s\)|\[[0-9]{1,2}:[0-9]{2}|running|working|in[ \t]+progress)`)
-	agyPosRunQueuedFootRe      = regexp.MustCompile(`(?i)(?:press[ \t]+(?:↑|up)[ \t]+to[ \t]+edit[ \t]+queued[ \t]+messages|alt\+m[ \t]+to[ \t]+send[ \t]+immediately)`)
-	agyPosRunUserBulletRe      = regexp.MustCompile(`^•[ \t]`)
+	agyPosRunCompletedBulletRe   = regexp.MustCompile(`^[ \t]*(?:●|✓|✔|✗|✘)(?:[ \t]|$)`)
+	agyPosRunCompletedStepRe     = regexp.MustCompile(`^•[ \t]+(?:Explored|Ran|Edited|Created|Read|Searched|Wrote|Updated|Deleted)\b`)
+	agyPosRunDoneWordRe          = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:finished|completed|done|failed|error|cancelled|canceled|stopped|exited|passed)(?:[^a-z0-9_]|$)`)
+	agyPosRunUserBulletRe        = regexp.MustCompile(`^•[ \t]`)
+	agyIdleBoxActiveFooterRe     = regexp.MustCompile(`(?i)^[ \t]*esc[ \t]+to[ \t]+cancel\b|^[ \t]*[\x{2800}-\x{28FF}◐◓◑◒✽✢✳✶✻✼][ \t]+\S|^[ \t]*(?:working|thinking)\.{0,3}(?:[ \t]*\([0-9]+[smh][0-9smh ]*\)|[ \t]+·|[ \t]*$)`)
+	agyIdleBoxFooterActiveItemRe = regexp.MustCompile(`(?i)^[ \t]*[◐◓◑◒○◌][ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|.*(?:\b(?:running|working|thinking|generating|queued|in progress)\b|\([0-9]+[hms][0-9hms ]*\)))`)
+	agyIdleBoxActiveAboveRe      = regexp.MustCompile(`(?i)^[ \t]*[\x{2800}-\x{28FF}◐◓◑◒✽✢✳✶✻✼][ \t]+\S|^[ \t]*[○◐◌][ \t]+(?:running|working|thinking|generating|executing|reading|writing|editing|searching)\b`)
+	agyIdleBoxStandaloneVerbRe   = regexp.MustCompile(`(?i)^[ \t]{0,2}(?:thinking|working)(?:\.{3}|…)(?:[ \t]*\([0-9]+[smh][0-9smh ]*\))?[ \t]*$`)
+	agyAltMSendNowRe             = regexp.MustCompile(`(?i)\balt\+m[ \t]+to[ \t]+send[ \t]+immediately\b`)
 )
-
-func agyIsActiveRunItemLine(line string) bool {
-	if agyPosRunCompletedBulletRe.MatchString(line) {
-		return false
-	}
-	if agyPosRunDoneWordRe.MatchString(line) {
-		return false
-	}
-	if agyPosRunSpinnerRe.MatchString(line) {
-		return true
-	}
-	return agyPosRunActiveItemRe.MatchString(line)
-}
 
 func agyHasAuxInterruptNotice(lines []string, top, promptIdx int) bool {
 	for i := top + 1; i < promptIdx; i++ {
@@ -1906,6 +1895,8 @@ func agyScreenIdleBoxState(screen string, paneCols int) (isIdleBox bool, hasInte
 		agyHasSubagentApprovalCardExcluding(plainLines, info.top, info.bot) {
 		return false, false
 	}
+	hasQueuedCue := false
+	hasPausedCue := false
 	for _, fl := range plainLines[info.bot+1:] {
 		if trimAgyASCIISpace(fl) == "" {
 			continue
@@ -1917,9 +1908,16 @@ func agyScreenIdleBoxState(screen string, paneCols int) (isIdleBox bool, hasInte
 			strings.Contains(fl, "↑/↓") ||
 			strings.Contains(low, "reverse-i-search") ||
 			strings.Contains(low, "search mode") ||
-			agyPosRunQueuedFootRe.MatchString(fl) ||
-			agyIsActiveRunItemLine(fl) {
+			agyAltMSendNowRe.MatchString(fl) ||
+			agyIdleBoxActiveFooterRe.MatchString(fl) ||
+			(agyIdleBoxFooterActiveItemRe.MatchString(fl) && !agyPosRunDoneWordRe.MatchString(fl)) {
 			return false, false
+		}
+		if agyTmuxQueuedCueRe.MatchString(fl) {
+			hasQueuedCue = true
+		}
+		if agyTmuxPausedCueRe.MatchString(fl) {
+			hasPausedCue = true
 		}
 	}
 	checked := 0
@@ -1932,17 +1930,39 @@ func agyScreenIdleBoxState(screen string, paneCols int) (isIdleBox bool, hasInte
 		if isAgyDivider(l) {
 			continue
 		}
+		// Stop upward scan at completed assistant/tool turn boundaries so
+		// historical "○ Running (...)" or "⠋ Thinking..." above a newer
+		// completed turn never poisons the current idle check.
 		if agyPosRunCompletedBulletRe.MatchString(l) ||
-			agyPosRunUserBulletRe.MatchString(l) ||
-			agyHasCol0Chevron(l) {
+			agyPosRunCompletedStepRe.MatchString(l) ||
+			agyCol0AssistantRe.MatchString(l) {
+			break
+		}
+		if agyQueuedPausedRe.MatchString(l) {
+			hasPausedCue = true
 			continue
 		}
-		if agyPosRunSpinnerRe.MatchString(l) ||
-			agyPosRunVerbTimerRe.MatchString(l) ||
-			agyPosRunQueuedFootRe.MatchString(l) ||
-			agyIsActiveRunItemLine(l) {
+		if agyAltMSendNowRe.MatchString(l) {
 			return false, false
 		}
+		if agyTmuxQueuedCueRe.MatchString(l) {
+			if agyTmuxPausedCueRe.MatchString(l) {
+				hasPausedCue = true
+			} else {
+				hasQueuedCue = true
+			}
+			continue
+		}
+		if agyPosRunUserBulletRe.MatchString(l) || agyHasCol0Chevron(l) {
+			continue
+		}
+		if agyIdleBoxActiveAboveRe.MatchString(l) ||
+			agyIdleBoxStandaloneVerbRe.MatchString(l) {
+			return false, false
+		}
+	}
+	if hasQueuedCue && !hasPausedCue {
+		return false, false
 	}
 	return true, agyHasAuxInterruptNotice(plainLines, info.top, info.promptIdx)
 }

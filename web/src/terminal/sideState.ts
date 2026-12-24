@@ -400,6 +400,66 @@ function isNativeSubagentSuperseded(
   return endedAt === 0 || x.since === undefined || endedAt >= x.since
 }
 
+// Reconciles herdr's periodic bg / bgChecking / bgN summary against terminal
+// native subagent completion events already observed in the conversation log.
+// When the sole scrolled-out native subagent finishes in transcript entries
+// before herdr's next host scan, clears stale bg='running' / bgN=1 immediately.
+export function reconcileHerdrBgWithEndedNative(opts: {
+  bg?: 'running' | 'stale'
+  bgChecking?: boolean
+  bgN?: number
+  herdrTasks?: readonly RowTask[]
+  convoRunning?: readonly RunningTaskLike[]
+  entries?: readonly LogEntryLike[]
+  endedNativeAgents?: Readonly<Record<string, number>>
+}): { bg?: 'running' | 'stale'; bgChecking?: boolean; bgN?: number } {
+  const endedNative = buildEndedNativeMap(opts.entries, opts.endedNativeAgents)
+  if (endedNative.size === 0 || (!opts.bg && !opts.bgChecking && !opts.bgN)) {
+    return { bg: opts.bg, bgChecking: opts.bgChecking, bgN: opts.bgN }
+  }
+  const convoLiveAgentIds = new Set<string>()
+  let convoLiveNative = 0
+  const seenConvoNative = new Set<string>()
+  for (const r of opts.convoRunning ?? []) {
+    if (r.kind !== 'agent') continue
+    const idLow = r.id?.trim().toLowerCase() || ''
+    if (idLow) convoLiveAgentIds.add(idLow)
+    if (!r.agent) {
+      if (!idLow) {
+        convoLiveNative++
+      } else if (!seenConvoNative.has(idLow)) {
+        seenConvoNative.add(idLow)
+        convoLiveNative++
+      }
+    }
+  }
+  const seenSuppressed = new Set<string>()
+  const seenHerdrLiveNative = new Set<string>()
+  let herdrLiveNativeNoId = 0
+  for (const x of opts.herdrTasks ?? []) {
+    if (x.kind !== 'agent' || x.agent || x.live === false) continue
+    const idLow = x.id?.trim().toLowerCase() || ''
+    if (idLow && convoLiveAgentIds.has(idLow)) continue
+    if (isNativeSubagentSuperseded(x, endedNative)) {
+      if (idLow) seenSuppressed.add(idLow)
+    } else if (idLow) {
+      seenHerdrLiveNative.add(idLow)
+    } else {
+      herdrLiveNativeNoId++
+    }
+  }
+  const suppressedCount = seenSuppressed.size
+  if (suppressedCount === 0) {
+    return { bg: opts.bg, bgChecking: opts.bgChecking, bgN: opts.bgN }
+  }
+  const nextBgN = opts.bgN !== undefined ? Math.max(0, opts.bgN - suppressedCount) : undefined
+  const remainingLiveNative = convoLiveNative + seenHerdrLiveNative.size + herdrLiveNativeNoId
+  if (remainingLiveNative === 0 && (nextBgN ?? 0) === 0) {
+    return { bg: undefined, bgChecking: false, bgN: nextBgN !== undefined ? 0 : undefined }
+  }
+  return { bg: opts.bg, bgChecking: opts.bgChecking, bgN: nextBgN }
+}
+
 // mergeRowTasks combines herdr's periodic host-scan tasks with the live
 // conversation log's running tasks (subagents first, then commands).
 // This eliminates the up-to-60s gap where the conversation footer already

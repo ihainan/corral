@@ -82,7 +82,7 @@ import { BEGUN_REFRESH_MAX_MS, isBegunRefreshActive, resolveComposerBlockState, 
 import { pickLiveMuxSessionForRevive, resolveExitedRevivePlan } from '../terminal/reviveExited'
 import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled, isExitedAgentsLoading, isExitedAgentsSettled, noteCachedHosts, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readCachedHosts, readPersistedAgentTitle, readSessionsNow, readsLog, refreshExitedAgents, setScopedLocationTitle, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { buildStatusFilterChips, isUnseenDoneRow, isWaitingForUserRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type PhoneStatusFilter, type RowCmds, type RowTask } from '../terminal/agentOrder'
-import { applyActivePaneLiveStatus, canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type ActivePaneLiveStatus, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
+import { applyActivePaneLiveStatus, canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, reconcileHerdrBgWithEndedNative, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type ActivePaneLiveStatus, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesFromSessions, subscribeWorktreeCache } from '../terminal/worktreeCache'
 import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
@@ -2621,14 +2621,25 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               live: liveStatuses[x.key],
             })
             const raw = (['blocked', 'working', 'done', 'idle', 'unknown'] as const).includes(r.a.status as AgentStatus) ? (r.a.status as AgentStatus) : 'unknown'
+            const rowUnavailable = r.lost || r.reconnecting
+            const bgState = rowUnavailable
+              ? { bg: undefined, bgChecking: false, bgN: undefined }
+              : reconcileHerdrBgWithEndedNative({
+                  bg: r.bg,
+                  bgChecking: r.a.bg === 'checking',
+                  bgN: r.a.bg_n,
+                  herdrTasks: tasksOf(r),
+                  convoRunning: overlay.convoRunning,
+                  endedNativeAgents: overlay.endedNativeAgents,
+                })
             const rec = reconcileAgentStatus({
-              herdrStatus: r.status,
+              herdrStatus: r.bg === 'stale' && !bgState.bg ? raw : r.status,
               herdrRawStatus: raw,
               herdrSince: r.a.since,
               herdrLost: r.lost,
               herdrReconnecting: r.reconnecting,
-              bg: r.lost || r.reconnecting ? undefined : r.bg,
-              bgChecking: r.a.bg === 'checking',
+              bg: bgState.bg,
+              bgChecking: bgState.bgChecking,
               bgSince: r.a.bg_since,
               convoLive: liveApp.convoLive,
               convoAgent: liveApp.convoAgent,
@@ -2643,14 +2654,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               tmux: e!.s.persistence === 'tmux',
             })
             const endedForRow = overlay.endedCmds
-            const rowUnavailable = r.lost || r.reconnecting
             const bgInfo = resolveAgentBgTasks({ herdrTasks: tasksOf(r), convoRunning: overlay.convoRunning, endedCmds: endedForRow, endedNativeAgents: overlay.endedNativeAgents, rawCmds: rawCmdsOf(r), lost: rowUnavailable })
             const mergedTasks = bgInfo.tasks
             const mergedCmds = liveRowCmds(mergedTasks, { rawCmds: cmdsOf(r), endedCmds: endedForRow, turnOver: rec.sideStatus === 'done' || rec.sideStatus === 'idle', blocked: rec.sideStatus === 'blocked', lost: rowUnavailable })
             const d = resolveAgentDisplayStatus({ status: rec.sideStatus, bg: rowUnavailable ? undefined : rec.bg, cmds: mergedCmds, tasks: mergedTasks, bgOverflow: bgInfo.overflowCount, failed: failedOf(r, rec.sideStatus), lost: r.lost, reconnecting: r.reconnecting })
             const bgNote =
               (d.primary === 'done' || d.primary === 'failed') && d.hasBg
-                ? formatBgRunningNote(countBgWork({ bgN: r.a.bg_n, cmds: mergedCmds, tasks: mergedTasks, bgOverflow: bgInfo.overflowCount }), t, 'agentTabs.status.bg')
+                ? formatBgRunningNote(countBgWork({ bgN: bgState.bgN, cmds: mergedCmds, tasks: mergedTasks, bgOverflow: bgInfo.overflowCount }), t, 'agentTabs.status.bg')
                 : undefined
             return { mark: d.mark, bgNote }
           })()
@@ -4845,14 +4855,27 @@ function buildAgentListRows(opts: {
         noteAbnormalLogExitSeen(e.key, abnormalSig)
       }
       const normalConvoExited = overlay.exited && !overlay.exitAbnormal
+      const endedForRow = overlay.endedCmds
+      const convoRunning = overlay.convoRunning
+      const rowUnavailable = r.lost || r.reconnecting
+      const bgState = rowUnavailable
+        ? { bg: undefined, bgChecking: false, bgN: undefined }
+        : reconcileHerdrBgWithEndedNative({
+            bg: r.bg,
+            bgChecking: r.a.bg === 'checking',
+            bgN: r.a.bg_n,
+            herdrTasks: tasksOf(r),
+            convoRunning,
+            endedNativeAgents: overlay.endedNativeAgents,
+          })
       const rec = reconcileAgentStatus({
-        herdrStatus: r.status,
+        herdrStatus: r.bg === 'stale' && !bgState.bg ? raw : r.status,
         herdrRawStatus: raw,
         herdrSince: r.a.since,
         herdrLost: r.lost,
         herdrReconnecting: r.reconnecting,
-        bg: r.lost || r.reconnecting ? undefined : r.bg,
-        bgChecking: r.a.bg === 'checking',
+        bg: bgState.bg,
+        bgChecking: bgState.bgChecking,
         bgSince: r.a.bg_since,
         convoLive: liveApp.convoLive,
         convoAgent: liveApp.convoAgent,
@@ -4878,9 +4901,6 @@ function buildAgentListRows(opts: {
         (!!r.a.interrupted || overlay.interrupted)
       const st = interrupted && rawSt === 'done' ? 'idle' : rawSt
       const since = rec.since
-      const endedForRow = overlay.endedCmds
-      const convoRunning = overlay.convoRunning
-      const rowUnavailable = r.lost || r.reconnecting
       const bgInfo = resolveAgentBgTasks({
         herdrTasks: tasksOf(r),
         convoRunning,
@@ -4928,7 +4948,7 @@ function buildAgentListRows(opts: {
         lastStatus: (r.lost || r.reconnecting) && r.last && r.last !== 'unknown' ? r.last : undefined,
         lostAt: r.lost ? r.lostAt : undefined,
         bg: bg,
-        bgN: r.lost ? undefined : r.a.bg_n,
+        bgN: r.lost ? undefined : bgState.bgN,
         failed: failedOf(r, st) || (exitedAgentsOn && rec.exitAbnormal ? (r.a.failed || (!r.a.exited ? overlay.exitReason : undefined) || 'exit_unknown') : undefined),
         exited: exitedAgentsOn ? (rec.exited || undefined) : undefined,
         exitAbnormal: exitedAgentsOn ? (rec.exitAbnormal || undefined) : undefined,
@@ -5231,18 +5251,33 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const convoEndedExited = exitedAgentsOn ? convoExitInfo.exited : (convoExitInfo.exited && !convoExitInfo.abnormal)
   const convoEndedExitedAt = convoEndedExited ? convoExitInfo.at : undefined
   const convoEndedExitAbnormal = exitedAgentsOn ? convoExitInfo.abnormal : false
+  const rowBgState = useMemo(() => {
+    if (!row || row.lost || row.reconnecting) {
+      return { bg: undefined as 'running' | 'stale' | undefined, bgChecking: false, bgN: undefined as number | undefined }
+    }
+    const logBound = !convo.failing && (!cur.pane || convo.bind?.pane === row.a.pane_id)
+    const tmuxFallbackTasks = !herdr ? rowTasks(convo.bgAgents, convo.bgCmds) : undefined
+    return reconcileHerdrBgWithEndedNative({
+      bg: row.bg,
+      bgChecking: row.a.bg === 'checking',
+      bgN: row.a.bg_n,
+      herdrTasks: tasksOf(row) ?? tmuxFallbackTasks,
+      convoRunning: liveConvoRunning,
+      entries: logBound ? convo.entries : undefined,
+    })
+  }, [row, herdr, cur.pane, convo.failing, convo.bind, convo.bgAgents, convo.bgCmds, convo.entries, liveConvoRunning])
   const reconciled = useMemo(() => {
     if (!row) return null
     const raw = (['blocked', 'working', 'done', 'idle', 'unknown'] as const).includes(row.a.status as AgentStatus) ? (row.a.status as AgentStatus) : 'unknown'
     const rowUnavailable = row.lost || row.reconnecting
     return reconcileAgentStatus({
-      herdrStatus: row.status,
+      herdrStatus: row.bg === 'stale' && !rowBgState.bg ? raw : row.status,
       herdrRawStatus: raw,
       herdrSince: row.a.since,
       herdrLost: row.lost,
       herdrReconnecting: row.reconnecting,
-      bg: rowUnavailable ? undefined : row.bg,
-      bgChecking: row.a.bg === 'checking',
+      bg: rowUnavailable ? undefined : rowBgState.bg,
+      bgChecking: rowBgState.bgChecking,
       bgSince: row.a.bg_since,
       convoLive: !rowUnavailable && !convo.failing && (!cur.pane || convo.bind?.pane === row.a.pane_id),
       convoAgent: convo.bind?.agent,
@@ -5261,7 +5296,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       abnormalExitSeen: exitedAgentsOn ? (!row.a.exited ? true : row.a.status === 'idle') : undefined,
       tmux: cur.s.persistence === 'tmux',
     })
-  }, [row, cur.pane, convo.failing, convo.bind, convo.agentStatus, convo.waitingFor, convoWorkingSince, convoEndedExited, convoEndedExitedAt, convoEndedExitAbnormal, exitedAgentsOn])
+  }, [row, rowBgState, cur.pane, convo.failing, convo.bind, convo.agentStatus, convo.waitingFor, convoWorkingSince, convoEndedExited, convoEndedExitedAt, convoEndedExitAbnormal, exitedAgentsOn])
   // What the bar says of it: reconciled from the shared summary row (both herdr
   // and watched tmux) and the live conversation; an unwatched legacy tmux pane
   // falls back to its process file / log.
@@ -5362,8 +5397,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(row) ?? tmuxFallbackCmds, endedCmds: liveConvoEndedCmds, turnOver: reconciled.sideStatus === 'done' || reconciled.sideStatus === 'idle', blocked: reconciled.sideStatus === 'blocked', lost: rowUnavailable })
     const failed = failedOf(row, viewStatus, !interrupted ? trailingTrouble : undefined) || (exitedAgentsOn && reconciled.exitAbnormal ? (row.a.failed || 'exit_unknown') : undefined)
     const exitUnknown = exitedAgentsOn && !!reconciled.exited && !reconciled.exitAbnormal && row.a.exit_code === undefined && !row.a.exit_signal
-    return { hostId: cur.s.host_id, where, cwd: row.a.cwd, title, status: viewStatus, lost: row.lost, reconnecting: row.reconnecting || sessReconnecting, interrupted, exited: reconciled.exited, exitAbnormal: reconciled.exitAbnormal, exitUnknown: exitUnknown || undefined, exitUnknownReason: exitUnknown ? row.a.exit_unknown_reason : undefined, exitCode: exitedAgentsOn ? row.a.exit_code : undefined, exitSignal: exitedAgentsOn ? row.a.exit_signal : undefined, since: reconciled.since, bg: reconciled.bg, bgN: rowUnavailable ? undefined : row.a.bg_n, failed, dialog: reconciled.dialog, cmds, tasks, bgTasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
-  }, [cur.s.host_id, latestSession.state, cur.pane, herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds, starting, convoEndedInterrupted, convoEndedExited, convoEndedExitedAt, convoWorkingSince, exitedAgentsOn])
+    return { hostId: cur.s.host_id, where, cwd: row.a.cwd, title, status: viewStatus, lost: row.lost, reconnecting: row.reconnecting || sessReconnecting, interrupted, exited: reconciled.exited, exitAbnormal: reconciled.exitAbnormal, exitUnknown: exitUnknown || undefined, exitUnknownReason: exitUnknown ? row.a.exit_unknown_reason : undefined, exitCode: exitedAgentsOn ? row.a.exit_code : undefined, exitSignal: exitedAgentsOn ? row.a.exit_signal : undefined, since: reconciled.since, bg: reconciled.bg, bgN: rowUnavailable ? undefined : rowBgState.bgN, failed, dialog: reconciled.dialog, cmds, tasks, bgTasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
+  }, [cur.s.host_id, latestSession.state, cur.pane, herdr, row, rowBgState, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds, starting, convoEndedInterrupted, convoEndedExited, convoEndedExitedAt, convoWorkingSince, exitedAgentsOn])
   // (The tab of the agents' page says which conversation is in front.)
   useEffect(() => {
     if (!agent) {
@@ -5409,7 +5444,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         const liveTrailingTrouble = liveLogBound && !agent?.interrupted ? trailingTroubleOf(convo.entries) : undefined
         const d = resolveAgentDisplayStatus({
           status: liveRowStatus,
-          bg: reconciled ? reconciled.bg : (rowUnavailable ? undefined : row.bg),
+          bg: reconciled ? reconciled.bg : (rowUnavailable ? undefined : rowBgState.bg),
           cmds: mergedCmds,
           tasks: mergedTasks,
           bgOverflow: bgInfo.overflowCount,
@@ -5419,7 +5454,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         })
         const bgNote =
           (d.primary === 'done' || d.primary === 'failed') && d.hasBg
-            ? formatBgRunningNote(countBgWork({ bgN: row.a.bg_n, cmds: mergedCmds, tasks: mergedTasks, bgOverflow: bgInfo.overflowCount }), t, 'agentTabs.status.bg')
+            ? formatBgRunningNote(countBgWork({ bgN: rowBgState.bgN, cmds: mergedCmds, tasks: mergedTasks, bgOverflow: bgInfo.overflowCount }), t, 'agentTabs.status.bg')
             : undefined
         return { mark: d.mark, bgNote }
       })()

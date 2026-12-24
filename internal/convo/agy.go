@@ -38,6 +38,12 @@ type Agy struct {
 
 	// pending: tool calls awaiting their GENERIC result rows, in call order.
 	pending []agyPending
+	// reconciledPending holds tool calls closed optimistically by
+	// ReconcileScreenStopped so a late-arriving GENERIC row for the same turn
+	// can still pair, populate real tool output/side effects, and retract a
+	// synthetic interrupt note if the tool actually succeeded.
+	reconciledPending  []agyPending
+	reconciledIntEntry *Entry
 	// orphans: leading GENERIC rows read before their PLANNER_RESPONSE (when
 	// reading from the tail of a long log), paired in Prepend.
 	orphans []agyRow
@@ -330,6 +336,11 @@ func (c *Agy) Status() string {
 // MaxStep returns the highest step_index observed so far in the transcript.
 func (c *Agy) MaxStep() int { return c.maxStep }
 
+func (c *Agy) clearReconciled() {
+	c.reconciledPending = nil
+	c.reconciledIntEntry = nil
+}
+
 // ReconcileScreenStopped reconciles an Antigravity CLI turn that stopped on
 // screen (e.g. Esc pressed mid-turn or mid-tool-call, returning agy to its idle
 // PromptModel box without writing a GENERIC or ERROR_MESSAGE row to
@@ -345,6 +356,7 @@ func (c *Agy) ReconcileScreenStopped(interrupted bool, at time.Time) bool {
 			c.hasTasks = c.hasConfirmedTasks
 		}
 		c.rev++
+		c.reconciledPending = append(c.reconciledPending[:0], c.pending...)
 		for _, p := range c.pending {
 			if p.tool != nil {
 				p.tool.Done = true
@@ -358,7 +370,9 @@ func (c *Agy) ReconcileScreenStopped(interrupted bool, at time.Time) bool {
 	} else {
 		c.rev++
 	}
-	if interrupted {
+	if !interrupted {
+		c.reconciledIntEntry = nil
+	} else {
 		already := false
 		for i := len(c.entries) - 1; i >= 0; i-- {
 			e := c.entries[i]
@@ -380,12 +394,14 @@ func (c *Agy) ReconcileScreenStopped(interrupted bool, at time.Time) bool {
 			if !at.IsZero() {
 				ts = at.UTC().Format(time.RFC3339Nano)
 			}
-			c.appendEntry(&Entry{
+			intEnt := &Entry{
 				ID:    fmt.Sprintf("step-%d-int", c.maxStep),
 				Role:  RoleNote,
 				Time:  clip(ts, 64),
 				Parts: []Part{{Kind: KindText, Text: "[Request interrupted by user]"}},
-			})
+			}
+			c.appendEntry(intEnt)
+			c.reconciledIntEntry = intEnt
 			c.trim()
 		}
 	}
@@ -512,6 +528,7 @@ func (c *Agy) userInput(r agyRow) {
 		c.cancelTimersOnAny("")
 		c.commitPendingTasks()
 		c.pending = nil
+		c.clearReconciled()
 		c.sawRealTurn = true
 		c.working, c.known = true, true
 		if text != "" && c.title == "" {
@@ -540,6 +557,7 @@ func (c *Agy) userInput(r agyRow) {
 	c.cancelTimersOnAny("")
 	c.commitPendingTasks()
 	c.pending = nil
+	c.clearReconciled()
 	c.sawRealTurn = true
 	c.working, c.known = true, true
 
@@ -592,6 +610,7 @@ func agyUserMediaParts(stepIndex int, media []agyMedia, text string) []Part {
 }
 
 func (c *Agy) plannerResponse(r agyRow) {
+	c.clearReconciled()
 	c.sawRealTurn = true
 	if r.Model != "" {
 		c.meta.Model = clip(r.Model, maxMeta)
@@ -673,6 +692,20 @@ func (c *Agy) plannerResponse(r agyRow) {
 
 func (c *Agy) generic(r agyRow) {
 	body := agyStripTimestamps(r.Content)
+	if len(c.pending) == 0 && len(c.reconciledPending) > 0 {
+		p, rest := agyPopPending(c.reconciledPending, r, body)
+		c.reconciledPending = rest
+		if p.tool != nil {
+			p.tool.Rejected = false
+		}
+		c.applyGeneric(p, r)
+		if !isAgyRejectedResult(r.Status, r.Error, body) && c.reconciledIntEntry != nil && !c.reconciledIntEntry.Gone {
+			c.reconciledIntEntry.Gone = true
+			c.reconciledIntEntry.Rev = c.rev
+			c.reconciledIntEntry = nil
+		}
+		return
+	}
 	if len(c.pending) == 0 {
 		// Tail-sliced mid-turn GENERIC chunk: mark status known/busy instead of
 		// unknown ONLY before any real turn (USER_INPUT / PLANNER_RESPONSE /
@@ -1290,6 +1323,7 @@ func (c *Agy) checkpoint(r agyRow) {
 func (c *Agy) errorMessage(r agyRow) {
 	c.commitPendingTasks()
 	c.pending = nil
+	c.clearReconciled()
 	c.sawRealTurn = true
 	c.working, c.known = false, true
 	msg := firstNonEmpty(strings.TrimSpace(r.Error), strings.TrimSpace(r.Content))

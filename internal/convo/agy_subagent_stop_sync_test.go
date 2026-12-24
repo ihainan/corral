@@ -153,9 +153,31 @@ func TestAgyReconcileScreenStoppedNonInterruptedAndUnmatchedGeneric(t *testing.T
 		}
 	}
 
-	// After sawRealTurn is true and pending was cleared, an unmatched GENERIC
+	// Late GENERIC for the single reconciled pending tool recovers its real output
+	// while keeping Status() idle (no phantom working flip or orphan pollution).
+	prevRev2 := p.Rev()
+	p.Feed([]byte(`{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-24T07:00:05Z","content":"build ok"}` + "\n"))
+	if p.Status() != "idle" {
+		t.Fatalf("late GENERIC after ReconcileScreenStopped flipped Status() to %q, want idle", p.Status())
+	}
+	if len(p.orphans) != 0 {
+		t.Fatalf("late GENERIC after ReconcileScreenStopped polluted orphans: len=%d", len(p.orphans))
+	}
+	var gotRecoveredOutput string
+	for _, e := range p.Since(prevRev2) {
+		for _, pt := range e.Parts {
+			if pt.Kind == KindTool && pt.Tool != nil {
+				gotRecoveredOutput = pt.Tool.Result
+			}
+		}
+	}
+	if gotRecoveredOutput != "build ok" {
+		t.Fatalf("late GENERIC recovered output = %q, want %q", gotRecoveredOutput, "build ok")
+	}
+
+	// A subsequent truly unmatched GENERIC (after reconciledPending is exhausted)
 	// must NOT flip Status() back to "busy" or add Prepend orphans.
-	p.Feed([]byte(`{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-24T07:00:05Z","content":"late unmatched output"}` + "\n"))
+	p.Feed([]byte(`{"step_index":4,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-24T07:00:06Z","content":"extra unmatched output"}` + "\n"))
 	if p.Status() != "idle" {
 		t.Fatalf("unmatched GENERIC after sawRealTurn flipped Status() to %q, want idle", p.Status())
 	}
@@ -171,5 +193,85 @@ func TestAgyReconcileScreenStoppedNonInterruptedAndUnmatchedGeneric(t *testing.T
 	}
 	if len(tail.orphans) != 1 {
 		t.Fatalf("tail-sliced GENERIC before sawRealTurn: len(orphans) = %d, want 1", len(tail.orphans))
+	}
+}
+
+func TestAgyReconcileScreenStoppedLateGenericRecovery(t *testing.T) {
+	subID := "5357029e-1fae-4207-8283-91c35bcf3e51"
+	p := NewAgy()
+	p.Feed([]byte(strings.Join([]string{
+		`{"step_index":1,"source":"USER","type":"USER_INPUT","status":"DONE","created_at":"2026-12-24T07:00:00Z","content":"<USER_REQUEST>Run build and spawn worker</USER_REQUEST>"}`,
+		`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-24T07:00:01Z","tool_calls":[{"name":"update_steps","args":{"Steps":[{"Title":"Build project","Status":"IN_PROGRESS"}]}},{"name":"run_command","args":{"CommandLine":"go test ./..."}},{"name":"invoke_subagent","args":{"Role":"Late Worker","TypeName":"self","Prompt":"Work"}}]}`,
+	}, "\n") + "\n"))
+
+	if !p.ReconcileScreenStopped(true, time.Date(2026, 12, 24, 7, 0, 5, 0, time.UTC)) {
+		t.Fatalf("expected ReconcileScreenStopped(true) to return true")
+	}
+	if p.Status() != "idle" {
+		t.Fatalf("Status() = %q, want idle", p.Status())
+	}
+	if len(p.Tasks()) != 0 {
+		t.Fatalf("expected optimistic tasks rolled back, got %+v", p.Tasks())
+	}
+
+	// 1. Late GENERIC for update_steps succeeds: restores confirmedTasks AND
+	//    marks the synthetic [Request interrupted by user] note Gone=true on delta.
+	revBeforeRecovery := p.Rev()
+	p.Feed([]byte(strings.Join([]string{
+		`{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-24T07:00:06Z","content":"Updated steps"}`,
+		`{"step_index":4,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-24T07:00:07Z","content":"ok 42 tests passed"}`,
+		fmt.Sprintf(`{"step_index":5,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-24T07:00:08Z","content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, subID),
+	}, "\n") + "\n"))
+
+	if p.Status() != "idle" {
+		t.Fatalf("Status() after late GENERIC recovery = %q, want idle", p.Status())
+	}
+	if len(p.Tasks()) != 1 || p.Tasks()[0].Subject != "Build project" {
+		t.Fatalf("Tasks() after late GENERIC recovery = %+v, want [Build project]", p.Tasks())
+	}
+	if len(p.Running()) != 1 || p.Running()[0].ID != subID || p.Running()[0].Kind != "agent" {
+		t.Fatalf("Running() after late invoke_subagent GENERIC = %+v, want [%s]", p.Running(), subID)
+	}
+	if subs := p.Subagents(); len(subs) != 1 || subs[0].ID != subID || !subs[0].Alive {
+		t.Fatalf("Subagents() after late invoke_subagent GENERIC = %+v, want alive %s", subs, subID)
+	}
+
+	var sawBashRecovered, sawIntNoteGone bool
+	for _, e := range p.Since(revBeforeRecovery) {
+		if e.Role == RoleAssistant {
+			for _, pt := range e.Parts {
+				if pt.Kind == KindTool && pt.Tool != nil && pt.Tool.Name == "Bash" {
+					if !pt.Tool.Done || pt.Tool.Rejected || pt.Tool.Error || pt.Tool.Result != "ok 42 tests passed" {
+						t.Fatalf("recovered Bash tool = %+v, want Done=true Rejected=false Error=false Result='ok 42 tests passed'", pt.Tool)
+					}
+					sawBashRecovered = true
+				}
+			}
+		}
+		if e.Role == RoleNote && e.ID == "step-2-int" && e.Gone {
+			sawIntNoteGone = true
+		}
+	}
+	if !sawBashRecovered {
+		t.Fatalf("expected recovered Bash tool in incremental delta")
+	}
+	if !sawIntNoteGone {
+		t.Fatalf("expected synthetic interrupt note marked Gone=true in incremental delta")
+	}
+
+	// 2. Verify a new USER_INPUT / PLANNER_RESPONSE / ERROR_MESSAGE / MergeDBErrors
+	//    clears reconciledPending so stale tools cannot pair across turns.
+	p2 := NewAgy()
+	p2.Feed([]byte(strings.Join([]string{
+		`{"step_index":1,"source":"USER","type":"USER_INPUT","status":"DONE","created_at":"2026-12-24T07:00:00Z","content":"<USER_REQUEST>Turn 1</USER_REQUEST>"}`,
+		`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-24T07:00:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 10"}}]}`,
+	}, "\n") + "\n"))
+	p2.ReconcileScreenStopped(true, time.Now())
+	if len(p2.reconciledPending) != 1 {
+		t.Fatalf("expected 1 reconciledPending, got %d", len(p2.reconciledPending))
+	}
+	p2.Feed([]byte(`{"step_index":3,"source":"USER","type":"USER_INPUT","status":"DONE","created_at":"2026-12-24T07:00:10Z","content":"<USER_REQUEST>Turn 2</USER_REQUEST>"}` + "\n"))
+	if len(p2.reconciledPending) != 0 || p2.reconciledIntEntry != nil {
+		t.Fatalf("USER_INPUT did not clear reconciled state: pending=%d intEntry=%v", len(p2.reconciledPending), p2.reconciledIntEntry)
 	}
 }

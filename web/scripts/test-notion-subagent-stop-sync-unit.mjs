@@ -22,9 +22,11 @@ const intr = await loadTs('../src/terminal/interruptDraft.ts')
 const { rowTasks } = order
 const {
   endedNativeSubagentsOf,
+  reconcileHerdrBgWithEndedNative,
   conversationRunningItems,
   mergeRowTasks,
   resolveAgentBgTasks,
+  resolveAgentDisplayStatus,
   resolveHeaderBgBadge,
   resolveHerdrKeptOverlay,
   reconcileAgentStatus,
@@ -169,7 +171,95 @@ const RESUME_MS = 1700000300000
   assert.equal(bgSidebar.tasks, undefined)
 }
 
-// 5. #17: Once backend reconciles AGY to idle + [Request interrupted by user],
+// 5. P1 #5: reconcileHerdrBgWithEndedNative clears stale parent bg='running' /
+//    bgN=1 immediately when the sole scrolled-out native subagent completes in
+//    convo.entries / overlay.endedNativeAgents, while preserving remaining bg
+//    work when other tasks/subagents are still alive or the subagent resumed.
+{
+  const soleNativeTask = rowTasks([{ id: SUB_ID, what: SUB_TITLE, since: START_MS }])
+  const endedEntries = [
+    {
+      ts: new Date(END_MS).toISOString(),
+      parts: [{ kind: 'event', event: { kind: 'task', task: 'agent', task_id: SUB_ID, status: 'completed', text: SUB_TITLE } }],
+    },
+  ]
+
+  // 5a. Sole scrolled-out native subagent finishes -> bg=undefined, bgN=0, parent leaves bg state.
+  const cleared = reconcileHerdrBgWithEndedNative({
+    bg: 'running',
+    bgChecking: false,
+    bgN: 1,
+    herdrTasks: soleNativeTask,
+    convoRunning: [],
+    entries: endedEntries,
+  })
+  assert.deepEqual(cleared, { bg: undefined, bgChecking: false, bgN: 0 })
+
+  const recCleared = reconcileAgentStatus({
+    herdrStatus: 'idle',
+    herdrRawStatus: 'idle',
+    bg: cleared.bg,
+    bgChecking: cleared.bgChecking,
+    convoLive: true,
+    convoAgent: 'agy',
+    convoStatus: 'idle',
+  })
+  assert.equal(recCleared.bg, undefined)
+  assert.equal(recCleared.sideStatus, 'idle')
+  assert.equal(recCleared.viewStatus, 'idle')
+  const dispCleared = resolveAgentDisplayStatus({ status: recCleared.sideStatus, bg: recCleared.bg })
+  assert.equal(dispCleared.primary, 'idle')
+  assert.equal(dispCleared.hasBg, false)
+
+  // 5b. Also works via sidebar overlay.endedNativeAgents and clears bg='stale'.
+  const clearedStale = reconcileHerdrBgWithEndedNative({
+    bg: 'stale',
+    bgChecking: true,
+    bgN: 1,
+    herdrTasks: soleNativeTask,
+    convoRunning: [],
+    endedNativeAgents: { [SUB_ID]: END_MS },
+  })
+  assert.deepEqual(clearedStale, { bg: undefined, bgChecking: false, bgN: 0 })
+
+  // 5c. 2 background items (1 completed native + 1 still-running item) -> decrements bgN to 1 and keeps bg='running'.
+  const partial = reconcileHerdrBgWithEndedNative({
+    bg: 'running',
+    bgChecking: false,
+    bgN: 2,
+    herdrTasks: rowTasks([
+      { id: SUB_ID, what: SUB_TITLE, since: START_MS },
+      { id: 'other-sub', what: 'Still running worker', since: START_MS },
+    ]),
+    convoRunning: [],
+    entries: endedEntries,
+  })
+  assert.deepEqual(partial, { bg: 'running', bgChecking: false, bgN: 1 })
+
+  // 5d. Resumed native subagent (since > endedAt) is NOT suppressed.
+  const resumed = reconcileHerdrBgWithEndedNative({
+    bg: 'running',
+    bgChecking: false,
+    bgN: 1,
+    herdrTasks: rowTasks([{ id: SUB_ID, what: SUB_TITLE, since: RESUME_MS }]),
+    convoRunning: [],
+    entries: endedEntries,
+  })
+  assert.deepEqual(resumed, { bg: 'running', bgChecking: false, bgN: 1 })
+
+  // 5e. CLI subagent (agent: 'codex') is NOT suppressed by native subagent reconciliation.
+  const cliOnly = reconcileHerdrBgWithEndedNative({
+    bg: 'running',
+    bgChecking: false,
+    bgN: 1,
+    herdrTasks: rowTasks([{ id: SUB_ID, what: 'Codex worker', agent: 'codex', since: START_MS }]),
+    convoRunning: [],
+    entries: endedEntries,
+  })
+  assert.deepEqual(cliOnly, { bg: 'running', bgChecking: false, bgN: 1 })
+}
+
+// 6. #17: Once backend reconciles AGY to idle + [Request interrupted by user],
 //    reconcileAgentStatus stays idle and isInterruptedTurn returns true.
 {
   const rec = reconcileAgentStatus({

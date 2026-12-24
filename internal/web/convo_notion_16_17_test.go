@@ -2,8 +2,11 @@ package web
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -169,13 +172,51 @@ func TestAgyScreenIdleBoxStateClassifier(t *testing.T) {
 			wantInter: false,
 		},
 		{
-			name: "working_box_with_active_verb_timer_above",
+			name: "working_box_with_narrow_circle_running_without_esc_to_cancel",
 			screen: strings.Join([]string{
-				"  Running unit tests... (14s)",
+				"○ Running (sleep 60)",
+				rule36,
+				"> ",
+				rule36,
+				"  auto · Gemini Carbon",
+			}, "\n"),
+			cols:      36,
+			wantIdle:  false,
+			wantInter: false,
+		},
+		{
+			name: "working_box_with_plain_thinking_above",
+			screen: strings.Join([]string{
+				"Thinking...",
 				rule80,
 				"> ",
 				rule80,
 				"  auto · Gemini Carbon (High)",
+			}, "\n"),
+			cols:      80,
+			wantIdle:  false,
+			wantInter: false,
+		},
+		{
+			name: "working_box_with_standalone_working_timer_above",
+			screen: strings.Join([]string{
+				"  Working... (14s)",
+				rule80,
+				"> ",
+				rule80,
+				"  auto · Gemini Carbon (High)",
+			}, "\n"),
+			cols:      80,
+			wantIdle:  false,
+			wantInter: false,
+		},
+		{
+			name: "working_box_with_active_footer_item",
+			screen: strings.Join([]string{
+				rule80,
+				"> ",
+				rule80,
+				"  ○ [00:14] Running tests",
 			}, "\n"),
 			cols:      80,
 			wantIdle:  false,
@@ -191,6 +232,104 @@ func TestAgyScreenIdleBoxStateClassifier(t *testing.T) {
 			}, "\n"),
 			cols:      80,
 			wantIdle:  false,
+			wantInter: false,
+		},
+		{
+			name: "working_box_with_unpaused_queued_alt_m_above",
+			screen: strings.Join([]string{
+				"▸ queued follow-up (alt+m to send immediately)",
+				rule80,
+				"> ",
+				rule80,
+				"  press ↑ to edit queued messages",
+			}, "\n"),
+			cols:      80,
+			wantIdle:  false,
+			wantInter: false,
+		},
+		{
+			name: "working_box_with_unpaused_queued_footer_only",
+			screen: strings.Join([]string{
+				rule80,
+				"> ",
+				rule80,
+				"  press ↑ to edit queued messages",
+			}, "\n"),
+			cols:      80,
+			wantIdle:  false,
+			wantInter: false,
+		},
+		{
+			name: "idle_box_with_paused_queued_messages_and_running_word",
+			screen: strings.Join([]string{
+				"Queued messages are paused",
+				"▸ check why job is running",
+				rule80,
+				"> ",
+				rule80,
+				"  press ↑ to edit queued messages",
+			}, "\n"),
+			cols:      80,
+			wantIdle:  true,
+			wantInter: false,
+		},
+		{
+			name: "idle_box_with_historical_running_above_completed_bullet",
+			screen: strings.Join([]string{
+				"○ Running (old-cmd)",
+				"⠋ Thinking...",
+				"● Ran (python3 -c \"print('ok')\")",
+				"  ok",
+				rule80,
+				"> ",
+				rule80,
+				"  ? for shortcuts",
+			}, "\n"),
+			cols:      80,
+			wantIdle:  true,
+			wantInter: false,
+		},
+		{
+			name: "idle_box_with_historical_spinner_above_completed_step_bullet",
+			screen: strings.Join([]string{
+				"⠋ Thinking...",
+				"• Ran command go test",
+				rule80,
+				"> ",
+				rule80,
+				"  ? for shortcuts",
+			}, "\n"),
+			cols:      80,
+			wantIdle:  true,
+			wantInter: false,
+		},
+		{
+			name: "idle_box_with_collapsed_thought_header",
+			screen: strings.Join([]string{
+				"▸ Thought for 8s",
+				"▸ Thought for 8s, 695 tokens",
+				"Here is the summary.",
+				rule80,
+				"> ",
+				rule80,
+				"  ? for shortcuts",
+			}, "\n"),
+			cols:      80,
+			wantIdle:  true,
+			wantInter: false,
+		},
+		{
+			name: "idle_box_with_indented_assistant_prose",
+			screen: strings.Join([]string{
+				"Summary of checks:",
+				"  running tests for 3 channels...",
+				rule80,
+				"> ",
+				rule80,
+				"  ? for shortcuts",
+			}, "\n"),
+			cols:      80,
+			wantIdle:  true,
 			wantInter: false,
 		},
 		{
@@ -380,6 +519,171 @@ func TestAgyStopExit10AlreadyStoppedVsRealDialog(t *testing.T) {
 			t.Fatalf("error code = %q, want dialog_open (body=%s)", code, string(res.Body))
 		}
 	})
+
+	setupRealFileStopEnv := func(t *testing.T, screen string, initial []byte, appended []byte) (*client, string, *convoState, *convo.Agy) {
+		t.Helper()
+		dir := t.TempDir()
+		realLog := filepath.Join(dir, "transcript_full.jsonl")
+		if err := os.WriteFile(realLog, initial, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(realLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.setScreen(screen)
+		hd.setRecent(screen)
+		hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": "agy", "agent_status": "idle"}}
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "agy", "agent_status": "idle"}}
+		hd.procInfo = map[string]herdr.PaneProcessInfoResult{
+			"w1:p1": {
+				PaneID:              "w1:p1",
+				ShellPID:            50,
+				ForegroundProcesses: []herdr.ProcessEntry{{PID: 501, Name: "agy"}},
+			},
+		}
+		locateOut := convoRec(
+			"pid=501", "start=601", "fg=1", "procstart=601", "sid="+sid,
+			"log="+realLog,
+			"anc=50:zsh,40:herdr,", "agent=agy",
+			"HERDR_PANE_ID=w1:p1", "HERDR_SOCKET_PATH="+hd.path,
+		)
+		sessID := herdrExecEnv(t, h, admin, hd, dir, func(cmd string) func(ssh.Channel) {
+			if strings.Contains(cmd, "'astop'") {
+				// Simulate transcript_full.jsonl flushing while/before astop runs.
+				if len(appended) > 0 {
+					f, oerr := os.OpenFile(realLog, os.O_WRONLY|os.O_APPEND, 0o600)
+					if oerr == nil {
+						_, _ = f.Write(appended)
+						_ = f.Close()
+					}
+				}
+				return sshExecReply("", 10)
+			}
+			if strings.Contains(cmd, "CORRAL_PCOLS=") {
+				return sshExecReply("CORRAL_PCOLS=80\n"+screen, 0)
+			}
+			if strings.Contains(cmd, "corral 'herdr'") {
+				return sshExecReply(locateOut, 0)
+			}
+			return nil
+		})
+		me := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+		sess, err := h.srv.terms.Get(me, sessID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := h.srv.convos.get(convoStateKey(sess, "w1:p1"))
+		st.mu.Lock()
+		ag := convo.NewAgy()
+		ag.Feed(initial)
+		st.agent = "agy"
+		st.sid = sid
+		st.log = realLog
+		st.gen = 1
+		st.size = fi.Size()
+		st.offset = fi.Size()
+		st.mtime = fi.ModTime()
+		st.parser = ag
+		st.status = ag.Status()
+		st.bind = &convoBind{
+			Pane:    "w1:p1",
+			PID:     501,
+			Start:   601,
+			Session: sid,
+			Agent:   "agy",
+		}
+		st.mu.Unlock()
+		return admin, sessID, st, ag
+	}
+
+	t.Run("already_stopped_syncs_flushed_generic_and_answer_before_reconciling", func(t *testing.T) {
+		idleScreen := strings.Join([]string{
+			"● All checks passed.",
+			rule,
+			"> ",
+			rule,
+			"  auto · Gemini Carbon (High) · high · ? for shortcuts",
+		}, "\n")
+		flushed := []byte(strings.Join([]string{
+			`{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-24T07:00:05Z","content":"build succeeded"}`,
+			`{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-24T07:00:06Z","content":"All checks passed."}`,
+		}, "\n") + "\n")
+		admin, sessID, st, ag := setupRealFileStopEnv(t, idleScreen, busyLog, flushed)
+
+		res := admin.do("POST", "/api/sessions/"+sessID+"/conversation/interrupt", map[string]any{
+			"pane":    "w1:p1",
+			"pid":     501,
+			"start":   601,
+			"session": sid,
+		})
+		if res.Status != http.StatusOK {
+			t.Fatalf("status=%d body=%s, want 200", res.Status, string(res.Body))
+		}
+		st.mu.Lock()
+		gotStatus := st.status
+		entries := ag.Since(0)
+		st.mu.Unlock()
+		if gotStatus != "idle" {
+			t.Fatalf("st.status = %q, want idle", gotStatus)
+		}
+		var sawToolOut, sawFinalText, sawIntNote bool
+		for _, e := range entries {
+			if e.Role == convo.RoleNote {
+				sawIntNote = true
+			}
+			for _, pt := range e.Parts {
+				if pt.Kind == convo.KindTool && pt.Tool != nil && pt.Tool.Result == "build succeeded" && !pt.Tool.Rejected {
+					sawToolOut = true
+				}
+				if pt.Kind == convo.KindText && pt.Text == "All checks passed." {
+					sawFinalText = true
+				}
+			}
+		}
+		if !sawToolOut || !sawFinalText || sawIntNote {
+			t.Fatalf("flushed sync mismatch: sawToolOut=%v sawFinalText=%v sawIntNote=%v entries=%+v", sawToolOut, sawFinalText, sawIntNote, entries)
+		}
+	})
+
+	t.Run("already_stopped_refuses_to_clobber_concurrent_new_turn", func(t *testing.T) {
+		interruptedScreen := strings.Join([]string{
+			"● Ran sleep 60",
+			rule,
+			"  ⎿  Interrupted · What should Antigravity CLI do instead?",
+			"> ",
+			rule,
+			"  auto · Gemini Carbon (High) · high · ? for shortcuts",
+		}, "\n")
+		newTurn := []byte(`{"step_index":3,"source":"USER","type":"USER_INPUT","status":"DONE","created_at":"2026-12-24T07:00:10Z","content":"<USER_REQUEST>Start new turn</USER_REQUEST>"}` + "\n")
+		admin, sessID, st, ag := setupRealFileStopEnv(t, interruptedScreen, busyLog, newTurn)
+
+		res := admin.do("POST", "/api/sessions/"+sessID+"/conversation/interrupt", map[string]any{
+			"pane":    "w1:p1",
+			"pid":     501,
+			"start":   601,
+			"session": sid,
+		})
+		if res.Status != http.StatusOK {
+			t.Fatalf("status=%d body=%s, want 200", res.Status, string(res.Body))
+		}
+		st.mu.Lock()
+		gotStatus := st.status
+		maxStep := ag.MaxStep()
+		entries := ag.Since(0)
+		st.mu.Unlock()
+		if gotStatus != "busy" || maxStep != 3 {
+			t.Fatalf("concurrent new turn was clobbered: status=%q maxStep=%d, want busy/3", gotStatus, maxStep)
+		}
+		for _, e := range entries {
+			if e.Role == convo.RoleNote && len(e.Parts) > 0 && e.Parts[0].Text == "[Request interrupted by user]" {
+				t.Fatalf("must not append synthetic interrupt note onto concurrent new turn: %+v", entries)
+			}
+		}
+	})
 }
 
 func TestAgyReadConversationScreenStoppedSyncAndSubagentsMerge(t *testing.T) {
@@ -489,6 +793,113 @@ func TestAgyReadConversationScreenStoppedSyncAndSubagentsMerge(t *testing.T) {
 	if len(aliveIDs) != 1 || aliveIDs[0] != scrolledSubID {
 		t.Fatalf("merged alive agySubs = %+v, want only [%s]", aliveIDs, scrolledSubID)
 	}
+
+	// Verify initial-open (prevRev == 0) immediate interrupt sync when file mtime >= 1.5s,
+	// vs keeping busy when file mtime < 1.5s.
+	setupInitialOpenEnv := func(t *testing.T, mtime time.Time) (*client, string) {
+		t.Helper()
+		dir := t.TempDir()
+		sidInit := "11111111-1111-4111-8111-111111111119"
+		realLog := filepath.Join(dir, "brain", sidInit, ".system_generated", "logs", "transcript_full.jsonl")
+		if err := os.MkdirAll(filepath.Dir(realLog), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(realLog, busyLog, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(realLog, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+		hInit := newHarness(t)
+		adminInit := hInit.admin()
+		hdInit := newFakeHerdr(t)
+		hdInit.setScreen(interruptedScreen)
+		hdInit.setRecent(interruptedScreen)
+		hdInit.setSnapshot(
+			[]any{map[string]any{"pane_id": "w1:p1", "tab_id": "t1", "workspace_id": "w1", "agent": "agy", "agent_status": "idle"}},
+			[]any{map[string]any{"pane_id": "w1:p1", "tab_id": "t1", "workspace_id": "w1", "agent": "agy", "agent_status": "idle"}},
+		)
+		hdInit.procInfo = map[string]herdr.PaneProcessInfoResult{
+			"w1:p1": {
+				PaneID:              "w1:p1",
+				ShellPID:            50,
+				ForegroundProcesses: []herdr.ProcessEntry{{PID: 501, Name: "agy"}},
+			},
+		}
+		locateOut := convoRec(
+			"pid=501", "start=601", "fg=1", "procstart=601", "sid="+sidInit,
+			"log="+realLog,
+			"anc=50:zsh,40:herdr,", "agent=agy",
+			"HERDR_PANE_ID=w1:p1", "HERDR_SOCKET_PATH="+hdInit.path,
+		)
+		sessInit := herdrExecEnv(t, hInit, adminInit, hdInit, dir, func(cmd string) func(ssh.Channel) {
+			if strings.Contains(cmd, "CORRAL_PCOLS=") {
+				return sshExecReply("CORRAL_PCOLS=80\n"+interruptedScreen, 0)
+			}
+			if strings.Contains(cmd, "'tree:50:501'") || strings.Contains(cmd, "corral 'herdr'") {
+				return sshExecReply(locateOut, 0)
+			}
+			return nil
+		})
+		return adminInit, sessInit
+	}
+
+	t.Run("initial_open_prevRev_0_syncs_stale_interrupted_log_immediately", func(t *testing.T) {
+		adminInit, sessInit := setupInitialOpenEnv(t, time.Now().Add(-10*time.Second))
+		res := adminInit.do("GET", "/api/sessions/"+sessInit+"/conversation?pane=w1:p1", nil)
+		if res.Status != http.StatusOK {
+			t.Fatalf("initial GET /conversation status=%d body=%s", res.Status, string(res.Body))
+		}
+		var ans convoAnswer
+		if err := json.Unmarshal(res.Body, &ans); err != nil {
+			t.Fatal(err)
+		}
+		if ans.AgentStatus != "idle" {
+			t.Fatalf("initial GET agent_status = %q, want idle (body=%s)", ans.AgentStatus, string(res.Body))
+		}
+		foundInt := false
+		for _, e := range ans.Entries {
+			if e.Role == convo.RoleNote && len(e.Parts) > 0 && e.Parts[0].Text == "[Request interrupted by user]" {
+				foundInt = true
+			}
+		}
+		if !foundInt {
+			t.Fatalf("initial GET missing [Request interrupted by user] entry: %+v", ans.Entries)
+		}
+	})
+
+	t.Run("initial_open_prevRev_0_skips_brand_new_file_under_1500ms", func(t *testing.T) {
+		adminFresh, sessFresh := setupInitialOpenEnv(t, time.Now())
+		res := adminFresh.do("GET", "/api/sessions/"+sessFresh+"/conversation?pane=w1:p1", nil)
+		if res.Status != http.StatusOK {
+			t.Fatalf("fresh initial GET /conversation status=%d body=%s", res.Status, string(res.Body))
+		}
+		var ans convoAnswer
+		if err := json.Unmarshal(res.Body, &ans); err != nil {
+			t.Fatal(err)
+		}
+		if ans.AgentStatus != "busy" {
+			t.Fatalf("fresh initial GET agent_status = %q, want busy (body=%s)", ans.AgentStatus, string(res.Body))
+		}
+	})
+
+	// P2 #2: tmux BgAgentList caps keptCLIs to maxCmdsShown (8) BEFORE merging
+	// nativeSubs, and places nativeSubs first so 8 CLI subagents never starve
+	// native subagents.
+	t.Run("tmux_bg_agent_list_native_subs_not_starved_by_8_cli_subagents", func(t *testing.T) {
+		nativeSubs := []bgAgent{{ID: scrolledSubID, What: "Scrolled Native Subagent"}}
+		var keptCLIs []bgAgent
+		for i := 0; i < maxCmdsShown+2; i++ {
+			keptCLIs = append(keptCLIs, bgAgent{ID: fmt.Sprintf("cli-%d", i), What: fmt.Sprintf("CLI %d", i), Agent: "codex"})
+		}
+		merged := mergeTmuxBgAgentList(nativeSubs, keptCLIs)
+		if len(merged) != maxCmdsShown+1 {
+			t.Fatalf("len(merged) = %d, want %d", len(merged), maxCmdsShown+1)
+		}
+		if merged[0].ID != scrolledSubID {
+			t.Fatalf("merged[0].ID = %q, want native subagent %q first", merged[0].ID, scrolledSubID)
+		}
+	})
 
 	// Silence unused imports if any future refactor trims direct uses.
 	_ = json.Valid

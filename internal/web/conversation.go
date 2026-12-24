@@ -3950,7 +3950,8 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 		if ag, ok := st.parser.(*convo.Agy); ok {
 			curAgyStep = ag.MaxStep()
 		}
-		if st.agyIdleBoxFor != who || st.agyIdleBoxStep != curAgyStep || grew || (!pressAt.IsZero() && time.Since(pressAt) < 500*time.Millisecond) {
+		incGrew := grew && prevRev > 0
+		if st.agyIdleBoxFor != who || st.agyIdleBoxStep != curAgyStep || incGrew || (!pressAt.IsZero() && time.Since(pressAt) < 500*time.Millisecond) {
 			st.agyIdleBox = false
 			st.agyInterruptNotice = false
 			st.agyIdleBoxStreak = 0
@@ -3975,10 +3976,11 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 		} else if recentPress {
 			st.agyIdleBoxStreak = 0
 		}
-		if st.status == "busy" && !strings.HasPrefix(st.status, "waiting:") && st.agyIdleBox && st.agyIdleBoxFor == who && !grew {
+		if st.status == "busy" && !strings.HasPrefix(st.status, "waiting:") && st.agyIdleBox && st.agyIdleBoxFor == who && !incGrew {
 			if ag, ok := st.parser.(*convo.Agy); ok {
 				if st.agyInterruptNotice {
-					if !recentPress || pressAt.IsZero() || time.Since(pressAt) >= 500*time.Millisecond {
+					if (!recentPress || pressAt.IsZero() || time.Since(pressAt) >= 500*time.Millisecond) &&
+						(prevRev > 0 || st.grewAt.IsZero() || time.Since(st.grewAt) >= 1500*time.Millisecond) {
 						if ag.ReconcileScreenStopped(true, time.Now()) {
 							st.status = ag.Status()
 							st.agyDBWasBusy = false
@@ -4138,6 +4140,7 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	}
 	var keptCLIs []bgAgent
 	ans.Running, keptCLIs = reconcileRunningWithCLIs(st.parser.Running(), cliAgents)
+	var nativeSubs []bgAgent
 	if sess.CurrentPersistence() == "tmux" && !st.sub && st.bind != nil && (st.agent == "agy" || st.agent == "claude") {
 		if p := s.tmuxCmdsOf(sess); p != nil {
 			skipNative := make(map[string]bool, len(ans.Running)+len(keptCLIs))
@@ -4164,12 +4167,12 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 					continue
 				}
 				skipNative[lowID] = true
-				keptCLIs = append(keptCLIs, ns)
+				nativeSubs = append(nativeSubs, ns)
 			}
 		}
 	}
-	if len(keptCLIs) > 0 {
-		ans.BgAgentList = keptCLIs[:min(len(keptCLIs), maxCmdsShown)]
+	if merged := mergeTmuxBgAgentList(nativeSubs, keptCLIs); len(merged) > 0 {
+		ans.BgAgentList = merged
 	}
 	if ended := convo.EndedCmds(st.parser); len(ended) > 0 {
 		liveIDs := make(map[string]bool, len(ans.Running)+len(keptCLIs))
@@ -4268,6 +4271,23 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 		}
 	}
 	return &ans, true
+}
+
+// mergeTmuxBgAgentList merges native subagents ahead of CLI subagents while
+// capping CLI subagents to maxCmdsShown (8) independently so 8 CLI subagents
+// never starve native subagents (matching herdr_bgcmd.go parity).
+func mergeTmuxBgAgentList(nativeSubs, keptCLIs []bgAgent) []bgAgent {
+	if len(nativeSubs) == 0 && len(keptCLIs) == 0 {
+		return nil
+	}
+	cliShown := keptCLIs
+	if len(cliShown) > maxCmdsShown {
+		cliShown = cliShown[:maxCmdsShown]
+	}
+	merged := make([]bgAgent, 0, len(nativeSubs)+len(cliShown))
+	merged = append(merged, nativeSubs...)
+	merged = append(merged, cliShown...)
+	return merged
 }
 
 // safeConvoErrKind maps a conversation read/locate failure to a stable,
@@ -11745,6 +11765,26 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			}
 		}
 	}
+	preAgyGen := int64(0)
+	preAgyStep := -1
+	hasPreAgy := false
+	if what == "interrupt" && gate == "astop" {
+		stPre := s.convos.peek(convoStateKey(sess, b.Pane))
+		if stPre == nil && sess.CurrentPersistence() == "tmux" {
+			stPre = s.convos.peek(convoStateKey(sess, ""))
+		}
+		if stPre != nil {
+			stPre.mu.Lock()
+			if ag, ok := stPre.parser.(*convo.Agy); ok && stPre.bind != nil &&
+				stPre.bind.PID == b.PID && stPre.bind.Start == b.Start &&
+				(b.Session == "" || stPre.bind.Session == "" || strings.EqualFold(stPre.bind.Session, b.Session)) {
+				preAgyGen = stPre.gen
+				preAgyStep = ag.MaxStep()
+				hasPreAgy = true
+			}
+			stPre.mu.Unlock()
+		}
+	}
 	outBytes, err = runOnce(done)
 	if refusalMeta != nil {
 		if refusalMeta.Stage != "" {
@@ -11914,17 +11954,33 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					if st == nil && sess.CurrentPersistence() == "tmux" {
 						st = s.convos.peek(convoStateKey(sess, ""))
 					}
+					concurrentNewTurn := false
 					if st != nil {
 						st.mu.Lock()
-						if ag, ok := st.parser.(*convo.Agy); ok && st.bind != nil && st.bind.PID == b.PID && st.bind.Start == b.Start {
-							if ag.ReconcileScreenStopped(hasIntNotice, time.Now()) {
-								st.status = ag.Status()
-								st.agyDBWasBusy = false
+						bindMatch := st.bind != nil &&
+							st.bind.PID == b.PID &&
+							st.bind.Start == b.Start &&
+							(b.Session == "" || st.bind.Session == "" || strings.EqualFold(st.bind.Session, b.Session))
+						if bindMatch && (!hasPreAgy || st.gen == preAgyGen) {
+							// Sync transcript_full.jsonl first so any GENERIC / PLANNER_RESPONSE /
+							// USER_INPUT rows already flushed to disk are ingested before reconciling.
+							_, _ = s.readConvoWithCtx(ctx, sess, st, false)
+							if ag, ok := st.parser.(*convo.Agy); ok && (!hasPreAgy || st.gen == preAgyGen) {
+								if ag.Status() == "busy" {
+									if !hasPreAgy || ag.MaxStep() <= preAgyStep {
+										if ag.ReconcileScreenStopped(hasIntNotice, time.Now()) {
+											st.status = ag.Status()
+											st.agyDBWasBusy = false
+										}
+									} else {
+										concurrentNewTurn = true
+									}
+								}
 							}
 						}
 						st.mu.Unlock()
 					}
-					if hasIntNotice && b.Pane != "" {
+					if hasIntNotice && !concurrentNewTurn && b.Pane != "" {
 						s.mayMarkRoundInterrupted(sess.ID, b.Pane, roundBeforePress, doneDecisionEvidence{
 							LiveRead: true,
 							Complete: true,

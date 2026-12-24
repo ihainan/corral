@@ -392,6 +392,7 @@ func (c *Agy) MergeDBErrors(errs []AgyErrorStep) (added bool, spliced bool) {
 		if e.Idx >= c.maxStep {
 			c.maxStep = e.Idx
 			c.pending = nil
+			c.clearReconciled()
 			c.working, c.known = false, true
 		}
 	}

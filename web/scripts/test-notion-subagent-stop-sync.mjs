@@ -635,17 +635,36 @@ try {
       await new Promise((r) => setTimeout(r, 150))
 
       // Transition backend: task completion event arrives in convo.entries while
-      // herdr's bg_agent_list is STILL stale (same herdrGen!).
+      // herdr's bg_agent_list, bg='running', and bg_n=1 are STILL stale (same herdrGen!).
       await setBackendState({ scenario: 'n16-completed-in-log', bumpGen: false })
       await waitFor(
-        `!document.querySelector('.convo-running')`,
-        `${ctx} RunningWork strip clears immediately on transcript completion`,
+        `!document.querySelector('.convo-running') && !/background/i.test(document.querySelector('.convo-bar-status')?.textContent || '') && !document.querySelector('.convo-bar-bg')`,
+        `${ctx} RunningWork strip & header bg state clear immediately on transcript completion`,
         8000,
       )
+      const clearedHeader = await evalJson(`(() => {
+        const stEl = document.querySelector('.convo-bar-status');
+        return {
+          statusText: (stEl?.textContent || '').trim(),
+          statusClass: stEl?.className || '',
+          badgeCount: document.querySelectorAll('.convo-bar-bg').length,
+        };
+      })()`)
+      assert.equal(clearedHeader.badgeCount, 0, `${ctx}: header bg badge must stay absent after completion`)
+      assert.doesNotMatch(clearedHeader.statusText, /background/i, `${ctx}: header status must leave background state (got "${clearedHeader.statusText}")`)
+      assert.doesNotMatch(clearedHeader.statusClass, /\bis-bg\b/, `${ctx}: header status class must leave is-bg (got "${clearedHeader.statusClass}")`)
       if (!vp.mobile) {
         await waitFor(
-          `!(document.querySelector('.convo-list')?.textContent || '').includes('${SUB_TITLE_16}')`,
-          `${ctx} sidebar clears stale native subagent immediately on transcript completion`,
+          `(() => {
+            const list = document.querySelector('.convo-list');
+            const curRow = document.querySelector('.convo-side .convo-list-row[aria-current="true"]');
+            const hasSubText = (list?.textContent || '').includes('${SUB_TITLE_16}');
+            const hasBgChip = Boolean(curRow?.querySelector('.convo-list-bg'));
+            const stEl = curRow?.querySelector('.convo-list-status');
+            const hasBgClass = Boolean(curRow?.classList.contains('is-bg') || stEl?.classList.contains('is-bg'));
+            return !hasSubText && !hasBgChip && !hasBgClass;
+          })()`,
+          `${ctx} sidebar parent row leaves bg state and clears stale native subagent immediately`,
           8000,
         )
       }
