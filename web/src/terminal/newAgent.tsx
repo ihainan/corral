@@ -107,6 +107,8 @@ export type NewAgentAsk = {
   kind?: StartableAgentKind
   lockHost?: boolean
   skipCurrentDir?: boolean
+  initialTab?: 'new' | 'resume'
+  initialResumeQuery?: string
 }
 let newAgentAsked: NewAgentAsk | null = null
 export function askNewAgent(opts?: NewAgentAsk) {
@@ -335,6 +337,8 @@ export function NewAgentDialog({
   terminalSessionId,
   initialDir,
   initialKind,
+  initialTab,
+  initialResumeQuery,
   lockHost,
   onDone,
   onOpen,
@@ -356,6 +360,8 @@ export function NewAgentDialog({
   terminalSessionId?: string
   initialDir?: string
   initialKind?: StartableAgentKind
+  initialTab?: 'new' | 'resume'
+  initialResumeQuery?: string
   lockHost?: boolean
   onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void
   onOpen: (s: SessionInfo, pane: string) => void
@@ -774,7 +780,7 @@ export function NewAgentDialog({
     [dirHostRef, parent?.dir],
   )
 
-  const [tab, setTab] = useState<TabMode>('new')
+  const [tab, setTab] = useState<TabMode>(() => (parent ? 'new' : initialTab ?? 'new'))
   const currentSessObj = currentSessionId ? herdrs.find((s) => s.id === currentSessionId) : undefined
   const initialDirMatchesHost = !initialHostId || activeHostId === initialHostId || activeHostId === 0
   const canUseCurrentDir =
@@ -1240,7 +1246,7 @@ export function NewAgentDialog({
   const [moreOpen, setMoreOpen] = useState(false)
 
   // Historical conversations browser state (paginated, filterable, full-text body search, preview).
-  const [searchQ, setSearchQ] = useState('')
+  const [searchQ, setSearchQ] = useState(() => (parent ? '' : initialResumeQuery ?? ''))
   const [kindFilters, setKindFilters] = useState<Kind[]>([])
   const [projectFilter, setProjectFilter] = useState('')
   const [timePreset, setTimePreset] = useState<HistoryTimePreset>('all')

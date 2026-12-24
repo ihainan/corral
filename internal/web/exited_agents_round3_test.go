@@ -642,6 +642,7 @@ func TestRound3_TargetedInvariants(t *testing.T) {
 			{"GET", "/api/exited-agents"},
 			{"POST", "/api/exited-agents/seen"},
 			{"POST", "/api/exited-agents/unread"},
+			{"POST", "/api/exited-agents/dismiss"},
 		} {
 			r := me.do(ep.m, ep.p, nil)
 			if r.Status != 404 {

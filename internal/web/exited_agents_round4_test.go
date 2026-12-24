@@ -397,6 +397,7 @@ func TestRound4_FlagOffMatchesMainBaselineComprehensive(t *testing.T) {
 		{"GET", "/api/exited-agents"},
 		{"POST", "/api/exited-agents/seen"},
 		{"POST", "/api/exited-agents/unread"},
+		{"POST", "/api/exited-agents/dismiss"},
 	} {
 		resp := me.do(ep.method, ep.path, nil)
 		if resp.Status != http.StatusNotFound {
