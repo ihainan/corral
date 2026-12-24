@@ -211,12 +211,56 @@ func TestAgyScreenIdleBoxStateClassifier(t *testing.T) {
 			wantInter: false,
 		},
 		{
-			name: "working_box_with_active_footer_item",
+			name: "idle_box_with_active_items_footer_background_task",
 			screen: strings.Join([]string{
 				rule80,
 				"> ",
 				rule80,
 				"  ○ [00:14] Running tests",
+			}, "\n"),
+			cols:      80,
+			wantIdle:  true,
+			wantInter: false,
+		},
+		{
+			name: "interrupted_box_with_active_items_in_progress_and_queued_footer",
+			screen: strings.Join([]string{
+				"● Ran go test ./...",
+				rule80,
+				"  ⎿  Interrupted · What should Antigravity CLI do instead?",
+				"> ",
+				rule80,
+				"· 4 background tasks",
+				"● [00:10] task-1 working",
+				"◐ [00:06] task-5 in progress",
+				"○ [00:04] task-7 queued",
+				"▸ [00:02] task-9 working",
+				"  auto · Gemini Carbon (High) · high · ? for shortcuts",
+			}, "\n"),
+			cols:      80,
+			wantIdle:  true,
+			wantInter: true,
+		},
+		{
+			name: "working_box_with_braille_spinner_in_footer",
+			screen: strings.Join([]string{
+				rule80,
+				"> ",
+				rule80,
+				"  ⠋ Working on task...",
+			}, "\n"),
+			cols:      80,
+			wantIdle:  false,
+			wantInter: false,
+		},
+		{
+			name: "working_box_with_active_items_AND_esc_to_cancel_in_footer",
+			screen: strings.Join([]string{
+				rule80,
+				"> ",
+				rule80,
+				"◐ [00:06] task-5 in progress",
+				"  esc to cancel · auto · Gemini Carbon",
 			}, "\n"),
 			cols:      80,
 			wantIdle:  false,
@@ -684,6 +728,121 @@ func TestAgyStopExit10AlreadyStoppedVsRealDialog(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("already_stopped_without_pre_snapshot_does_not_clobber_concurrent_new_turn", func(t *testing.T) {
+		interruptedScreen := strings.Join([]string{
+			"● Ran sleep 60",
+			rule,
+			"  ⎿  Interrupted · What should Antigravity CLI do instead?",
+			"> ",
+			rule,
+			"  auto · Gemini Carbon (High) · high · ? for shortcuts",
+		}, "\n")
+		newTurnLog := []byte(strings.Join([]string{
+			`{"step_index":3,"source":"USER","type":"USER_INPUT","status":"DONE","created_at":"2026-12-24T07:01:00Z","content":"<USER_REQUEST>New concurrent turn</USER_REQUEST>"}`,
+			`{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-24T07:01:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 30"}}]}`,
+		}, "\n") + "\n")
+
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.setScreen(interruptedScreen)
+		hd.setRecent(interruptedScreen)
+		hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": "agy", "agent_status": "idle"}}
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "agy", "agent_status": "idle"}}
+		hd.procInfo = map[string]herdr.PaneProcessInfoResult{
+			"w1:p1": {
+				PaneID:              "w1:p1",
+				ShellPID:            50,
+				ForegroundProcesses: []herdr.ProcessEntry{{PID: 501, Name: "agy"}},
+			},
+		}
+		locateOut := convoRec(
+			"pid=501", "start=601", "fg=1", "procstart=601", "sid="+sid,
+			"log="+logPath,
+			"anc=50:zsh,40:herdr,", "agent=agy",
+			"HERDR_PANE_ID=w1:p1", "HERDR_SOCKET_PATH="+hd.path,
+		)
+		var (
+			sess    *term.Session
+			raceSt  *convoState
+			raceAgy *convo.Agy
+		)
+		sessID := herdrExecEnv(t, h, admin, hd, t.TempDir(), func(cmd string) func(ssh.Channel) {
+			if strings.Contains(cmd, "'astop'") {
+				// Simulate a concurrent GET /conversation initializing st with a brand-new
+				// busy turn while runOnce(done) is executing against an older idle screen.
+				stNew := h.srv.convos.get(convoStateKey(sess, "w1:p1"))
+				stNew.mu.Lock()
+				agNew := convo.NewAgy()
+				agNew.Feed(newTurnLog)
+				stNew.agent = "agy"
+				stNew.sid = sid
+				stNew.log = logPath
+				stNew.gen = 1
+				stNew.parser = agNew
+				stNew.status = agNew.Status()
+				stNew.bind = &convoBind{
+					Pane:    "w1:p1",
+					PID:     501,
+					Start:   601,
+					Session: sid,
+					Agent:   "agy",
+				}
+				stNew.mu.Unlock()
+				raceSt = stNew
+				raceAgy = agNew
+				return sshExecReply("", 10)
+			}
+			if strings.Contains(cmd, "CORRAL_PCOLS=") {
+				return sshExecReply("CORRAL_PCOLS=80\n"+interruptedScreen, 0)
+			}
+			if strings.Contains(cmd, "corral 'herdr'") {
+				return sshExecReply(locateOut, 0)
+			}
+			return nil
+		})
+		me := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+		var err error
+		sess, err = h.srv.terms.Get(me, sessID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pre := h.srv.convos.peek(convoStateKey(sess, "w1:p1")); pre != nil {
+			t.Fatalf("expected no convoState before POST (hasPreAgy=false), got %+v", pre)
+		}
+
+		res := admin.do("POST", "/api/sessions/"+sessID+"/conversation/interrupt", map[string]any{
+			"pane":    "w1:p1",
+			"pid":     501,
+			"start":   601,
+			"session": sid,
+		})
+		if res.Status != http.StatusOK {
+			t.Fatalf("status=%d body=%s, want 200", res.Status, string(res.Body))
+		}
+		body := res.json()
+		if body["ok"] != true || body["already_stopped"] != true {
+			t.Fatalf("unexpected response body: %v", body)
+		}
+		if raceSt == nil || raceAgy == nil {
+			t.Fatalf("expected astop callback to initialize concurrent convoState")
+		}
+		raceSt.mu.Lock()
+		gotStStatus := raceSt.status
+		gotAgyStatus := raceAgy.Status()
+		gotMaxStep := raceAgy.MaxStep()
+		entries := raceAgy.Since(0)
+		raceSt.mu.Unlock()
+		if gotStStatus != "busy" || gotAgyStatus != "busy" || gotMaxStep != 4 {
+			t.Fatalf("missing pre-snapshot clobbered concurrent new turn: st.status=%q agy.Status=%q maxStep=%d, want busy/busy/4", gotStStatus, gotAgyStatus, gotMaxStep)
+		}
+		for _, e := range entries {
+			if e.Role == convo.RoleNote && len(e.Parts) > 0 && e.Parts[0].Text == "[Request interrupted by user]" {
+				t.Fatalf("must not append synthetic interrupt note onto concurrent new turn without pre-snapshot: %+v", entries)
+			}
+		}
+	})
 }
 
 func TestAgyReadConversationScreenStoppedSyncAndSubagentsMerge(t *testing.T) {
@@ -796,7 +955,7 @@ func TestAgyReadConversationScreenStoppedSyncAndSubagentsMerge(t *testing.T) {
 
 	// Verify initial-open (prevRev == 0) immediate interrupt sync when file mtime >= 1.5s,
 	// vs keeping busy when file mtime < 1.5s.
-	setupInitialOpenEnv := func(t *testing.T, mtime time.Time) (*client, string) {
+	setupInitialOpenEnv := func(t *testing.T, staleAge time.Duration) (*client, string) {
 		t.Helper()
 		dir := t.TempDir()
 		sidInit := "11111111-1111-4111-8111-111111111119"
@@ -805,9 +964,6 @@ func TestAgyReadConversationScreenStoppedSyncAndSubagentsMerge(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(realLog, busyLog, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(realLog, mtime, mtime); err != nil {
 			t.Fatal(err)
 		}
 		hInit := newHarness(t)
@@ -841,11 +997,23 @@ func TestAgyReadConversationScreenStoppedSyncAndSubagentsMerge(t *testing.T) {
 			}
 			return nil
 		})
+		// Stamp mtime AFTER harness startup (~0.6s). For brand-new files (staleAge == 0),
+		// add +1s so SFTP v3 whole-second truncation never makes the file appear >1.5s old
+		// (readConvoWithCtx clamps future mtime to time.Now()).
+		var mt time.Time
+		if staleAge > 0 {
+			mt = time.Now().Add(-staleAge)
+		} else {
+			mt = time.Now().Add(time.Second)
+		}
+		if err := os.Chtimes(realLog, mt, mt); err != nil {
+			t.Fatal(err)
+		}
 		return adminInit, sessInit
 	}
 
 	t.Run("initial_open_prevRev_0_syncs_stale_interrupted_log_immediately", func(t *testing.T) {
-		adminInit, sessInit := setupInitialOpenEnv(t, time.Now().Add(-10*time.Second))
+		adminInit, sessInit := setupInitialOpenEnv(t, 10*time.Second)
 		res := adminInit.do("GET", "/api/sessions/"+sessInit+"/conversation?pane=w1:p1", nil)
 		if res.Status != http.StatusOK {
 			t.Fatalf("initial GET /conversation status=%d body=%s", res.Status, string(res.Body))
@@ -869,7 +1037,7 @@ func TestAgyReadConversationScreenStoppedSyncAndSubagentsMerge(t *testing.T) {
 	})
 
 	t.Run("initial_open_prevRev_0_skips_brand_new_file_under_1500ms", func(t *testing.T) {
-		adminFresh, sessFresh := setupInitialOpenEnv(t, time.Now())
+		adminFresh, sessFresh := setupInitialOpenEnv(t, 0)
 		res := adminFresh.do("GET", "/api/sessions/"+sessFresh+"/conversation?pane=w1:p1", nil)
 		if res.Status != http.StatusOK {
 			t.Fatalf("fresh initial GET /conversation status=%d body=%s", res.Status, string(res.Body))
@@ -883,9 +1051,9 @@ func TestAgyReadConversationScreenStoppedSyncAndSubagentsMerge(t *testing.T) {
 		}
 	})
 
-	// P2 #2: tmux BgAgentList caps keptCLIs to maxCmdsShown (8) BEFORE merging
-	// nativeSubs, and places nativeSubs first so 8 CLI subagents never starve
-	// native subagents.
+	// P2 #2: tmux BgAgentList caps nativeSubs to maxSubsShown (8) and keptCLIs
+	// to maxCmdsShown (8) independently, placing nativeSubs first so 8 CLI
+	// subagents never starve native subagents (matching herdr parity).
 	t.Run("tmux_bg_agent_list_native_subs_not_starved_by_8_cli_subagents", func(t *testing.T) {
 		nativeSubs := []bgAgent{{ID: scrolledSubID, What: "Scrolled Native Subagent"}}
 		var keptCLIs []bgAgent
@@ -898,6 +1066,30 @@ func TestAgyReadConversationScreenStoppedSyncAndSubagentsMerge(t *testing.T) {
 		}
 		if merged[0].ID != scrolledSubID {
 			t.Fatalf("merged[0].ID = %q, want native subagent %q first", merged[0].ID, scrolledSubID)
+		}
+
+		// > maxSubsShown native subagents + > maxCmdsShown CLI subagents ->
+		// capped independently to maxSubsShown + maxCmdsShown (8 native + 8 CLI = 16).
+		var manyNative []bgAgent
+		for i := 0; i < maxSubsShown+2; i++ {
+			manyNative = append(manyNative, bgAgent{ID: fmt.Sprintf("native-%d", i), What: fmt.Sprintf("Native %d", i)})
+		}
+		mergedCap := mergeTmuxBgAgentList(manyNative, keptCLIs)
+		wantTotal := maxSubsShown + maxCmdsShown
+		if len(mergedCap) != wantTotal {
+			t.Fatalf("len(mergedCap) = %d, want %d (8 native + 8 CLI)", len(mergedCap), wantTotal)
+		}
+		for i := 0; i < maxSubsShown; i++ {
+			wantID := fmt.Sprintf("native-%d", i)
+			if mergedCap[i].ID != wantID {
+				t.Fatalf("mergedCap[%d].ID = %q, want %q", i, mergedCap[i].ID, wantID)
+			}
+		}
+		for i := 0; i < maxCmdsShown; i++ {
+			wantID := fmt.Sprintf("cli-%d", i)
+			if mergedCap[maxSubsShown+i].ID != wantID {
+				t.Fatalf("mergedCap[%d].ID = %q, want %q", maxSubsShown+i, mergedCap[maxSubsShown+i].ID, wantID)
+			}
 		}
 	})
 

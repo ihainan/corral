@@ -2824,14 +2824,14 @@ type convoState struct {
 	cxTitleFail   bool // (the read failed: not read again for convoTitleBackoff, from cxTitleFailAt)
 	cxTitleFailAt time.Time
 	// (An Antigravity CLI pane: whether its live screen showed a permission/question dialog or queued prompts.)
-	agyWaitAt     time.Time
-	agyWaitFor    string
-	agyWait       bool
-	agyQueued     []convo.Queued
-	agyQueuedAt   time.Time
-	agyQueuedFor  string
-	agyWaitFail   bool
-	agyWaitFailAt time.Time
+	agyWaitAt          time.Time
+	agyWaitFor         string
+	agyWait            bool
+	agyQueued          []convo.Queued
+	agyQueuedAt        time.Time
+	agyQueuedFor       string
+	agyWaitFail        bool
+	agyWaitFailAt      time.Time
 	agyMode            string
 	agyModeAt          time.Time
 	agyModeFor         string
@@ -4274,18 +4274,23 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 }
 
 // mergeTmuxBgAgentList merges native subagents ahead of CLI subagents while
-// capping CLI subagents to maxCmdsShown (8) independently so 8 CLI subagents
-// never starve native subagents (matching herdr_bgcmd.go parity).
+// capping native subagents to maxSubsShown (8) and CLI subagents to
+// maxCmdsShown (8) independently so 8 CLI subagents never starve native
+// subagents (matching herdr_bgagents.go / herdr_bgcmd.go parity).
 func mergeTmuxBgAgentList(nativeSubs, keptCLIs []bgAgent) []bgAgent {
 	if len(nativeSubs) == 0 && len(keptCLIs) == 0 {
 		return nil
+	}
+	nativeShown := nativeSubs
+	if len(nativeShown) > maxSubsShown {
+		nativeShown = nativeShown[:maxSubsShown]
 	}
 	cliShown := keptCLIs
 	if len(cliShown) > maxCmdsShown {
 		cliShown = cliShown[:maxCmdsShown]
 	}
-	merged := make([]bgAgent, 0, len(nativeSubs)+len(cliShown))
-	merged = append(merged, nativeSubs...)
+	merged := make([]bgAgent, 0, len(nativeShown)+len(cliShown))
+	merged = append(merged, nativeShown...)
 	merged = append(merged, cliShown...)
 	return merged
 }
@@ -11961,13 +11966,13 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 							st.bind.PID == b.PID &&
 							st.bind.Start == b.Start &&
 							(b.Session == "" || st.bind.Session == "" || strings.EqualFold(st.bind.Session, b.Session))
-						if bindMatch && (!hasPreAgy || st.gen == preAgyGen) {
+						if hasPreAgy && bindMatch && st.gen == preAgyGen {
 							// Sync transcript_full.jsonl first so any GENERIC / PLANNER_RESPONSE /
 							// USER_INPUT rows already flushed to disk are ingested before reconciling.
 							_, _ = s.readConvoWithCtx(ctx, sess, st, false)
-							if ag, ok := st.parser.(*convo.Agy); ok && (!hasPreAgy || st.gen == preAgyGen) {
+							if ag, ok := st.parser.(*convo.Agy); ok && st.gen == preAgyGen {
 								if ag.Status() == "busy" {
-									if !hasPreAgy || ag.MaxStep() <= preAgyStep {
+									if ag.MaxStep() <= preAgyStep {
 										if ag.ReconcileScreenStopped(hasIntNotice, time.Now()) {
 											st.status = ag.Status()
 											st.agyDBWasBusy = false
@@ -11976,7 +11981,14 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 										concurrentNewTurn = true
 									}
 								}
+							} else {
+								concurrentNewTurn = true
 							}
+						} else {
+							// No verified pre-stop snapshot (e.g. st was evicted or initialized
+							// concurrently while runOnce ran), binding changed, or parser gen
+							// advanced: never mutate st.parser or mark a concurrent turn stopped.
+							concurrentNewTurn = true
 						}
 						st.mu.Unlock()
 					}

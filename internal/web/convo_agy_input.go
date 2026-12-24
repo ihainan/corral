@@ -1825,15 +1825,13 @@ func agyIdleInput(screen string) error {
 }
 
 var (
-	agyPosRunCompletedBulletRe   = regexp.MustCompile(`^[ \t]*(?:●|✓|✔|✗|✘)(?:[ \t]|$)`)
-	agyPosRunCompletedStepRe     = regexp.MustCompile(`^•[ \t]+(?:Explored|Ran|Edited|Created|Read|Searched|Wrote|Updated|Deleted)\b`)
-	agyPosRunDoneWordRe          = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:finished|completed|done|failed|error|cancelled|canceled|stopped|exited|passed)(?:[^a-z0-9_]|$)`)
-	agyPosRunUserBulletRe        = regexp.MustCompile(`^•[ \t]`)
-	agyIdleBoxActiveFooterRe     = regexp.MustCompile(`(?i)^[ \t]*esc[ \t]+to[ \t]+cancel\b|^[ \t]*[\x{2800}-\x{28FF}◐◓◑◒✽✢✳✶✻✼][ \t]+\S|^[ \t]*(?:working|thinking)\.{0,3}(?:[ \t]*\([0-9]+[smh][0-9smh ]*\)|[ \t]+·|[ \t]*$)`)
-	agyIdleBoxFooterActiveItemRe = regexp.MustCompile(`(?i)^[ \t]*[◐◓◑◒○◌][ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|.*(?:\b(?:running|working|thinking|generating|queued|in progress)\b|\([0-9]+[hms][0-9hms ]*\)))`)
-	agyIdleBoxActiveAboveRe      = regexp.MustCompile(`(?i)^[ \t]*[\x{2800}-\x{28FF}◐◓◑◒✽✢✳✶✻✼][ \t]+\S|^[ \t]*[○◐◌][ \t]+(?:running|working|thinking|generating|executing|reading|writing|editing|searching)\b`)
-	agyIdleBoxStandaloneVerbRe   = regexp.MustCompile(`(?i)^[ \t]{0,2}(?:thinking|working)(?:\.{3}|…)(?:[ \t]*\([0-9]+[smh][0-9smh ]*\))?[ \t]*$`)
-	agyAltMSendNowRe             = regexp.MustCompile(`(?i)\balt\+m[ \t]+to[ \t]+send[ \t]+immediately\b`)
+	agyPosRunCompletedBulletRe = regexp.MustCompile(`^[ \t]*(?:●|✓|✔|✗|✘)(?:[ \t]|$)`)
+	agyPosRunCompletedStepRe   = regexp.MustCompile(`^•[ \t]+(?:Explored|Ran|Edited|Created|Read|Searched|Wrote|Updated|Deleted)\b`)
+	agyPosRunUserBulletRe      = regexp.MustCompile(`^•[ \t]`)
+	agyIdleBoxActiveFooterRe   = regexp.MustCompile(`(?i)^[ \t]*esc[ \t]+to[ \t]+cancel\b|^[ \t]*[\x{2800}-\x{28FF}✽✢✳✶✻✼][ \t]+\S|^[ \t]*(?:working|thinking)\.{0,3}(?:[ \t]*\([0-9]+[smh][0-9smh ]*\)|[ \t]+·|[ \t]*$)`)
+	agyIdleBoxActiveAboveRe    = regexp.MustCompile(`(?i)^[ \t]*[\x{2800}-\x{28FF}◐◓◑◒✽✢✳✶✻✼][ \t]+\S|^[ \t]*[○◐◌][ \t]+(?:running|working|thinking|generating|executing|reading|writing|editing|searching)\b`)
+	agyIdleBoxStandaloneVerbRe = regexp.MustCompile(`(?i)^[ \t]{0,2}(?:thinking|working)(?:\.{3}|…)(?:[ \t]*\([0-9]+[smh][0-9smh ]*\))?[ \t]*$`)
+	agyAltMSendNowRe           = regexp.MustCompile(`(?i)\balt\+m[ \t]+to[ \t]+send[ \t]+immediately\b`)
 )
 
 func agyHasAuxInterruptNotice(lines []string, top, promptIdx int) bool {
@@ -1909,8 +1907,7 @@ func agyScreenIdleBoxState(screen string, paneCols int) (isIdleBox bool, hasInte
 			strings.Contains(low, "reverse-i-search") ||
 			strings.Contains(low, "search mode") ||
 			agyAltMSendNowRe.MatchString(fl) ||
-			agyIdleBoxActiveFooterRe.MatchString(fl) ||
-			(agyIdleBoxFooterActiveItemRe.MatchString(fl) && !agyPosRunDoneWordRe.MatchString(fl)) {
+			agyIdleBoxActiveFooterRe.MatchString(fl) {
 			return false, false
 		}
 		if agyTmuxQueuedCueRe.MatchString(fl) {
@@ -1955,6 +1952,12 @@ func agyScreenIdleBoxState(screen string, paneCols int) (isIdleBox bool, hasInte
 		}
 		if agyPosRunUserBulletRe.MatchString(l) || agyHasCol0Chevron(l) {
 			continue
+		}
+		low := strings.ToLower(l)
+		if strings.Contains(low, "tab complete") ||
+			strings.Contains(low, "reverse-i-search") ||
+			strings.Contains(low, "search mode") {
+			return false, false
 		}
 		if agyIdleBoxActiveAboveRe.MatchString(l) ||
 			agyIdleBoxStandaloneVerbRe.MatchString(l) {

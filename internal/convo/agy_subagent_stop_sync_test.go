@@ -11,7 +11,7 @@ func TestAgySubagentSystemMessageEmitsTaskID(t *testing.T) {
 	subID := "5357029e-1fae-4207-8283-91c35bcf3e50"
 	p := NewAgy()
 	feed := strings.Join([]string{
-		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-24T07:00:00Z","tool_calls":[{"name":"invoke_subagent","args":{"Role":"Multi-Protocol Core & Migration","TypeName":"self","Prompt":"Implement"}}]}`,),
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-24T07:00:00Z","tool_calls":[{"name":"invoke_subagent","args":{"Role":"Multi-Protocol Core & Migration","TypeName":"self","Prompt":"Implement"}}]}`,
 		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-24T07:00:01Z","content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, subID),
 		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-24T07:05:00Z","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-24T07:05:00Z sender=%s priority=MESSAGE_PRIORITY_NORMAL content=Done\n</SYSTEM_MESSAGE>"}`, subID),
 	}, "\n") + "\n"
