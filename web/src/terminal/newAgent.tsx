@@ -4223,6 +4223,7 @@ export function NewAgentDialog({
     <label className="field">
       <span>{t('newAgent.label')}</span>
       <input
+        id="new-agent-label-input"
         className="input"
         value={label}
         maxLength={40}
@@ -4239,6 +4240,7 @@ export function NewAgentDialog({
       <div className="field">
         <label className="check">
           <input
+            id="new-agent-worktree-check"
             type="checkbox"
             checked={worktree}
             onChange={(e) => {
@@ -4359,6 +4361,7 @@ export function NewAgentDialog({
     <label className="field">
       <span>{t('newAgent.first')}</span>
       <textarea
+        id="new-agent-first-input"
         className="input"
         rows={3}
         value={first}

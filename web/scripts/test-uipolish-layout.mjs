@@ -4691,7 +4691,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       assert.equal(await evalJson(`location.pathname`), '/admin/users', '[R8-4] modal link to /admin/users is not overwritten by /')
 
       // R8-1: Hidden tab suppresses onShown / mark-seen until tab becomes visible
-      await navigateLiveApp('/')
+      await navigateLiveApp('/hosts')
       await waitFor(`document.querySelector('.wb-rail')`, 'R8-1 hosts page ready')
       await evalJson(`(async () => {
         window.__corralToastHold = true;
@@ -5686,7 +5686,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
 
       // R9-2 (Priority): Sustained 503 on mark-seen + rapid tab switches must NOT cancel backoff
       await setViewportAndTheme(1024, 768, false, 'light')
-      await navigateLiveApp('/')
+      await navigateLiveApp('/hosts')
       await waitFor(`document.querySelector('.wb-rail')`, 'R9-2 hosts page ready')
       await evalJson(`(async () => {
         window.__corralToastHold = true;
@@ -5797,7 +5797,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       assert.equal(await evalJson(`document.querySelectorAll('.toasts > .toast').length`), 0, '[R9-3] hidden Tab A renders 0 toasts')
 
       // Open real second Chromium tab (Tab B) at the same origin -> Tab B shows notice 211 & marks seen!
-      const tabBRes = await fetch(`http://127.0.0.1:${cdpPort}/json/new?${encodeURIComponent(appBaseUrl + '/')}`, { method: 'PUT' })
+      const tabBRes = await fetch(`http://127.0.0.1:${cdpPort}/json/new?${encodeURIComponent(appBaseUrl + '/hosts')}`, { method: 'PUT' })
       const tabBInfo = await tabBRes.json()
       try {
         await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(211)`, 'R9-3 Tab B displayed & marked notice 211 seen')
@@ -6472,17 +6472,17 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       })
       await evalJson(`localStorage.clear()`)
 
-      await navigateLiveApp('/')
-      await waitFor(`document.querySelector('.wb-rail-me')`, 'R8 restored desktop / before B.1')
+      await navigateLiveApp('/hosts')
+      await waitFor(`document.querySelector('.wb-rail-me')`, 'R8 restored desktop /hosts before B.1')
 
     // (7) Round 5 B.1: Logout clears toast/notice queue and pending notices (no previous account's
     //     host names on /login).
     await setViewport(1024, 768, false)
-    await spaNavigate('/')
-    await waitFor(`document.querySelector('.dialog .btn-danger') || location.pathname === '/' || location.pathname === '/agents'`, 'B.1 leave desktop draft')
+    await spaNavigate('/hosts')
+    await waitFor(`document.querySelector('.dialog .btn-danger') || location.pathname === '/hosts'`, 'B.1 leave desktop draft')
     if (await evalJson(`Boolean(document.querySelector('.dialog .btn-danger'))`)) {
       await evalJson(`document.querySelector('.dialog .btn-danger').click()`)
-      await waitFor(`location.pathname === '/' || location.pathname === '/agents'`, 'B.1 confirmed leaving desktop draft')
+      await waitFor(`location.pathname === '/hosts'`, 'B.1 confirmed leaving desktop draft')
     }
     await waitFor(`document.querySelector('.wb-rail-me')`, 'B.1 desktop rail account button')
     await evalJson(`(async () => {

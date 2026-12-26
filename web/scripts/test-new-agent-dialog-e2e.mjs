@@ -1610,14 +1610,14 @@ try {
   await setState({ clearRequests: true })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('More options textarea Ctrl+Enter')
-  await evalJson(`document.querySelector('.new-agent-more-toggle').click()`)
-  await waitFor(`Boolean(document.querySelector('.new-agent-dialog textarea.input, .new-agent-draft-pane textarea.input'))`, 'More options expanded')
-  await evalJson(`document.querySelector('.new-agent-dialog textarea.input, .new-agent-draft-pane textarea.input').focus()`)
+  await evalJson(`document.querySelector('.new-agent-more-toggle')?.click()`)
+  await waitFor(`Boolean(document.getElementById('new-agent-first-input'))`, 'More options expanded / inline first input ready')
+  await evalJson(`document.getElementById('new-agent-first-input').focus()`)
   await waitFor(`document.activeElement?.tagName === 'TEXTAREA'`, 'textarea focused')
   await dispatchKey({ key: 'a', code: 'KeyA', keyCode: 65, text: 'a' })
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await dispatchKey({ key: 'b', code: 'KeyB', keyCode: 66, text: 'b' })
-  await waitFor(`document.querySelector('.new-agent-dialog textarea.input, .new-agent-draft-pane textarea.input').value.includes('\\n')`, 'Enter in textarea inserts newline')
+  await waitFor(`document.getElementById('new-agent-first-input').value.includes('\\n')`, 'Enter in textarea inserts newline')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'plain Enter in textarea must not launch')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter
   await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'Ctrl+Enter in textarea submits form')
@@ -2375,12 +2375,12 @@ try {
     {
       name: 'label',
       setup: async () => {
-        await evalJson(`document.querySelector('.new-agent-more-toggle').click()`)
-        await waitFor(`!document.getElementById('new-agent-more-panel').hidden`, 'R3-3 more panel opened for label')
+        await evalJson(`document.querySelector('.new-agent-more-toggle')?.click()`)
+        await waitFor(`Boolean(document.getElementById('new-agent-label-input')) && (!document.getElementById('new-agent-more-panel') || !document.getElementById('new-agent-more-panel').hidden)`, 'R3-3 label input ready')
       },
       edit: async () => {
         await evalJson(`(() => {
-          const inp = document.querySelector('#new-agent-more-panel input.input');
+          const inp = document.getElementById('new-agent-label-input');
           Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'custom-lbl');
           inp.dispatchEvent(new Event('input', { bubbles: true }));
         })()`)
@@ -2389,19 +2389,19 @@ try {
     {
       name: 'worktree',
       setup: async () => {
-        await evalJson(`document.querySelector('.new-agent-more-toggle').click()`)
-        await waitFor(`!document.getElementById('new-agent-more-panel').hidden`, 'R3-3 more panel opened for worktree')
+        await evalJson(`document.querySelector('.new-agent-more-toggle')?.click()`)
+        await waitFor(`Boolean(document.getElementById('new-agent-worktree-check')) && (!document.getElementById('new-agent-more-panel') || !document.getElementById('new-agent-more-panel').hidden)`, 'R3-3 worktree checkbox ready')
       },
       edit: async () => {
-        await evalJson(`document.querySelector('#new-agent-more-panel input[type="checkbox"]').click()`)
+        await evalJson(`document.getElementById('new-agent-worktree-check').click()`)
       },
     },
     {
       name: 'worktreeBranch',
       setup: async () => {
-        await evalJson(`document.querySelector('.new-agent-more-toggle').click()`)
-        await waitFor(`!document.getElementById('new-agent-more-panel').hidden`, 'R3-3 more panel opened for worktreeBranch')
-        await evalJson(`document.querySelector('#new-agent-more-panel input[type="checkbox"]').click()`)
+        await evalJson(`document.querySelector('.new-agent-more-toggle')?.click()`)
+        await waitFor(`Boolean(document.getElementById('new-agent-worktree-check')) && (!document.getElementById('new-agent-more-panel') || !document.getElementById('new-agent-more-panel').hidden)`, 'R3-3 worktree checkbox ready for branch')
+        await evalJson(`document.getElementById('new-agent-worktree-check').click()`)
         await waitFor(`Boolean(document.querySelector('.new-agent-wt-branch input'))`, 'R3-3 worktreeBranch input ready')
       },
       edit: async () => {
@@ -2415,12 +2415,12 @@ try {
     {
       name: 'first',
       setup: async () => {
-        await evalJson(`document.querySelector('.new-agent-more-toggle').click()`)
-        await waitFor(`!document.getElementById('new-agent-more-panel').hidden`, 'R3-3 more panel opened for first')
+        await evalJson(`document.querySelector('.new-agent-more-toggle')?.click()`)
+        await waitFor(`Boolean(document.getElementById('new-agent-first-input')) && (!document.getElementById('new-agent-more-panel') || !document.getElementById('new-agent-more-panel').hidden)`, 'R3-3 first textarea ready')
       },
       edit: async () => {
         await evalJson(`(() => {
-          const ta = document.querySelector('#new-agent-more-panel textarea.input');
+          const ta = document.getElementById('new-agent-first-input');
           Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(ta, 'hello');
           ta.dispatchEvent(new Event('input', { bubbles: true }));
         })()`)
@@ -2720,7 +2720,7 @@ try {
         '.new-agent-kinds [role="radio"]',
         '#new-agent-model-select',
         '#new-agent-effort-select',
-        '.new-agent-more-toggle',
+        ...(dlg.classList.contains('new-agent-dialog') ? ['.new-agent-more-toggle'] : []),
         '.dialog-actions > button',
       ];
       const modelTrigRect = dlg.querySelector('#new-agent-model-select')?.getBoundingClientRect();
