@@ -1,9 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { forgetConversations } from './terminal/conversation'
-import { appBadge, applySessionStatePush, forgetSessions, knownSession, setExitedAgentsEnabled, setPageLocationTitle, setRouteLocationTitle, useWaitingCount, useWaitingTitle } from './terminal/agents'
+import { appBadge, applyHostAgentsDeltaPush, applySessionStatePush, forgetSessions, knownSession, setExitedAgentsEnabled, setPageLocationTitle, setRouteLocationTitle, useWaitingCount, useWaitingTitle } from './terminal/agents'
 import { clearPlainHintMemory } from './terminal/accessHint'
 import { AUTH_EVENT, clearUserStorage, readLastStoredUserId, setStorageUser, storageUser } from './storage'
-import { onPushSessionState, setPushEventsActive } from './terminal/pushEvents'
+import { onPushHostAgentsDelta, onPushSessionState, setPushEventsActive } from './terminal/pushEvents'
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
 import { corralChangelogUrl } from './lib/docLinks'
@@ -311,7 +311,9 @@ export function App() {
     setPushEventsActive(false)
     setPushEventsActive(true)
     const offSessionState = onPushSessionState(applySessionStatePush)
+    const offHostAgentsDelta = onPushHostAgentsDelta(applyHostAgentsDeltaPush)
     return () => {
+      offHostAgentsDelta()
       offSessionState()
       setPushEventsActive(false)
     }

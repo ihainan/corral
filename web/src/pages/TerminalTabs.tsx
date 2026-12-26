@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { modalShown } from '../shown'
 import { ArrowLeftToLine, ArrowRightToLine, Bot, ChevronLeft, CircleHelp, ExternalLink, Link2, Plus, Power, Server, SquareTerminal, TextCursorInput, TriangleAlert, X } from 'lucide-react'
 import { AgentsChat } from './AgentsChat'
-import { api, authGen, choiceOf, errorText, isActiveSessionState, onAuthChange, probeBootstrap, type OpenChoice, type SessionInfo } from '../api'
+import { api, authGen, choiceOf, errorText, isActiveSessionState, onAuthChange, probeBootstrap, type DiscoveredShell, type Host, type OpenChoice, type SessionInfo } from '../api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
 import { canEndRemoteSession, endRemoteSessionKeys, sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { batchClosePolicy, nextRouteAfterBatchClose, nextRouteAfterClosingTab, partitionBatchCloseResults, type BatchCloseFailure } from '../terminal/tabClosePolicy'
@@ -340,8 +340,8 @@ export function TerminalTabs({ current }: { current: string }) {
     }
     if (authGen() !== snap.signedIn) return
     const at = snap.fetchedAt || Date.now()
-    const running = snap.raw.filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
-    const serverRunning = (snap.serverRaw ?? snap.raw).filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
+    const running = snap.raw.filter((x) => !x.observed && !x.id.startsWith('obs_') && isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
+    const serverRunning = (snap.serverRaw ?? snap.raw).filter((x) => !x.observed && !x.id.startsWith('obs_') && isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
     const next = inPlace(running)
     markRead(next, snap.readAtGw)
     sessionsLoadedRef.current = true
@@ -382,7 +382,7 @@ export function TerminalTabs({ current }: { current: string }) {
       lastRawSeqRef.current = feed.rawSeq
       if (authGen() !== feed.signedIn) return
       const at = feed.fetchedAt || Date.now()
-      const running = feed.raw.filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
+      const running = feed.raw.filter((x) => !x.observed && !x.id.startsWith('obs_') && isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
       setSessions(inPlace(running))
     }
   }, [feed])
@@ -614,9 +614,19 @@ export function TerminalTabs({ current }: { current: string }) {
   const [renaming, setRenaming] = useState<SessionInfo | null>(null)
   const [hasHosts, setHasHosts] = useState<boolean | null>(null)
   const hasHostsRef = useRef<boolean | null>(null)
+  const [discoveredShells, setDiscoveredShells] = useState<DiscoveredShell[]>([])
+  const [attachingShellKey, setAttachingShellKey] = useState<string | null>(null)
   const homeState = terminalsHomeViewState(sessions, !!initialError)
   useEffect(() => {
     if (current !== TERMINALS || homeState !== 'empty') return
+    let cancelled = false
+    void api<{ shells: DiscoveredShell[] }>('GET', '/api/discovered-shells')
+      .then((res) => {
+        if (!cancelled && Array.isArray(res?.shells)) {
+          setDiscoveredShells(res.shells)
+        }
+      })
+      .catch(() => {})
     const ctl = createLoadRetryController<unknown[]>({
       load: (signal) => api<unknown[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
       hasData: () => hasHostsRef.current !== null,
@@ -632,8 +642,40 @@ export function TerminalTabs({ current }: { current: string }) {
     })
     const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
     ctl.trigger()
-    return () => unbind()
+    return () => {
+      cancelled = true
+      unbind()
+    }
   }, [current, homeState])
+
+  const attachDiscoveredShell = useCallback(
+    async (sh: DiscoveredShell) => {
+      if (sh.attached_session_id) {
+        navigate('/t/' + sh.attached_session_id)
+        return
+      }
+      const key = `${sh.host_id}|${sh.mux_kind}|${sh.socket_path ?? ''}|${sh.session_id ?? sh.session_name}`
+      setAttachingShellKey(key)
+      try {
+        const h = await api<Host>('GET', `/api/hosts/${sh.host_id}`)
+        const open: OpenChoice =
+          sh.mux_kind === 'herdr'
+            ? { kind: 'herdr', name: sh.session_name === 'default' ? '' : sh.session_name }
+            : {
+                kind: 'tmux',
+                name: sh.session_name,
+                ...(sh.session_id ? { session_id: sh.session_id } : {}),
+                ...(sh.socket_path ? { tmux_socket: sh.socket_path } : {}),
+              }
+        connect(h, open)
+      } catch (e) {
+        toast(errorText(e), true)
+      } finally {
+        setAttachingShellKey((cur) => (cur === key ? null : cur))
+      }
+    },
+    [connect, toast],
+  )
 
   // Keep tab order, lastTerminal, and displayed names in sync immediately when
   // any terminal session is renamed (from the tab menu or the terminal menu).
@@ -690,6 +732,9 @@ export function TerminalTabs({ current }: { current: string }) {
           bar={bar}
           state={homeState}
           hasHosts={hasHosts}
+          discoveredShells={discoveredShells}
+          attachingShellKey={attachingShellKey}
+          onAttachShell={(sh) => void attachDiscoveredShell(sh)}
           errorText={initialError}
           onRetry={() => {
             setInitialError('')
@@ -1002,6 +1047,9 @@ function TerminalsHome({
   bar,
   state,
   hasHosts,
+  discoveredShells,
+  attachingShellKey,
+  onAttachShell,
   errorText: errMsg,
   onRetry,
   onNew,
@@ -1009,6 +1057,9 @@ function TerminalsHome({
   bar: React.ReactNode
   state: TerminalsHomeState
   hasHosts?: boolean | null
+  discoveredShells: DiscoveredShell[]
+  attachingShellKey: string | null
+  onAttachShell: (sh: DiscoveredShell) => void
   errorText?: string
   onRetry: () => void
   onNew: () => void
@@ -1062,6 +1113,31 @@ function TerminalsHome({
               <Server size={16} aria-hidden="true" />
               {t('agents.toHosts')}
             </button>
+            {discoveredShells.length > 0 && (
+              <section className="terms-discovered" aria-label={t('terms.discoveredShellsTitle')}>
+                <h2 className="terms-discovered-title">{t('terms.discoveredShellsTitle')}</h2>
+                <p className="terms-discovered-hint">{t('terms.discoveredShellsHint', { n: discoveredShells.length })}</p>
+                <ul className="terms-discovered-list">
+                  {discoveredShells.map((sh) => {
+                    const key = `${sh.host_id}|${sh.mux_kind}|${sh.socket_path ?? ''}|${sh.session_id ?? sh.session_name}`
+                    const label = sh.source_label || `${sh.mux_kind}:${sh.session_name}`
+                    const busy = attachingShellKey === key
+                    return (
+                      <li key={key} className="terms-discovered-item">
+                        <div className="terms-discovered-meta">
+                          <span className="terms-discovered-host">{sh.host_name}</span>
+                          <span className="terms-discovered-source">{label}</span>
+                          {sh.panes > 0 && <span className="terms-discovered-panes">{t('terms.discoveredShellPanes', { n: sh.panes })}</span>}
+                        </div>
+                        <button type="button" className="btn btn-ghost terms-discovered-btn" disabled={busy} onClick={() => onAttachShell(sh)}>
+                          {sh.attached_session_id ? t('terms.discoveredShellOpen') : t('terms.discoveredShellAttach')}
+                        </button>
+                      </li>
+                    )
+                  })}
+                </ul>
+              </section>
+            )}
           </div>
         )}
       </div>

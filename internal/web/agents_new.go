@@ -335,7 +335,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	var sess *term.Session
 	var socket string
 	var targetTmuxSession string
-	if ts, err := s.terms.Get(currentUser(r).ID, r.PathValue("id")); err == nil && ts.CurrentPersistence() == "tmux" {
+	if ts, err := s.resolveWorkSession(currentUser(r).ID, r.PathValue("id")); err == nil && ts.CurrentPersistence() == "tmux" {
 		if b.Placement == "split" {
 			writeError(w, http.StatusConflict, "unsupported", "split subagent is only supported in herdr sessions")
 			return

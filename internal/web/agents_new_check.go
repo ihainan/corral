@@ -497,7 +497,7 @@ func (s *Server) apiCheckNewAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := currentUser(r)
-	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
+	sess, err := s.resolveWorkSession(u.ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return

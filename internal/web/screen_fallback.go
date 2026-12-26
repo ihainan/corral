@@ -1848,7 +1848,7 @@ func (s *Server) apiScreenFallback(w http.ResponseWriter, r *http.Request) {
 	var hostID int64
 	var hostName string
 	if sid := strings.TrimSpace(req.SessionID); sid != "" && s.terms != nil {
-		if sess, err := s.terms.Get(u.ID, sid); err == nil && sess != nil {
+		if sess, err := s.resolveWorkSession(u.ID, sid); err == nil && sess != nil {
 			hostID = sess.HostID
 			hostName = truncateUTF8Bytes(redactRefusalText(strings.TrimSpace(sess.HostName)), 255)
 		}

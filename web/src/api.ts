@@ -213,6 +213,39 @@ export interface SessionMetaNotice {
   no_mux?: boolean
 }
 
+export interface ObservedIdentity {
+  host_id: number
+  mux_kind: 'herdr' | 'tmux' | string
+  socket_path?: string
+  server_id?: string
+  session_id?: string
+  session_name?: string
+  session_dir?: string
+}
+
+export interface GitLandedInfo {
+  state: 'dirty' | 'ahead' | 'landed' | 'unknown'
+  branch?: string
+  base_branch?: string
+  ahead?: number
+  dirty_count?: number
+  checked_at: number
+}
+
+export interface DiscoveredShell {
+  host_id: number
+  host_name: string
+  mux_kind: 'herdr' | 'tmux'
+  session_name: string
+  session_id?: string
+  socket_path?: string
+  server_id?: string
+  session_dir?: string
+  source_label?: string
+  panes: number
+  attached_session_id?: string
+}
+
 export interface SessionInfo {
   id: string
   host_id: number
@@ -238,6 +271,9 @@ export interface SessionInfo {
   tmux_socket?: string // actual tmux socket recorded for this terminal ('' = default)
   no_mux?: boolean // plain shell opened because tmux/herdr is missing on the host
   ephemeral?: boolean // standalone /t ad-hoc SSH terminal (not backed by a saved host)
+  observed?: boolean // lightweight HostObserver session (zero PTY, zero ring buffer)
+  source_label?: string // human-readable multiplexer instance label (e.g. "herdr:default", "tmux:main")
+  identity_tuple?: ObservedIdentity // verified remote identity tuple for on-demand PTY attach
   display_name?: string // optional Corral display name (e.g. herdr alias or plain shell name)
   tmux_prefix?: string // detected tmux prefix key (e.g. "C-a", "M-a"); defaults to "C-b"
   preview_rev?: number // counts the screens windows sent (see SessionPreview)
@@ -944,6 +980,8 @@ export interface HerdrAgent {
   // Linked git worktree metadata resolved by the gateway in the background
   // (omitted for main checkouts, non-repos, or while unknown).
   worktree?: AgentWorktree
+  // Local-only (zero-network) git landed classification resolved by HostObserver.
+  git_landed?: GitLandedInfo
 }
 
 export interface ExitedAgentItem {
@@ -985,6 +1023,7 @@ export interface HerdrSummary {
   lost_reason?: string // optional reason (e.g. "streamlocal_prohibited")
   keys?: Record<string, string> // bindings the host's herdr config sets (the shortcut panel's)
   keys_unknown?: boolean // not read (yet, or it failed): the panel presses none of herdr's keys
+  git_landed_by_cwd?: Record<string, GitLandedInfo>
 }
 
 export interface TmuxSummary {
@@ -1004,6 +1043,7 @@ export interface TmuxSummary {
   fg_input_seq?: number
   lost?: boolean
   lost_at?: number
+  git_landed_by_cwd?: Record<string, GitLandedInfo>
 }
 
 export interface Forward {

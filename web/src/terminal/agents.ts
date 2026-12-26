@@ -3,6 +3,7 @@ import { api, authGen, onAuthChange, type HerdrAgent, type HerdrSummary, type Ho
 import type { ExitedAgentItem } from '../api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
 import { getPrefs, usePrefs } from '../prefs'
+import type { HostAgentsDeltaMsg } from './observerDeltaLogic'
 import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, watchPushHosts } from './pushEvents'
 import {
   AGENTS_COVER_GAIN_THROTTLE_MS,
@@ -652,6 +653,8 @@ export function forgetSessions() {
   listFailed = false
   persistedTitlesCache = null
   persistedTitlesCacheKey = ''
+  discoveredShellCountsByHost.clear()
+  shellCountListeners.forEach((f) => f())
   told()
   visibleHostListeners.forEach((f) => f())
 }
@@ -849,6 +852,105 @@ export function applySessionStatePush(msg: {
   listViewSeq++
   told()
   readSessionsFromPush()
+}
+
+const discoveredShellCountsByHost = new Map<number, number>()
+const shellCountListeners = new Set<() => void>()
+
+export function getTotalDiscoveredShellCount(): number {
+  let n = 0
+  for (const v of discoveredShellCountsByHost.values()) n += v
+  return n
+}
+
+export function useDiscoveredShellCount(): number {
+  const [n, setN] = useState(getTotalDiscoveredShellCount)
+  useEffect(() => {
+    const on = () => setN(getTotalDiscoveredShellCount())
+    shellCountListeners.add(on)
+    on()
+    return () => void shellCountListeners.delete(on)
+  }, [])
+  return n
+}
+
+function isObsSession(s: SessionInfo): boolean {
+  return s.observed === true || s.id.startsWith('obs_')
+}
+
+function obsCoveredByReal(obs: SessionInfo, real: SessionInfo): boolean {
+  if (obs.host_id !== real.host_id || obs.persistence !== real.persistence) return false
+  if (obs.persistence === 'tmux') {
+    const obsSid = obs.tmux_session_id || obs.identity_tuple?.session_id || (obs.meta?.t === 'tmux' ? obs.meta.session_id : '')
+    const realSid = real.tmux_session_id || (real.meta?.t === 'tmux' ? real.meta.session_id : '')
+    const obsSock = obs.identity_tuple?.socket_path || obs.tmux_socket || ''
+    const realSock = (real.meta?.t === 'tmux' ? real.meta.socket_path : '') || real.tmux_socket || ''
+    if (obsSid && realSid) {
+      if (obsSid !== realSid) return false
+      if (obsSock && realSock && obsSock !== realSock) return false
+      return true
+    }
+    return !!obs.mux_session && obs.mux_session === real.mux_session && obsSock === realSock
+  }
+  if (obs.persistence === 'herdr') {
+    const a = (obs.mux_session ?? '').trim() || 'default'
+    const b = (real.mux_session ?? '').trim() || 'default'
+    return a === b
+  }
+  return false
+}
+
+// Applies an incremental HostObserver `host_agents_delta` frame directly to
+// the in-memory session cache without triggering a GET /api/sessions refetch storm.
+export function applyHostAgentsDeltaPush(msg: {
+  t: 'host_agents_delta'
+  host: number
+  upserts?: unknown[]
+  removed?: string[]
+  shell_count?: number
+}) {
+  if (typeof msg.shell_count === 'number' && Number.isFinite(msg.shell_count)) {
+    const prev = discoveredShellCountsByHost.get(msg.host) ?? 0
+    if (prev !== msg.shell_count) {
+      if (msg.shell_count > 0) discoveredShellCountsByHost.set(msg.host, msg.shell_count)
+      else discoveredShellCountsByHost.delete(msg.host)
+      shellCountListeners.forEach((fn) => fn())
+    }
+  }
+  const delta: HostAgentsDeltaMsg = {
+    t: 'host_agents_delta',
+    host: msg.host,
+    upserts: Array.isArray(msg.upserts) ? (msg.upserts as SessionInfo[]) : [],
+    removed: Array.isArray(msg.removed) ? msg.removed : [],
+    shell_count: msg.shell_count,
+  }
+  const removed = new Set(delta.removed ?? [])
+  const next: SessionInfo[] = []
+  const byId = new Map<string, number>()
+  for (const s of rawList ?? []) {
+    if (removed.has(s.id) && isObsSession(s)) continue
+    byId.set(s.id, next.length)
+    next.push(s)
+  }
+  for (const u of delta.upserts ?? []) {
+    if (!u || typeof u.id !== 'string' || !u.id) continue
+    const idx = byId.get(u.id)
+    if (idx !== undefined) next[idx] = u
+    else {
+      byId.set(u.id, next.length)
+      next.push(u)
+    }
+  }
+  const reals = next.filter((s) => !isObsSession(s))
+  const patched = reals.length === 0 ? next : next.filter((s) => !isObsSession(s) || !reals.some((r) => obsCoveredByReal(s, r)))
+  serverRawList = patched
+  rawList = patched
+  lastList = withExpected(rawList)
+  observeHerdrGenerations(lastList)
+  listViewSeq++
+  listFailed = false
+  lastListError = null
+  told()
 }
 
 // A change asked for here and answered, shown at once — not when the next

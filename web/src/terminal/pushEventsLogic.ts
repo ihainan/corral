@@ -66,6 +66,14 @@ export interface PushApprovalReceiptMsg {
   receipt: PushApprovalReceipt
 }
 
+export interface PushHostAgentsDeltaMsg {
+  t: 'host_agents_delta'
+  host: number
+  upserts: Record<string, unknown>[]
+  removed: string[]
+  shell_count: number
+}
+
 export type PushServerMsg =
   | { t: 'convo'; session: string; pane: string }
   | { t: 'agents'; host: number }
@@ -74,6 +82,7 @@ export type PushServerMsg =
   | PushInPageAlertMsg
   | PushSessionStateMsg
   | PushApprovalReceiptMsg
+  | PushHostAgentsDeltaMsg
   | { t: 'pong' }
 
 export type ConvoRequestSource = 'push' | 'poll' | 'other'
@@ -216,6 +225,19 @@ export function parsePushMessage(raw: string): PushServerMsg | null {
             receipt.receipt_version = rec.receipt_version
           }
           return { t: 'approval_receipt', receipt }
+        }
+        return null
+      }
+      case 'host_agents_delta': {
+        if (typeof v.host === 'number' && Number.isFinite(v.host) && v.host > 0) {
+          const upserts = Array.isArray(v.upserts)
+            ? v.upserts.filter((x): x is Record<string, unknown> => !!x && typeof x === 'object' && typeof (x as Record<string, unknown>).id === 'string')
+            : []
+          const removed = Array.isArray(v.removed)
+            ? v.removed.filter((x): x is string => typeof x === 'string' && x.length > 0)
+            : []
+          const shellCount = typeof v.shell_count === 'number' && Number.isFinite(v.shell_count) && v.shell_count >= 0 ? v.shell_count : 0
+          return { t: 'host_agents_delta', host: v.host, upserts, removed, shell_count: shellCount }
         }
         return null
       }
@@ -495,6 +517,7 @@ export class PushEventClient {
   private inPageAlertListeners = new Set<(alert: PushInPageAlert) => void>()
   private sessionStateListeners = new Set<(msg: PushSessionStateMsg) => void>()
   private approvalReceiptListeners = new Set<(receipt: PushApprovalReceipt) => void>()
+  private hostAgentsDeltaListeners = new Set<(msg: PushHostAgentsDeltaMsg) => void>()
   private stateListeners = new Set<() => void>()
   private readonly createSocket: () => SocketLike
   private readonly isHidden: () => boolean
@@ -601,6 +624,11 @@ export class PushEventClient {
   onSessionState(fn: (msg: PushSessionStateMsg) => void): () => void {
     this.sessionStateListeners.add(fn)
     return () => void this.sessionStateListeners.delete(fn)
+  }
+
+  onHostAgentsDelta(fn: (msg: PushHostAgentsDeltaMsg) => void): () => void {
+    this.hostAgentsDeltaListeners.add(fn)
+    return () => void this.hostAgentsDeltaListeners.delete(fn)
   }
 
   onStateChange(fn: () => void): () => void {
@@ -770,6 +798,10 @@ export class PushEventClient {
         }
         case 'approval_receipt': {
           this.approvalReceiptListeners.forEach((fn) => fn(msg.receipt))
+          break
+        }
+        case 'host_agents_delta': {
+          this.hostAgentsDeltaListeners.forEach((fn) => fn(msg))
           break
         }
         case 'pong':

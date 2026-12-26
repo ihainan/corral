@@ -72,9 +72,10 @@ type tmuxSummary struct {
 	FocusedAgent  string           `json:"focused_agent,omitempty"`
 	FocusedCmd    string           `json:"focused_cmd,omitempty"`
 	ScanSeq       uint64           `json:"scan_seq,omitempty"`
-	FGInputSeq    uint64           `json:"fg_input_seq,omitempty"`
-	Lost          bool             `json:"lost,omitempty"`
-	LostAt        int64            `json:"lost_at,omitempty"`
+	FGInputSeq     uint64                    `json:"fg_input_seq,omitempty"`
+	Lost           bool                      `json:"lost,omitempty"`
+	LostAt         int64                     `json:"lost_at,omitempty"`
+	GitLandedByCwd map[string]*GitLandedInfo `json:"git_landed_by_cwd,omitempty"`
 }
 
 // tmuxPaneRecord is one row from the fixed read-only `tmux list-panes -a -F ...` query.

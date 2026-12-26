@@ -614,6 +614,9 @@ func (s *Server) Close() {
 		s.WaitReconnects(wctx)
 		wcancel()
 		s.tmuxWatch.shutdown()
+		if s.observer != nil {
+			s.observer.Close()
+		}
 		s.herdrCmds.close()
 		s.agentWorktrees.shutdown()
 		s.agentBodySearch.cancelAll()

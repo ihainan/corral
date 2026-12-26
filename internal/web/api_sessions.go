@@ -76,9 +76,13 @@ func (s *Server) apiListSessions(w http.ResponseWriter, r *http.Request) {
 	// page tells the app icon's count with it, ordered with the alerts'.
 	// X-Corral-Instance lets TerminalTabs notice a gateway restart even when
 	// every session restored under its preserved SessionID before the poll.
+	u := currentUser(r)
+	if s.observer != nil {
+		s.observer.EnsureUserObserved(u.ID)
+	}
 	w.Header().Set("X-Corral-Now", strconv.FormatInt(time.Now().UnixMicro(), 10))
 	w.Header().Set("X-Corral-Instance", instance)
-	writeJSONCompressed(w, r, http.StatusOK, s.terms.List(currentUser(r).ID))
+	writeJSONCompressed(w, r, http.StatusOK, s.listMergedSessions(u.ID))
 }
 
 func (s *Server) apiOpenSession(w http.ResponseWriter, r *http.Request) {
@@ -905,6 +909,10 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 // s.terms.Start call site (used by both saved-host opens and /t ad-hoc opens).
 func (s *Server) startTermSession(ctx context.Context, res *term.Reservation, u *store.User, h *store.Host, client *ssh.Client, opts term.StartOptions) (*term.Session, error) {
 	sess, err := s.terms.Start(ctx, res, u.ID, h.ID, h.Name, client, opts)
+	if err == nil && sess != nil && s.observer != nil && h != nil && h.ID > 0 {
+		s.observer.NotifyAttached(u.ID, h.ID)
+		s.observer.WakeHost(u.ID, h.ID)
+	}
 	return sess, err
 }
 
@@ -923,6 +931,9 @@ func (s *Server) applyHostKeyRotation(ctx context.Context, ownerID, hostID int64
 	s.forgetHostCode(ownerID, hostID)
 	s.permHooks.invalidateHostBackend(ownerID, hostID)
 	s.forgetThrough(ctx, ownerID, hostID)
+	if s.observer != nil {
+		s.observer.InvalidateHost(ownerID, hostID)
+	}
 }
 
 var (
@@ -1032,6 +1043,10 @@ func toHostKey(p *sshx.Pinned) *store.HostKey {
 func (s *Server) apiCloseSession(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	id := r.PathValue("id")
+	if strings.HasPrefix(id, "obs_") {
+		writeError(w, http.StatusConflict, "observed_session", "observed sessions cannot be closed; attach a terminal first")
+		return
+	}
 	if err := s.terms.Remove(u.ID, id); err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
@@ -1182,7 +1197,7 @@ func (s *Server) refreshTmuxPrefix(ctx context.Context, sess *term.Session) (pre
 // fails or times out).
 func (s *Server) apiSessionTmuxPrefix(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
+	sess, err := s.resolveWorkSession(u.ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
@@ -1266,7 +1281,7 @@ func (s *Server) apiSessionTmuxFocusPane(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	u := currentUser(r)
-	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
+	sess, err := s.resolveWorkSession(u.ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
@@ -3079,7 +3094,7 @@ func openSFTPWith[T any](ctx context.Context, c *ssh.Client, interactive bool, a
 
 func (s *Server) apiUpload(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
+	sess, err := s.resolveWorkSession(u.ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return

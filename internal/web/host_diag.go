@@ -1185,6 +1185,9 @@ func (s *Server) apiProbeHost(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	u := currentUser(r)
+	if s.observer != nil {
+		s.observer.WakeHost(u.ID, h.ID)
+	}
 
 	// Fast path: reuse an already-authenticated open terminal SSH connection
 	// for this host if its config still matches (also works for ask-password

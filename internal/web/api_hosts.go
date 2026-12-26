@@ -863,6 +863,9 @@ func (s *Server) updateHost(w http.ResponseWriter, r *http.Request, b *hostBody)
 		s.picks.dropHost(u.ID, h.ID)
 		s.retryReconnectNow(u.ID, h.ID)
 	}
+	if s.observer != nil {
+		s.observer.InvalidateHost(u.ID, h.ID)
+	}
 	s.audit(r, "host.update", hostTarget(h), map[string]any{"endpoint_changed": endpointChanged, "connection_changed": connChanged})
 	updated, _ := s.store.Host(bg, u.ID, h.ID)
 	s.enrichHosts(bg, u.ID, updated)
@@ -1018,6 +1021,9 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) {
 	s.waitAlerts.endPermHost(u.ID, h.ID)
 	s.ocBridgeNudge.forgetHost(u.ID, h.ID)
 	s.ocContested.forgetHost(h.ID)
+	if s.observer != nil {
+		s.observer.InvalidateHost(u.ID, h.ID)
+	}
 	s.terms.CloseHost(u.ID, h.ID, "host deleted")
 	if h.Auth == store.AuthPassword && h.CredentialID != nil {
 		_ = s.store.DeleteCredential(r.Context(), u.ID, *h.CredentialID)

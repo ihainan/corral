@@ -136,6 +136,9 @@ type herdrAgent struct {
 	// to lie inside a linked git worktree (omitted for main checkouts, non-repos,
 	// or while unknown).
 	Worktree *agentWorktree `json:"worktree,omitempty"`
+	// GitLanded carries the local-only (zero-network) git landed classification
+	// for Cwd ("dirty" | "ahead" | "landed" | "unknown"), populated by HostObserver.
+	GitLanded *GitLandedInfo `json:"git_landed,omitempty"`
 }
 
 // statusMark names a pane's status as herdr counts them: its terminal and
@@ -191,8 +194,9 @@ type herdrSummary struct {
 	// Keys: the bindings of herdr.KeyNames the host's config.toml sets
 	// (read when the watch began), for the shortcut panel's keys; until
 	// read, or if it could not be, KeysUnknown (none are pressed then).
-	Keys        map[string]string `json:"keys,omitempty"`
-	KeysUnknown bool              `json:"keys_unknown,omitempty"`
+	Keys           map[string]string         `json:"keys,omitempty"`
+	KeysUnknown    bool                      `json:"keys_unknown,omitempty"`
+	GitLandedByCwd map[string]*GitLandedInfo `json:"git_landed_by_cwd,omitempty"`
 	// Internal snapshot metadata populated by summarize() for monotonic exit
 	// reconciliation (never serialized).
 	snapEventSeq    uint64
@@ -3721,7 +3725,7 @@ func (s *Server) herdrConn(w http.ResponseWriter, r *http.Request, ctx context.C
 // for discovery (or watch/session termination) before returning herdr_unavailable.
 func (s *Server) herdrSessionWait(w http.ResponseWriter, r *http.Request, wait time.Duration) (*term.Session, string) {
 	u := currentUser(r)
-	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
+	sess, err := s.resolveWorkSession(u.ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return nil, ""

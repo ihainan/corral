@@ -336,7 +336,7 @@ func channelLost(err error) bool {
 // runningSession resolves the {id} of a file request to one of the user's
 // running sessions, or writes the error.
 func (s *Server) runningSession(w http.ResponseWriter, r *http.Request) (*term.Session, bool) {
-	sess, err := s.terms.Get(currentUser(r).ID, r.PathValue("id"))
+	sess, err := s.resolveWorkSession(currentUser(r).ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return nil, false

@@ -9,7 +9,8 @@ import { ComposerActionBtn } from '../terminal/ComposerActionBtn'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
 import { registerReloadBlocker } from '../leaveGuard'
 import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
-import { useConnect } from '../connect'
+import { estimateSize, useConnect } from '../connect'
+import { isObservedSession, observedSourceLabel } from '../terminal/observerDeltaLogic'
 import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState, pickHerdrReadyHosts, pickInstallHerdrTarget, pickPlainSessionHostIds, plainOnlyNeedsMuxInstall } from '../terminal/accessHint'
 import { filterWorkbenchSessions } from './m1HostAccessLogic'
 import { classifyMissingAgentView } from '../terminal/agentMissingState'
@@ -611,8 +612,12 @@ const whereOf = (e: Entry, hosts: number, title = '') => {
 // Its tab's name, where its workspace has more than one (one alone says nothing).
 const tabOf = (r: AgentRow) => ((r.a.tabs ?? 0) > 1 ? (r.a.tab_label ?? '') : '')
 const hostCount = (entries: Entry[]) => new Set(entries.map((e) => e.s.host_name)).size
-const sessionGroupOf = (e: Entry, all: SessionInfo[]) =>
-  sessionMuxKind(e.s) ? sessionOptionLabel(e.s) : `${e.s.host_name} · ${sessionWhich(e.s, all)}`
+const sessionGroupOf = (e: Entry, all: SessionInfo[]) => {
+  const base = sessionMuxKind(e.s) ? sessionOptionLabel(e.s) : `${e.s.host_name} · ${sessionWhich(e.s, all)}`
+  if (!isObservedSession(e.s)) return base
+  const src = observedSourceLabel(e.s)
+  return src ? `${e.s.host_name} · ${src} · ${t('observer.lightweightBadge')}` : `${base} · ${t('observer.lightweightBadge')}`
+}
 const legacySessionGroupOf = (e: Entry, all: SessionInfo[]) => `${e.s.host_name} · ${legacySessionWhich(e.s, all)}`
 
 // An agent not named yet (no title from its log or its pane): by the folder
@@ -8387,15 +8392,36 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const modEnter = isMac ? '⌘Return' : 'Ctrl+Enter'
   const sendKey = composerEnter === 'send' ? enterKey : modEnter
   const sendNowKey = sendNowShortcutLabel(isMac, composerEnter)
-  const terminalOf = (e: Entry) => () =>
+  const terminalOf = (e: Entry) => () => {
+    const targetPane = resolveOpenTerminalPane(e.pane, e.key === cur.key ? convo.bind?.pane : undefined)
+    const returnTo = chatAddress(e, exitedAgentsOn)
+    if (isObservedSession(e.s)) {
+      void api<SessionInfo>('POST', `/api/sessions/${encodeURIComponent(e.s.id)}/attach`, estimateSize())
+        .then((attached) => {
+          readSessionsNow()
+          navigate(
+            buildTerminalUrlFromChat(attached.id, {
+              pane: targetPane,
+              isHerdr: attached.persistence === 'herdr',
+              isTmux: attached.persistence === 'tmux',
+              returnTo,
+            }),
+          )
+        })
+        .catch((err) => {
+          toast(t('observer.attachFailed', { why: errorText(err) }), true)
+        })
+      return
+    }
     navigate(
       buildTerminalUrlFromChat(e.s.id, {
-        pane: resolveOpenTerminalPane(e.pane, e.key === cur.key ? convo.bind?.pane : undefined),
+        pane: targetPane,
         isHerdr: e.s.persistence === 'herdr',
         isTmux: e.s.persistence === 'tmux',
-        returnTo: chatAddress(e, exitedAgentsOn),
+        returnTo,
       }),
     )
+  }
   const openTerminal = terminalOf(cur)
   const curRevivePlan = useMemo(
     () =>

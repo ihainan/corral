@@ -419,6 +419,14 @@ func (s *Server) apiAdminPutSecurityPolicy(w http.ResponseWriter, r *http.Reques
 			s.forgetHostHerdrInstall(ref.OwnerID, ref.HostID)
 			s.forgetThrough(bg, ref.OwnerID, ref.HostID)
 			s.picks.dropHost(ref.OwnerID, ref.HostID)
+			if s.observer != nil {
+				s.observer.InvalidateHost(ref.OwnerID, ref.HostID)
+			}
+		}
+		for _, ref := range cleared.DownstreamHosts {
+			if s.observer != nil {
+				s.observer.InvalidateHost(ref.OwnerID, ref.HostID)
+			}
 		}
 		if b.DisconnectActiveSessions {
 			affected := make(map[[2]int64]bool, len(cleared.AffectedHosts)+len(cleared.DownstreamHosts))

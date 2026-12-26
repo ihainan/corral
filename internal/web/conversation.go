@@ -338,6 +338,21 @@ func convoLocateTmuxAllWithSocketAndExitsTokenSpecsCleanup(tmuxSocketPath string
 	return convoLocateWithSessionExitsTokenSpecsCleanup("tmux_all", "", "", "watch", "", "", "", tmuxSocketPath, withExits, readSpecs, deleteSpecs, keepTokens, allowOrphanCleanup)
 }
 
+// hostObserveProbeCommand builds the single merged read-only host observation
+// probe used by HostObserver when corrald is absent:
+//  1. Enumerates `herdr session list --json` (if installed).
+//  2. Discovers live tmux sockets from default socket, configuredTmuxSocket,
+//     and /proc/[0-9]*/environ TMUX=<socket_path>,<pid>,<idx> of active coding
+//     agent processes (never blind full-filesystem scanning), then lists panes
+//     on each unique socket.
+//  3. Runs the shared /proc coding-agent locate scan.
+func hostObserveProbeCommand(configuredTmuxSocket string) string {
+	if !isValidTmuxSocket(configuredTmuxSocket) {
+		configuredTmuxSocket = ""
+	}
+	return convoLocateWithSessionExitsTokenSpecsCleanup("host_observe", "", "", "watch", "", "", "", configuredTmuxSocket, true, nil, nil, nil, false)
+}
+
 // tmuxCheckPaneCommand performs a lightweight read-only check of one tmux
 // pane's server PID, session ID, TTY, and title without scanning /proc.
 func tmuxCheckPaneCommand(socketPath, tmuxName, boundID, boundServerPID, pane string) string {
@@ -548,7 +563,84 @@ func convoLocateWithSessionExitsTokenSpecsCleanup(mode, tmuxName, tmuxPane, time
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 mode=$1 times=$4 only=$5 sidwant=$6 pidwant=$7 tsock=$8
 ` + tmuxCmdHelperSh + `
-if [ "$mode" = tmux_all ]; then
+if [ "$mode" = host_observe ]; then
+  unset TMUX TMUX_PANE
+  us=$(printf '\037')
+  if command -v herdr >/dev/null 2>&1; then
+    hj=$(herdr session list --json 2>/dev/null | head -c 65536)
+    [ -n "$hj" ] && printf 'obsherdr=%s\0' "$hj"
+  else
+    printf 'obsherdr_missing=1\0'
+  fi
+  if command -v tmux >/dev/null 2>&1; then
+    _obs_seen_socks=""
+    _obs_all_tp=""
+    _obs_trunc=0
+    _obs_add_sock() {
+      _s="$1"
+      _rs=""
+      case "$_s" in
+        '') _rs=$(tmux -u display-message -p '#{socket_path}' 2>/dev/null | head -n 1) ;;
+        /*) _rs=$(tmux -u -S "$_s" display-message -p '#{socket_path}' 2>/dev/null | head -n 1) ;;
+        *)  _rs=$(tmux -u -L "$_s" display-message -p '#{socket_path}' 2>/dev/null | head -n 1) ;;
+      esac
+      [ -n "$_rs" ] || return 0
+      case "
+$_obs_seen_socks
+" in
+        *"
+$_rs
+"*) return 0 ;;
+      esac
+      _obs_seen_socks="$_obs_seen_socks
+$_rs"
+      case "$_s" in
+        '') _one=$(tmux -u list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}` + deadFmt + `${us}#{?@corral_ephemeral,1,0}${us}#{host_short}` + startTimeFmt + `${us}#{pane_title}" 2>/dev/null) ;;
+        /*) _one=$(tmux -u -S "$_s" list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}` + deadFmt + `${us}#{?@corral_ephemeral,1,0}${us}#{host_short}` + startTimeFmt + `${us}#{pane_title}" 2>/dev/null) ;;
+        *)  _one=$(tmux -u -L "$_s" list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}` + deadFmt + `${us}#{?@corral_ephemeral,1,0}${us}#{host_short}` + startTimeFmt + `${us}#{pane_title}" 2>/dev/null) ;;
+      esac
+      [ -n "$_one" ] || return 0
+      if [ -n "$_obs_all_tp" ]; then
+        _obs_all_tp="$_obs_all_tp
+$_one"
+      else
+        _obs_all_tp="$_one"
+      fi
+      if [ "$(printf '%s' "$_obs_all_tp" | wc -c)" -gt 262144 ]; then
+        _obs_trunc=1
+      fi
+    }
+    _obs_add_sock ""
+    [ -n "$tsock" ] && _obs_add_sock "$tsock"
+    if [ -r /proc/self/stat ]; then
+      for _pd in /proc/[0-9]*; do
+        [ -O "$_pd" ] || continue
+        [ -r "$_pd/comm" ] && [ -r "$_pd/environ" ] || continue
+        IFS= read -r _pc <"$_pd/comm" 2>/dev/null || continue
+        _is_ag=0
+        case "$_pc" in
+          claude|codex|agy|antigravity|opencode|devin|pi) _is_ag=1 ;;
+          node|bun) grep -q 'claude' "$_pd/cmdline" 2>/dev/null && _is_ag=1 ;;
+          [0-9]*.[0-9]*) case $(readlink "$_pd/exe" 2>/dev/null) in */claude/*) _is_ag=1 ;; esac ;;
+        esac
+        [ "$_is_ag" = 1 ] || continue
+        _tm=$(tr '\0\n' '\n\001' <"$_pd/environ" 2>/dev/null | sed -n 's/^TMUX=//p' | head -n 1)
+        _sp=${_tm%%,*}
+        case "$_sp" in
+          /*) [ -S "$_sp" ] && _obs_add_sock "$_sp" ;;
+        esac
+        [ "$_obs_trunc" = 1 ] && break
+      done
+    fi
+    if [ "$_obs_trunc" = 1 ]; then
+      printf 'tmuxpanes_err=truncated\0'
+    elif [ -n "$_obs_all_tp" ]; then
+      printf '` + panesKey + `=%s\0' "$_obs_all_tp"
+    else
+      printf '` + panesKey + `=\0'
+    fi
+  fi
+elif [ "$mode" = tmux_all ]; then
   unset TMUX TMUX_PANE
   us=$(printf '\037')
   if tp=$(tcmd list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}` + deadFmt + `${us}#{?@corral_ephemeral,1,0}${us}#{host_short}` + startTimeFmt + `${us}#{pane_title}" 2>/dev/null); then
@@ -662,7 +754,7 @@ rec() { # pid start fg procstart sid log agent [via]
   fi
   _sn_line=
   [ -n "$_rec_sname" ] && _sn_line="sname=$_rec_sname$nl"
-  if [ "$mode" = tmux_all ]; then
+  if [ "$mode" = tmux_all ] || [ "$mode" = host_observe ]; then
     printf 'pid=%s\nstart=%s\nbtime=%s\nhz=%s\nfg=%s\nprocstart=%s\nsid=%s\nlog=%s\nlogmtime=%s\nlogts=%s\ntty=%s\ncwd=%s\nanc=%s\nagent=%s\nvia=%s\nep=%s\nauth=%s\nac=%s\nprocstatus=%s\nwaitingfor=%s\nlogstate=%s\n%s%s\0' "$1" "$2" "$btime" "$hz" "$3" "$4" "$5" "$6" "$lw" "$lt" "$tty" "$cwd" "$anc" "$7" "${8-}" "$ep" "$auth" "$ac" "$_rec_pst" "$_rec_pwf" "$_rec_lst" "$_sn_line" "$env"
     _rec_sname= _rec_pst= _rec_pwf= _rec_lst=
   else
@@ -775,7 +867,7 @@ emit_claude() { # pid sessionfile cfgdir
   # "name" key anywhere in the JSON; Claude Code's sessions/<pid>.json currently
   # has no nested object containing a "name" field.
   json_str_esc name; clip_sname; _rec_sname=$v
-  if [ "$mode" = tmux_all ]; then
+  if [ "$mode" = tmux_all ] || [ "$mode" = host_observe ]; then
     json_str status; _rec_pst=$v
     json_str waitingFor; _rec_pwf=$v
   fi
@@ -959,7 +1051,7 @@ meta_of() { head -n 1 "$1" 2>/dev/null | head -c 8192 | awk 'match($0, /"payload
 # write silence window).
 codex_turn_state() {
   _cts=
-  [ "$mode" = tmux_all ] && [ -f "$1" ] || return 0
+  { [ "$mode" = tmux_all ] || [ "$mode" = host_observe ]; } && [ -f "$1" ] || return 0
   _cts=$(tail -c 65536 "$1" 2>/dev/null | awk '
     /"type"[ ]*:[ ]*"event_msg"/ {
       ts = ""
@@ -998,7 +1090,7 @@ for d in $codexes; do
     case $l in ''|*"$nl"*) continue;; "$cxhome"/sessions/*/rollout-*.jsonl) ;; *) continue;; esac
     codex_subagent "$l" && continue
     codex_turn_state "$l"
-    if [ "$mode" = tmux_all ]; then
+    if [ "$mode" = tmux_all ] || [ "$mode" = host_observe ]; then
       printf 'cand=%s\ncandcwd=%s\ncandts=%s\ncandmtime=%s\ncandfork=%s\ncandstate=%s\0' "$l" "$(meta_of "$l" cwd)" "$(meta_of "$l" timestamp)" "$(stat -c %Y "$l" 2>/dev/null)" "$(meta_of "$l" forked_from_id)" "$_cts"
     else
       printf 'cand=%s\ncandcwd=%s\ncandts=%s\ncandmtime=%s\ncandfork=%s\0' "$l" "$(meta_of "$l" cwd)" "$(meta_of "$l" timestamp)" "$(stat -c %Y "$l" 2>/dev/null)" "$(meta_of "$l" forked_from_id)"
@@ -1042,7 +1134,7 @@ for d in $codexes; do
   fi
   stat_of "$pid" || continue
   _rec_lst=
-  if [ "$mode" = tmux_all ] && [ -n "$log" ]; then
+  if { [ "$mode" = tmux_all ] || [ "$mode" = host_observe ]; } && [ -n "$log" ]; then
     codex_turn_state "$log"
     _rec_lst=$_cts
   fi
@@ -1433,6 +1525,8 @@ type convoLocated struct {
 	hostNow                        int64                          // the host's clock when it was looked at, unix milliseconds (0: not known)
 	bootID                         string                         // Linux /proc/sys/kernel/random/boot_id when available
 	resumeOf                       map[int64]string               // ("codex resume <id>": by pid, the conversation each was started at)
+	obsHerdrRaw                    string                         // (host_observe `herdr session list --json` output)
+	obsHerdrMissing                bool                           // (host_observe herdr not installed)
 }
 
 // now: the host's clock when it was looked at (to the end of its second),
@@ -1539,6 +1633,14 @@ func parseConvoLocate(out string) (l convoLocated) {
 		}
 		if rec == "panemissing=1" {
 			l.paneMissing = true
+			continue
+		}
+		if rec == "obsherdr_missing=1" {
+			l.obsHerdrMissing = true
+			continue
+		}
+		if v, ok := strings.CutPrefix(rec, "obsherdr="); ok {
+			l.obsHerdrRaw = v
 			continue
 		}
 		if v, ok := strings.CutPrefix(rec, "tmuxpanes_err="); ok {

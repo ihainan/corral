@@ -630,6 +630,67 @@ func (h *eventHub) broadcastRawToUsers(userIDs []int64, payload []byte) {
 	}
 }
 
+// HasConnectedUser reports whether userID currently has at least one connected
+// /api/events/ws browser viewer.
+func (h *eventHub) HasConnectedUser(userID int64) bool {
+	if h == nil || userID <= 0 {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return false
+	}
+	return len(h.byUser[userID]) > 0
+}
+
+// BroadcastHostAgentsDelta pushes incremental HostObserver changes for hostID
+// over /api/events/ws so the frontend patches its in-memory session list
+// without triggering a full GET /api/sessions refetch storm.
+func (h *eventHub) BroadcastHostAgentsDelta(userID, hostID int64, upserts []term.Info, removed []string, shellCount int) {
+	if h == nil || userID <= 0 || hostID <= 0 {
+		return
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	subs := make([]*eventSub, 0, len(h.byUser[userID]))
+	for sub := range h.byUser[userID] {
+		subs = append(subs, sub)
+	}
+	h.mu.Unlock()
+	if len(subs) == 0 {
+		return
+	}
+	if upserts == nil {
+		upserts = []term.Info{}
+	}
+	if removed == nil {
+		removed = []string{}
+	}
+	payload, err := json.Marshal(struct {
+		T          string      `json:"t"`
+		Host       int64       `json:"host"`
+		Upserts    []term.Info `json:"upserts"`
+		Removed    []string    `json:"removed"`
+		ShellCount int         `json:"shell_count"`
+	}{
+		T:          "host_agents_delta",
+		Host:       hostID,
+		Upserts:    upserts,
+		Removed:    removed,
+		ShellCount: shellCount,
+	})
+	if err != nil {
+		return
+	}
+	for _, sub := range subs {
+		sub.trySendHint(payload)
+	}
+}
+
 // BroadcastSessionState pushes a session's state transition (e.g. reconnecting
 // progress, reattach back to running, or final ended state) to every connected
 // /api/events/ws tab for userID, independent of corrald host coverage.
@@ -1081,7 +1142,7 @@ func (h *eventHub) onDeferredWake(bk convoBindKey, entry *deferredWakeEntry, gen
 
 	// Verify session is still running outside h.mu (matching HandleAgentChanged).
 	if h.s != nil && h.s.terms != nil {
-		sess, err := h.s.terms.Get(ownerID, sessionID)
+		sess, err := h.s.resolveWorkSession(ownerID, sessionID)
 		if err != nil || sess == nil || sess.State() != term.StateRunning {
 			h.mu.Lock()
 			if cur := h.bindings[bk]; cur != nil && cur.ownerID == ownerID && cur.hostID == hostID {
@@ -1423,7 +1484,7 @@ func (h *eventHub) HandleAgentChanged(hostIDs []int64, ev proto.AgentChangedEven
 	var staleKeys []convoBindKey
 	for _, b := range bindings {
 		if h.s != nil && h.s.terms != nil {
-			sess, err := h.s.terms.Get(b.ownerID, b.sessionID)
+			sess, err := h.s.resolveWorkSession(b.ownerID, b.sessionID)
 			if err != nil || sess == nil || sess.State() != term.StateRunning {
 				staleKeys = append(staleKeys, convoBindKey{sessionID: b.sessionID, pane: b.pane})
 				continue
@@ -1859,6 +1920,9 @@ func (s *Server) apiEventsSocket(w http.ResponseWriter, r *http.Request) {
 	sub := newEventSub(u.ID)
 	s.events.addSub(sub)
 	defer s.events.removeSub(sub)
+	if s.observer != nil {
+		s.observer.WakeUserViewers(u.ID)
+	}
 
 	// Always send initial coverage snapshot upon connect.
 	s.events.sendCoverIfChanged(sub, true)

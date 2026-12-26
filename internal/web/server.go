@@ -77,24 +77,25 @@ type Server struct {
 	static        fs.FS
 
 	herdrSocks               herdrSockets
-	herdrCmds                cmdHostHub         // shared per-host herdr background-command scanner (herdr_bgcmd.go)
-	tmuxWatch                tmuxWatchManager   // shared per-host tmux per-pane watcher (tmux_watch.go)
-	herdrSeenSync            sync.Map           // herdr server key → *sync.Mutex (serializes Chat→CLI seen focus sync)
-	paneAttaches             paneAttachSlots    // active single-pane PTY attaches per SSH client/terminal (api_pane_ws.go)
-	gitCalls                 gitCalls           // the session card's git state, per folder (git_info.go)
-	agentWorktrees           agentWorktreeCache // background read-only git worktree recognition per (owner, host, dir) (agent_worktree.go)
-	codexPanes               codexPaneLooks     // what each herdr server's Codex panes run, looked at shortly (codex_panes.go)
-	codexThreadLooks         sync.Map           // session id → a look begun for cmdSession (herdr_bgcmd.go)
-	convoClaimed             convoClaims        // (which Codex each conversation was found to be of)
-	ocContested              ocContests         // (folders where two OpenCodes ran at once)
-	herdrTimes               herdrServers       // when each herdr server's agents last changed (shared by its watchers)
-	replies                  paneReplies        // answers to agents in herdr panes
-	countdowns               screenCountdowns   // remembered countdown prompt digests for host-side replycd gate
-	lookCountdowns           screenCountdowns   // remembered live panel-screen countdown digests for lookcd / herdr panel gate
-	semScreens               semScreenStore     // remembered semantic prompt + tool_use instance per screen digest
-	codexScreens             codexScreenStore   // remembered Codex prompt screens per digest for resize-tolerant reply verification
-	permHooks                permHookStore      // pending & recently resolved structured permission requests
-	codexPerms               codexPermWatcher   // active Corral-known Codex threads synced to corrald
+	herdrCmds                cmdHostHub           // shared per-host herdr background-command scanner (herdr_bgcmd.go)
+	tmuxWatch                tmuxWatchManager     // shared per-host tmux per-pane watcher (tmux_watch.go)
+	observer                 *hostObserverManager // per-host multi-instance herdr+tmux auto-discovery (host_observer.go)
+	herdrSeenSync            sync.Map             // herdr server key → *sync.Mutex (serializes Chat→CLI seen focus sync)
+	paneAttaches             paneAttachSlots      // active single-pane PTY attaches per SSH client/terminal (api_pane_ws.go)
+	gitCalls                 gitCalls             // the session card's git state, per folder (git_info.go)
+	agentWorktrees           agentWorktreeCache   // background read-only git worktree recognition per (owner, host, dir) (agent_worktree.go)
+	codexPanes               codexPaneLooks       // what each herdr server's Codex panes run, looked at shortly (codex_panes.go)
+	codexThreadLooks         sync.Map             // session id → a look begun for cmdSession (herdr_bgcmd.go)
+	convoClaimed             convoClaims          // (which Codex each conversation was found to be of)
+	ocContested              ocContests           // (folders where two OpenCodes ran at once)
+	herdrTimes               herdrServers         // when each herdr server's agents last changed (shared by its watchers)
+	replies                  paneReplies          // answers to agents in herdr panes
+	countdowns               screenCountdowns     // remembered countdown prompt digests for host-side replycd gate
+	lookCountdowns           screenCountdowns     // remembered live panel-screen countdown digests for lookcd / herdr panel gate
+	semScreens               semScreenStore       // remembered semantic prompt + tool_use instance per screen digest
+	codexScreens             codexScreenStore     // remembered Codex prompt screens per digest for resize-tolerant reply verification
+	permHooks                permHookStore        // pending & recently resolved structured permission requests
+	codexPerms               codexPermWatcher     // active Corral-known Codex threads synced to corrald
 	ocBridgeNudge            openCodeBridgeNudger
 	verifyOCSessionLiveFn    func(ctx context.Context, sess *term.Session, pane, wantSID string) error // test-only override
 	replyRefusals            replyRefusalStore                                                         // bounded async worker for DB-backed answer-card refusal evidence (admin only)
@@ -291,6 +292,8 @@ func New(d Deps) *Server {
 	s.startScreenFallbackWorker()
 	s.initReconnects()
 	s.events = newEventHub(s)
+	s.observer = newHostObserverManager(s)
+	s.observer.Begin()
 	s.herdrCmds.setViewer(s.events.HasActiveHostViewer)
 	s.events.SetOnHostViewerActive(s.herdrCmds.onViewerActive)
 	s.auth.SetLocalLogin(s.cfg.LocalLogin)
@@ -328,7 +331,7 @@ func New(d Deps) *Server {
 		if sessionID == "" {
 			return false
 		}
-		sess, err := s.terms.Get(user, sessionID)
+		sess, err := s.resolveWorkSession(user, sessionID)
 		return err != nil || !sessRunning(sess)
 	}
 	s.terms.SetReconnectWindow(s.cfg.EffectiveReconnectWindow())
@@ -351,6 +354,9 @@ func New(d Deps) *Server {
 		s.broadcastSessionState(sess)
 		s.events.ForgetSession(sess.ID)
 		s.tabEnded(sess)
+		if s.observer != nil {
+			s.observer.NotifyAttached(sess.OwnerID, sess.HostID)
+		}
 		if prevEnd != nil {
 			prevEnd(sess, state, d)
 		}
@@ -381,6 +387,9 @@ func New(d Deps) *Server {
 		}
 		s.dropCorraldUser(userID)
 		s.reconcileCorraldWatchForUser(userID)
+		if s.observer != nil {
+			s.observer.ForgetUser(userID)
+		}
 		s.terms.CloseUser(userID, "access revoked")
 	}
 	prevDisabled := s.auth.OnUserDisabled
@@ -487,6 +496,7 @@ func (s *Server) registerRoutes() {
 	s.handle("DELETE /api/hosts/{id}", SignedIn, s.apiDeleteHost)
 	s.handle("GET /api/hosts/{id}/hostkey", SignedIn, s.apiGetHostKey)
 	s.handle("POST /api/hosts/{id}/probe", SignedIn, s.apiProbeHost)
+	s.handle("GET /api/hosts/{id}/discovered-sessions", SignedIn, s.apiHostDiscoveredSessions)
 	s.handle("PUT /api/hosts/{id}/install-hints", SignedIn, s.apiSetHostInstallHints)
 	s.handle("GET /api/hosts/{id}/install-herdr", SignedIn, s.apiGetHerdrInstall)
 	s.handle("POST /api/hosts/{id}/install-herdr", SignedIn, s.apiInstallHerdr)
@@ -497,6 +507,7 @@ func (s *Server) registerRoutes() {
 	s.handle("DELETE /api/credentials/{id}", SignedIn, s.apiDeleteCredential)
 
 	s.handle("GET /api/sessions", SignedIn, s.apiListSessions)
+	s.handle("GET /api/discovered-shells", SignedIn, s.apiListDiscoveredShells)
 	if s.exitedAgentsEnabled() {
 		s.handle("GET /api/exited-agents", SignedIn, s.apiListExitedAgents)
 		s.handle("POST /api/exited-agents/seen", SignedIn, s.apiExitedAgentSeen)
@@ -504,6 +515,7 @@ func (s *Server) registerRoutes() {
 		s.handle("POST /api/exited-agents/dismiss", SignedIn, s.apiExitedAgentDismiss)
 	}
 	s.handle("POST /api/sessions", SignedIn, s.apiOpenSession)
+	s.handle("POST /api/sessions/{id}/attach", SignedIn, s.apiAttachSession)
 	s.handle("POST /api/adhoc/sessions", SignedIn, s.apiOpenAdhocSession)
 	s.handle("PUT /api/sessions/{id}/name", SignedIn, s.apiRenameSession)
 	s.handle("POST /api/sessions/{id}/reconnect", SignedIn, s.apiReconnectSession)

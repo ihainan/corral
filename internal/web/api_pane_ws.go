@@ -223,7 +223,7 @@ func (f *paneFlow) ack(n int64) {
 // attach already owns the same pane so the browser can fall back cleanly.
 func (s *Server) apiPaneSocket(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
+	sess, err := s.resolveWorkSession(u.ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return

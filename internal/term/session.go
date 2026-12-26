@@ -16,8 +16,11 @@ package term
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strconv"
@@ -60,7 +63,105 @@ var (
 	ErrInputBusy           = errors.New("the host is not reading input")
 	ErrTooManyViewers      = errors.New("too many open windows for this session")
 	ErrTmuxSessionMismatch = errors.New("tmux session changed before attach")
+	ErrObservedSession     = errors.New("session is observed-only; attach terminal first")
 )
+
+// ObservedIdentity is the unique internal identity tuple for a remotely
+// observed multiplexer session (host_id, mux_kind, socket_path, server_id,
+// session_id, session_name, session_dir) so two custom tmux sockets both
+// having a "main" session never collide.
+type ObservedIdentity struct {
+	HostID      int64  `json:"host_id"`
+	MuxKind     string `json:"mux_kind"`
+	SocketPath  string `json:"socket_path,omitempty"`
+	ServerID    string `json:"server_id,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
+	SessionName string `json:"session_name,omitempty"`
+	SessionDir  string `json:"session_dir,omitempty"`
+}
+
+// ObservedSessionSpec describes an observed-only multiplexer session discovered
+// by HostObserver without opening a remote PTY or allocating a 2 MiB ring buffer.
+type ObservedSessionSpec struct {
+	OwnerID         int64
+	HostID          int64
+	HostName        string
+	HostConfig      string
+	Persistence     string // "herdr" or "tmux"
+	MuxSession      string
+	TmuxSessionID   string
+	TmuxServerPID   string
+	TmuxSocketPath  string
+	TmuxSocket      string
+	HerdrSession    string
+	HerdrSocketPath string
+	HerdrSessionDir string
+	SourceLabel     string
+	DisplayName     string
+	IdentityTuple   ObservedIdentity
+	Client          *ssh.Client
+}
+
+// ObservedSessionID derives the deterministic session ID (`obs_<hostID>_<16hex>`)
+// from the canonical 5-tuple (hostID, muxKind, socketPath, serverID, sessionID).
+func ObservedSessionID(id ObservedIdentity) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s\x00%s\x00%s",
+		id.HostID, id.MuxKind, id.SocketPath, id.ServerID, id.SessionID)))
+	return fmt.Sprintf("obs_%d_%s", id.HostID, hex.EncodeToString(sum[:8]))
+}
+
+// NewObservedSession creates an observed-only *Session that carries ZERO
+// 2 MiB ring buffer, ZERO remote PTY, and ZERO Manager session quota.
+// Calling Write, Resize, Attach, or Subscribe on it returns ErrObservedSession.
+func NewObservedSession(spec ObservedSessionSpec) *Session {
+	idTuple := spec.IdentityTuple
+	if idTuple.HostID == 0 {
+		idTuple.HostID = spec.HostID
+	}
+	if idTuple.MuxKind == "" {
+		idTuple.MuxKind = spec.Persistence
+	}
+	if idTuple.SessionName == "" {
+		idTuple.SessionName = spec.MuxSession
+	}
+	idCopy := idTuple
+	now := time.Now()
+	s := &Session{
+		ID:              ObservedSessionID(idTuple),
+		OwnerID:         spec.OwnerID,
+		HostID:          spec.HostID,
+		HostName:        spec.HostName,
+		Created:         now,
+		HostConfig:      spec.HostConfig,
+		Persistence:     spec.Persistence,
+		TmuxSession:     spec.MuxSession,
+		TmuxSessionID:   spec.TmuxSessionID,
+		TmuxServerPID:   spec.TmuxServerPID,
+		TmuxSocketPath:  spec.TmuxSocketPath,
+		TmuxSocket:      spec.TmuxSocket,
+		HerdrSession:    spec.HerdrSession,
+		HerdrSocketPath: spec.HerdrSocketPath,
+		HerdrSessionDir: spec.HerdrSessionDir,
+		DisplayName:     spec.DisplayName,
+		Observed:        true,
+		SourceLabel:     spec.SourceLabel,
+		IdentityTuple:   &idCopy,
+		client:          spec.Client,
+		buf:             nil,
+		subs:            map[*Sub]struct{}{},
+		state:           StateRunning,
+		finished:        make(chan struct{}),
+		uploads:         make(chan struct{}, 2),
+	}
+	if spec.Persistence == "herdr" {
+		s.TmuxSession = ""
+		if s.HerdrSession == "" && spec.MuxSession != "" && spec.MuxSession != "default" {
+			s.HerdrSession = spec.MuxSession
+		}
+	}
+	s.lastActivity.Store(now.Unix())
+	return s
+}
 
 const maxInputRejectPreview = 512
 
@@ -201,6 +302,12 @@ type Info struct {
 	// Ephemeral is true for standalone /t ad-hoc SSH terminals that are not
 	// backed by a saved host or credential and are excluded from agent discovery.
 	Ephemeral bool `json:"ephemeral,omitempty"`
+	// Observed is true for lightweight HostObserver sessions (zero PTY, zero ring buffer).
+	Observed bool `json:"observed,omitempty"`
+	// SourceLabel is a human-readable multiplexer instance label (e.g. "herdr:default", "tmux:main").
+	SourceLabel string `json:"source_label,omitempty"`
+	// IdentityTuple carries the verified remote multiplexer identity for on-demand PTY attach.
+	IdentityTuple *ObservedIdentity `json:"identity_tuple,omitempty"`
 	// Optional Corral display name (used when the remote multiplexer does not
 	// support renaming sessions, e.g. herdr, or for plain shells).
 	DisplayName string `json:"display_name,omitempty"`
@@ -253,6 +360,9 @@ type Session struct {
 	DisplayName     string
 	NoMux           bool
 	Ephemeral       bool
+	Observed        bool
+	SourceLabel     string
+	IdentityTuple   *ObservedIdentity
 
 	client *ssh.Client
 	ssh    *ssh.Session
@@ -646,15 +756,82 @@ func (s *Session) Info() Info {
 	}
 	info := Info{ID: s.ID, HostID: s.HostID, HostName: s.HostName, State: s.state, CreatedAt: s.Created.Unix(),
 		Viewers: own, Watching: watching, Cols: s.cols, Rows: s.rows, Title: s.title, Recording: s.rec != nil && s.rec.Active(),
-		Persistence: s.Persistence, MuxSession: s.muxSession(), NoMux: s.NoMux, Ephemeral: s.Ephemeral, DisplayName: s.DisplayName,
+		Persistence: s.Persistence, MuxSession: s.muxSession(), NoMux: s.NoMux, Ephemeral: s.Ephemeral,
+		Observed: s.Observed, SourceLabel: s.SourceLabel, DisplayName: s.DisplayName,
 		TmuxPrefix: s.TmuxPrefix, Meta: append(json.RawMessage(nil), s.meta...), PreviewRev: s.prevRev,
 		ReconnectAttempt: s.reconnectAttempt, NextRetryAt: s.nextRetryAt, Reason: s.reason, ReasonCode: s.reasonCode}
+	if s.IdentityTuple != nil {
+		cp := *s.IdentityTuple
+		info.IdentityTuple = &cp
+	}
 	if s.Persistence == "tmux" {
 		info.TmuxSessionID = s.TmuxSessionID
 		sock := s.TmuxSocket
 		info.TmuxSocket = &sock
 	}
 	return info
+}
+
+// Meta returns a copy of the session's latest published side metadata.
+func (s *Session) Meta() []byte {
+	return s.CurrentMeta()
+}
+
+// HasRingBuffer reports whether this session allocated a terminal ring buffer.
+func (s *Session) HasRingBuffer() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf != nil
+}
+
+func (s *Session) bufEndLocked() uint64 {
+	if s.buf == nil {
+		return 0
+	}
+	return s.buf.end()
+}
+
+// SetClient updates the underlying SSH client pointer safely under mu without
+// closing the previous client (used by HostObserver when its shared SSH
+// transport reconnects).
+func (s *Session) SetClient(c *ssh.Client) {
+	s.mu.Lock()
+	s.client = c
+	s.mu.Unlock()
+}
+
+// CurrentMuxSession returns the session's active multiplexer session name safely.
+func (s *Session) CurrentMuxSession() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.muxSession()
+}
+
+// BoundTmuxID returns the bound immutable tmux #{session_id}, if known.
+func (s *Session) BoundTmuxID() string { return s.CurrentTmuxSessionID() }
+
+// BoundTmuxPID returns the bound tmux server PID, if known.
+func (s *Session) BoundTmuxPID() string {
+	pid, _ := s.CurrentTmuxServerIdentity()
+	return pid
+}
+
+// BoundTmuxSock returns the bound tmux runtime socket path, if known.
+func (s *Session) BoundTmuxSock() string {
+	_, sock := s.CurrentTmuxServerIdentity()
+	return sock
+}
+
+// BoundHerdrSock returns the bound herdr socket path, if known.
+func (s *Session) BoundHerdrSock() string {
+	sock, _ := s.CurrentHerdrIdentity()
+	return sock
+}
+
+// BoundHerdrDir returns the bound herdr session directory, if known.
+func (s *Session) BoundHerdrDir() string {
+	_, dir := s.CurrentHerdrIdentity()
+	return dir
 }
 
 type winSeq struct {
@@ -723,7 +900,7 @@ func (s *Session) stateEventLocked() Event {
 		ExitCode:    s.exitCode,
 		Reason:      s.reason,
 		ReasonCode:  s.reasonCode,
-		Offset:      s.buf.end(),
+		Offset:      s.bufEndLocked(),
 		ConnGen:     s.connGen,
 		Attempt:     s.reconnectAttempt,
 		NextRetryAt: s.nextRetryAt,
@@ -1067,6 +1244,12 @@ func (s *Session) Attach(fromOffset uint64, haveOffset bool) (sub *Sub, backlog 
 	return s.AttachAs("", fromOffset, haveOffset)
 }
 
+// Subscribe is an alias for Attach. Calling it on an Observed session returns
+// ErrObservedSession.
+func (s *Session) Subscribe(fromOffset uint64, haveOffset bool) (sub *Sub, backlog []byte, start uint64, reset bool, ev *Event, err error) {
+	return s.Attach(fromOffset, haveOffset)
+}
+
 // AttachAs is Attach for the browser window named viewer (the same name on
 // each of its connections); "" stands for a viewer of its own.
 func (s *Session) AttachAs(viewer string, fromOffset uint64, haveOffset bool) (sub *Sub, backlog []byte, start uint64, reset bool, ev *Event, err error) {
@@ -1083,6 +1266,9 @@ func (s *Session) AttachWatcher(user int64, fromOffset uint64, haveOffset bool) 
 func (s *Session) attach(viewer string, watcher int64, fromOffset uint64, haveOffset bool) (sub *Sub, backlog []byte, start uint64, reset bool, ev *Event, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.Observed || s.buf == nil {
+		return nil, nil, 0, false, nil, ErrObservedSession
+	}
 	var g *grant
 	if watcher != 0 {
 		if g = s.grants[watcher]; g == nil {
@@ -1400,6 +1586,10 @@ func (s *Session) Write(ctx context.Context, p []byte) error {
 // and returns (sent, err) so the caller knows the exact unsent suffix p[sent:].
 func (s *Session) WriteFrom(ctx context.Context, from *Sub, expectedGen uint64, p []byte) (int, error) {
 	s.mu.Lock()
+	if s.Observed {
+		s.mu.Unlock()
+		return 0, ErrObservedSession
+	}
 	if s.state == StateReconnecting {
 		s.mu.Unlock()
 		return 0, ErrReconnecting
@@ -1511,6 +1701,9 @@ const maxCols, maxRows = 1000, 500 // the largest size accepted
 // so it knows its request was handled and whether it is the one in charge.
 // An invalid size changes nothing, but is answered like any request.
 func (s *Session) ResizeFrom(from *Sub, seq int64, take bool, cols, rows int) error {
+	if s.Observed {
+		return ErrObservedSession
+	}
 	valid := cols >= 2 && rows >= 1 && cols <= maxCols && rows <= maxRows
 	s.sizeMu.Lock()
 	defer s.sizeMu.Unlock()
@@ -1852,24 +2045,26 @@ func (s *Session) endWithOptions(gen uint64, onlyReconnecting bool, state string
 	if ends {
 		s.ends.Add(1)
 	}
-	ev := Event{State: state, ExitCode: code, Reason: reason, ReasonCode: reasonCode, Offset: s.buf.end(), ConnGen: s.connGen}
+	ev := Event{State: state, ExitCode: code, Reason: reason, ReasonCode: reasonCode, Offset: s.bufEndLocked(), ConnGen: s.connGen}
 	s.broadcastEventLocked(ev, true)
 	s.subs = map[*Sub]struct{}{}
 	if s.rec != nil {
 		s.rec.Close() // output after this point reaches nobody
 	}
+	observed := s.Observed
 	s.mu.Unlock()
 	// Before closing s.finished (which triggers watcher teardown) and closing the
 	// SSH client on a clean remote exit (StateExited), give the gateway a brief
 	// chance to inspect live tmux panes and read any session-owned exit-status
 	// token files over the still-open transport.
-	if state == StateExited && oldClient != nil && s.onBeforeClose != nil {
+	if !observed && state == StateExited && oldClient != nil && s.onBeforeClose != nil {
 		s.onBeforeClose(s, state, oldClient)
 	}
 	close(s.finished)
 	// The connection first: closing it cannot block, and it makes the channel
 	// close below fail fast instead of waiting on a stalled transport.
-	if oldClient != nil {
+	// Observed sessions borrow a shared HostObserver client and must never close it.
+	if !observed && oldClient != nil {
 		sshx.SetBusyObserver(oldClient, nil)
 		oldClient.Close()
 	}
