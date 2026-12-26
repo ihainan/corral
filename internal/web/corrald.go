@@ -624,24 +624,6 @@ func (s *Server) apiRetryHostCorrald(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, op)
 }
 
-// hasActiveCorraldAuth reports whether hostID currently has an active corrald
-// authorization that could be carried over on SSH host key rotation.
-func (s *Server) hasActiveCorraldAuth(ctx context.Context, ownerID, hostID int64) bool {
-	if s.corrald == nil || !s.corrald.Available() {
-		return false
-	}
-	ch, err := s.store.CorraldHost(ctx, ownerID, hostID)
-	if err != nil {
-		return false
-	}
-	switch ch.State {
-	case "", gw.StateOff, gw.StateRebind, gw.StateRemoving, gw.StateRemovePending:
-		return false
-	default:
-		return true
-	}
-}
-
 // hasCorraldAuthForRotation reports whether hostID has a corrald authorization
 // tied to expectedFP (including a host just frozen into rebind on key mismatch)
 // so host-key-change confirmation dialogs know whether to offer rebind vs freeze.

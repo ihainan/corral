@@ -101,15 +101,13 @@ type paneHubFrame struct {
 }
 
 type paneHubViewer struct {
-	id         uint64
-	readonlyQ  bool
-	state      string // "control", "readonly", "replaced"
-	initReplay []byte
-	initLease  []byte
-	flow       *paneFlow
-	out        chan paneHubFrame
-	cancel     context.CancelFunc
-	closed     atomic.Bool
+	id        uint64
+	readonlyQ bool
+	state     string // "control", "readonly", "replaced"
+	flow      *paneFlow
+	out       chan paneHubFrame
+	cancel    context.CancelFunc
+	closed    atomic.Bool
 }
 
 func newPaneHubViewer(id uint64, readonlyQ bool, cancel context.CancelFunc) *paneHubViewer {
