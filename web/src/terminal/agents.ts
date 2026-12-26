@@ -1190,6 +1190,7 @@ export function sessionAgents(
   s: SessionInfo,
   opts?: CountAgentsOpts,
 ): { waiting: number; working: number; done: number; lost: boolean } | null {
+  if (s.ephemeral || s.host_id <= 0) return null
   // (A herdr session herdr has said nothing of yet, as it starts: not known —
   // told so, not as all well — review b006ffd.)
   if (!isMuxSummary(s.meta)) return s.persistence === 'herdr' ? { waiting: 0, working: 0, done: 0, lost: true } : null

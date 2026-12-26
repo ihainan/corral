@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { CheckCircle2, ChevronRight, FileKey, KeyRound, PlugZap, TriangleAlert, Upload } from 'lucide-react'
+import { CheckCircle2, ChevronRight, FileKey, KeyRound, PlugZap, SquareTerminal, TriangleAlert, Upload } from 'lucide-react'
 import { api, ApiError, authGen, errorText, isActiveSessionState, onAuthChange, type Host, type HostCapabilities, type HostDiagnostics, type KeyCred, type SessionInfo } from '../api'
 import { registerDraftCheck } from '../leaveGuard'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
-import { useConnect } from '../connect'
+import { estimateSize, useConnect } from '../connect'
 import { useSession } from '../app'
 import { formatList, hasKey, relTime, t } from '../i18n'
 import { navigate, onNavigate } from '../router'
@@ -11,6 +11,7 @@ import { BackButton, CopyButton, Dialog, DialogHead, Field, LoadError, useToast 
 import { AppLink } from '../components/AppLink'
 import { checkText, clearFieldErrors, formatKeyOptionLabel, hasUnsavedHostConnectionChanges, hasUnsavedHostFormChanges, hostFormErrors, parseHostAddressInput, probeStatusText, addressSplitToastKey, type HostCheck, type SavedHostConnSnapshot } from './pageText'
 import { hasDuplicateHostName, hostDisambiguationText, mergeHostKeys, rememberJustAddedHost, rememberJustAddedHostKeyNotPinned, sessionHasAgents } from './hostsLogic'
+import { makeInstallKeyOperationId, type PasswordFlowMode } from './m1HostAccessLogic'
 import { sessionAgents, setScopedLocationTitle } from '../terminal/agents'
 import { ASK_AUTH_MISSING_KEYS, generatedKeyName, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
 import { AskHookRow, BellHookRow } from '../terminal/askHook'
@@ -37,8 +38,10 @@ export function HostEditPage({ id }: { id?: number }) {
   const [port, setPort] = useState('22')
   const [username, setUsername] = useState('')
   const [auth, setAuth] = useState<Auth>('key')
+  const [passwordMode, setPasswordMode] = useState<PasswordFlowMode>('auto_key')
   const [password, setPassword] = useState('')
   const [hadPassword, setHadPassword] = useState(false)
+  const [autoDiscoverAgents, setAutoDiscoverAgents] = useState(true)
   const initialNewKeyParam = (): number | null => {
     if (editing || typeof window === 'undefined') return null
     const keyParam = new URLSearchParams(window.location.search).get('key')
@@ -126,6 +129,20 @@ export function HostEditPage({ id }: { id?: number }) {
         body: ReturnType<typeof formBody>
       }
     | {
+        kind: 'auto_key'
+        mode: 'first' | 'changed'
+        fingerprint: string
+        expected?: string
+        corraldEnabled?: boolean
+        body: ReturnType<typeof formBody>
+      }
+    | {
+        kind: 'adhoc'
+        mode: 'first'
+        fingerprint: string
+        payload: Record<string, unknown>
+      }
+    | {
         kind: 'jump'
         jumpHost: Host
         mode: 'first' | 'changed'
@@ -135,8 +152,10 @@ export function HostEditPage({ id }: { id?: number }) {
       }
     | null
   >(null)
-  const [keepCorrald, setKeepCorrald] = useState(true)
+  const [keepCorrald, setKeepCorrald] = useState<boolean | null>(null)
   const [trustingJump, setTrustingJump] = useState(false)
+  const [adhocBusy, setAdhocBusy] = useState(false)
+  const autoKeyOpRef = useRef<{ opId: string; password: string } | null>(null)
   // (Counted on at each change of the connection's fields, however made — a
   // key generated or imported meanwhile too: a check's answer of an older
   // count is of another form, dropped, and nothing saved on it.)
@@ -164,8 +183,10 @@ export function HostEditPage({ id }: { id?: number }) {
     setPort(String(h.port))
     setUsername(h.username)
     setAuth(h.auth)
+    setPasswordMode(h.auth === 'password' && !forbidSavedPassword ? 'save_password' : 'auto_key')
     setPassword('')
     setHadPassword(h.auth === 'password' && !h.credential_unreadable)
+    setAutoDiscoverAgents(h.auto_discover_agents ?? true)
     setCredentialId(h.auth === 'key' ? h.credential_id : null)
     setJumpId(h.jump_host_id ?? null)
     setTmuxSocket(h.tmux_socket ?? '')
@@ -383,6 +404,7 @@ export function HostEditPage({ id }: { id?: number }) {
     credential_id: auth === 'key' ? credentialId : null,
     jump_host_id: jumpId,
     tmux_socket: tmuxSocket.trim(),
+    auto_discover_agents: autoDiscoverAgents,
   })
   // Checked here as the server would first, every field at fault marked at
   // once, the focus on the first; false where any is.
@@ -417,7 +439,7 @@ export function HostEditPage({ id }: { id?: number }) {
       setTrustedHostKey({ fingerprint: c.fingerprint, token: c.host_key_token })
     }
     if (!c.ok && c.stage === 'hostkey' && (c.reason === 'unknown' || c.reason === 'changed') && c.fingerprint) {
-      setKeepCorrald(true)
+      setKeepCorrald(null)
       setHostKeyPrompt({
         kind: 'host',
         mode: c.reason === 'unknown' ? 'first' : 'changed',
@@ -465,7 +487,7 @@ export function HostEditPage({ id }: { id?: number }) {
     return o.address !== body.address || o.port !== String(body.port) || o.username !== body.username || o.auth !== body.auth || o.credentialId !== body.credential_id || o.jumpId !== body.jump_host_id || (auth === 'password' && password !== '')
   }
 
-  const save = async (body: ReturnType<typeof formBody>, opts?: { hostKeyToken?: string; skipAutoProbe?: boolean }) => {
+  const save = async (body: ReturnType<typeof formBody>, opts?: { hostKeyToken?: string; skipAutoProbe?: boolean; successToast?: string }) => {
     setBusy(true)
     const tok = opts?.hostKeyToken ?? trustedHostKey?.token
     const payload = tok ? { ...body, host_key_token: tok } : body
@@ -473,15 +495,24 @@ export function HostEditPage({ id }: { id?: number }) {
       if (editing) {
         const updated = await api<Host>('PUT', '/api/hosts/' + id, { ...payload, version })
         const displayName = name.trim() || String(body.address)
-        toast(t(tok && !updated.host_key_trusted ? 'hosts.savedHostKeyNotPinnedToast' : 'hosts.savedToast', { name: displayName }))
+        toast(
+          opts?.successToast ??
+            t(tok && !updated.host_key_trusted ? 'hosts.savedHostKeyNotPinnedToast' : 'hosts.savedToast', { name: displayName }),
+        )
       } else {
         const created = await api<Host>('POST', '/api/hosts', payload)
         rememberJustAddedHost(created)
         if (tok && !created.host_key_trusted) rememberJustAddedHostKeyNotPinned()
+        if (opts?.successToast) {
+          toast(opts.successToast)
+        } else if (body.auth === 'key') {
+          toast(t('host.savedExistingKeyToast'))
+        }
         if (!created.capabilities && created.auth !== 'ask' && !opts?.skipAutoProbe) {
           void api('POST', `/api/hosts/${created.id}/probe`, undefined, { timeoutMs: 30000 }).catch(() => {})
         }
       }
+      setPassword('')
       setGeneratedKeyIds([])
       setInstalledKeyTargets({})
       navigate('/')
@@ -491,10 +522,105 @@ export function HostEditPage({ id }: { id?: number }) {
     }
   }
 
+  const runAutoKeyProvision = async (
+    body: ReturnType<typeof formBody>,
+    opId: string,
+    installPw: string,
+    opts?: { acceptFingerprint?: string; keepCorrald?: boolean },
+  ) => {
+    setChecking(true)
+    setErrors({})
+    setCheck(null)
+    try {
+      const r = await api<HostCheck & { switched?: boolean; host?: Host; credential?: KeyCred }>(
+        'POST',
+        '/api/hosts/install-key',
+        {
+          ...body,
+          id: editing ? id : 0,
+          auth: 'key',
+          password: '',
+          credential_id: null,
+          generate_key_name: generatedKeyName(name.trim() || body.address),
+          save_generated_key: true,
+          switch_to_key: editing,
+          ...(editing && version !== undefined ? { version } : {}),
+          operation_id: opId,
+          install_password: installPw,
+          verify_first_use: true,
+          ...(opts?.acceptFingerprint ? { accept_fingerprint: opts.acceptFingerprint } : {}),
+          ...(opts?.keepCorrald !== undefined ? { keep_corrald: opts.keepCorrald } : {}),
+        },
+        { timeoutMs: 90000 },
+      )
+      if (!r.ok && r.stage === 'hostkey' && (r.reason === 'unknown' || r.reason === 'changed') && r.fingerprint) {
+        setKeepCorrald(null)
+        setHostKeyPrompt({
+          kind: 'auto_key',
+          mode: r.reason === 'unknown' ? 'first' : 'changed',
+          fingerprint: r.fingerprint,
+          expected: r.expected,
+          corraldEnabled: r.corrald_enabled,
+          body,
+        })
+        return
+      }
+      autoKeyOpRef.current = null
+      if (!r.ok) {
+        showCheck(r, false, body)
+        return
+      }
+      setPassword('')
+      if (editing && r.switched) {
+        toast(t('host.savedAutoKeyToast'))
+        navigate('/')
+        return
+      }
+      const createdCredId = r.created_credential_id ?? r.credential?.id ?? null
+      if (!editing && createdCredId) {
+        const keyBody = { ...body, auth: 'key' as Auth, password: '', credential_id: createdCredId }
+        await save(keyBody, {
+          hostKeyToken: r.host_key_token,
+          successToast: t('host.savedAutoKeyToast'),
+        })
+      }
+    } catch (err) {
+      autoKeyOpRef.current = null
+      showRefusal(err)
+    } finally {
+      setChecking(false)
+    }
+  }
+
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    if (busy || checking || generating) return
+    if (busy || checking || generating || adhocBusy) return
     const a = splitAddress(true)
+    if (auth === 'password' && passwordMode === 'auto_key') {
+      const found = hostFormErrors({
+        name,
+        address: a.address,
+        port: a.port,
+        username: a.username,
+        auth: 'password',
+        credentialId: null,
+        password,
+        hadPassword: false,
+        tmuxSocket,
+      })
+      if (found.length > 0) {
+        setErrors(Object.fromEntries(found.map(([f, k]) => [f, t(k)])))
+        focusField(found[0][0])
+        return
+      }
+      const body = formBody(a)
+      const pwOnce = password
+      const opId = makeInstallKeyOperationId()
+      setPassword('')
+      autoKeyOpRef.current = { opId, password: pwOnce }
+      await runAutoKeyProvision(body, opId, pwOnce)
+      return
+    }
     if (!checkFields(a)) return
     setErrors({})
     const body = formBody(a)
@@ -520,6 +646,64 @@ export function HostEditPage({ id }: { id?: number }) {
       return
     }
     await save(body)
+  }
+
+  const runAdhocOpen = async (payload: Record<string, unknown>, acceptFingerprint?: string) => {
+    setAdhocBusy(true)
+    setErrors({})
+    try {
+      const s = await api<SessionInfo>('POST', '/api/adhoc/sessions', {
+        ...payload,
+        ...estimateSize(),
+        ...(acceptFingerprint ? { accept_fingerprint: acceptFingerprint } : {}),
+      })
+      setPassword('')
+      setHostKeyPrompt(null)
+      navigate('/t/' + s.id)
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'host_key_unknown' && typeof err.extra.got === 'string') {
+        setHostKeyPrompt({
+          kind: 'adhoc',
+          mode: 'first',
+          fingerprint: err.extra.got,
+          payload,
+        })
+        return
+      }
+      setHostKeyPrompt(null)
+      showRefusal(err)
+    } finally {
+      setAdhocBusy(false)
+    }
+  }
+
+  const openAdhocTerminal = async () => {
+    if (busy || checking || generating || adhocBusy) return
+    const a = splitAddress(true)
+    const adhocAuth = auth === 'key' ? 'key' : 'password'
+    const found = hostFormErrors({
+      name: '',
+      address: a.address,
+      port: a.port,
+      username: a.username,
+      auth: adhocAuth,
+      credentialId: adhocAuth === 'key' ? credentialId : null,
+      password: adhocAuth === 'password' ? password : undefined,
+      hadPassword: false,
+    })
+    if (found.length > 0) {
+      setErrors(Object.fromEntries(found.map(([f, k]) => [f, t(k)])))
+      focusField(found[0][0])
+      return
+    }
+    const payload: Record<string, unknown> = {
+      address: a.address,
+      port: a.port === '' ? 22 : Number(a.port),
+      username: a.username,
+      auth: adhocAuth,
+      ...(adhocAuth === 'key' ? { credential_id: credentialId } : { password }),
+    }
+    await runAdhocOpen(payload)
   }
 
   const testOnly = async () => {
@@ -561,7 +745,7 @@ export function HostEditPage({ id }: { id?: number }) {
         { timeoutMs: 60000 },
       )
       if (!r.ok && r.stage === 'hostkey' && (r.reason === 'unknown' || r.reason === 'changed') && r.fingerprint) {
-        setKeepCorrald(true)
+        setKeepCorrald(null)
         setHostKeyPrompt({
           kind: 'jump',
           jumpHost: jh,
@@ -890,19 +1074,21 @@ export function HostEditPage({ id }: { id?: number }) {
         <div className="field field-group-start">
           <span className="field-label" id="auth-label">{t('host.auth')}</span>
           <div className="seg" role="group" aria-labelledby="auth-label">
-            {(['key', 'password', 'ask'] as Auth[]).map((a) => (
+            {(['key', 'password'] as const).map((a) => (
               <button
                 type="button"
                 key={a}
                 aria-pressed={auth === a}
-                disabled={a === 'password' && forbidSavedPassword}
-                onClick={() => { setAuth(a); clearErr('auth', 'password', 'credential_id') }}
+                onClick={() => {
+                  setAuth(a)
+                  if (a === 'password' && forbidSavedPassword) setPasswordMode('auto_key')
+                  clearErr('auth', 'password', 'credential_id')
+                }}
               >
-                {a === 'password' ? t('host.authPassword') : a === 'key' ? t('host.authKey') : t('host.authAsk')}
+                {a === 'password' ? t('host.authPassword') : t('host.authKey')}
               </button>
             ))}
           </div>
-          {forbidSavedPassword && <p className="hint">{t('host.savedPasswordForbiddenHint')}</p>}
           {fe('auth') && (
             <p className="err" role="alert">
               {fe('auth')}
@@ -922,27 +1108,57 @@ export function HostEditPage({ id }: { id?: number }) {
 
         {auth === 'password' && (
           <>
-            <Field label={t('host.password')} htmlFor="h-pass" error={fe('password')} hint={hadPassword ? t('host.passwordStored') : undefined}>
+            <Field label={t('host.password')} htmlFor="h-pass" error={fe('password')} hint={hadPassword && passwordMode === 'save_password' ? t('host.passwordStored') : undefined}>
               <input id="h-pass" className="input" type="password" autoComplete="new-password" value={password} onChange={(e) => { setPassword(e.target.value); clearErr('password') }}
-                placeholder={hadPassword ? t('host.passwordKeep') : ''} aria-invalid={!!fe('password')} />
+                placeholder={hadPassword && passwordMode === 'save_password' ? t('host.passwordKeep') : ''} aria-invalid={!!fe('password')} />
             </Field>
-            <div className="host-key-guide">
-              <KeyRound size={16} aria-hidden="true" />
-              <div className="host-key-guide-body">
-                <p>{t('host.switchKeyHint')}</p>
-                <div className="host-key-guide-acts">
-                  <button type="button" id="h-switch-key-btn" className="btn" onClick={openSwitchToKey} disabled={busy || checking || generating}>
-                    <Upload size={16} />
-                    {t('host.switchKeyBtn')}
-                  </button>
-                </div>
-              </div>
+            <div className="host-pw-mode" role="radiogroup" aria-label={t('host.passwordMode.title')}>
+              <span className="field-label">{t('host.passwordMode.title')}</span>
+              <label className={'host-pw-mode-card' + (passwordMode === 'auto_key' ? ' is-selected' : '')}>
+                <input
+                  type="radio"
+                  name="host-pw-mode"
+                  value="auto_key"
+                  checked={passwordMode === 'auto_key'}
+                  onChange={() => {
+                    setPasswordMode('auto_key')
+                    clearErr('auth', 'password')
+                  }}
+                />
+                <span className="host-pw-mode-text">
+                  <strong>{t('host.passwordMode.autoKey')}</strong>
+                  <small>{t('host.passwordMode.autoKeyHint')}</small>
+                </span>
+              </label>
+              <label
+                className={
+                  'host-pw-mode-card' +
+                  (passwordMode === 'save_password' ? ' is-selected' : '') +
+                  (forbidSavedPassword ? ' is-disabled' : '')
+                }
+              >
+                <input
+                  type="radio"
+                  name="host-pw-mode"
+                  value="save_password"
+                  checked={passwordMode === 'save_password'}
+                  disabled={forbidSavedPassword}
+                  onChange={() => {
+                    setPasswordMode('save_password')
+                    clearErr('auth', 'password')
+                  }}
+                />
+                <span className="host-pw-mode-text">
+                  <strong>{t('host.passwordMode.savePassword')}</strong>
+                  <small>{forbidSavedPassword ? t('host.passwordMode.savePasswordDisabled') : t('host.passwordMode.savePasswordHint')}</small>
+                </span>
+              </label>
             </div>
           </>
         )}
         {auth === 'ask' && (
           <div className="host-ask-note">
-            <p className="host-ask-lead">{t('host.askHint')}</p>
+            <p className="host-ask-lead">{t('host.legacyAskNotice')}</p>
             <p className="host-ask-title">{t('host.askMissingTitle')}</p>
             <ul className="host-ask-list">
               {ASK_AUTH_MISSING_KEYS.map((k) => (
@@ -950,7 +1166,7 @@ export function HostEditPage({ id }: { id?: number }) {
               ))}
             </ul>
             <div className="host-key-guide-acts">
-              <button type="button" id="h-switch-key-btn" className="btn" onClick={openSwitchToKey} disabled={busy || checking || generating}>
+              <button type="button" id="h-switch-key-btn" className="btn btn-primary" onClick={openSwitchToKey} disabled={busy || checking || generating}>
                 <Upload size={16} />
                 {t('host.switchKeyBtn')}
               </button>
@@ -1006,6 +1222,18 @@ export function HostEditPage({ id }: { id?: number }) {
             )}
           </div>
         )}
+
+        <label className="host-discover-check">
+          <input
+            type="checkbox"
+            checked={autoDiscoverAgents}
+            onChange={(e) => setAutoDiscoverAgents(e.target.checked)}
+          />
+          <span className="host-discover-text">
+            <strong>{t('host.autoDiscover')}</strong>
+            <small>{t('host.autoDiscoverHint')}</small>
+          </span>
+        </label>
 
         <details className="adv" open={advOpen} onToggle={(e) => setAdvOpen(e.currentTarget.open)}>
           <summary>
@@ -1094,7 +1322,7 @@ export function HostEditPage({ id }: { id?: number }) {
             onReviewHostKey={
               !check.c.ok && check.c.stage === 'hostkey' && (check.c.reason === 'unknown' || check.c.reason === 'changed') && check.c.fingerprint
                 ? () => {
-                    setKeepCorrald(true)
+                    setKeepCorrald(null)
                     setHostKeyPrompt({
                       kind: 'host',
                       mode: check.c.reason === 'unknown' ? 'first' : 'changed',
@@ -1125,17 +1353,40 @@ export function HostEditPage({ id }: { id?: number }) {
           </div>
         )}
         <div className="form-actions">
-          <button type="button" className="btn" onClick={requestLeave} disabled={busy || checking}>
+          <button type="button" className="btn" onClick={requestLeave} disabled={busy || checking || adhocBusy}>
             {t('common.cancel')}
           </button>
-          <button type="button" className="btn" onClick={testOnly} disabled={busy || checking || generating}>
-            <PlugZap size={16} />
-            {t('host.test')}
-          </button>
-          <button className="btn btn-primary" disabled={busy || checking || generating} aria-busy={checking || busy}>
-            {checking ? t('host.connecting') : busy ? t('common.saving') : t('common.save')}
+          {!(auth === 'password' && passwordMode === 'auto_key') && (
+            <button type="button" className="btn" onClick={testOnly} disabled={busy || checking || generating || adhocBusy}>
+              <PlugZap size={16} />
+              {t('host.test')}
+            </button>
+          )}
+          <button className="btn btn-primary" disabled={busy || checking || generating || adhocBusy} aria-busy={checking || busy}>
+            {checking
+              ? t('host.connecting')
+              : busy
+                ? t('common.saving')
+                : auth === 'password' && passwordMode === 'auto_key'
+                  ? t('host.passwordMode.autoKeySubmit')
+                  : auth === 'password' && passwordMode === 'save_password'
+                    ? t('host.passwordMode.savePasswordSubmit')
+                    : t('common.save')}
           </button>
         </div>
+        {!editing && (
+          <div className="host-adhoc-row">
+            <button
+              type="button"
+              className="btn btn-ghost host-adhoc-btn"
+              disabled={busy || checking || generating || adhocBusy}
+              onClick={() => void openAdhocTerminal()}
+            >
+              <SquareTerminal size={16} aria-hidden="true" />
+              <span>{adhocBusy ? t('host.connecting') : t('host.adhocBtn')}</span>
+            </button>
+          </div>
+        )}
       </form>
       )}
       {importing && (
@@ -1301,29 +1552,53 @@ export function HostEditPage({ id }: { id?: number }) {
           hostName={
             hostKeyPrompt.kind === 'jump'
               ? hostKeyPrompt.jumpHost.name
-              : name.trim() || hostKeyPrompt.body.address || address.trim()
+              : hostKeyPrompt.kind === 'adhoc'
+                ? String(hostKeyPrompt.payload.address ?? address.trim())
+                : name.trim() || hostKeyPrompt.body.address || address.trim()
           }
-          expected={hostKeyPrompt.expected}
+          expected={hostKeyPrompt.kind === 'adhoc' ? undefined : hostKeyPrompt.expected}
           got={hostKeyPrompt.fingerprint}
-          corraldEnabled={hostKeyPrompt.corraldEnabled}
+          corraldEnabled={hostKeyPrompt.kind === 'adhoc' ? false : hostKeyPrompt.corraldEnabled}
           keepCorrald={keepCorrald}
           onKeepCorraldChange={setKeepCorrald}
-          busy={checking || trustingJump}
+          busy={checking || trustingJump || adhocBusy}
           confirmLabel={
             hostKeyPrompt.kind === 'jump'
               ? t(hostKeyPrompt.mode === 'first' ? 'hostkey.firstTrustJump' : 'hostkey.trustTest')
-              : hostKeyPrompt.mode === 'first'
-                ? t(hostKeyPrompt.forSave ? 'hostkey.firstTrustSave' : 'hostkey.firstTrustContinue')
-                : t(hostKeyPrompt.forSave ? 'hostkey.trustSave' : 'hostkey.trustTest')
+              : hostKeyPrompt.kind === 'adhoc'
+                ? t('hostkey.firstTrustConnect')
+                : hostKeyPrompt.kind === 'auto_key'
+                  ? t(hostKeyPrompt.mode === 'first' ? 'hostkey.firstTrustSave' : 'hostkey.trustSave')
+                  : hostKeyPrompt.mode === 'first'
+                    ? t(hostKeyPrompt.forSave ? 'hostkey.firstTrustSave' : 'hostkey.firstTrustContinue')
+                    : t(hostKeyPrompt.forSave ? 'hostkey.trustSave' : 'hostkey.trustTest')
           }
-          onCancel={() => setHostKeyPrompt(null)}
+          onCancel={() => {
+            if (hostKeyPrompt.kind === 'auto_key') autoKeyOpRef.current = null
+            setHostKeyPrompt(null)
+          }}
           onConfirm={() => {
             const p = hostKeyPrompt
             if (p.kind === 'jump') {
               void verifyJumpHost(p.jumpHost, {
                 acceptFingerprint: p.fingerprint,
-                keepCorrald: p.corraldEnabled ? keepCorrald : undefined,
+                keepCorrald: p.corraldEnabled ? (keepCorrald ?? false) : undefined,
               })
+              return
+            }
+            if (p.kind === 'adhoc') {
+              void runAdhocOpen(p.payload, p.fingerprint)
+              return
+            }
+            if (p.kind === 'auto_key') {
+              const savedOp = autoKeyOpRef.current
+              setHostKeyPrompt(null)
+              if (savedOp) {
+                void runAutoKeyProvision(p.body, savedOp.opId, savedOp.password, {
+                  acceptFingerprint: p.fingerprint,
+                  keepCorrald: p.corraldEnabled ? (keepCorrald ?? false) : undefined,
+                })
+              }
               return
             }
             setHostKeyPrompt(null)
@@ -1333,7 +1608,7 @@ export function HostEditPage({ id }: { id?: number }) {
               try {
                 const c = await runCheck(p.body, {
                   acceptFingerprint: p.fingerprint,
-                  keepCorrald: p.corraldEnabled ? keepCorrald : undefined,
+                  keepCorrald: p.corraldEnabled ? (keepCorrald ?? false) : undefined,
                 })
                 if (!c) return
                 if (!c.ok) {
@@ -1503,7 +1778,8 @@ function InstallKeyDialog({
   const [going, setGoing] = useState(false)
   const [res, setRes] = useState<HostCheck | null>(null)
   const [err, setErr] = useState('')
-  const [keepCorrald, setKeepCorrald] = useState(true)
+  const [keepCorrald, setKeepCorrald] = useState<boolean | null>(null)
+  const opIdRef = useRef<string>(makeInstallKeyOperationId())
   const run = async (acceptFingerprint?: string, keepCorraldOpt?: boolean) => {
     if (going || !pw) return
     setGoing(true)
@@ -1515,6 +1791,7 @@ function InstallKeyDialog({
         '/api/hosts/install-key',
         {
           ...body(),
+          operation_id: opIdRef.current,
           install_password: pw,
           verify_first_use: true,
           ...(acceptFingerprint ? { accept_fingerprint: acceptFingerprint } : {}),
@@ -1522,7 +1799,7 @@ function InstallKeyDialog({
         },
         { timeoutMs: 90000 },
       )
-      if (r.stage === 'hostkey' && r.reason === 'changed') setKeepCorrald(true)
+      if (r.stage === 'hostkey' && r.reason === 'changed') setKeepCorrald(null)
       setRes(r)
       if (r.ok) {
         setPw('')
@@ -1559,7 +1836,7 @@ function InstallKeyDialog({
           busy={going}
           confirmLabel={t(res.reason === 'unknown' ? 'hostkey.firstTrustContinue' : 'hostkey.trustTest')}
           onCancel={() => setRes(null)}
-          onConfirm={() => void run(res.fingerprint, res.corrald_enabled ? keepCorrald : undefined)}
+          onConfirm={() => void run(res.fingerprint, res.corrald_enabled ? (keepCorrald ?? false) : undefined)}
         />
       ) : (
         <form className="form" onSubmit={go} noValidate>
@@ -1632,7 +1909,8 @@ function SwitchToKeyDialog({
   const [going, setGoing] = useState(false)
   const [res, setRes] = useState<SwitchKeyCheck | null>(null)
   const [err, setErr] = useState('')
-  const [keepCorrald, setKeepCorrald] = useState(true)
+  const [keepCorrald, setKeepCorrald] = useState<boolean | null>(null)
+  const opIdRef = useRef<string>(makeInstallKeyOperationId())
 
   const run = async (acceptFingerprint?: string, keepCorraldOpt?: boolean) => {
     if (going || !pw) return
@@ -1647,7 +1925,8 @@ function SwitchToKeyDialog({
         '/api/hosts/install-key',
         {
           ...body(useKeyId),
-          ...(generateNew ? { generate_key_name: generatedKeyName(hostName) } : {}),
+          ...(generateNew ? { generate_key_name: generatedKeyName(hostName || address), save_generated_key: true } : {}),
+          operation_id: opIdRef.current,
           install_password: pw,
           verify_first_use: true,
           ...(acceptFingerprint ? { accept_fingerprint: acceptFingerprint } : {}),
@@ -1660,13 +1939,13 @@ function SwitchToKeyDialog({
       }
       if (r.ok) {
         setPw('')
-        const finalKeyId = generateNew ? r.credential?.id : useKeyId
+        const finalKeyId = generateNew ? (r.created_credential_id ?? r.credential?.id) : useKeyId
         if (finalKeyId != null) {
           onSwitched(finalKeyId, r)
           return
         }
       }
-      if (r.stage === 'hostkey' && r.reason === 'changed') setKeepCorrald(true)
+      if (r.stage === 'hostkey' && r.reason === 'changed') setKeepCorrald(null)
       setRes(r)
     } catch (x) {
       if (editing && x instanceof ApiError && x.code === 'host_changed') {
@@ -1710,7 +1989,7 @@ function SwitchToKeyDialog({
             busy={going}
             confirmLabel={t(res.reason === 'unknown' ? 'hostkey.firstTrustContinue' : 'hostkey.trustTest')}
             onCancel={() => setRes(null)}
-            onConfirm={() => void run(res.fingerprint, res.corrald_enabled ? keepCorrald : undefined)}
+            onConfirm={() => void run(res.fingerprint, res.corrald_enabled ? (keepCorrald ?? false) : undefined)}
           />
         </div>
       ) : (

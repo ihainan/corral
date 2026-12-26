@@ -235,12 +235,12 @@ func TestTargetsOutsideAllowedNetworksAreRefused(t *testing.T) {
 	admin := h.admin()
 	srv := h.sshServer(t.TempDir())
 	for _, addr := range []string{"127.0.0.1", "localhost", "169.254.169.254", "::ffff:169.254.169.254", "0.0.0.0"} {
-		r := admin.do("POST", "/api/hosts", map[string]any{"name": addr, "address": addr, "port": srv.Addr.Port, "username": "alice", "auth": "ask"})
+		r := admin.do("POST", "/api/hosts", map[string]any{"name": addr, "address": addr, "port": srv.Addr.Port, "username": "alice", "auth": "password", "password": "alice-pass"})
 		if r.Status != 201 {
 			t.Fatalf("create host %s: %d %s", addr, r.Status, r.Body)
 		}
 		id := int64(r.json()["id"].(float64))
-		r = admin.do("POST", "/api/sessions", map[string]any{"host_id": id, "password": "alice-pass"})
+		r = admin.do("POST", "/api/sessions", map[string]any{"host_id": id})
 		if r.Status != http.StatusForbidden || r.code() != "target_forbidden" {
 			t.Errorf("connect to %s: status %d %s, want 403 target_forbidden", addr, r.Status, r.Body)
 		}
@@ -252,11 +252,11 @@ func TestTargetsOutsideAllowedNetworksAreRefused(t *testing.T) {
 	})
 	oadmin := open.admin()
 	for _, addr := range []string{"169.254.169.254", "::ffff:169.254.169.254", "::ffff:a9fe:a9fe"} {
-		r := oadmin.do("POST", "/api/hosts", map[string]any{"name": addr, "address": addr, "username": "alice", "auth": "ask"})
+		r := oadmin.do("POST", "/api/hosts", map[string]any{"name": addr, "address": addr, "username": "alice", "auth": "password", "password": "x"})
 		if r.Status != 201 {
 			t.Fatalf("create host %s: %d %s", addr, r.Status, r.Body)
 		}
-		r = oadmin.do("POST", "/api/sessions", map[string]any{"host_id": int64(r.json()["id"].(float64)), "password": "x"})
+		r = oadmin.do("POST", "/api/sessions", map[string]any{"host_id": int64(r.json()["id"].(float64))})
 		if r.Status != http.StatusForbidden {
 			t.Errorf("allow-all install reached denied %s: %d %s", addr, r.Status, r.Body)
 		}

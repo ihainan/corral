@@ -299,6 +299,8 @@ type StartOptions struct {
 	// NoMux records that this plain shell was opened because tmux/herdr is not
 	// installed on the host.
 	NoMux bool
+	// Ephemeral marks standalone /t ad-hoc SSH sessions not backed by a saved host.
+	Ephemeral bool
 	// HostConfig fingerprints the host settings the connection was made with,
 	// so a session is only reused while the host still describes it.
 	HostConfig string
@@ -524,7 +526,7 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		pumps := &sync.WaitGroup{}
 		s := &Session{
 			ID: sessionID, BufEpoch: newID()[:16], OwnerID: owner, HostID: hostID, HostName: hostName, Created: time.Now(), HostConfig: opt.HostConfig,
-			Persistence: opt.Persistence, TmuxSession: opt.TmuxSession, TmuxSessionID: opt.TmuxSessionID, TmuxSocket: opt.TmuxSocket, HerdrSession: opt.HerdrSession, DisplayName: opt.DisplayName, NoMux: opt.NoMux,
+			Persistence: opt.Persistence, TmuxSession: opt.TmuxSession, TmuxSessionID: opt.TmuxSessionID, TmuxSocket: opt.TmuxSocket, HerdrSession: opt.HerdrSession, DisplayName: opt.DisplayName, NoMux: opt.NoMux, Ephemeral: opt.Ephemeral,
 			client: client, ssh: sess, stdin: stdin, input: input,
 			buf: newRing(ringSize), subs: map[*Sub]struct{}{}, state: StateRunning, connGen: 1, connStop: connStop,
 			cols: cols, rows: rows, ptySize: [2]int{cols, rows}, winch: sess.WindowChange, idleSince: time.Now(), finished: make(chan struct{}), uploads: make(chan struct{}, 2),

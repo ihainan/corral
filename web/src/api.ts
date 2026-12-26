@@ -185,6 +185,10 @@ export interface Host {
   shared_account?: boolean // true when another Corral user binds the same host account
   capabilities?: HostCapabilities
   install_hints_muted?: boolean
+  auto_discover_agents?: boolean
+  access_reason?: string
+  credential_kind?: 'private_key' | 'password' | 'none'
+  access_state?: 'ready' | 'needs_credential' | 'legacy_ask' | 'credential_unreadable' | 'host_key_unverified' | 'jump_unavailable'
   credential_unreadable?: boolean
   host_key_trusted?: boolean
   corrald_running?: boolean
@@ -233,6 +237,7 @@ export interface SessionInfo {
   tmux_session_id?: string // immutable tmux #{session_id} ($N)
   tmux_socket?: string // actual tmux socket recorded for this terminal ('' = default)
   no_mux?: boolean // plain shell opened because tmux/herdr is missing on the host
+  ephemeral?: boolean // standalone /t ad-hoc SSH terminal (not backed by a saved host)
   display_name?: string // optional Corral display name (e.g. herdr alias or plain shell name)
   tmux_prefix?: string // detected tmux prefix key (e.g. "C-a", "M-a"); defaults to "C-b"
   preview_rev?: number // counts the screens windows sent (see SessionPreview)
@@ -514,6 +519,8 @@ export interface SavedPasswordJumpHostImpact {
 
 export interface SavedPasswordImpact {
   total_hosts: number
+  downstream_blocked_count?: number
+  active_session_count?: number
   by_user: SavedPasswordUserImpact[]
   jump_hosts: SavedPasswordJumpHostImpact[]
 }
@@ -521,6 +528,7 @@ export interface SavedPasswordImpact {
 export interface ClearedPasswordsSummary {
   hosts_cleared: number
   credentials_deleted: number
+  disconnected_sessions?: number
   jump_hosts?: SavedPasswordJumpHostImpact[]
 }
 

@@ -194,22 +194,25 @@ export function ForbidPasswordConfirmDialog({
 }: {
   impact: SavedPasswordImpact
   onClose: () => void
-  onConfirm: () => Promise<void>
+  onConfirm: (disconnectActiveSessions: boolean) => Promise<void>
 }) {
   const [busy, setBusy] = useState(false)
+  const [disconnectActive, setDisconnectActive] = useState(false)
   const [error, setError] = useState('')
   const submit = async () => {
     if (busy) return
     setBusy(true)
     setError('')
     try {
-      await onConfirm()
+      await onConfirm(disconnectActive)
       onClose()
     } catch (err) {
       setError(errorText(err))
       setBusy(false)
     }
   }
+  const downstreamCount = impact.downstream_blocked_count ?? 0
+  const activeSessions = impact.active_session_count ?? 0
   return (
     <Dialog
       title={t('admin.security.forbidPwConfirmTitle')}
@@ -255,6 +258,26 @@ export function ForbidPasswordConfirmDialog({
               </ul>
             </div>
           )}
+          {downstreamCount > 0 && (
+            <p className="hint">{t('admin.security.forbidPwDownstream', { n: downstreamCount })}</p>
+          )}
+          {activeSessions > 0 && (
+            <p className="hint">{t('admin.security.forbidPwActiveSessions', { n: activeSessions })}</p>
+          )}
+          <div className="alert-checks">
+            <label>
+              <input
+                type="checkbox"
+                checked={disconnectActive}
+                disabled={busy}
+                onChange={(e) => setDisconnectActive(e.target.checked)}
+              />
+              <span>
+                {t('admin.security.forbidPwDisconnectActive')}
+                <small>{t('admin.security.forbidPwDisconnectActiveHint')}</small>
+              </span>
+            </label>
+          </div>
         </>
       )}
       {error && <p className="err" role="alert">{error}</p>}
@@ -409,13 +432,21 @@ export function SecurityPolicyRows({
       <ForbidPasswordConfirmDialog
         impact={impact}
         onClose={() => onDialog(null)}
-        onConfirm={async () => {
-          const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: true })
+        onConfirm={async (disconnectActive) => {
+          const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', {
+            forbid_saved_password: true,
+            disconnect_active_sessions: disconnectActive,
+          })
           commitPolicy(updated)
           patchBoot({ forbid_saved_password: true })
           if (mountedRef.current) {
             const clearedN = updated.cleared?.hosts_cleared ?? 0
-            toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))
+            const discN = updated.cleared?.disconnected_sessions ?? 0
+            if (clearedN > 0 && discN > 0) {
+              toast(t('admin.security.forbidPwClearedDisconnected', { n: clearedN, s: discN }))
+            } else {
+              toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))
+            }
           }
         }}
       />,
@@ -595,8 +626,11 @@ export function SecurityPolicyPanel({
       <ForbidPasswordConfirmDialog
         impact={impact}
         onClose={() => onDialog(null)}
-        onConfirm={async () => {
-          const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: true })
+        onConfirm={async (disconnectActive) => {
+          const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', {
+            forbid_saved_password: true,
+            disconnect_active_sessions: disconnectActive,
+          })
           policyRef.current = updated
           setPolicy(updated)
           setFailed(false)
@@ -604,7 +638,12 @@ export function SecurityPolicyPanel({
           onPolicyChange?.(updated)
           patchBoot({ forbid_saved_password: true })
           const clearedN = updated.cleared?.hosts_cleared ?? 0
-          toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))
+          const discN = updated.cleared?.disconnected_sessions ?? 0
+          if (clearedN > 0 && discN > 0) {
+            toast(t('admin.security.forbidPwClearedDisconnected', { n: clearedN, s: discN }))
+          } else {
+            toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))
+          }
         }}
       />,
     )

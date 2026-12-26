@@ -580,19 +580,20 @@ func TestUX12EnvCorraldPreconditionAndBootstrap(t *testing.T) {
 	// Online corrald update (replace=false) must NOT be blocked by checkCorraldSSHPrecondition,
 	// even when the host uses ask-password auth with no open terminal session; replace=true
 	// still requires the SSH precondition.
-	rAsk := alice.do("POST", "/api/hosts", map[string]any{
-		"name": "online-ask-box", "address": "127.0.0.1", "port": srv.Addr.Port, "username": "alice", "auth": "ask",
+	ctx := context.Background()
+	askHostPtr, err := h.store.CreateHost(ctx, &store.Host{
+		OwnerID: h.userID(alice), Name: "online-ask-box", Address: "127.0.0.1", Port: srv.Addr.Port, Username: "alice", Auth: store.AuthAsk, Persistence: store.PersistTmux,
 	})
-	mustStatus(t, rAsk, http.StatusCreated, "create ask host")
-	var askHost store.Host
-	_ = json.Unmarshal(rAsk.Body, &askHost)
+	if err != nil {
+		t.Fatalf("seed legacy ask host: %v", err)
+	}
+	askHost := *askHostPtr
 	baseM := proto.DefaultManifest()
 	baseJSON, _ := proto.MarshalManifest(baseM)
 	baseHash, _ := proto.ManifestSHA256(baseM)
 	targetM := proto.DefaultManifest()
 	targetM.Writes = append(targetM.Writes, "ux12-write")
 	targetHash, _ := proto.ManifestSHA256(targetM)
-	ctx := context.Background()
 	_ = h.store.RecordSSHVerified(ctx, askHost.ID, "fp-online", "alice")
 	_ = h.store.UpsertCorraldHost(ctx, &store.CorraldHost{
 		HostID: askHost.ID, State: gw.StateRunning, BoundFingerprint: "fp-online", BoundUsername: "alice",

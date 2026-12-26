@@ -208,9 +208,13 @@ type SavedPasswordJumpHostImpact struct {
 // SavedPasswordImpact is the preview of what enabling forbid_saved_password
 // will clear.
 type SavedPasswordImpact struct {
-	TotalHosts int                           `json:"total_hosts"`
-	ByUser     []SavedPasswordUserImpact     `json:"by_user"`
-	JumpHosts  []SavedPasswordJumpHostImpact `json:"jump_hosts"`
+	TotalHosts             int                           `json:"total_hosts"`
+	DownstreamBlockedCount int                           `json:"downstream_blocked_count"`
+	ActiveSessionCount     int                           `json:"active_session_count"`
+	ByUser                 []SavedPasswordUserImpact     `json:"by_user"`
+	JumpHosts              []SavedPasswordJumpHostImpact `json:"jump_hosts"`
+	AffectedHosts          []HostOwnerRef                `json:"-"`
+	DownstreamHosts        []HostOwnerRef                `json:"-"`
 }
 
 // HostOwnerRef identifies an affected host and its owner for post-commit cache
@@ -223,10 +227,12 @@ type HostOwnerRef struct {
 // ClearedPasswordsSummary reports what was cleared when forbid_saved_password
 // was turned on.
 type ClearedPasswordsSummary struct {
-	HostsCleared       int                           `json:"hosts_cleared"`
-	CredentialsDeleted int                           `json:"credentials_deleted"`
-	JumpHosts          []SavedPasswordJumpHostImpact `json:"jump_hosts,omitempty"`
-	AffectedHosts      []HostOwnerRef                `json:"-"`
+	HostsCleared         int                           `json:"hosts_cleared"`
+	CredentialsDeleted   int                           `json:"credentials_deleted"`
+	DisconnectedSessions int                           `json:"disconnected_sessions,omitempty"`
+	JumpHosts            []SavedPasswordJumpHostImpact `json:"jump_hosts,omitempty"`
+	AffectedHosts        []HostOwnerRef                `json:"-"`
+	DownstreamHosts      []HostOwnerRef                `json:"-"`
 }
 
 type rowsQueryer interface {
@@ -250,6 +256,7 @@ func previewSavedPasswordImpact(ctx context.Context, q rowsQueryer) (*SavedPassw
 		return nil, nil, err
 	}
 	var refs []HostOwnerRef
+	pwHostIDs := map[int64]bool{}
 	byUserIdx := map[int64]int{}
 	for rows.Next() {
 		var hid, uid int64
@@ -259,6 +266,7 @@ func previewSavedPasswordImpact(ctx context.Context, q rowsQueryer) (*SavedPassw
 			return nil, nil, err
 		}
 		refs = append(refs, HostOwnerRef{OwnerID: uid, HostID: hid})
+		pwHostIDs[hid] = true
 		impact.TotalHosts++
 		if idx, ok := byUserIdx[uid]; ok {
 			impact.ByUser[idx].Count++
@@ -275,6 +283,59 @@ func previewSavedPasswordImpact(ctx context.Context, q rowsQueryer) (*SavedPassw
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
+	}
+	impact.AffectedHosts = refs
+
+	// Compute distinct non-password hosts that route directly or transitively
+	// through a password-authenticated jump host and will enter jump_unavailable.
+	if len(pwHostIDs) > 0 {
+		type edge struct {
+			id      int64
+			ownerID int64
+			auth    string
+			jumpID  int64
+		}
+		erows, err := q.QueryContext(ctx, `SELECT id, owner_id, auth, jump_host_id FROM hosts WHERE jump_host_id IS NOT NULL`)
+		if err != nil {
+			return nil, nil, err
+		}
+		parentOf := map[int64]int64{}
+		var edges []edge
+		for erows.Next() {
+			var e edge
+			if err := erows.Scan(&e.id, &e.ownerID, &e.auth, &e.jumpID); err != nil {
+				erows.Close()
+				return nil, nil, err
+			}
+			parentOf[e.id] = e.jumpID
+			edges = append(edges, e)
+		}
+		erows.Close()
+		if err := erows.Err(); err != nil {
+			return nil, nil, err
+		}
+		seenDownstream := map[int64]bool{}
+		for _, e := range edges {
+			if e.auth == AuthPassword || seenDownstream[e.id] {
+				continue
+			}
+			cur := e.jumpID
+			visited := map[int64]bool{e.id: true}
+			blocked := false
+			for cur != 0 && !visited[cur] {
+				visited[cur] = true
+				if pwHostIDs[cur] {
+					blocked = true
+					break
+				}
+				cur = parentOf[cur]
+			}
+			if blocked {
+				seenDownstream[e.id] = true
+				impact.DownstreamBlockedCount++
+				impact.DownstreamHosts = append(impact.DownstreamHosts, HostOwnerRef{OwnerID: e.ownerID, HostID: e.id})
+			}
+		}
 	}
 
 	// Jump hosts that currently use a saved password and have downstream hosts.
@@ -389,8 +450,8 @@ func (s *Store) UpdateSecurityPolicy(ctx context.Context, actorID int64, require
 		}
 		hres, err := tx.ExecContext(ctx, `
 			UPDATE hosts
-			SET auth = ?, credential_id = NULL, conn_version = conn_version + 1, version = version + 1, updated_at = ?
-			WHERE auth = ?`, AuthAsk, now, AuthPassword)
+			SET auth = ?, credential_id = NULL, access_reason = ?, conn_version = conn_version + 1, version = version + 1, updated_at = ?
+			WHERE auth = ?`, AuthAsk, AccessReasonPasswordPolicy, now, AuthPassword)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -409,6 +470,7 @@ func (s *Store) UpdateSecurityPolicy(ctx context.Context, actorID int64, require
 			CredentialsDeleted: int(credsDeleted),
 			JumpHosts:          impact.JumpHosts,
 			AffectedHosts:      refs,
+			DownstreamHosts:    impact.DownstreamHosts,
 		}
 	}
 

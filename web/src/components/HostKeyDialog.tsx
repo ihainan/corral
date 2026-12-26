@@ -9,7 +9,7 @@ export interface HostKeyConfirmProps {
   expected?: string
   got: string
   corraldEnabled?: boolean
-  keepCorrald?: boolean
+  keepCorrald?: boolean | null
   onKeepCorraldChange?: (keep: boolean) => void
   busy?: boolean
   confirmDisabled?: boolean
@@ -28,7 +28,7 @@ export function HostKeyConfirmBody({
   expected,
   got,
   corraldEnabled,
-  keepCorrald = true,
+  keepCorrald = null,
   onKeepCorraldChange,
   busy,
   confirmDisabled,
@@ -39,6 +39,8 @@ export function HostKeyConfirmBody({
   submitType = 'button',
 }: HostKeyConfirmProps) {
   const isFirst = mode === 'first'
+  const needCorraldChoice = !isFirst && !!corraldEnabled && !!onKeepCorraldChange
+  const choiceMissing = needCorraldChoice && keepCorrald === null
   return (
     <>
       <p className="lead">{t(isFirst ? 'hostkey.firstBody' : 'hostkey.body', { name: hostName })}</p>
@@ -52,18 +54,35 @@ export function HostKeyConfirmBody({
         <dt>{t(isFirst ? 'hostkey.firstFingerprint' : 'hostkey.got')}</dt>
         <dd className="mono">{got}</dd>
       </dl>
-      {!isFirst && corraldEnabled && onKeepCorraldChange && (
-        <div className="alert-checks">
-          <label>
+      {needCorraldChoice && (
+        <div className="hostkey-corrald-choice" role="radiogroup" aria-label={t('hostkey.corraldChoiceTitle')}>
+          <p className="hostkey-corrald-title">{t('hostkey.corraldChoiceTitle')}</p>
+          <label className={'hostkey-radio-card' + (keepCorrald === false ? ' is-selected' : '')}>
             <input
-              type="checkbox"
-              checked={keepCorrald}
+              type="radio"
+              name="hostkey-corrald-policy"
+              value="freeze"
+              checked={keepCorrald === false}
               disabled={busy}
-              onChange={(e) => onKeepCorraldChange(e.target.checked)}
+              onChange={() => onKeepCorraldChange(false)}
             />
-            <span>
-              {t('hostkey.keepCorrald')}
-              <small>{t('hostkey.keepCorraldHint')}</small>
+            <span className="hostkey-radio-text">
+              <strong>{t('hostkey.freezeCorrald')}</strong>
+              <small>{t('hostkey.freezeCorraldHint')}</small>
+            </span>
+          </label>
+          <label className={'hostkey-radio-card' + (keepCorrald === true ? ' is-selected' : '')}>
+            <input
+              type="radio"
+              name="hostkey-corrald-policy"
+              value="rebind"
+              checked={keepCorrald === true}
+              disabled={busy}
+              onChange={() => onKeepCorraldChange(true)}
+            />
+            <span className="hostkey-radio-text">
+              <strong>{t('hostkey.rebindCorrald')}</strong>
+              <small>{t('hostkey.rebindCorraldHint')}</small>
             </span>
           </label>
         </div>
@@ -76,7 +95,7 @@ export function HostKeyConfirmBody({
         <button
           type={submitType}
           className={isFirst ? 'btn btn-primary' : 'btn btn-danger'}
-          disabled={busy || confirmDisabled}
+          disabled={busy || confirmDisabled || choiceMissing}
           onClick={submitType === 'button' ? onConfirm : undefined}
         >
           {confirmLabel}

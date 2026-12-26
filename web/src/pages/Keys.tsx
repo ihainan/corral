@@ -17,7 +17,7 @@ function shortKey(k: string) {
   return `${type} ${body.slice(0, 16)}…${body.slice(-6)}`
 }
 
-export function KeysPage() {
+export function KeysPage({ embedded = false }: { embedded?: boolean } = {}) {
   const toast = useToast()
   const [keys, setKeys] = useState<KeyCred[] | null>(null)
   const [failed, setFailed] = useState(false)
@@ -193,6 +193,185 @@ export function KeysPage() {
 
   const list = keys ?? []
 
+  const keysBody = (
+    <div className="hosts-wrap">
+      {embedded && !(keys && keys.length === 0) && (
+        <div className="keys-embedded-bar">
+          <p className="lead keys-intro">{t('keys.intro')}</p>
+          <div className="keys-head-acts">
+            <button
+              type="button"
+              className="btn keys-import-btn"
+              onClick={importKey}
+              aria-label={t('keys.import')}
+              title={t('keys.import')}
+            >
+              <Import size={16} aria-hidden="true" />
+              <span className="keys-act-label">{t('keys.import')}</span>
+            </button>
+            <button type="button" className="btn btn-primary" onClick={generate}>
+              <Plus size={16} aria-hidden="true" />
+              {t('keys.generate')}
+            </button>
+          </div>
+        </div>
+      )}
+      {!embedded && <p className="lead keys-intro">{t('keys.intro')}</p>}
+      {failed && <LoadError onRetry={retryKeys} />}
+      {keys === null && !failed && <p className="loading">{t('common.loading')}</p>}
+      {keys && keys.length === 0 && (
+        <EmptyState
+          icon={<KeyRound size={20} strokeWidth={1.75} />}
+          title={t('keys.empty')}
+          body={t('keys.emptyBody')}
+          action={
+            <div className="btn-row">
+              <button type="button" className="btn btn-primary" onClick={generate}>
+                <Plus size={16} />
+                {t('keys.generate')}
+              </button>
+              <button type="button" className="btn" onClick={importKey}>
+                <Import size={16} />
+                {t('keys.import')}
+              </button>
+            </div>
+          }
+        />
+      )}
+      {list.length > 0 && (
+        <section className="hosts-section" aria-labelledby="keys-list-title">
+          <div className="hosts-sec-head">
+            <h2 id="keys-list-title">
+              {t('keys.title')}
+              <span className="hosts-sec-count">{list.length}</span>
+            </h2>
+          </div>
+          <ul className="hosts-group">
+            {list.map((k) => {
+              const isOpen = open === k.id
+              const used = hosts ? usedBy(k.id) : null
+              const subParts = [k.fingerprint || shortKey(k.public_key)]
+              if (used !== null) {
+                subParts.push(
+                  used.length === 0
+                    ? t('keys.usedByNone')
+                    : t(used.length === 1 ? 'keys.usedCountOne' : 'keys.usedCount', { n: used.length }),
+                )
+              }
+              return (
+                <li key={k.id} className="hosts-item keys-item">
+                  <div className="hosts-row-shell keys-row-shell">
+                    <button
+                      type="button"
+                      className="hosts-row-hit"
+                      aria-expanded={isOpen}
+                      aria-label={k.name}
+                      onClick={() => setOpen(isOpen ? null : k.id)}
+                    />
+                    <span className="hosts-row-icon" aria-hidden="true">
+                      <KeyRound size={18} strokeWidth={1.75} />
+                    </span>
+                    <span className="hosts-row-body">
+                      <span className="hosts-row-title">{k.name}</span>
+                      <span className="hosts-row-sub keys-row-sub">{subParts.join(' · ')}</span>
+                      <span className="hosts-row-meta-sub" title={formatDateTime(k.created_at * 1000)}>
+                        {relTime(k.created_at)}
+                      </span>
+                    </span>
+                    <span className="hosts-row-trail keys-row-trail">
+                      <span className="hosts-row-meta" title={formatDateTime(k.created_at * 1000)}>
+                        {relTime(k.created_at)}
+                      </span>
+                      <CopyKey text={k.public_key} name={k.name} />
+                      <Menu
+                        label={k.name}
+                        heading={k.name}
+                        button={(o, toggle) => (
+                          <button
+                            type="button"
+                            className="icon-btn hosts-row-more"
+                            aria-label={joinLabel(t('common.more'), k.name)}
+                            aria-expanded={o}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              toggle(e)
+                            }}
+                          >
+                            <MoreHorizontal size={16} />
+                          </button>
+                        )}
+                        items={() => keyMenu(k)}
+                      />
+                      <ChevronRight
+                        className={'hosts-row-chev keys-row-chev' + (isOpen ? ' is-open' : '')}
+                        size={16}
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                      />
+                    </span>
+                  </div>
+                  {isOpen && (
+                    <div className="keys-detail">
+                      <dl className="keys-detail-list">
+                        <div>
+                          <dt>{t('keys.col.fingerprint')}</dt>
+                          <dd className="mono">{k.fingerprint || '—'}</dd>
+                        </div>
+                        <div>
+                          <dt>{t('keys.publicKey')}</dt>
+                          <dd>
+                            <div className="pubkey">
+                              <code>{k.public_key}</code>
+                              <CopyButton text={k.public_key} />
+                            </div>
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>{t('keys.usedBy')}</dt>
+                          <dd>
+                            {hostsFailed ? (
+                              <>
+                                {t('keys.usedByFailed')}{' '}
+                                <button type="button" className="link-btn" onClick={retryHosts}>
+                                  {t('common.retry')}
+                                </button>
+                              </>
+                            ) : used === null ? (
+                              '…'
+                            ) : used.length === 0 ? (
+                              t('keys.usedByNone')
+                            ) : (
+                              <ul className="keys-used-links">
+                                {used.map((h) => (
+                                  <li key={h.id}>
+                                    <AppLink href={`/hosts/${h.id}/edit`}>{h.name}</AppLink>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </dd>
+                        </div>
+                      </dl>
+                    </div>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+        </section>
+      )}
+    </div>
+  )
+
+  if (embedded) {
+    return (
+      <>
+        {keysBody}
+        {dialog}
+      </>
+    )
+  }
+
   return (
     <>
       <main className="hosts-page keys-page">
@@ -221,152 +400,7 @@ export function KeysPage() {
           </div>
         </header>
 
-        <div className="hosts-wrap">
-          <p className="lead keys-intro">{t('keys.intro')}</p>
-          {failed && <LoadError onRetry={retryKeys} />}
-          {keys === null && !failed && <p className="loading">{t('common.loading')}</p>}
-          {keys && keys.length === 0 && (
-            <EmptyState
-              icon={<KeyRound size={20} strokeWidth={1.75} />}
-              title={t('keys.empty')}
-              body={t('keys.emptyBody')}
-              action={
-                <div className="btn-row">
-                  <button type="button" className="btn btn-primary" onClick={generate}>
-                    <Plus size={16} />
-                    {t('keys.generate')}
-                  </button>
-                  <button type="button" className="btn" onClick={importKey}>
-                    <Import size={16} />
-                    {t('keys.import')}
-                  </button>
-                </div>
-              }
-            />
-          )}
-          {list.length > 0 && (
-            <section className="hosts-section" aria-labelledby="keys-list-title">
-              <div className="hosts-sec-head">
-                <h2 id="keys-list-title">
-                  {t('keys.title')}
-                  <span className="hosts-sec-count">{list.length}</span>
-                </h2>
-              </div>
-              <ul className="hosts-group">
-                {list.map((k) => {
-                  const isOpen = open === k.id
-                  const used = hosts ? usedBy(k.id) : null
-                  const subParts = [k.fingerprint || shortKey(k.public_key)]
-                  if (used !== null) {
-                    subParts.push(
-                      used.length === 0
-                        ? t('keys.usedByNone')
-                        : t(used.length === 1 ? 'keys.usedCountOne' : 'keys.usedCount', { n: used.length }),
-                    )
-                  }
-                  return (
-                    <li key={k.id} className="hosts-item keys-item">
-                      <div className="hosts-row-shell keys-row-shell">
-                        <button
-                          type="button"
-                          className="hosts-row-hit"
-                          aria-expanded={isOpen}
-                          aria-label={k.name}
-                          onClick={() => setOpen(isOpen ? null : k.id)}
-                        />
-                        <span className="hosts-row-icon" aria-hidden="true">
-                          <KeyRound size={18} strokeWidth={1.75} />
-                        </span>
-                        <span className="hosts-row-body">
-                          <span className="hosts-row-title">{k.name}</span>
-                          <span className="hosts-row-sub keys-row-sub">{subParts.join(' · ')}</span>
-                          <span className="hosts-row-meta-sub" title={formatDateTime(k.created_at * 1000)}>
-                            {relTime(k.created_at)}
-                          </span>
-                        </span>
-                        <span className="hosts-row-trail keys-row-trail">
-                          <span className="hosts-row-meta" title={formatDateTime(k.created_at * 1000)}>
-                            {relTime(k.created_at)}
-                          </span>
-                          <CopyKey text={k.public_key} name={k.name} />
-                          <Menu
-                            label={k.name}
-                            heading={k.name}
-                            button={(o, toggle) => (
-                              <button
-                                type="button"
-                                className="icon-btn hosts-row-more"
-                                aria-label={joinLabel(t('common.more'), k.name)}
-                                aria-expanded={o}
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  toggle(e)
-                                }}
-                              >
-                                <MoreHorizontal size={16} />
-                              </button>
-                            )}
-                            items={() => keyMenu(k)}
-                          />
-                          <ChevronRight
-                            className={'hosts-row-chev keys-row-chev' + (isOpen ? ' is-open' : '')}
-                            size={16}
-                            strokeWidth={1.75}
-                            aria-hidden="true"
-                          />
-                        </span>
-                      </div>
-                      {isOpen && (
-                        <div className="keys-detail">
-                          <dl className="keys-detail-list">
-                            <div>
-                              <dt>{t('keys.col.fingerprint')}</dt>
-                              <dd className="mono">{k.fingerprint || '—'}</dd>
-                            </div>
-                            <div>
-                              <dt>{t('keys.publicKey')}</dt>
-                              <dd>
-                                <div className="pubkey">
-                                  <code>{k.public_key}</code>
-                                  <CopyButton text={k.public_key} />
-                                </div>
-                              </dd>
-                            </div>
-                            <div>
-                              <dt>{t('keys.usedBy')}</dt>
-                              <dd>
-                                {hostsFailed ? (
-                                  <>
-                                    {t('keys.usedByFailed')}{' '}
-                                    <button type="button" className="link-btn" onClick={retryHosts}>
-                                      {t('common.retry')}
-                                    </button>
-                                  </>
-                                ) : used === null ? (
-                                  '…'
-                                ) : used.length === 0 ? (
-                                  t('keys.usedByNone')
-                                ) : (
-                                  <ul className="keys-used-links">
-                                    {used.map((h) => (
-                                      <li key={h.id}>
-                                        <AppLink href={`/hosts/${h.id}/edit`}>{h.name}</AppLink>
-                                      </li>
-                                    ))}
-                                  </ul>
-                                )}
-                              </dd>
-                            </div>
-                          </dl>
-                        </div>
-                      )}
-                    </li>
-                  )
-                })}
-              </ul>
-            </section>
-          )}
-        </div>
+        {keysBody}
       </main>
       {dialog}
     </>
@@ -457,7 +491,7 @@ function GenerateDialog({ onClose, onDone, hosts }: { onClose: () => void; onDon
   const [installing, setInstalling] = useState(false)
   const [installRes, setInstallRes] = useState<HostCheck | null>(null)
   const [installErr, setInstallErr] = useState('')
-  const [keepCorrald, setKeepCorrald] = useState(true)
+  const [keepCorrald, setKeepCorrald] = useState<boolean | null>(null)
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
@@ -508,7 +542,7 @@ function GenerateDialog({ onClose, onDone, hosts }: { onClose: () => void; onDon
         onClose()
         return
       }
-      if (r.stage === 'hostkey' && r.reason === 'changed') setKeepCorrald(true)
+      if (r.stage === 'hostkey' && r.reason === 'changed') setKeepCorrald(null)
       setInstallRes(r)
     } catch (err) {
       setInstallErr(errorText(err))
@@ -541,7 +575,7 @@ function GenerateDialog({ onClose, onDone, hosts }: { onClose: () => void; onDon
               busy={installing}
               confirmLabel={t(installRes.reason === 'unknown' ? 'hostkey.firstTrustContinue' : 'hostkey.trustTest')}
               onCancel={() => setInstallRes(null)}
-              onConfirm={() => void runInstall(installRes.fingerprint, installRes.corrald_enabled ? keepCorrald : undefined)}
+              onConfirm={() => void runInstall(installRes.fingerprint, installRes.corrald_enabled ? (keepCorrald ?? false) : undefined)}
             />
           ) : (
             <form

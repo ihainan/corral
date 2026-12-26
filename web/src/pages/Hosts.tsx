@@ -32,6 +32,8 @@ import { AccessTierBadge, type AccessTierContext } from '../components/AccessTie
 import { DeleteHostAlert } from '../components/CorraldDialogs'
 import { GettingStartedCard } from '../components/GettingStartedCard'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
+import { KeysPage } from './Keys'
+import { computeHostAccessBadge, type HostAccessBadgeModel } from './m1HostAccessLogic'
 import { hostExperienceLevel, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
 import {
   computeOnboardingChecklist,
@@ -109,6 +111,25 @@ export function HostsPage() {
     () => typeof location !== 'undefined' && new URLSearchParams(location.search).get('guide') === '1',
   )
   const [onboardingInstallHost, setOnboardingInstallHost] = useState<Host | null>(null)
+  const [sectionTab, setSectionTab] = useState<'hosts' | 'keys'>(() =>
+    typeof location !== 'undefined' && new URLSearchParams(location.search).get('tab') === 'keys' ? 'keys' : 'hosts',
+  )
+  useEffect(() => {
+    const syncTab = () => {
+      const next = new URLSearchParams(location.search).get('tab') === 'keys' ? 'keys' : 'hosts'
+      setSectionTab(next)
+    }
+    return onNavigate(syncTab)
+  }, [])
+  const switchSectionTab = (next: 'hosts' | 'keys') => {
+    setSectionTab(next)
+    if (typeof window !== 'undefined') {
+      const u = new URL(location.href)
+      if (next === 'keys') u.searchParams.set('tab', 'keys')
+      else u.searchParams.delete('tab')
+      history.replaceState(history.state, '', u.pathname + u.search + u.hash)
+    }
+  }
 
   // (An answer that comes after the page was left, or after another account
   // signed in, is not this list's — nor the navigation's: review b006ffd.)
@@ -662,6 +683,26 @@ export function HostsPage() {
         <header className="hosts-head">
           <div className="page-head hosts-head-inner">
             <h1>{t('hosts.title')}</h1>
+            <div className="seg hosts-tab-seg" role="tablist" aria-label={t('hosts.title')}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sectionTab === 'hosts'}
+                aria-pressed={sectionTab === 'hosts'}
+                onClick={() => switchSectionTab('hosts')}
+              >
+                {t('hosts.tab.hosts')}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sectionTab === 'keys'}
+                aria-pressed={sectionTab === 'keys'}
+                onClick={() => switchSectionTab('keys')}
+              >
+                {t('hosts.tab.keys')}
+              </button>
+            </div>
             <div className="spacer" />
             <div className="hosts-head-acts">
               <Menu
@@ -688,6 +729,9 @@ export function HostsPage() {
           </div>
         </header>
 
+        {sectionTab === 'keys' ? (
+          <KeysPage embedded />
+        ) : (
         <div className="hosts-wrap">
           {sessFailed && (
             <div className="hosts-stale-bar">
@@ -907,12 +951,14 @@ export function HostsPage() {
                     neverConnectedLabel: t('hosts.neverConnected'),
                   })
                   const subtitle = formatHostSubtitle(h, hosts, (name) => t('host.via', { name }), disambig)
+                  const accessBadge = computeHostAccessBadge(h, hosts)
                   return (
                     <HostRow
                       key={h.id}
                       host={h}
                       subtitle={subtitle}
                       meta={meta}
+                      accessBadge={accessBadge}
                       busy={busyHost === h.id}
                       highlighted={highlightedHostId === h.id}
                       coarse={coarse}
@@ -929,6 +975,7 @@ export function HostsPage() {
             </section>
           )}
         </div>
+        )}
       </main>
       {confirm}
       {dialogs}
@@ -1308,6 +1355,7 @@ function HostRow(props: {
   host: Host
   subtitle: string
   meta: { text: string; needsAttention: boolean; isCount: boolean }
+  accessBadge: HostAccessBadgeModel
   busy: boolean
   highlighted?: boolean
   coarse: boolean
@@ -1322,6 +1370,7 @@ function HostRow(props: {
     host: h,
     subtitle,
     meta,
+    accessBadge,
     busy,
     highlighted,
     coarse,
@@ -1497,11 +1546,44 @@ function HostRow(props: {
               <span>{meta.text}</span>
             </span>
           )}
-          {h.credential_unreadable && (
-            <AppLink className="hosts-row-warn" href={`/hosts/${h.id}/edit`}>
-              <TriangleAlert size={13} aria-hidden="true" />
-              <span>{t('host.credentialUnreadable')}</span>
-            </AppLink>
+          {accessBadge.needsRepair && (
+            <div className="hosts-access-row" onClick={(e) => e.stopPropagation()}>
+              <span className="hosts-access-pill">
+                <TriangleAlert size={13} aria-hidden="true" />
+                <span>
+                  {accessBadge.state === 'credential_unreadable'
+                    ? t('hosts.access.unreadablePreserved')
+                    : accessBadge.state === 'jump_unavailable'
+                      ? t('hosts.access.jumpUnavailable')
+                      : accessBadge.state === 'legacy_ask'
+                        ? t('hosts.access.legacyAsk')
+                        : h.access_reason === 'password_policy'
+                          ? t('hosts.access.needsCredentialPolicy')
+                          : t('hosts.access.needsCredential')}
+                </span>
+              </span>
+              {accessBadge.downstreamCount > 0 && (
+                <span className="hosts-access-impact">
+                  {t('hosts.access.downstreamImpact', { n: accessBadge.downstreamCount })}
+                </span>
+              )}
+              <span className="hosts-access-acts">
+                {accessBadge.repairKind === 'repair_jump' && accessBadge.jumpHostId ? (
+                  <AppLink className="hosts-row-warn" href={`/hosts/${accessBadge.jumpHostId}/edit?switchKey=1`}>
+                    {t('hosts.access.repairJumpBtn')}
+                  </AppLink>
+                ) : (
+                  <>
+                    <AppLink className="hosts-row-warn" href={`/hosts/${h.id}/edit?switchKey=1`}>
+                      {t('hosts.access.repairKeyBtn')}
+                    </AppLink>
+                    <AppLink className="hosts-row-warn" href={`/hosts/${h.id}/edit`}>
+                      {t('hosts.access.repairBindBtn')}
+                    </AppLink>
+                  </>
+                )}
+              </span>
+            </div>
           )}
         </span>
         <span className="hosts-row-trail">

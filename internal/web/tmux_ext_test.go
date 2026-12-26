@@ -109,7 +109,8 @@ func TestHostAPIWithTmuxSocketAndMigrationCompat(t *testing.T) {
 		"address":     "127.0.0.1",
 		"port":        22,
 		"username":    "alice",
-		"auth":        "ask",
+		"auth":        "password",
+		"password":    "test-pass",
 		"tmux_socket": "team_sock.1",
 	})
 	mustStatus(t, r, 201, "create with -L socket")
@@ -124,7 +125,7 @@ func TestHostAPIWithTmuxSocketAndMigrationCompat(t *testing.T) {
 		"address":  "127.0.0.1",
 		"port":     22,
 		"username": "alice",
-		"auth":     "ask",
+		"auth":     "password",
 	})
 	mustStatus(t, r, 200, "update omitting tmux_socket")
 	if r.json()["tmux_socket"] != "team_sock.1" {
@@ -137,7 +138,7 @@ func TestHostAPIWithTmuxSocketAndMigrationCompat(t *testing.T) {
 		"address":     "127.0.0.1",
 		"port":        22,
 		"username":    "alice",
-		"auth":        "ask",
+		"auth":        "password",
 		"tmux_socket": "/tmp/corral-custom.sock",
 	})
 	mustStatus(t, r, 200, "update to -S path")
@@ -168,7 +169,7 @@ func TestHostAPIWithTmuxSocketAndMigrationCompat(t *testing.T) {
 		"address":     "127.0.0.1",
 		"port":        22,
 		"username":    "alice",
-		"auth":        "ask",
+		"auth":        "password",
 		"tmux_socket": "",
 	})
 	mustStatus(t, r, 200, "clear tmux_socket")
@@ -183,7 +184,8 @@ func TestHostAPIWithTmuxSocketAndMigrationCompat(t *testing.T) {
 			"address":     "127.0.0.1",
 			"port":        22,
 			"username":    "alice",
-			"auth":        "ask",
+			"auth":        "password",
+			"password":    "test-pass",
 			"tmux_socket": bad,
 		})
 		mustStatus(t, r, 422, "reject bad socket "+bad)
@@ -615,7 +617,8 @@ exit 0
 			"address":      "127.0.0.1",
 			"port":         srv.Addr.Port,
 			"username":     "alice",
-			"auth":         "ask",
+			"auth":         "password",
+			"password":     "test-pass",
 			"tmux_session": bad,
 		})
 		mustStatus(t, r, 422, "host tmux_session reject "+bad)
@@ -1959,7 +1962,8 @@ func TestHostUpdateTmuxSocketClearsCachedTmuxSessions(t *testing.T) {
 		"address":     "127.0.0.1",
 		"port":        22,
 		"username":    "alice",
-		"auth":        "ask",
+		"auth":        "password",
+		"password":    "test-pass",
 		"tmux_socket": "sockA",
 	})
 	mustStatus(t, r, 201, "create host")
@@ -1990,7 +1994,7 @@ func TestHostUpdateTmuxSocketClearsCachedTmuxSessions(t *testing.T) {
 		"address":     "127.0.0.1",
 		"port":        22,
 		"username":    "alice",
-		"auth":        "ask",
+		"auth":        "password",
 		"tmux_socket": "sockA",
 	})
 	mustStatus(t, r, 200, "rename only")
@@ -2005,7 +2009,7 @@ func TestHostUpdateTmuxSocketClearsCachedTmuxSessions(t *testing.T) {
 		"address":     "127.0.0.1",
 		"port":        22,
 		"username":    "alice",
-		"auth":        "ask",
+		"auth":        "password",
 		"tmux_socket": "sockB",
 	})
 	mustStatus(t, r, 200, "update tmux_socket to sockB")

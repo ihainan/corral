@@ -104,12 +104,12 @@ func TestLoopbackTargetForbiddenReturnsLoopbackReason(t *testing.T) {
 
 	// 2. POST /api/sessions to a 127.0.0.1 host returns 403 target_forbidden with extra.reason="loopback".
 	rHost := admin.do("POST", "/api/hosts", map[string]any{
-		"name": "local", "address": "127.0.0.1", "port": 22, "username": "root", "auth": "ask",
+		"name": "local", "address": "127.0.0.1", "port": 22, "username": "root", "auth": "password", "password": "dummy",
 	})
 	mustStatus(t, rHost, http.StatusCreated, "create host")
 	hid := int64(rHost.json()["id"].(float64))
 
-	rSess := admin.do("POST", "/api/sessions", map[string]any{"host_id": hid, "password": "dummy"})
+	rSess := admin.do("POST", "/api/sessions", map[string]any{"host_id": hid})
 	if rSess.Status != http.StatusForbidden || rSess.code() != "target_forbidden" {
 		t.Fatalf("connect loopback = %d %s, want 403 target_forbidden", rSess.Status, rSess.Body)
 	}

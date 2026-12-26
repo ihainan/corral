@@ -642,6 +642,48 @@ func (s *Server) hasActiveCorraldAuth(ctx context.Context, ownerID, hostID int64
 	}
 }
 
+// hasCorraldAuthForRotation reports whether hostID has a corrald authorization
+// tied to expectedFP (including a host just frozen into rebind on key mismatch)
+// so host-key-change confirmation dialogs know whether to offer rebind vs freeze.
+func (s *Server) hasCorraldAuthForRotation(ctx context.Context, ownerID, hostID int64, expectedFP string) bool {
+	if s.corrald == nil || !s.corrald.Available() {
+		return false
+	}
+	ch, err := s.store.CorraldHost(ctx, ownerID, hostID)
+	if err != nil {
+		return false
+	}
+	switch ch.State {
+	case "", gw.StateOff, gw.StateRemoving, gw.StateRemovePending:
+		return false
+	case gw.StateRebind:
+		return expectedFP != "" && ch.BoundFingerprint == expectedFP
+	default:
+		return true
+	}
+}
+
+// freezeCorraldOnHostKeyChanged immediately detaches and transitions corrald to
+// rebind when a target or jump host presents a changed SSH host key so
+// background corrald cannot keep running while waiting for user confirmation.
+func (s *Server) freezeCorraldOnHostKeyChanged(ctx context.Context, ownerID, hostID int64) {
+	if hostID <= 0 {
+		return
+	}
+	bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if s.corrald != nil {
+		s.corrald.DetachHost(hostID)
+	}
+	if ch, err := s.store.CorraldHost(bg, ownerID, hostID); err == nil {
+		switch ch.State {
+		case "", gw.StateOff, gw.StateRebind, gw.StateRemoving, gw.StateRemovePending:
+		default:
+			_ = s.store.MarkCorraldRebind(bg, hostID)
+		}
+	}
+}
+
 // deleteHostCodeCleanup synchronously stops and/or removes VS Code on an
 // already-established SSH connection during DELETE /api/hosts/{id}.
 func (s *Server) deleteHostCodeCleanup(ctx context.Context, c *ssh.Client, stopVSCode, removeVSCode bool) map[string]any {

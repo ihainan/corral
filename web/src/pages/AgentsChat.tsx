@@ -11,6 +11,7 @@ import { registerReloadBlocker } from '../leaveGuard'
 import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
 import { useConnect } from '../connect'
 import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState, pickHerdrReadyHosts, pickInstallHerdrTarget, pickPlainSessionHostIds, plainOnlyNeedsMuxInstall } from '../terminal/accessHint'
+import { filterWorkbenchSessions } from './m1HostAccessLogic'
 import { classifyMissingAgentView } from '../terminal/agentMissingState'
 import { diagIssueKey, hostDiagnosticsHref, pickAgentsEmptyDiagHint, pickConvoUnsupportedDiagHint } from '../terminal/hostDiagnostics'
 import { AppLink } from '../components/AppLink'
@@ -3755,13 +3756,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
     if (!gEntry || (stack && screen === 'list')) {
       const held = missingKind === 'holding'
-      const emptyKind = sessions !== null ? classifyAgentsEmptyState(sessions) : 'none'
-      const canNew = sessions !== null && canCreateAgentInSessions(sessions)
+      const wbSessions = sessions !== null ? filterWorkbenchSessions(sessions) : null
+      const emptyKind = wbSessions !== null ? classifyAgentsEmptyState(wbSessions) : 'none'
+      const canNew = wbSessions !== null && canCreateAgentInSessions(wbSessions)
       const emptyPlan =
-        sessions !== null
+        wbSessions !== null
           ? resolveAgentsEmptyPlan({
               hosts: emptyHostsLoaded ? emptyHosts : null,
-              sessions,
+              sessions: wbSessions,
               gatewayHerdrAvailable,
             })
           : null

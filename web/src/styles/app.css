@@ -7424,6 +7424,144 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
   }
 }
 
+/* M1: Host-key corrald radio choice, password access mode cards, auto-discover,
+   ad-hoc terminal entry, and integrated Hosts/Keys tabs & 3-dim access badges. */
+.hostkey-corrald-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+.hostkey-corrald-title {
+  margin: 0;
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+  font-weight: 500;
+  color: var(--fg);
+}
+.hostkey-radio-card,
+.host-pw-mode-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--bg);
+  cursor: pointer;
+}
+.hostkey-radio-card.is-selected,
+.host-pw-mode-card.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.host-pw-mode-card.is-disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.hostkey-radio-text,
+.host-pw-mode-text,
+.host-discover-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.hostkey-radio-text strong,
+.host-pw-mode-text strong,
+.host-discover-text strong {
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+  font-weight: 500;
+  color: var(--fg);
+}
+.hostkey-radio-text small,
+.host-pw-mode-text small,
+.host-discover-text small {
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--fg-2);
+}
+.host-pw-mode {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.host-discover-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--surface);
+  cursor: pointer;
+}
+.host-adhoc-row {
+  display: flex;
+  justify-content: flex-start;
+  padding-top: 4px;
+}
+.host-adhoc-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg-2);
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+}
+.hosts-tab-seg {
+  flex: none;
+  width: auto;
+  margin-left: 12px;
+}
+.keys-embedded-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.hosts-access-row {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+.hosts-access-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--r-sm);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-weight: 500;
+}
+.hosts-access-impact {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+}
+.hosts-access-acts {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
 /* Touch / non-hover devices: suppress sticky :hover styles on shared base
    buttons and interactive controls while preserving :active, :focus-visible,
    and every stateful/variant appearance. */

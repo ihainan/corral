@@ -80,7 +80,7 @@ func TestCodeServerInstallIsBounded(t *testing.T) {
 func TestCodeServerEndsWithIdentityChanges(t *testing.T) {
 	for _, change := range []map[string]any{
 		{"username": "bob", "auth": "password"},
-		{"username": "alice", "auth": "ask"},
+		{"username": "alice", "auth": "password", "password": "new-password"},
 	} {
 		t.Run(fmt.Sprint(change), func(t *testing.T) {
 			e := newCodeEnv(t, false)

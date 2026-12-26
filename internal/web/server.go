@@ -504,6 +504,7 @@ func (s *Server) registerRoutes() {
 		s.handle("POST /api/exited-agents/dismiss", SignedIn, s.apiExitedAgentDismiss)
 	}
 	s.handle("POST /api/sessions", SignedIn, s.apiOpenSession)
+	s.handle("POST /api/adhoc/sessions", SignedIn, s.apiOpenAdhocSession)
 	s.handle("PUT /api/sessions/{id}/name", SignedIn, s.apiRenameSession)
 	s.handle("POST /api/sessions/{id}/reconnect", SignedIn, s.apiReconnectSession)
 	s.handle("POST /api/sessions/{id}/end", SignedIn, s.apiEndSession)

@@ -212,11 +212,12 @@ function capsTmuxUsable(caps: NonNullable<HostTierInput['capabilities']>): boole
   return true
 }
 
-// Compute the highest experience tier a host can reach. Mirrors Go's
+// Compute the environment capability tier a host supports. Mirrors Go's
 // HostExperienceLevel (internal/web/host_caps.go) so server and client agree.
+// Credential/access state (auth mode, unreadable vault ciphertext) is decoupled
+// onto Host.access_state and does not force the environment tier down to basic.
 export function hostExperienceLevel(h: HostTierInput | null | undefined): ExperienceLevel {
   if (!h) return ''
-  if (h.auth === 'ask' || h.credential_unreadable) return 'basic'
   const caps = h.capabilities
   if (!caps) return h.experience_level ?? ''
   if (isNonLinuxOS(caps.os) || caps.proc_stat === 'missing' || caps.proc_stat === 'unreadable') {
@@ -350,7 +351,6 @@ export interface TierMissingInput {
 // session simply opened in a lower mode; never suggests enabling corrald when
 // globally disabled by the administrator.
 export function tierMissingItems(ctx: TierMissingInput): TierMissingItem[] {
-  if (ctx.level === 'full' || ctx.level === '') return []
   const items: TierMissingItem[] = []
   const isPlain = ctx.isPlainSession || ctx.sessionPersistence === 'none'
   const herdrBroken = ctx.herdr === 'broken'
@@ -362,6 +362,8 @@ export function tierMissingItems(ctx: TierMissingInput): TierMissingItem[] {
   } else if (ctx.auth === 'ask') {
     items.push({ id: 'ask', descKey: 'access.missing.askAuth', action: 'switch_to_key' })
   }
+
+  if (ctx.level === 'full' || ctx.level === '') return items
 
   if (ctx.level === 'basic') {
     if (isNonLinuxOS(ctx.os)) {

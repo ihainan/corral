@@ -26,6 +26,7 @@ import (
 
 	"github.com/ihainan/corral/internal/codeserver"
 	"github.com/ihainan/corral/internal/config"
+	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/testutil"
 )
 
@@ -475,9 +476,14 @@ func TestCodeServerNeedsSetUp(t *testing.T) {
 		c.CodeServerVersion = "4.138.0"
 	})
 	admin2 := h2.admin()
-	r := admin2.do("POST", "/api/hosts", map[string]any{"name": "ask", "address": "127.0.0.1", "port": srv.Addr.Port, "username": "alice", "auth": "ask"})
-	mustStatus(t, r, 201, "host without a stored credential")
-	if r := admin2.do("POST", fmt.Sprintf("/api/hosts/%d/code", int64(r.json()["id"].(float64))), nil); r.Status != http.StatusConflict ||
+	admin2UID := h2.userID(admin2)
+	askHost, err := h2.store.CreateHost(context.Background(), &store.Host{
+		OwnerID: admin2UID, Name: "ask", Address: "127.0.0.1", Port: srv.Addr.Port, Username: "alice", Auth: store.AuthAsk, Persistence: store.PersistTmux,
+	})
+	if err != nil {
+		t.Fatalf("seed legacy ask host: %v", err)
+	}
+	if r := admin2.do("POST", fmt.Sprintf("/api/hosts/%d/code", askHost.ID), nil); r.Status != http.StatusConflict ||
 		r.code() != "needs_credential" {
 		t.Fatalf("ask host: %d %s", r.Status, r.Body)
 	}

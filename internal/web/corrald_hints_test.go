@@ -119,7 +119,8 @@ func createTestHostForHints(t *testing.T, c *client, name string, port int) int6
 		"address":  "127.0.0.1",
 		"port":     port,
 		"username": "devuser",
-		"auth":     "ask",
+		"auth":     "password",
+		"password": "test-pass",
 	})
 	mustStatus(t, r, http.StatusCreated, "create host "+name)
 	return int64(r.json()["id"].(float64))
@@ -329,7 +330,7 @@ func TestCorraldHintTargetBindingInvalidatesOnHostEdit(t *testing.T) {
 		"address":  "127.0.0.1",
 		"port":     2231,
 		"username": "devuser",
-		"auth":     "ask",
+		"auth":     "password",
 	}), http.StatusOK, "rename host only")
 	got := alice.do("GET", "/api/corrald/hints", nil).json()["hint"].(map[string]any)
 	if got == nil || got["host_name"] != "renamed-box" {
@@ -342,7 +343,7 @@ func TestCorraldHintTargetBindingInvalidatesOnHostEdit(t *testing.T) {
 		"address":  "127.0.0.2",
 		"port":     2231,
 		"username": "devuser",
-		"auth":     "ask",
+		"auth":     "password",
 	}), http.StatusOK, "change host address")
 	if got := alice.do("GET", "/api/corrald/hints", nil).json()["hint"]; got != nil {
 		t.Fatalf("changing address must invalidate old failure record, got %+v", got)
@@ -372,7 +373,7 @@ func TestCorraldHintTargetBindingInvalidatesOnHostEdit(t *testing.T) {
 		"address":  "127.0.0.2",
 		"port":     2299,
 		"username": "otheruser",
-		"auth":     "ask",
+		"auth":     "password",
 	}), http.StatusOK, "change host username")
 	if got := alice.do("GET", "/api/corrald/hints", nil).json()["hint"]; got != nil {
 		t.Fatalf("changing username must invalidate old failure record, got %+v", got)
@@ -966,7 +967,7 @@ func TestCorraldHintClaimRevalidatesAfterStatusLookup(t *testing.T) {
 					"address":  "127.0.0.2",
 					"port":     2291,
 					"username": "devuser",
-					"auth":     "ask",
+					"auth":     "password",
 				}), http.StatusOK, "retarget host")
 			case "retarget_in_store":
 				cur, err := h.store.Host(context.Background(), uid, hid)
@@ -1148,7 +1149,7 @@ func TestCorraldHintClaimedReportedWhileEligibleAndClearedWhenIneligible(t *test
 		"address":  "127.0.0.2",
 		"port":     2262,
 		"username": "devuser",
-		"auth":     "ask",
+		"auth":     "password",
 	}), http.StatusOK, "retarget claimed host2")
 	if got := alice.do("GET", "/api/corrald/hints", nil).json()["hint"]; got != nil {
 		t.Fatalf("retargeted claimed host2 must omit hint, got %+v", got)

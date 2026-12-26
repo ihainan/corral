@@ -573,11 +573,14 @@ func TestSecurityPolicyForbidSavedPasswordAndJumpHosts(t *testing.T) {
 		t.Fatalf("edit password host: expected 422 saved_password_forbidden, got %d %s", r.Status, r.Body)
 	}
 
-	// Creating an auth='ask' host and switching the jump host to auth='key' both succeed!
-	mustStatus(t, bob.do("POST", "/api/hosts", map[string]any{
-		"name": "ask-ok", "address": "127.0.0.1", "port": srv.Addr.Port,
+	// Creating a new auth='ask' host is retired (422), while switching the jump host to auth='key' succeeds.
+	r = bob.do("POST", "/api/hosts", map[string]any{
+		"name": "ask-retired", "address": "127.0.0.1", "port": srv.Addr.Port,
 		"username": "alice", "auth": "ask", "persistence": "none",
-	}), 201, "create ask host")
+	})
+	if r.Status != 422 || r.code() != "invalid_field" {
+		t.Fatalf("create ask host: expected 422 invalid_field, got %d %s", r.Status, r.Body)
+	}
 	mustStatus(t, bob.do("PUT", "/api/hosts/"+strconv.FormatInt(jumpID, 10), map[string]any{
 		"name": "bastion", "address": "127.0.0.1", "port": srv.Addr.Port,
 		"username": "alice", "auth": "key", "credential_id": keyID,

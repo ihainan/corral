@@ -277,17 +277,15 @@ func TestSessionAuthNotOfferedOnAskHost(t *testing.T) {
 	srv := h.sshServer(t.TempDir())
 	srv.PasswordOff()
 
-	r := alice.do("POST", "/api/hosts", map[string]any{
-		"name":     "key-only",
-		"address":  "127.0.0.1",
-		"port":     srv.Addr.Port,
-		"username": "alice",
-		"auth":     "ask",
+	askSeed, err := h.store.CreateHost(t.Context(), &store.Host{
+		OwnerID: h.userID(alice), Name: "key-only", Address: "127.0.0.1", Port: srv.Addr.Port, Username: "alice", Auth: store.AuthAsk, Persistence: store.PersistTmux,
 	})
-	mustStatus(t, r, http.StatusCreated, "create ask host")
-	hostID := int64(r.json()["id"].(float64))
+	if err != nil {
+		t.Fatalf("seed legacy ask host: %v", err)
+	}
+	hostID := askSeed.ID
 
-	r = alice.do("POST", "/api/sessions", map[string]any{
+	r := alice.do("POST", "/api/sessions", map[string]any{
 		"host_id":  hostID,
 		"password": "any-password",
 		"open":     map[string]any{"kind": "shell"},
@@ -749,16 +747,14 @@ func TestAuthAskVerifyFirstUseAndRotationSemantics(t *testing.T) {
 		srv := h.sshServer(t.TempDir())
 		oldFP := ssh.FingerprintSHA256(srv.HostKey)
 
-		r := alice.do("POST", "/api/hosts", map[string]any{
-			"name":     "ask-box",
-			"address":  "127.0.0.1",
-			"port":     srv.Addr.Port,
-			"username": "alice",
-			"auth":     "ask",
-		})
-		mustStatus(t, r, http.StatusCreated, "create ask-box")
-		hostID := int64(r.json()["id"].(float64))
 		uid := h.userID(alice)
+		askSeed, err := h.store.CreateHost(t.Context(), &store.Host{
+			OwnerID: uid, Name: "ask-box", Address: "127.0.0.1", Port: srv.Addr.Port, Username: "alice", Auth: store.AuthAsk, Persistence: store.PersistTmux,
+		})
+		if err != nil {
+			t.Fatalf("seed legacy ask host: %v", err)
+		}
+		hostID := askSeed.ID
 		if err := h.store.PinHostKey(t.Context(), uid, hostID, &store.HostKey{
 			KeyType:     srv.HostKey.Type(),
 			KeyData:     srv.HostKey.Marshal(),
@@ -771,7 +767,7 @@ func TestAuthAskVerifyFirstUseAndRotationSemantics(t *testing.T) {
 		newFP := ssh.FingerprintSHA256(srv.HostKey)
 
 		// Confirming newFP on auth=ask test cannot authenticate, so it must refuse to report ok=true.
-		r = alice.do("POST", "/api/hosts/test", map[string]any{
+		r := alice.do("POST", "/api/hosts/test", map[string]any{
 			"id":                 hostID,
 			"name":               "ask-box",
 			"address":            "127.0.0.1",
@@ -1047,7 +1043,8 @@ func TestConditionalHostKeyWritePreventsCrossEndpointPin(t *testing.T) {
 		"address":  "10.0.0.1",
 		"port":     2222,
 		"username": "alice",
-		"auth":     "ask",
+		"auth":     "password",
+		"password": "test-pass",
 	})
 	mustStatus(t, r, http.StatusCreated, "create cond-host")
 	hostID := int64(r.json()["id"].(float64))

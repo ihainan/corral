@@ -50,7 +50,7 @@ export function HerdrInstallDialog({
   const [needPassword, setNeedPassword] = useState(auth === 'ask')
   const [password, setPassword] = useState('')
   const [passwordErr, setPasswordErr] = useState('')
-  const [keepCorrald, setKeepCorrald] = useState(true)
+  const [keepCorrald, setKeepCorrald] = useState<boolean | null>(null)
   const [copiedManual, setCopiedManual] = useState(false)
 
   const mountedRef = useRef(true)
@@ -147,7 +147,7 @@ export function HerdrInstallDialog({
           }),
       })
       if (!mountedRef.current) return
-      if (next.error === 'host_key_changed') setKeepCorrald(true)
+      if (next.error === 'host_key_changed') setKeepCorrald(null)
       setStatus(next)
       notifyIfSucceeded(next)
     } catch (e) {
@@ -447,7 +447,7 @@ export function HerdrInstallDialog({
             onSubmit={(e) =>
               submitForm(e, {
                 acceptFingerprint: status?.got,
-                keepCorrald: !isFirstHostKey && status?.corrald_enabled ? keepCorrald : undefined,
+                keepCorrald: !isFirstHostKey && status?.corrald_enabled ? (keepCorrald ?? false) : undefined,
               })
             }
           >

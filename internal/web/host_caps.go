@@ -833,21 +833,20 @@ func hostCapsTmuxUsable(caps *store.HostCapabilities) bool {
 	return true
 }
 
-// HostExperienceLevel computes the highest experience tier a host can reach
-// given its auth mode, credential readability, cached/live capabilities, and
-// whether the helper daemon (corrald) is currently running.
+// HostExperienceLevel computes the environment capability tier a host supports
+// from its cached/live capabilities and whether the helper daemon (corrald) is
+// currently running. Credential and access state (auth mode, unreadable vault
+// ciphertext, jump-host readiness) are decoupled onto Host.AccessState and do
+// not force the environment tier down to LevelBasic.
 //
 // Rules:
-//   - Ask-password (or unreadable saved credential) -> LevelBasic (even with herdr + corrald).
+//   - Capabilities unknown/unchecked (nil caps) -> LevelUnknown ("").
 //   - Non-Linux host or unreadable /proc -> LevelBasic (terminal and files only; no agent detection).
-//   - Saved credential + runnable herdr + corrald running -> LevelFull.
-//   - Saved credential + (runnable herdr OR tmux >= 3.0) -> LevelStandard.
-//   - Saved credential + neither runnable herdr nor tmux >= 3.0 (and checked) -> LevelBasic.
-//   - Saved credential + capabilities unknown/unchecked -> LevelUnknown ("").
-func HostExperienceLevel(auth string, credUnreadable bool, caps *store.HostCapabilities, corraldRunning bool) string {
-	if auth == store.AuthAsk || credUnreadable {
-		return LevelBasic
-	}
+//   - Runnable herdr + corrald running -> LevelFull.
+//   - Runnable herdr OR tmux >= 3.0 -> LevelStandard.
+//   - Neither runnable herdr nor tmux >= 3.0 (and checked) -> LevelBasic.
+//   - Otherwise -> LevelUnknown ("").
+func HostExperienceLevel(_ string, _ bool, caps *store.HostCapabilities, corraldRunning bool) string {
 	if caps == nil {
 		return LevelUnknown
 	}

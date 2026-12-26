@@ -295,6 +295,25 @@ html.has-corrald-banner .term-bar { padding-top: 0; }
 }
 .term-copy-hint-close { width: 24px; height: 24px; }
 
+/* Ephemeral standalone /t ad-hoc SSH terminal banner */
+.term-ephemeral-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  background: color-mix(in srgb, var(--term-chrome) 88%, var(--term-warn-soft, var(--term-accent-soft)));
+  border-bottom: 1px solid var(--term-line);
+  color: var(--term-fg);
+  font-family: var(--font-ui);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+}
+.term-ephemeral-text {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
 /* Plain-terminal hint banner (when host has neither tmux nor herdr) */
 .term-plain-hint {
   flex: 0 1 auto;

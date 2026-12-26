@@ -320,7 +320,7 @@ func (s *Server) apiInstallHerdr(w http.ResponseWriter, r *http.Request) {
 	auditTarget := hostTarget(h)
 	acceptFP := strings.TrimSpace(b.AcceptFingerprint)
 	verifyFirstUse := b.VerifyFirstUse
-	keepCorrald := b.KeepCorrald == nil || *b.KeepCorrald
+	keepCorrald := b.KeepCorrald != nil && *b.KeepCorrald
 	replace := b.Replace
 	userID := u.ID
 
@@ -417,7 +417,17 @@ func (s *Server) runHerdrInstallJob(
 
 	if err != nil {
 		code, detail, expected, got := classifyHerdrDialError(err)
-		corraldOn := code == "host_key_changed" && s.hasActiveCorraldAuth(ctx, userID, h.ID)
+		var hk *sshx.HostKeyChangedError
+		if code == "jump_failed" && errors.As(err, &hk) {
+			if h.JumpHostID != nil {
+				s.freezeCorraldOnHostKeyChanged(ctx, userID, *h.JumpHostID)
+			}
+			s.freezeCorraldOnHostKeyChanged(ctx, userID, h.ID)
+		}
+		corraldOn := code == "host_key_changed" && s.hasCorraldAuthForRotation(ctx, userID, h.ID, expected)
+		if code == "host_key_changed" {
+			s.freezeCorraldOnHostKeyChanged(ctx, userID, h.ID)
+		}
 		s.finishHerdrJob(key, job, func(st *herdrInstallStatus) {
 			st.State = herdrInstallFailed
 			st.Error = code
@@ -439,7 +449,10 @@ func (s *Server) runHerdrInstallJob(
 			kerr = errHostKeyRejected
 		}
 		code, detail, expected, got := classifyHerdrDialError(kerr)
-		corraldOn := code == "host_key_changed" && s.hasActiveCorraldAuth(ctx, userID, h.ID)
+		corraldOn := code == "host_key_changed" && s.hasCorraldAuthForRotation(ctx, userID, h.ID, expected)
+		if code == "host_key_changed" {
+			s.freezeCorraldOnHostKeyChanged(ctx, userID, h.ID)
+		}
 		s.finishHerdrJob(key, job, func(st *herdrInstallStatus) {
 			st.State = herdrInstallFailed
 			st.Error = code

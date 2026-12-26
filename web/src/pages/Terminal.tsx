@@ -3949,6 +3949,12 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         />
       </header>
 
+      {info?.ephemeral && (
+        <div className="term-ephemeral-bar" role="status">
+          <span className="term-ephemeral-text">{t('host.adhocBanner')}</span>
+        </div>
+      )}
+
       {plainBanner.show && plainBanner.item && info && (
         <div className={'term-plain-hint' + (plainInstallOpen && plainBanner.item.action === 'install_mux' ? ' is-open' : '')} role="region" aria-label={t('term.plainHint.region')}>
           <div className="term-plain-hint-row">

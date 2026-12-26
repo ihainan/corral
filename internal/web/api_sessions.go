@@ -135,7 +135,7 @@ type openBody struct {
 	// host_key_unknown with the fingerprint for explicit user confirmation.
 	VerifyFirstUse bool `json:"verify_first_use,omitempty"`
 	// KeepCorrald controls whether an existing corrald authorization carries
-	// over to the newly accepted host key (nil or true = keep; false = rebind).
+	// over to the newly accepted host key (nil or false = freeze/rebind; true = rebind to new key).
 	KeepCorrald *bool `json:"keep_corrald"`
 	// What to open; absent, the host is asked what it has and the answer
 	// lists it to choose from (with Pending, the connection kept for that).
@@ -654,7 +654,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		return
 	}
 	s.observeSSHBusy(client, h.ID)
-	sess, err := s.terms.Start(ctx, res, u.ID, h.ID, h.Name, client, opts)
+	sess, err := s.startTermSession(ctx, res, u, h, client, opts)
 	if err != nil {
 		sshx.SetBusyObserver(client, nil)
 		if errors.Is(err, term.ErrClosing) {
@@ -811,14 +811,21 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 				writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 				break
 			}
+			if errors.As(err, &hk) {
+				if h.JumpHostID != nil {
+					s.freezeCorraldOnHostKeyChanged(ctx, u.ID, *h.JumpHostID)
+				}
+				s.freezeCorraldOnHostKeyChanged(ctx, u.ID, h.ID)
+			}
 			s.audit(r, "session.connect_failed", hostTarget(h), map[string]any{"reason": "jump host: " + jumpReason(err)})
 			writeJumpError(w, err)
 		case errors.As(err, &hk):
 			s.audit(r, "hostkey.mismatch", hostTarget(h), map[string]any{"expected": hk.Expected, "got": hk.Got})
 			extra := map[string]any{"expected": hk.Expected, "got": hk.Got}
-			if s.hasActiveCorraldAuth(ctx, u.ID, h.ID) {
+			if s.hasCorraldAuthForRotation(ctx, u.ID, h.ID, hk.Expected) {
 				extra["corrald_enabled"] = true
 			}
+			s.freezeCorraldOnHostKeyChanged(ctx, u.ID, h.ID)
 			writeErrorExtra(w, http.StatusConflict, "host_key_changed", "the host key has changed", extra)
 		case errors.As(err, &hku):
 			writeErrorExtra(w, http.StatusConflict, "host_key_unknown", "verify the host key fingerprint before connecting", map[string]any{"got": hku.Got, "key_type": hku.KeyType})
@@ -857,9 +864,10 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 		case errors.As(err, &hk):
 			s.audit(r, "hostkey.mismatch", hostTarget(h), map[string]any{"expected": hk.Expected, "got": hk.Got})
 			extra := map[string]any{"expected": hk.Expected, "got": hk.Got}
-			if s.hasActiveCorraldAuth(ctx, u.ID, h.ID) {
+			if s.hasCorraldAuthForRotation(ctx, u.ID, h.ID, hk.Expected) {
 				extra["corrald_enabled"] = true
 			}
+			s.freezeCorraldOnHostKeyChanged(ctx, u.ID, h.ID)
 			writeErrorExtra(w, http.StatusConflict, "host_key_changed", "the host key has changed", extra)
 		case errors.Is(err, errHostEndpointChanged):
 			writeError(w, http.StatusConflict, "host_changed", "this host was changed elsewhere; open it again")
@@ -875,7 +883,7 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 	}
 	if accepted {
 		s.audit(r, "hostkey.accept", hostTarget(h), map[string]any{"fingerprint": dialed.SeenKey.Fingerprint})
-		keepCorrald := b.KeepCorrald == nil || *b.KeepCorrald
+		keepCorrald := b.KeepCorrald != nil && *b.KeepCorrald
 		s.applyHostKeyRotation(ctx, u.ID, h.ID, dialed.SeenKey.Fingerprint, keepCorrald)
 		if nh, err := s.store.Host(ctx, u.ID, h.ID); err == nil {
 			cfg = hostConfig(nh)
@@ -891,6 +899,13 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 		}
 	}
 	return dialed.Client, cfg, true
+}
+
+// startTermSession starts a terminal session through the single reviewed
+// s.terms.Start call site (used by both saved-host opens and /t ad-hoc opens).
+func (s *Server) startTermSession(ctx context.Context, res *term.Reservation, u *store.User, h *store.Host, client *ssh.Client, opts term.StartOptions) (*term.Session, error) {
+	sess, err := s.terms.Start(ctx, res, u.ID, h.ID, h.Name, client, opts)
+	return sess, err
 }
 
 // applyHostKeyRotation runs the post-rotation cleanup shared by session open,

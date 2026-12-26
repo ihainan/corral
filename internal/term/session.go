@@ -198,6 +198,9 @@ type Info struct {
 	// NoMux is true when a plain shell was opened because tmux/herdr is
 	// missing on the host (rather than chosen on a host that has them).
 	NoMux bool `json:"no_mux,omitempty"`
+	// Ephemeral is true for standalone /t ad-hoc SSH terminals that are not
+	// backed by a saved host or credential and are excluded from agent discovery.
+	Ephemeral bool `json:"ephemeral,omitempty"`
 	// Optional Corral display name (used when the remote multiplexer does not
 	// support renaming sessions, e.g. herdr, or for plain shells).
 	DisplayName string `json:"display_name,omitempty"`
@@ -249,6 +252,7 @@ type Session struct {
 	HerdrSessionDir string
 	DisplayName     string
 	NoMux           bool
+	Ephemeral       bool
 
 	client *ssh.Client
 	ssh    *ssh.Session
@@ -642,7 +646,7 @@ func (s *Session) Info() Info {
 	}
 	info := Info{ID: s.ID, HostID: s.HostID, HostName: s.HostName, State: s.state, CreatedAt: s.Created.Unix(),
 		Viewers: own, Watching: watching, Cols: s.cols, Rows: s.rows, Title: s.title, Recording: s.rec != nil && s.rec.Active(),
-		Persistence: s.Persistence, MuxSession: s.muxSession(), NoMux: s.NoMux, DisplayName: s.DisplayName,
+		Persistence: s.Persistence, MuxSession: s.muxSession(), NoMux: s.NoMux, Ephemeral: s.Ephemeral, DisplayName: s.DisplayName,
 		TmuxPrefix: s.TmuxPrefix, Meta: append(json.RawMessage(nil), s.meta...), PreviewRev: s.prevRev,
 		ReconnectAttempt: s.reconnectAttempt, NextRetryAt: s.nextRetryAt, Reason: s.reason, ReasonCode: s.reasonCode}
 	if s.Persistence == "tmux" {

@@ -27,7 +27,7 @@ func TestHostSharedAccountNoticeFlag(t *testing.T) {
 
 	// Alice creates a host and pins its SSH host key.
 	rA := alice.do("POST", "/api/hosts", map[string]any{
-		"name": "gpu-a", "address": "10.0.0.5", "port": 22, "username": "dev", "auth": "ask",
+		"name": "gpu-a", "address": "10.0.0.5", "port": 22, "username": "dev", "auth": "password", "password": "test-pass",
 	})
 	mustStatus(t, rA, http.StatusCreated, "alice host")
 	hostAID := int64(rA.json()["id"].(float64))
@@ -39,7 +39,7 @@ func TestHostSharedAccountNoticeFlag(t *testing.T) {
 
 	// Alone (or with a second host of Alice's own): shared_account is false.
 	rA2 := alice.do("POST", "/api/hosts", map[string]any{
-		"name": "gpu-a-dup", "address": "10.0.0.5", "port": 22, "username": "dev", "auth": "ask",
+		"name": "gpu-a-dup", "address": "10.0.0.5", "port": 22, "username": "dev", "auth": "password", "password": "test-pass",
 	})
 	mustStatus(t, rA2, http.StatusCreated, "alice second host")
 	hostA2ID := int64(rA2.json()["id"].(float64))
@@ -54,7 +54,7 @@ func TestHostSharedAccountNoticeFlag(t *testing.T) {
 
 	// Bob binds the same machine with a DIFFERENT Linux account: still false.
 	rB1 := bob.do("POST", "/api/hosts", map[string]any{
-		"name": "gpu-bob-own", "address": "10.0.0.5", "port": 22, "username": "bob", "auth": "ask",
+		"name": "gpu-bob-own", "address": "10.0.0.5", "port": 22, "username": "bob", "auth": "password", "password": "test-pass",
 	})
 	mustStatus(t, rB1, http.StatusCreated, "bob different linux user")
 	hostB1ID := int64(rB1.json()["id"].(float64))
@@ -69,7 +69,7 @@ func TestHostSharedAccountNoticeFlag(t *testing.T) {
 
 	// Bob binds the SAME machine AND SAME Linux account ("dev"): shared_account becomes true for both.
 	rB2 := bob.do("POST", "/api/hosts", map[string]any{
-		"name": "gpu-bob-shared", "address": "10.0.0.5", "port": 22, "username": "dev", "auth": "ask",
+		"name": "gpu-bob-shared", "address": "10.0.0.5", "port": 22, "username": "dev", "auth": "password", "password": "test-pass",
 	})
 	mustStatus(t, rB2, http.StatusCreated, "bob shared linux user")
 	hostB2ID := int64(rB2.json()["id"].(float64))
@@ -98,13 +98,13 @@ func TestHostSharedAccountNotRevealedOnFailedLogin(t *testing.T) {
 
 	// Alice registers the host and logs in successfully (pins host key).
 	rA := alice.do("POST", "/api/hosts", map[string]any{
-		"name": "srv-a", "address": "127.0.0.1", "port": srv.Addr.Port, "username": "dev", "auth": "ask",
+		"name": "srv-a", "address": "127.0.0.1", "port": srv.Addr.Port, "username": "dev", "auth": "password", "password": "right-secret",
 	})
 	mustStatus(t, rA, http.StatusCreated, "alice create host")
 	hostAID := int64(rA.json()["id"].(float64))
 
 	openA := alice.do("POST", "/api/sessions", map[string]any{
-		"host_id": hostAID, "password": "right-secret", "open": map[string]any{"kind": "shell"},
+		"host_id": hostAID, "open": map[string]any{"kind": "shell"},
 	})
 	mustStatus(t, openA, http.StatusCreated, "alice login")
 	if sid, _ := openA.json()["id"].(string); sid != "" {
@@ -119,13 +119,13 @@ func TestHostSharedAccountNotRevealedOnFailedLogin(t *testing.T) {
 
 	// Bob registers the same address+username and attempts login with a WRONG password.
 	rB := bob.do("POST", "/api/hosts", map[string]any{
-		"name": "srv-b", "address": "127.0.0.1", "port": srv.Addr.Port, "username": "dev", "auth": "ask",
+		"name": "srv-b", "address": "127.0.0.1", "port": srv.Addr.Port, "username": "dev", "auth": "password", "password": "wrong-password",
 	})
 	mustStatus(t, rB, http.StatusCreated, "bob create host")
 	hostBID := int64(rB.json()["id"].(float64))
 
 	badOpen := bob.do("POST", "/api/sessions", map[string]any{
-		"host_id": hostBID, "password": "wrong-password", "open": map[string]any{"kind": "shell"},
+		"host_id": hostBID, "open": map[string]any{"kind": "shell"},
 	})
 	mustStatus(t, badOpen, http.StatusUnprocessableEntity, "bob wrong password")
 
@@ -147,9 +147,13 @@ func TestHostSharedAccountNotRevealedOnFailedLogin(t *testing.T) {
 		t.Fatalf("expected alice shared_account=false after bob failed login, got true (%s)", gA1.Body)
 	}
 
-	// Once Bob authenticates successfully, host key is pinned and shared_account becomes true for both.
+	// Once Bob updates to the right password and authenticates successfully, host key is pinned and shared_account becomes true for both.
+	updB := bob.do("PUT", "/api/hosts/"+strconv.FormatInt(hostBID, 10), map[string]any{
+		"name": "srv-b", "address": "127.0.0.1", "port": srv.Addr.Port, "username": "dev", "auth": "password", "password": "right-secret",
+	})
+	mustStatus(t, updB, http.StatusOK, "bob update password")
 	goodOpen := bob.do("POST", "/api/sessions", map[string]any{
-		"host_id": hostBID, "password": "right-secret", "open": map[string]any{"kind": "shell"},
+		"host_id": hostBID, "open": map[string]any{"kind": "shell"},
 	})
 	mustStatus(t, goodOpen, http.StatusCreated, "bob valid login")
 	if sid, _ := goodOpen.json()["id"].(string); sid != "" {

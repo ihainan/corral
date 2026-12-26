@@ -63,7 +63,7 @@ func TestAdminPerfNoSensitiveFields(t *testing.T) {
 	const hostName = "prod-secret-box"
 	const hostAddr = "10.23.45.67"
 	r := admin.do("POST", "/api/hosts", map[string]any{
-		"name": hostName, "address": hostAddr, "username": "alice", "auth": "ask",
+		"name": hostName, "address": hostAddr, "username": "alice", "auth": "password", "password": "test-pass",
 	})
 	mustStatus(t, r, http.StatusCreated, "create host")
 	hostID := int64(r.json()["id"].(float64))

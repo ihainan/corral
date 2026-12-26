@@ -102,20 +102,86 @@ func (s *Server) corraldRunningHosts(ctx context.Context, ownerID int64) map[int
 }
 
 // enrichHosts sets computed API fields on each host: CredentialUnreadable,
-// CorraldRunning, ExperienceLevel, and Diagnostics.
+// HostKeyTrusted, CredentialKind, AccessState, CorraldRunning, ExperienceLevel,
+// and Diagnostics. It never clears or mutates stored credential_id/ciphertext.
 func (s *Server) enrichHosts(ctx context.Context, ownerID int64, hosts ...*store.Host) {
 	if len(hosts) == 0 {
 		return
 	}
-	s.markHostCredentialState(ctx, ownerID, hosts...)
-	adminDisabled := s.corraldAdminDisabled()
-	corraldStates, _ := s.store.ListCorraldHostStates(ctx, ownerID)
-	pinnedIDs, _ := s.store.ListPinnedHostIDs(ctx, ownerID)
+	byID := make(map[int64]*store.Host, len(hosts))
+	all := make([]*store.Host, 0, len(hosts))
 	for _, h := range hosts {
 		if h == nil {
 			continue
 		}
+		byID[h.ID] = h
+		all = append(all, h)
+	}
+	// Resolve any jump-host ancestors not already present in hosts so
+	// jump_unavailable propagation works for both GET /api/hosts and GET /api/hosts/{id}.
+	for i := 0; i < len(all); i++ {
+		h := all[i]
+		if h.JumpHostID == nil {
+			continue
+		}
+		jid := *h.JumpHostID
+		if _, ok := byID[jid]; ok {
+			continue
+		}
+		if jh, err := s.store.Host(ctx, ownerID, jid); err == nil && jh != nil {
+			byID[jh.ID] = jh
+			all = append(all, jh)
+		}
+	}
+
+	s.markHostCredentialState(ctx, ownerID, all...)
+	adminDisabled := s.corraldAdminDisabled()
+	corraldStates, _ := s.store.ListCorraldHostStates(ctx, ownerID)
+	pinnedIDs, _ := s.store.ListPinnedHostIDs(ctx, ownerID)
+	for _, h := range all {
 		h.HostKeyTrusted = pinnedIDs[h.ID]
+		h.CredentialKind = ComputeCredentialKind(h)
+		h.AccessState = ComputeOwnAccessState(h)
+	}
+	// Propagate jump_unavailable across JumpHostID chains while preserving each
+	// downstream host's own CredentialKind.
+	resolved := make(map[int64]string, len(all))
+	var resolveAccess func(h *store.Host, visiting map[int64]bool) string
+	resolveAccess = func(h *store.Host, visiting map[int64]bool) string {
+		if st, ok := resolved[h.ID]; ok {
+			return st
+		}
+		own := h.AccessState
+		if h.JumpHostID == nil {
+			resolved[h.ID] = own
+			return own
+		}
+		jid := *h.JumpHostID
+		if visiting[jid] {
+			resolved[h.ID] = store.AccessJumpUnavailable
+			return store.AccessJumpUnavailable
+		}
+		jh := byID[jid]
+		if jh == nil {
+			resolved[h.ID] = store.AccessJumpUnavailable
+			return store.AccessJumpUnavailable
+		}
+		visiting[h.ID] = true
+		jState := resolveAccess(jh, visiting)
+		delete(visiting, h.ID)
+		if jumpStateBlocksDownstream(jState) {
+			resolved[h.ID] = store.AccessJumpUnavailable
+			return store.AccessJumpUnavailable
+		}
+		resolved[h.ID] = own
+		return own
+	}
+	visiting := map[int64]bool{}
+	for _, h := range hosts {
+		if h == nil {
+			continue
+		}
+		h.AccessState = resolveAccess(h, visiting)
 		cs, hasRow := corraldStates[h.ID]
 		h.CorraldRunning = !adminDisabled && hasRow && cs.State == "running" && !cs.UserPaused
 		h.ExperienceLevel = HostExperienceLevel(h.Auth, h.CredentialUnreadable, h.Capabilities, h.CorraldRunning)
@@ -164,18 +230,19 @@ func (s *Server) markHostCredentialState(ctx context.Context, ownerID int64, hos
 // Hosts --------------------------------------------------------------------
 
 type hostBody struct {
-	Name         string  `json:"name"`
-	Address      string  `json:"address"`
-	Port         int     `json:"port"`
-	Username     string  `json:"username"`
-	Auth         string  `json:"auth"`
-	Password     string  `json:"password"`      // auth=password: new password (empty keeps the stored one)
-	CredentialID *int64  `json:"credential_id"` // auth=key
-	JumpHostID   *int64  `json:"jump_host_id"`  // reached through this host of the user's, or null
-	Persistence  string  `json:"persistence"`
-	TmuxSession  string  `json:"tmux_session"`
-	TmuxSocket   *string `json:"tmux_socket"`
-	HerdrSession string  `json:"herdr_session"`
+	Name               string  `json:"name"`
+	Address            string  `json:"address"`
+	Port               int     `json:"port"`
+	Username           string  `json:"username"`
+	Auth               string  `json:"auth"`
+	Password           string  `json:"password"`      // auth=password: new password (empty keeps the stored one)
+	CredentialID       *int64  `json:"credential_id"` // auth=key
+	JumpHostID         *int64  `json:"jump_host_id"`  // reached through this host of the user's, or null
+	Persistence        string  `json:"persistence"`
+	TmuxSession        string  `json:"tmux_session"`
+	TmuxSocket         *string `json:"tmux_socket"`
+	HerdrSession       string  `json:"herdr_session"`
+	AutoDiscoverAgents *bool   `json:"auto_discover_agents,omitempty"`
 	// Edits: the host's version the form was loaded at (see store.Host).
 	// Omitted, the edit is saved whatever changed since.
 	Version *int64 `json:"version"`
@@ -501,6 +568,10 @@ func (s *Server) apiCreateHost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
+	if b.Auth == store.AuthAsk {
+		writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "ask-every-time authentication is retired for new hosts", map[string]string{"field": "auth", "reason": "ask_retired"})
+		return
+	}
 	if b.Auth == store.AuthPassword {
 		if pol, perr := s.store.SecurityPolicy(r.Context()); perr == nil && pol.ForbidSavedPassword {
 			writeErrorExtra(w, http.StatusUnprocessableEntity, "saved_password_forbidden", "saving host passwords is disabled by administrator policy", map[string]string{"field": "auth"})
@@ -515,8 +586,12 @@ func (s *Server) apiCreateHost(w http.ResponseWriter, r *http.Request) {
 	if b.TmuxSocket != nil {
 		tmuxSocket = *b.TmuxSocket
 	}
+	autoDiscover := true
+	if b.AutoDiscoverAgents != nil {
+		autoDiscover = *b.AutoDiscoverAgents
+	}
 	h := &store.Host{OwnerID: u.ID, Name: b.Name, Address: b.Address, Port: b.Port, Username: b.Username,
-		Auth: b.Auth, Persistence: b.Persistence, TmuxSession: b.TmuxSession, TmuxSocket: tmuxSocket, HerdrSession: b.HerdrSession, JumpHostID: b.JumpHostID}
+		Auth: b.Auth, Persistence: b.Persistence, TmuxSession: b.TmuxSession, TmuxSocket: tmuxSocket, HerdrSession: b.HerdrSession, JumpHostID: b.JumpHostID, AutoDiscoverAgents: autoDiscover}
 	switch b.Auth {
 	case store.AuthKey:
 		h.CredentialID = b.CredentialID
@@ -648,6 +723,10 @@ func (s *Server) updateHost(w http.ResponseWriter, r *http.Request, b *hostBody)
 		cur := h.TmuxSocket
 		b.TmuxSocket = &cur
 	}
+	if b.Auth == store.AuthAsk && h.Auth != store.AuthAsk {
+		writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "cannot switch a host to ask-every-time authentication", map[string]string{"field": "auth", "reason": "ask_retired"})
+		return
+	}
 	if b.Auth == store.AuthPassword {
 		if pol, perr := s.store.SecurityPolicy(r.Context()); perr == nil && pol.ForbidSavedPassword {
 			writeErrorExtra(w, http.StatusUnprocessableEntity, "saved_password_forbidden", "saving host passwords is disabled by administrator policy", map[string]string{"field": "auth"})
@@ -671,9 +750,15 @@ func (s *Server) updateHost(w http.ResponseWriter, r *http.Request, b *hostBody)
 	if b.TmuxSocket != nil {
 		h.TmuxSocket = *b.TmuxSocket
 	}
+	if b.AutoDiscoverAgents != nil {
+		h.AutoDiscoverAgents = *b.AutoDiscoverAgents
+	}
 	h.HerdrSession = b.HerdrSession
 	h.Auth = b.Auth
 	h.JumpHostID = b.JumpHostID
+	if b.Auth == store.AuthKey || b.Auth == store.AuthPassword {
+		h.AccessReason = ""
+	}
 
 	var dropCred *int64 // a host-private password credential that is no longer used
 	// A new password goes into a credential of its own, which the host is
