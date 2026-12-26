@@ -130,6 +130,23 @@ func (s *Store) ClaimInstallKeyOp(ctx context.Context, ownerID int64, opID strin
 	}
 }
 
+// SaveInstallKeyProgress records intermediate credential_id and public_key_fp
+// for an active in_flight operation without transitioning state away from
+// 'in_flight', so concurrent callers with the same operation_id continue to
+// receive 409 operation_in_flight until the active request finishes or exits.
+func (s *Store) SaveInstallKeyProgress(ctx context.Context, ownerID int64, opID string, credID *int64, fp string) error {
+	now := s.unix()
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE host_install_key_ops
+		 SET credential_id = COALESCE(?, credential_id),
+		     public_key_fp = CASE WHEN ? <> '' THEN ? ELSE public_key_fp END,
+		     updated_at = ?
+		 WHERE owner_id = ? AND operation_id = ?`,
+		credID, fp, fp, now, ownerID, opID,
+	)
+	return err
+}
+
 func (s *Store) UpsertInstallKeyOp(ctx context.Context, op *HostInstallKeyOp) error {
 	now := s.unix()
 	createdAt := op.CreatedAt

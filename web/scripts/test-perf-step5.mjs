@@ -1053,6 +1053,14 @@ export const {
     './themes': transpileToDataUrl(`export const chromeVars = () => ({}); export const darkTheme = { background: '#14161a' }`),
     './panelTouchKeys': transpileToDataUrl(`export const PanelTouchKeys = () => null`),
     './paneWsMsg': transpileToDataUrl(`export const classifyPaneWsMessage = () => ({ kind: 'other' })`),
+    './paneLeasePolicy': transpileToDataUrl(`
+      export const initialPaneLease = (tabActive = true) => ({ lease: 'control', lastEffectiveLease: 'control', hasActiveController: true, historyReplaying: false, tabActive });
+      export const applyPaneLeaseEvent = (prev) => prev;
+      export const canTransmitPaneAction = () => true;
+      export const describePaneLeaseBanner = () => ({ tone: 'ok', labelKey: 'paneLease.control', action: null, actionKey: null });
+      export const isTerminalAutoReplyPayload = () => false;
+      export const shouldRequestReadonlyOnConnect = () => false;
+    `),
     './copyShortcut': transpileToDataUrl(`export const handleTerminalCopyShortcut = () => false`),
     './fit': transpileToDataUrl(`export const fitToEdge = () => {}`),
     './sendNowKeys': transpileToDataUrl(`export const terminalCtrlEnterBytes = () => null`),

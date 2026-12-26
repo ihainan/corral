@@ -26,7 +26,11 @@ export function MobileTerminalsPage() {
         api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000 }).catch(() => [] as SessionInfo[]),
         api<{ shells: DiscoveredShell[] }>('GET', '/api/discovered-shells', undefined, { timeoutMs: 15000 }).catch(() => ({ shells: [] as DiscoveredShell[] })),
       ])
-      setSessions(Array.isArray(sessList) ? sessList.filter((s) => s.state !== 'exited') : [])
+      setSessions(
+        Array.isArray(sessList)
+          ? sessList.filter((s) => !s.observed && !s.id.startsWith('obs_') && s.state !== 'exited')
+          : [],
+      )
       setShells(Array.isArray(shellRes?.shells) ? shellRes.shells : [])
     } finally {
       setLoading(false)

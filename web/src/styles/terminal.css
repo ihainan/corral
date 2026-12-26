@@ -8308,6 +8308,12 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 .new-agent-draft-pane.is-history > .new-agent {
   width: min(960px, 100%);
 }
+.new-agent-draft-pane .dialog-actions {
+  position: sticky;
+  bottom: -20px;
+  padding: 10px 0 12px;
+  background: var(--term-bg);
+}
 .new-agent-effort-static {
   display: flex;
   align-items: center;
@@ -9078,6 +9084,33 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   white-space: nowrap;
 }
 
+.wb-tree-session-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  overflow: hidden;
+}
+
+.wb-tree-session-text > .wb-tree-session-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-tree-session-sub {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-note);
+  color: var(--term-fg-3);
+}
+
 .wb-tree-badge {
   flex: none;
   padding: 0 6px;
@@ -9333,8 +9366,8 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   height: 52px;
   border: 0;
   border-radius: 50%;
-  background: var(--term-accent);
-  color: var(--accent-fg, var(--term-bg));
+  background: var(--accent, #2563eb);
+  color: var(--accent-fg, #ffffff);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
   display: inline-flex;
   align-items: center;
@@ -9344,7 +9377,4 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 .agents-phone-fab:active {
   transform: scale(0.96);
 }
-
-
-
 

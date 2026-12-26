@@ -1543,6 +1543,7 @@ export interface NewAgentCheckResult {
   in_session?: boolean
   terminal?: boolean
   prompt_sent?: boolean
+  prompt_unknown?: boolean
   prompt?: string
   rewound?: boolean
   rewound_cleared?: boolean
@@ -1558,17 +1559,21 @@ export interface NewAgentCheckResult {
 // For Devin when prompt_sent === false, strictly prefers the server-returned
 // original prompt and never substitutes the current dialog's input on a
 // reconciled check (so cross-tab or post-refresh checks never mix prompts).
+// When promptUnknown === true, delivery state is uncertain — never re-populate
+// a sendable composer draft so the user cannot accidentally duplicate-send.
 export function resolveNewAgentDraft(opts: {
   kind: StartableAgentKind
   resume: string
   fork: boolean
   dialogFirst: string
   promptSent?: boolean
+  promptUnknown?: boolean
   returnedPrompt?: string
   fromCheck?: boolean
   fromDupCheck?: boolean
 }): string {
   if (opts.kind === 'devin') {
+    if (opts.promptUnknown) return ''
     if (opts.promptSent !== false) return ''
     if (typeof opts.returnedPrompt === 'string') return opts.returnedPrompt.trim()
     return opts.fromCheck ? '' : opts.dialogFirst.trim()

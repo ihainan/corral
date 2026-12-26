@@ -216,7 +216,7 @@ export function ColdStartHostCard({
       const c = await api<HostCheck>(
         'POST',
         '/api/hosts/test',
-        { ...body, ...(acceptFingerprint ? { accept_fingerprint: acceptFingerprint } : {}) },
+        { ...body, verify_first_use: true, ...(acceptFingerprint ? { accept_fingerprint: acceptFingerprint } : {}) },
         { timeoutMs: 30000 },
       )
       if (!c.ok && c.stage === 'hostkey' && (c.reason === 'unknown' || c.reason === 'changed') && c.fingerprint) {

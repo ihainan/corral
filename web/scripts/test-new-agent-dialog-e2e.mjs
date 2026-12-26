@@ -1055,7 +1055,7 @@ try {
       ready: document.readyState,
       text: document.body?.innerText?.slice(0, 300),
       active: document.activeElement ? document.activeElement.tagName + '#' + document.activeElement.id + '.' + document.activeElement.className : null,
-      submitDisabled: document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled,
+      submitDisabled: document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled,
       err: document.querySelector('.new-agent-err')?.textContent,
       fieldErr: [...document.querySelectorAll('.new-agent-field-err')].map((e) => e.textContent),
       modelText: document.querySelector('.new-agent-model-trigger')?.textContent,
@@ -1201,7 +1201,7 @@ try {
     if (route.startsWith('/agents')) {
       if (!mobile) {
         await waitFor(
-          `Boolean(document.querySelector('.list-new-btn'))`,
+          `Boolean(document.querySelector('.wb-tree-new-btn, .list-new-btn'))`,
           `agents list + button ready (${width}x${height})`,
         )
       }
@@ -1230,7 +1230,7 @@ try {
 
   const waitForDialogOpen = async (ctx) => {
     await waitFor(
-      `(() => { const d = document.querySelector('.new-agent-dialog'); return Boolean(d && d.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') && d.contains(document.activeElement)); })()`,
+      `(() => { const d = document.querySelector('.new-agent-dialog, .new-agent-draft-pane'); return Boolean(d && d.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') && d.contains(document.activeElement)); })()`,
       `${ctx}: NewAgentDialog open with checked radio focused`,
     )
     await assertNoQuickNew(ctx)
@@ -1238,7 +1238,7 @@ try {
 
   const closeDialogViaEsc = async (ctx) => {
     await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-    await waitFor(`!document.querySelector('.new-agent-dialog')`, `${ctx}: dialog closed`)
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, `${ctx}: dialog closed`)
   }
 
   const shot = async (name) => {
@@ -1255,7 +1255,7 @@ try {
   await cdp('Page.bringToFront')
 
   // 1a. Click '+' button in sidebar
-  await evalJson(`document.querySelector('.list-new-btn').click()`)
+  await evalJson(`document.querySelector('.wb-tree-new-btn, .list-new-btn').click()`)
   await waitForDialogOpen('sidebar + button')
   await closeDialogViaEsc('sidebar + button')
 
@@ -1313,7 +1313,7 @@ try {
   await waitForDialogOpen('Alt+N on /agents')
   // Alt+N while dialog already open must be ignored (still exactly 1 dialog)
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
-  const dialogCount = await evalJson(`document.querySelectorAll('.new-agent-dialog').length`)
+  const dialogCount = await evalJson(`document.querySelectorAll('.new-agent-dialog, .new-agent-draft-pane').length`)
   assert.equal(dialogCount, 1, 'Alt+N while dialog is open must not open a second dialog')
   await closeDialogViaEsc('Alt+N on /agents')
 
@@ -1322,7 +1322,7 @@ try {
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('Alt+N from /hosts')
   const pathAfterAltN = await evalJson(`location.pathname`)
-  assert.equal(pathAfterAltN, '/agents', 'Alt+N outside /agents must navigate to /agents')
+  assert.ok(pathAfterAltN === '/' || pathAfterAltN === '/agents', `Alt+N outside /agents must navigate to workbench (got ${pathAfterAltN})`)
 
   // =========================================================================
   // 2. Smart defaults + Gated Open -> double-Enter dedup (no timing races!)
@@ -1371,13 +1371,13 @@ try {
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await waitForFn(async () => (await getGates()).startAgent.arrivals === 1, 'first Enter reached gated start-agent endpoint')
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'Start button shows busy while start-agent is in flight',
   )
   // Second Enter while in flight MUST NOT send a second request
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await setGate({ name: 'startAgent', hold: false })
-  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'dialog closed after gated Enter launch')
+  await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'dialog closed after gated Enter launch')
   const startReqs = (await getRequests()).filter((r) => r.kind === 'start-agent')
   assert.equal(startReqs.length, 1, `rapid double-Enter must send strictly 1 launch request, got ${startReqs.length}`)
   assert.equal(startReqs[0].sid, 'sess-a2')
@@ -1400,7 +1400,7 @@ try {
   await setState({ lostSessMode: 'lost', clearRequests: true })
   await waitForFn(async () => {
     await evalJson(`window.dispatchEvent(new Event('focus'))`)
-    const opened = await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`)
+    const opened = await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`)
     if (!opened) {
       await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
       await waitForDialogOpen('Item 1 poll')
@@ -1489,7 +1489,7 @@ try {
   await waitFor(`Boolean(document.querySelector('.listbox-select-pop'))`, 'Enter on Session opens listbox')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter inside open listbox!
   await waitFor(`!document.querySelector('.listbox-select-pop')`, 'Ctrl+Enter closed/committed listbox')
-  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Ctrl+Enter in open Session listbox must keep dialog open')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`), true, 'Ctrl+Enter in open Session listbox must keep dialog open')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Ctrl+Enter in open Session listbox must NEVER submit')
 
   // 5c. Item 2: Model ListboxSelect open -> Ctrl+Enter inside portaled listbox NEVER submits!
@@ -1499,7 +1499,7 @@ try {
   await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'Enter on Model opens listbox')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter in open Model listbox!
   await waitFor(`!document.querySelector('.listbox-select-pop')`, 'Ctrl+Enter closed/committed Model listbox')
-  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Ctrl+Enter in Model listbox must keep dialog open')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`), true, 'Ctrl+Enter in Model listbox must keep dialog open')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Ctrl+Enter in Model listbox must NEVER submit')
 
   // 5d. Item 2: Recent folders <Menu> open -> Ctrl+Enter inside portaled menu NEVER submits!
@@ -1516,7 +1516,7 @@ try {
   await evalJson(`document.querySelector('[role="menu"] [role="menuitem"]').focus()`)
   await waitFor(`document.activeElement?.getAttribute('role') === 'menuitem'`, 'recent dir menuitem focused')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter in portaled Recent menu!
-  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Ctrl+Enter in Recent folders menu must keep dialog open')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`), true, 'Ctrl+Enter in Recent folders menu must keep dialog open')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Ctrl+Enter in Recent folders menu must NEVER submit')
   if (await evalJson(`Boolean(document.querySelector('[role="menu"]'))`)) {
     await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
@@ -1527,19 +1527,19 @@ try {
   await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click()`)
   await waitFor(`document.querySelectorAll('.hist-list [role="option"]').length >= 1`, 'History tab loaded')
   await evalJson(`document.querySelector('.hist-list [role="option"]').click()`)
-  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"]').disabled`, 'History option selected')
+  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').disabled`, 'History option selected')
   await evalJson(`document.querySelector('.hist-dd').focus()`)
   await waitFor(`document.activeElement?.classList?.contains('hist-dd')`, 'History filter button focused')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter on History filter button!
   await evalJson(`document.querySelector('.hist-foot-acts > button[type="button"]').focus()`)
   await waitFor(`document.activeElement?.type === 'button'`, 'History Cancel focused')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter on History Cancel!
-  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Item 3: Ctrl+Enter on History tab must keep dialog open')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`), true, 'Item 3: Ctrl+Enter on History tab must keep dialog open')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 3: Ctrl+Enter on History tab must NEVER submit')
   // Switch back to New tab
   await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[0].click()`)
   await waitFor(`Boolean(document.getElementById('new-agent-dir-input'))`, 'back on New tab')
-  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"]').disabled`, 'preflight ready back on New tab')
+  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').disabled`, 'preflight ready back on New tab')
 
   // 5f. Item 7 & Item 10: Focusing folder shows REAL absolute path, appending '/sub' sends full absolute path
   //     (never rewritten to ~/), and unfocused display keeps runs of spaces (white-space: pre).
@@ -1601,7 +1601,7 @@ try {
   await evalJson(`document.getElementById('new-agent-dir-input').focus()`)
   await waitFor(`document.activeElement?.id === 'new-agent-dir-input'`, 'dir input focused for Enter')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Enter in dir input submits form')
+  await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'Enter in dir input submits form')
   const subReqs = (await getRequests()).filter((r) => r.kind === 'start-agent')
   assert.equal(subReqs.length, 1, 'Enter in dir input launches once')
   assert.equal(subReqs[0].body.dir, CUR_CONVO_DIR + '/sub', `Item 7: must send real absolute path ${CUR_CONVO_DIR}/sub, got ${subReqs[0].body.dir}`)
@@ -1611,16 +1611,16 @@ try {
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('More options textarea Ctrl+Enter')
   await evalJson(`document.querySelector('.new-agent-more-toggle').click()`)
-  await waitFor(`Boolean(document.querySelector('.new-agent-dialog textarea.input'))`, 'More options expanded')
-  await evalJson(`document.querySelector('.new-agent-dialog textarea.input').focus()`)
+  await waitFor(`Boolean(document.querySelector('.new-agent-dialog textarea.input, .new-agent-draft-pane textarea.input'))`, 'More options expanded')
+  await evalJson(`document.querySelector('.new-agent-dialog textarea.input, .new-agent-draft-pane textarea.input').focus()`)
   await waitFor(`document.activeElement?.tagName === 'TEXTAREA'`, 'textarea focused')
   await dispatchKey({ key: 'a', code: 'KeyA', keyCode: 65, text: 'a' })
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await dispatchKey({ key: 'b', code: 'KeyB', keyCode: 66, text: 'b' })
-  await waitFor(`document.querySelector('.new-agent-dialog textarea.input').value.includes('\\n')`, 'Enter in textarea inserts newline')
+  await waitFor(`document.querySelector('.new-agent-dialog textarea.input, .new-agent-draft-pane textarea.input').value.includes('\\n')`, 'Enter in textarea inserts newline')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'plain Enter in textarea must not launch')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter
-  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Ctrl+Enter in textarea submits form')
+  await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'Ctrl+Enter in textarea submits form')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 1, 'Ctrl+Enter must submit once')
 
   // =========================================================================
@@ -1634,14 +1634,14 @@ try {
   // Press Enter immediately (even before 180ms debounce fires!)
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'Item 4a: Start button enters busy state while waiting for preflight',
   )
   await waitForFn(async () => (await getGates()).launchInfo.arrivals >= 1, 'Item 4a: preflight request sent immediately')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 4a: must not start before preflight returns')
   await setGate({ name: 'launchInfo', hold: false })
   await waitFor(
-    `Boolean(document.querySelector('.new-agent-field-err')) && document.querySelector('.new-agent-dialog button[type="submit"]').disabled`,
+    `Boolean(document.querySelector('.new-agent-field-err')) && document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').disabled`,
     'Item 4a: stopped with folder preflight error once gate released',
   )
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 4a: confirmed preflight error must prevent launch')
@@ -1658,12 +1658,12 @@ try {
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'Item 4b: Start button shows busy while waiting',
   )
   await waitForFn(async () => (await getGates()).launchInfo.arrivals >= 1, 'Item 4b: preflight reached server')
   await setGate({ name: 'launchInfo', hold: false })
-  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Item 4b: dialog launched & closed once preflight returned ok')
+  await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'Item 4b: dialog launched & closed once preflight returned ok')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 1, 'Item 4b: strictly 1 start sent')
 
   // 6c. Escape during preflight wait closes dialog and sends NOTHING when gate releases
@@ -1673,11 +1673,11 @@ try {
   await waitForDialogOpen('Item 4c Escape during preflight wait')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'Item 4c: busy during preflight wait',
   )
   await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Item 4c: Escape closed dialog during wait')
+  await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'Item 4c: Escape closed dialog during wait')
   await setGate({ name: 'launchInfo', hold: false })
   await waitForFn(async () => (await getGates()).launchInfo.pending === 0, 'Item 4c: gate drained')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 4c: Escape during wait must send nothing')
@@ -1689,13 +1689,13 @@ try {
   await waitForDialogOpen('Item 4d field edit cancels wait')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'Item 4d: busy during wait',
   )
   // Switch agent card -> cancels pending start!
   await evalJson(`document.querySelectorAll('.new-agent-kinds [role="radio"]')[1].click()`)
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
     'Item 4d: changing agent cleared waiting busy state',
   )
   await setGate({ name: 'launchInfo', hold: false })
@@ -1712,7 +1712,7 @@ try {
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('Item 4e preflight 2.5s timeout')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Item 4e: started after 2.5s preflight timeout', 8_000)
+  await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'Item 4e: started after 2.5s preflight timeout', 8_000)
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 1, 'Item 4e: 2.5s preflight timeout must start anyway')
   await setGate({ name: 'launchInfo', hold: false })
 
@@ -1788,7 +1788,7 @@ try {
   // Press Alt+N -> Settings nav guard intercepts navigation and opens unsaved-changes Confirm dialog!
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitFor(`Boolean(document.querySelector('.dialog .dialog-actions')) && location.pathname.startsWith('/settings')`, 'Item 5: leave guard confirm appeared on Alt+N')
-  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), false, 'Item 5: NewAgentDialog must not open while leave guard is pending')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`), false, 'Item 5: NewAgentDialog must not open while leave guard is pending')
   // Click Cancel (Stay on Settings)
   await evalJson(`document.querySelector('.dialog .dialog-actions button:first-child').click()`)
   await waitFor(`!document.querySelector('.dialog')`, 'Item 5: leave guard dismissed (stayed)')
@@ -1804,10 +1804,10 @@ try {
     `!document.querySelector('[data-setting-item="displayName"] button')`,
     'Settings dirty state cleared after reverting display name',
   )
-  await evalJson(`document.querySelector('a[href="/agents"], .wb-rail a[href="/agents"]').click()`)
-  await waitFor(`location.pathname === '/agents' && Boolean(document.querySelector('.list-new-btn'))`, 'Item 5: navigated to /agents after staying')
+  await evalJson(`document.querySelector('a[href="/"], a[href="/agents"], .wb-rail a[href="/agents"]').click()`)
+  await waitFor(`(location.pathname === '/' || location.pathname === '/agents') && Boolean(document.querySelector('.wb-tree-new-btn, .list-new-btn'))`, 'Item 5: navigated to /agents after staying')
   assert.equal(
-    await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`),
+    await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`),
     false,
     'Item 5: refused Alt+N ask from dirty Settings must be dropped and NOT open when later visiting /agents',
   )
@@ -1835,7 +1835,7 @@ try {
     sessionText: document.getElementById('new-agent-session-select')?.textContent || '',
     dirVal: document.getElementById('new-agent-dir-input')?.value || '',
   })`)
-  assert.equal(termAltNState.path, '/agents', 'Item 6a: Alt+N from /t/sess-b navigates to /agents')
+  assert.ok(termAltNState.path === '/' || termAltNState.path === '/agents', `Item 6a: Alt+N from /t/sess-b navigates to workbench (got ${termAltNState.path})`)
   assert.ok(termAltNState.sessionText.includes('beta-host') && termAltNState.sessionText.includes('Beta'), `Item 6a: must select beta-host Beta (${JSON.stringify(termAltNState)})`)
   assert.equal(termAltNState.dirVal, BETA_DIR, `Item 6a: must use beta-host dir, NOT Host 1 convo dir (${JSON.stringify(termAltNState)})`)
   await closeDialogViaEsc('Item 6a')
@@ -2011,9 +2011,9 @@ try {
   const r3PendingState = await evalJson(`({
     path: location.pathname,
     loadingText: document.querySelector('.new-agent-session-static[aria-busy="true"]')?.textContent || '',
-    submitDisabled: Boolean(document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled),
+    submitDisabled: Boolean(document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled),
   })`)
-  assert.equal(r3PendingState.path, '/agents', 'R3-1a: navigated to /agents')
+  assert.ok(r3PendingState.path === '/' || r3PendingState.path === '/agents', `R3-1a: navigated to workbench (got ${r3PendingState.path})`)
   assert.ok(r3PendingState.loadingText.length > 0, `R3-1a: session field must show loading state while sessions pending (${JSON.stringify(r3PendingState)})`)
   assert.equal(r3PendingState.submitDisabled, true, 'R3-1a: Start button must be disabled while resolving terminal target')
   // Enter while /api/sessions is STILL held starts nothing, then or later: which host,
@@ -2028,7 +2028,7 @@ try {
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 })
   await setGate({ name: 'sessions', hold: false })
-  await waitFor(`document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled === false`, 'R3-1a: Start enabled once /api/sessions resolved')
+  await waitFor(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled === false`, 'R3-1a: Start enabled once /api/sessions resolved')
   await new Promise((res) => setTimeout(res, 600))
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-1a: an Enter pressed while loading starts nothing later')
   assert.equal(await evalJson(`document.getElementById('new-agent-dir-input').value`), '~/', 'R3-1a: a folder typed while loading is kept, "~/" too')
@@ -2065,7 +2065,7 @@ try {
   const r3PlainState = await evalJson(`({
     sessionBtn: document.getElementById('new-agent-session-select')?.textContent || '',
     errText: document.querySelector('.new-agent-field-err')?.textContent || '',
-    submitDisabled: Boolean(document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled),
+    submitDisabled: Boolean(document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled),
   })`)
   assert.ok(r3PlainState.errText.includes('plain-only'), `R3-1b: error must mention plain-only host (${JSON.stringify(r3PlainState)})`)
   assert.equal(r3PlainState.sessionBtn.includes('host-a'), false, `R3-1b: must NOT auto-select Host 1 (${JSON.stringify(r3PlainState)})`)
@@ -2083,7 +2083,7 @@ try {
     opt.click();
   })()`)
   await waitFor(
-    `!document.querySelector('.new-agent-field-err') && !document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled`,
+    `!document.querySelector('.new-agent-field-err') && !document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled`,
     'R3-1b: manually picking another host clears error and enables Start',
   )
   await closeDialogViaEsc('R3-1b')
@@ -2096,21 +2096,21 @@ try {
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('R3-1c: Alt+N from a reconnecting terminal')
   await waitFor(
-    `/beta-host.*reconnecting/.test(document.querySelector('.new-agent-dialog')?.textContent || '') && Boolean(document.getElementById('new-agent-session-select'))`,
+    `/beta-host.*reconnecting/.test(document.querySelector('.new-agent-dialog, .new-agent-draft-pane')?.textContent || '') && Boolean(document.getElementById('new-agent-session-select'))`,
     'R3-1c: says the host is reconnecting and keeps the session picker',
   )
   if (shotsDirArg) await shot('en-light-1440-reconnecting')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 })
   const r3Reconn = await evalJson(`({
-    submit: document.querySelector('.new-agent-dialog button[type="submit"]').textContent,
-    disabled: document.querySelector('.new-agent-dialog button[type="submit"]').disabled,
+    submit: document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').textContent,
+    disabled: document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').disabled,
   })`)
   assert.equal(r3Reconn.disabled, true, 'R3-1c: Start stays disabled while the host is away')
   assert.ok(!/starting/i.test(r3Reconn.submit), `R3-1c: Enter must not be kept for a host that is away (${JSON.stringify(r3Reconn)})`)
   await evalJson(`document.getElementById('new-agent-session-select').click()`)
   await waitFor(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].some((el) => el.textContent.includes('Main'))`, 'R3-1c: other sessions offered')
   await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('Main')).click()`)
-  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"]').disabled`, 'R3-1c: picking another session enables Start')
+  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').disabled`, 'R3-1c: picking another session enables Start')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-1c: nothing was started')
   await closeDialogViaEsc('R3-1c')
 
@@ -2120,14 +2120,14 @@ try {
   await waitFor(`Boolean(document.querySelector('.rail button, .rail a, .term-bar button'))`, 'R3-1d: page mounted')
   await evalJson(`document.activeElement?.blur()`)
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
-  await waitFor(`/disconnected or closed/.test(document.querySelector('.new-agent-dialog .new-agent-field-err')?.textContent || '')`, 'R3-1d: says the session is gone')
-  assert.equal(await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').disabled`), true, 'R3-1d: Start waits for a pick')
+  await waitFor(`/disconnected or closed/.test(document.querySelector('.new-agent-dialog .new-agent-field-err, .new-agent-draft-pane .new-agent-field-err')?.textContent || '')`, 'R3-1d: says the session is gone')
+  assert.equal(await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').disabled`), true, 'R3-1d: Start waits for a pick')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 })
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-1d: nothing started elsewhere')
   await evalJson(`document.getElementById('new-agent-session-select').click()`)
   await waitFor(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].some((el) => el.textContent.includes('Main'))`, 'R3-1d: sessions offered')
   await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('Main')).click()`)
-  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"]').disabled`, 'R3-1d: a pick enables Start')
+  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').disabled`, 'R3-1d: a pick enables Start')
   await closeDialogViaEsc('R3-1d')
 
   // R3-2a. Stale /api/hosts (claude unknown, codex installed) + /agent-models returning
@@ -2156,7 +2156,7 @@ try {
   )
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'R3-2a: Start entered busy preflight wait',
   )
   await waitForFn(
@@ -2180,7 +2180,7 @@ try {
   await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
   const r3Mid2a = await evalJson(`({
     checked: document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent || '',
-    busy: document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy'),
+    busy: document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy'),
   })`)
   assert.ok(r3Mid2a.checked.includes('Claude'), `R3-2a: background stale hosts must NOT flip frozen Claude selection (${JSON.stringify(r3Mid2a)})`)
   assert.equal(r3Mid2a.busy, 'true', `R3-2a: background stale hosts/models must NOT cancel waitingPreflight (${JSON.stringify(r3Mid2a)})`)
@@ -2225,9 +2225,9 @@ try {
     setter.call(inp, 'keep-me');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
   })()`)
-  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'R3-2b: waitingPreflight active for new session',
   )
   await waitForFn(async () => (await getGates()).launchInfo.arrivals >= 1, 'R3-2b: launchInfo held at gate')
@@ -2239,7 +2239,7 @@ try {
   await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-2b: preflight still waiting (not timed out)')
   assert.equal(
-    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy')`),
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy')`),
     'true',
     'R3-2b: background session list refresh changing helper session must NOT cancel waitingPreflight',
   )
@@ -2267,12 +2267,12 @@ try {
   await waitForDialogOpen('R3-2c: dialog opened for missing_agent preflight stop')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'R3-2c: Start waiting for preflight',
   )
   await setGate({ name: 'launchInfo', hold: false })
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
     'R3-2c: wait settled after missing_agent preflight',
   )
   await waitFor(
@@ -2305,9 +2305,9 @@ try {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'old');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
   })()`)
-  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'R3-3: waitingPreflight active with newSessionName=old',
   )
   // Edit newSessionName from "old" to "new" while waiting -> must cancel!
@@ -2317,7 +2317,7 @@ try {
     inp.dispatchEvent(new Event('input', { bubbles: true }));
   })()`)
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
     'R3-3: editing newSessionName cancelled waitingPreflight immediately',
   )
   await setGate({ name: 'launchInfo', hold: false })
@@ -2326,7 +2326,7 @@ try {
   assert.equal((await getRequests()).filter((r) => r.kind === 'create-session').length, 0, 'R3-3: cancelled start must not create session with old name')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-3: cancelled start must not start agent')
   // Now submit with "new" -> must send name "new"!
-  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
   await waitForFn(async () => (await getRequests()).filter((r) => r.kind === 'start-agent').length === 1, 'R3-3: second submit launches with new name')
   assert.equal((await getRequests()).filter((r) => r.kind === 'create-session')[0].body.open?.name, 'new', 'R3-3: created session must use updated name "new"')
 
@@ -2461,14 +2461,14 @@ try {
     await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
     await waitForDialogOpen(`R3-3 cancel field=${fieldCase.name}`)
     if (fieldCase.setup) await fieldCase.setup()
-    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
     await waitFor(
-      `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+      `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
       `R3-3 field=${fieldCase.name}: waitingPreflight active`,
     )
     await fieldCase.edit()
     await waitFor(
-      `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
+      `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
       `R3-3 field=${fieldCase.name}: editing field cancelled waitingPreflight`,
     )
     await setGate({ name: 'launchInfo', hold: false })
@@ -2506,14 +2506,14 @@ try {
     inp.dispatchEvent(new Event('input', { bubbles: true }));
   })()`)
   assert.equal((await getGates()).launchInfo.arrivals, 1, 'R3-4: no second launchInfo sent for transient Ax')
-  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'R3-4: Start entered waitingPreflight reusing in-flight promise for A',
   )
   await setGate({ name: 'launchInfo', hold: false })
   await waitFor(
-    `Boolean(document.querySelector('.new-agent-field-err')) && document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled === true`,
+    `Boolean(document.querySelector('.new-agent-field-err')) && document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled === true`,
     'R3-4: reused in-flight not_found must display field error and disable Start',
   )
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-4: zero start-agent requests on not_found')
@@ -2628,7 +2628,7 @@ try {
   const checkDialogGeometry = async ({ width, lang, theme, agentCount, mobile }) => {
     const tag = `${width} ${lang} ${theme} agents=${agentCount}`
     const m = await evalJson(`(() => {
-      const dlg = document.querySelector('.new-agent-dialog');
+      const dlg = document.querySelector('.new-agent-dialog, .new-agent-draft-pane');
       if (!dlg) throw new Error('dialog missing');
       const dlgRect = dlg.getBoundingClientRect();
       const cards = [...dlg.querySelectorAll('.new-agent-kinds [role="radio"]')];
@@ -2972,8 +2972,8 @@ try {
     await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'claude effort menu opened')
     await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === '最高').click()`)
     await setState({ clearRequests: true })
-    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
-    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'claude dialog closed after submit')
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'claude dialog closed after submit')
     await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'claude submitted')
     const claudeReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
     assert.equal(claudeReq.kind, 'claude')
@@ -2995,8 +2995,8 @@ try {
     assert.ok(codexEffLabels.includes('Ultra') && codexEffLabels.includes('Persistent'), `Codex unknown levels must be capitalized: ${JSON.stringify(codexEffLabels)}`)
     await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'Ultra').click()`)
     await setState({ clearRequests: true })
-    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
-    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'codex dialog closed after submit')
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'codex dialog closed after submit')
     await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'codex submitted')
     const codexReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
     assert.equal(codexReq.kind, 'codex')
@@ -3017,8 +3017,8 @@ try {
     await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'devin effort menu opened')
     await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === '高').click()`)
     await setState({ clearRequests: true })
-    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
-    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'devin dialog closed after submit')
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'devin dialog closed after submit')
     await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'devin submitted')
     const devinReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
     assert.equal(devinReq.kind, 'devin')
@@ -3047,8 +3047,8 @@ try {
     await waitFor(`document.querySelectorAll('.listbox-select-pop [role="option"]').length === 9`, 'OpenCode prefix search keeps the host default row and the 8 OpenCode Go models')
     await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'kimi-k2.5').click()`)
     await setState({ clearRequests: true })
-    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
-    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'opencode dialog closed after submit')
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'opencode dialog closed after submit')
     await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'opencode submitted')
     const ocReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
     assert.equal(ocReq.kind, 'opencode')
@@ -3068,8 +3068,8 @@ try {
     await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'agy effort menu opened')
     await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === '低').click()`)
     await setState({ clearRequests: true })
-    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
-    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'agy dialog closed after submit')
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'agy dialog closed after submit')
     await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'agy submitted')
     const agyReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
     assert.equal(agyReq.kind, 'agy')
@@ -3108,7 +3108,7 @@ try {
 
     const assertNoOverflow = async (ctxLabel) => {
       const check = await evalJson(`(() => {
-        const dlg = document.querySelector('.new-agent-dialog');
+        const dlg = document.querySelector('.new-agent-dialog, .new-agent-draft-pane');
         const mBtn = document.getElementById('new-agent-model-select');
         const eBtn = document.getElementById('new-agent-effort-select');
         const mr = mBtn.getBoundingClientRect();
@@ -3154,7 +3154,7 @@ try {
     await assertNoOverflow('unmapped-zh-1440')
     await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
     await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'close unmapped dialog')
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'close unmapped dialog')
 
     // (b) Mapped zh-CN & en across 390 / 820 / 1440: default row shows env var label & tooltip,
     //     dropdown Fable row shows actual model + OpenAI icon, collapsed trigger shows mapping,
@@ -3215,8 +3215,8 @@ try {
         if (vp.width === 1440 && langCase.lang === 'zh-CN') {
           // Verify launch sends raw alias 'fable', NOT 'gpt-6.3-astra', and omits effort when unchanged.
           await setState({ clearRequests: true })
-          await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
-          await waitFor(`!document.querySelector('.new-agent-dialog')`, 'mapped fable submitted')
+          await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
+          await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'mapped fable submitted')
           await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'mapped fable request arrived')
           const mappedReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
           assert.equal(mappedReq.kind, 'claude')
@@ -3235,18 +3235,18 @@ try {
           await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.includes('Opus 5.5') && !el.textContent.includes('1M')).click()`)
           await waitFor(`document.getElementById('new-agent-effort-select').textContent.includes(${JSON.stringify(langCase.medLbl)}) && document.getElementById('new-agent-effort-select').textContent.includes(${JSON.stringify(langCase.modelDefLbl)})`, 'Opus mapped to devin/claude-opus-5-5 picks model default medium')
           await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-          await waitFor(`!document.querySelector('.new-agent-dialog') || document.querySelectorAll('[role="dialog"]').length > 1`, 'close or confirm picked effort dialog')
-          if (await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`)) {
-            await evalJson(`document.querySelectorAll('[role="dialog"]')[1]?.querySelector('.btn-primary, .btn-danger')?.click()`)
-            await waitFor(`!document.querySelector('.new-agent-dialog')`, 'close picked effort dialog')
+          await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane') || Boolean(document.querySelector('[role="dialog"] .btn-danger'))`, 'close or confirm picked effort dialog')
+          if (await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`)) {
+            await evalJson(`document.querySelector('[role="dialog"] .btn-danger, [role="dialog"] .btn-primary')?.click()`)
+            await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'close picked effort dialog')
           }
         } else {
           // Selecting a non-default model marks the dialog dirty; Escape opens discard confirm, so reset to default before closing or confirm discard.
           await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-          await waitFor(`!document.querySelector('.new-agent-dialog') || document.querySelectorAll('[role="dialog"]').length > 1`, `close or discard confirm ${langCase.lang} ${vp.width}`)
-          if (await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`)) {
-            await evalJson(`document.querySelectorAll('[role="dialog"]')[1]?.querySelector('.btn-primary, .btn-danger')?.click()`)
-            await waitFor(`!document.querySelector('.new-agent-dialog')`, `close mapped dialog ${langCase.lang} ${vp.width}`)
+          await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane') || Boolean(document.querySelector('[role="dialog"] .btn-danger'))`, `close or discard confirm ${langCase.lang} ${vp.width}`)
+          if (await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`)) {
+            await evalJson(`document.querySelector('[role="dialog"] .btn-danger, [role="dialog"] .btn-primary')?.click()`)
+            await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, `close mapped dialog ${langCase.lang} ${vp.width}`)
           }
         }
       }

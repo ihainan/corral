@@ -446,7 +446,7 @@ try {
 
   const openDialog = async () => {
     const btnPos = await evalJson(`(() => {
-      const el = document.querySelector('.list-new-btn');
+      const el = document.querySelector('.wb-tree-new-btn, .list-new-btn');
       if (!el) return null;
       const r = el.getBoundingClientRect();
       return r.width > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
@@ -463,7 +463,7 @@ try {
   const closeDialog = async () => {
     await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
     await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'dialog closed')
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'dialog closed')
   }
 
   // --------------------------------------------------------------------------
@@ -487,7 +487,7 @@ try {
         window.__stabSamples = [];
         window.__stabDone = false;
         const step = () => {
-          const dlg = document.querySelector('.new-agent-dialog');
+          const dlg = document.querySelector('.new-agent-dialog, .new-agent-draft-pane');
           const browse = dlg ? dlg.querySelector('.new-agent-dir-browse') : null;
           const dirBox = dlg ? dlg.querySelector('.new-agent-dir-box') : null;
           const modelBtn = dlg ? dlg.querySelector('#new-agent-model-select') : null;
@@ -516,7 +516,7 @@ try {
       })()`)
 
       await openDialog()
-      await waitFor(`Boolean(document.querySelector('.new-agent-dialog'))`, `${tag}: dialog open`)
+      await waitFor(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`, `${tag}: dialog open`)
 
       // Wait until the 600ms delayed /agent-launch-info answer has actually returned
       const deadline = Date.now() + 5000
@@ -647,7 +647,7 @@ try {
             window.__stabSamples = [];
             window.__stabDone = false;
             const step = () => {
-              const dlg = document.querySelector('.new-agent-dialog');
+              const dlg = document.querySelector('.new-agent-dialog, .new-agent-draft-pane');
               const browse = dlg ? dlg.querySelector('.new-agent-dir-browse') : null;
               const modelBtn = dlg ? dlg.querySelector('#new-agent-model-select') : null;
               const effBtn = dlg ? dlg.querySelector('#new-agent-effort-select') : null;
@@ -669,7 +669,7 @@ try {
           })()`)
 
           await openDialog()
-          await waitFor(`Boolean(document.querySelector('.new-agent-dialog'))`, `${tag}: dialog open`)
+          await waitFor(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`, `${tag}: dialog open`)
           const deadline = Date.now() + 5000
           while (mock.getLaunchInfoState().count === 0 && Date.now() < deadline) {
             await new Promise((r) => setTimeout(r, 20))
@@ -737,7 +737,7 @@ try {
     mock.resetLaunchInfoState()
     await gotoAgents('zh-CN', 390, 844)
     await openDialog()
-    await waitFor(`Boolean(document.querySelector('.new-agent-dialog'))`, 'differs: dialog open')
+    await waitFor(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`, 'differs: dialog open')
 
     const initialCount = await evalJson(`document.querySelector('.new-agent-kinds')?.getAttribute('data-count')`)
     assert.equal(initialCount, '2', `differs: while pending must keep cached count 2, got ${initialCount}`)
@@ -766,7 +766,7 @@ try {
     await gotoAgents('en', 390, 844)
     await evalJson(`localStorage.setItem('corral.u.1.newAgentKindByHost', JSON.stringify({ '1': 'claude' }))`)
     await openDialog()
-    await waitFor(`Boolean(document.querySelector('.new-agent-dialog'))`, `${failMode}: dialog open`)
+    await waitFor(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`, `${failMode}: dialog open`)
 
     const initialCount = await evalJson(`document.querySelector('.new-agent-kinds')?.getAttribute('data-count')`)
     assert.equal(initialCount, '1', `${failMode}: while pending must keep cached count 1, got ${initialCount}`)

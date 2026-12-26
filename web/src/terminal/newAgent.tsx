@@ -1270,13 +1270,16 @@ export function NewAgentDialog({
   const [historyHostScope, setHistoryHostScope] = useState<'current' | 'all'>(() => initialDraft?.historyHostScope ?? 'current')
   const [activeIntentId, setActiveIntentId] = useState<string>(() => initialDraft?.activeIntentId ?? '')
   const [pendingReqKey, setPendingReqKey] = useState<string>(() => initialDraft?.pendingReqKey ?? '')
+  const [pendingReqSig, setPendingReqSig] = useState<string>(() => initialDraft?.pendingReqSig ?? '')
   const [launchRecovery, setLaunchRecovery] = useState<LaunchIntentRecoveryUi | null>(() => initialDraft?.launchRecovery ?? null)
   const [intentLockMsg, setIntentLockMsg] = useState<string>(() =>
     initialDraft?.launchRecovery?.showReconcilingBanner && initialDraft.launchRecovery.bannerKey
       ? t(initialDraft.launchRecovery.bannerKey)
       : '',
   )
-  const [intentLockResend, setIntentLockResend] = useState<boolean>(() => Boolean(initialDraft?.launchRecovery?.lockResend))
+  const [intentLockResend, setIntentLockResend] = useState<boolean>(() =>
+    Boolean(initialDraft?.launchRecovery ? initialDraft.launchRecovery.lockResend : initialDraft?.activeIntentId?.trim()),
+  )
 
   // Mandatory High-Risk Auto-Approve Reset Guard:
   // Any change to Host, Directory, Worktree, or Agent CLI tool automatically
@@ -1296,14 +1299,18 @@ export function NewAgentDialog({
     prevPermCtxRef.current = { hostId: activeHostId, dir, worktree, kind }
     if (res.permissionMode !== permissionMode) {
       setPermissionMode(res.permissionMode)
-      if (kind === 'agy') {
-        setAgyMode(res.permissionMode === 'default' ? '' : (res.permissionMode as AgyStartupMode))
+      if (res.permissionMode === 'default') {
+        setAgyMode('')
+      } else if (kind === 'agy') {
+        setAgyMode(res.permissionMode as AgyStartupMode)
       }
       if (res.didResetHighRisk) {
         setPermissionResetNotice(true)
       }
+    } else if (kind !== 'agy' && agyMode !== '') {
+      setAgyMode('')
     }
-  }, [activeHostId, dir, worktree, kind, permissionMode])
+  }, [activeHostId, dir, worktree, kind, permissionMode, agyMode])
 
   // Keep draft snapshot synced upward in tab mode so switching away to copy
   // logs and switching back preserves every field and any pending launch intent
@@ -1328,6 +1335,7 @@ export function NewAgentDialog({
       historyHostScope,
       activeIntentId: activeIntentId || undefined,
       pendingReqKey: pendingReqKey || undefined,
+      pendingReqSig: pendingReqSig || undefined,
       launchRecovery,
     })
   }, [
@@ -1350,6 +1358,7 @@ export function NewAgentDialog({
     historyHostScope,
     activeIntentId,
     pendingReqKey,
+    pendingReqSig,
     launchRecovery,
   ])
 
@@ -1370,6 +1379,7 @@ export function NewAgentDialog({
         if (intentSnap.status === 'succeeded') {
           setActiveIntentId('')
           setPendingReqKey('')
+          setPendingReqSig('')
           setLaunchRecovery(null)
           setIntentLockMsg('')
           setIntentLockResend(false)
@@ -1385,11 +1395,21 @@ export function NewAgentDialog({
           if (intentSnap.status === 'failed_retryable' && recUi.canAutoRetry) {
             setActiveIntentId('')
             setPendingReqKey('')
+            setPendingReqSig('')
             setLaunchRecovery(null)
           }
         }
       })
-      .catch(() => {
+      .catch((err) => {
+        if (!alive || !mountedRef.current || authGen() !== startAuthGen) return
+        if (err instanceof ApiError && err.status === 404) {
+          setActiveIntentId('')
+          setPendingReqKey('')
+          setPendingReqSig('')
+          setLaunchRecovery(null)
+          setIntentLockMsg('')
+          setIntentLockResend(false)
+        }
         // Keep existing persisted launchRecovery UI on transient network error.
       })
     return () => {
@@ -1515,7 +1535,10 @@ export function NewAgentDialog({
     setUncertainRec(null)
   }, [sessId, dir, kind, tab])
 
-  const keyFor = useState(() => ({ sig: '', key: '' }))[0]
+  const keyFor = useState(() => ({
+    sig: initialDraft?.pendingReqSig ?? '',
+    key: initialDraft?.pendingReqKey ?? '',
+  }))[0]
   const keyOf = (sig: string) => {
     if (keyFor.sig !== sig) {
       keyFor.sig = sig
@@ -2179,6 +2202,38 @@ export function NewAgentDialog({
     }
     close()
   }
+  const tabDismissRef = useRef<() => void>(() => {})
+  tabDismissRef.current = () => {
+    if (dirPickerOpen || wtPickerOpen || confirmDiscard || !!inlineInstallHost) return
+    const form = formRef.current
+    if (form?.querySelector('[aria-haspopup][aria-expanded="true"]')) return
+    if (typeof document !== 'undefined' && document.querySelector('[aria-modal="true"], [role="dialog"], .menu[role="menu"], .listbox-select-pop')) return
+    handleDialogDismiss()
+  }
+  useEffect(() => {
+    if (mode !== 'tab') return
+    if (typeof window === 'undefined' || typeof document === 'undefined') return
+    const isTouch = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
+    if (!isTouch) {
+      const form = formRef.current
+      const ae = document.activeElement
+      if (form && (!ae || !form.contains(ae))) {
+        const target = form.querySelector<HTMLElement>('.new-agent-kinds [role="radio"][aria-checked="true"]')
+        target?.focus()
+      }
+    }
+    const onWinKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
+      if (e.key !== 'Escape') return
+      const form = formRef.current
+      if (form && form.querySelector('[aria-haspopup][aria-expanded="true"]')) return
+      if (document.querySelector('[aria-modal="true"], [role="dialog"], .menu[role="menu"], .listbox-select-pop')) return
+      e.preventDefault()
+      tabDismissRef.current()
+    }
+    window.addEventListener('keydown', onWinKeyDown)
+    return () => window.removeEventListener('keydown', onWinKeyDown)
+  }, [mode])
   const discardConfirmNode = confirmDiscard ? (
     <Confirm
       title={t('newAgent.discardTitle')}
@@ -2420,6 +2475,7 @@ export function NewAgentDialog({
       tmux_socket?: string
       in_session?: boolean
       prompt_sent?: boolean
+      prompt_unknown?: boolean
       prompt?: string
       worktree_path?: string
       worktree_branch?: string
@@ -2467,6 +2523,7 @@ export function NewAgentDialog({
     setDupConfirmRec(null)
     setActiveIntentId('')
     setPendingReqKey('')
+    setPendingReqSig('')
     setLaunchRecovery(null)
     setIntentLockMsg('')
     setIntentLockResend(false)
@@ -2501,11 +2558,12 @@ export function NewAgentDialog({
       fork: useFork,
       dialogFirst: launchFirst,
       promptSent: r.prompt_sent,
+      promptUnknown: r.prompt_unknown,
       returnedPrompt: r.prompt,
       fromCheck: opts?.fromCheck,
       fromDupCheck: opts?.fromDupCheck,
     })
-    if (useKind === 'devin' && r.prompt_sent === false) {
+    if (useKind === 'devin' && (r.prompt_sent === false || r.prompt_unknown === true)) {
       toast(t(said ? 'newAgent.devinPromptDraft' : 'newAgent.devinPromptManual'))
     }
     if (r.tmux) {
@@ -2609,6 +2667,7 @@ export function NewAgentDialog({
     override?: OldSession,
     opts?: { confirmDuplicate?: boolean; forceFork?: boolean; confirmMaybeRunning?: boolean },
   ) => {
+    if (intentLockResend) return
     if (submittingRef.current || busy || waitingPreflightRef.current !== null) return
     if (terminalPending || terminalHostUnavailable) return
     if (!sess && (!createKind || !selectedNewHost)) return
@@ -2829,9 +2888,11 @@ export function NewAgentDialog({
       new_session_name: snap.createKind ? snap.newSessionName.trim() : '',
     }
     const targetSigId = snap.sess?.id ?? `${snap.createKind ?? 'none'}:${intentHostId}:${intentMuxSession}`
-    const reqKey = keyOf(newAgentRequestSig(preBodySig, targetSigId))
+    const reqSig = newAgentRequestSig(preBodySig, targetSigId)
+    const reqKey = keyOf(reqSig)
     const intentId = 'li_' + reqKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 56)
     const hasDevinFirstTurn = Boolean(snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim())
+    const creatingMux = !snap.sess && Boolean(snap.createKind && snap.selectedNewHost)
     setIntentLockMsg('')
     setIntentLockResend(false)
     setLaunchRecovery(null)
@@ -2839,6 +2900,7 @@ export function NewAgentDialog({
     if (intentHostId > 0) {
       setActiveIntentId(intentId)
       setPendingReqKey(reqKey)
+      setPendingReqSig(reqSig)
       // Write-ahead zero-secret launch_intent MUST complete BEFORE calling
       // createMuxSession() or any remote host mutation. Never sends prompt plaintext.
       try {
@@ -2853,6 +2915,7 @@ export function NewAgentDialog({
             mux_kind: intentMuxKind,
             mux_session: intentMuxSession,
             session_id: snap.sess?.id ?? '',
+            ...(creatingMux ? { mux_step: 'in_flight' } : {}),
             has_first_turn: hasDevinFirstTurn,
           },
           { timeoutMs: 8000 },
@@ -2863,6 +2926,7 @@ export function NewAgentDialog({
         if (!(err instanceof ApiError && err.status === 409 && err.code !== 'read_only_agent')) {
           setActiveIntentId('')
           setPendingReqKey('')
+          setPendingReqSig('')
           setLaunchRecovery(null)
           setError(errorText(err))
           setBusy(false)
@@ -2889,6 +2953,7 @@ export function NewAgentDialog({
           void api('DELETE', '/api/sessions/' + created.id).catch(() => {})
           setActiveIntentId('')
           setPendingReqKey('')
+          setPendingReqSig('')
           setLaunchRecovery(null)
           setError(
             t(expectedPersistence === 'herdr' ? 'newAgent.createHerdrFallback' : 'newAgent.createTmuxFallback', {
@@ -2905,11 +2970,31 @@ export function NewAgentDialog({
         setCreatedSessions((prev) => (prev.some((x) => x.id === created.id) ? prev : [...prev, created]))
         setSid(created.id)
         onSessionCreated?.(created)
+        if (intentHostId > 0) {
+          await api<LaunchIntentStatusResponse>(
+            'POST',
+            '/api/launch-intents',
+            {
+              intent_id: intentId,
+              host_id: intentHostId,
+              agent_kind: snap.useKind,
+              cwd: snap.useDir,
+              mux_kind: created.persistence === 'herdr' || created.persistence === 'tmux' ? created.persistence : intentMuxKind,
+              mux_session: created.mux_session ?? '',
+              session_id: created.id,
+              mux_step: 'succeeded',
+              has_first_turn: hasDevinFirstTurn,
+            },
+            { timeoutMs: 8000 },
+          ).catch(() => {})
+          if (isStale()) return
+        }
       } catch (err) {
         if (isStale()) return
         if (err instanceof ApiError && !isUncertainNewAgentError(err.code)) {
           setActiveIntentId('')
           setPendingReqKey('')
+          setPendingReqSig('')
           setLaunchRecovery(null)
         }
         if (err instanceof ApiError) {
@@ -2938,6 +3023,7 @@ export function NewAgentDialog({
     if (!targetSess) {
       setActiveIntentId('')
       setPendingReqKey('')
+      setPendingReqSig('')
       setLaunchRecovery(null)
       setBusy(false)
       submittingRef.current = false
@@ -3020,6 +3106,7 @@ export function NewAgentDialog({
       if (!uncertain && err instanceof ApiError) {
         setActiveIntentId('')
         setPendingReqKey('')
+        setPendingReqSig('')
         setLaunchRecovery(null)
         applyDefiniteError(err, snap.useDir)
         setBusy(false)
@@ -3080,6 +3167,7 @@ export function NewAgentDialog({
         setDupConfirmRec(null)
         setActiveIntentId('')
         setPendingReqKey('')
+        setPendingReqSig('')
         setLaunchRecovery(null)
         setError(t('newAgent.paneGone'))
         setBusy(false)
@@ -3092,6 +3180,7 @@ export function NewAgentDialog({
         }
         setActiveIntentId('')
         setPendingReqKey('')
+        setPendingReqSig('')
         setLaunchRecovery(null)
         applyDefiniteError({ code: reconciled.error, message: reconciled.message, extra: reconciled.extra ?? {} }, snap.useDir)
         setBusy(false)
@@ -3212,6 +3301,7 @@ export function NewAgentDialog({
     dedupedBodyHits.some((h) => historyRowKey(h) === historyRowKey(picked))
   const pickedCanLaunch = !!picked && (historyListSynced || pickedIsFreshBody)
   const submitDisabled =
+    intentLockResend ||
     busy ||
     waitingPreflight ||
     terminalPending ||

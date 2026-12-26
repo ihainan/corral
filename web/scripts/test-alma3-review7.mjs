@@ -319,6 +319,7 @@ await test('P2-3: NewAgentDialog with no running mux preserves initialKind Codex
   env.createMuxSession = async () => madeTmux
   env.api = async (method, url, body) => {
     if (method === 'GET' && url === '/api/hosts') return hostsPromise
+    if (method === 'POST' && url === '/api/launch-intents') return { intent_id: body?.intent_id ?? 'li_test', status: 'in_progress' }
     if (method === 'GET' && url.includes('/agent-launch-info')) {
       return { preflight: { dir_ok: true, backend_ok: true, agents: { claude: 'installed', codex: 'installed' } }, models: {} }
     }
@@ -390,6 +391,7 @@ await test('P3 (recheck window): Submit stays disabled for missing Claude after 
   const agentCalls = []
   env.api = async (method, url, body) => {
     if (method === 'GET' && url === '/api/hosts') return [hostInitial]
+    if (method === 'POST' && url === '/api/launch-intents') return { intent_id: body?.intent_id ?? 'li_test', status: 'in_progress' }
     if (method === 'POST' && url === '/api/hosts/1/probe') return { ok: true, host: hostAfterProbe }
     if (method === 'GET' && url.includes('/agent-launch-info')) {
       if (url.includes('refresh=1')) {
@@ -466,7 +468,7 @@ await test('P3 (recheck window): Submit stays disabled for missing Claude after 
     models: {},
   })
   await submitP
-  await flush()
+  await flush(24)
   assert.equal(agentCalls.length, 1)
   assert.equal(agentCalls[0].body.kind, 'codex')
   dlg.unmount()

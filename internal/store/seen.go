@@ -249,8 +249,10 @@ func (s *Store) SetAgentSnooze(ctx context.Context, ownerID, hostID int64, serve
 
 // ClearAgentSnooze clears snoozed_until = 0 for an existing snoozed pane (used
 // for automatic wake when a parent agent or one of its child Workers enters
-// waiting/blocked/abnormal error). When server == "", clears across all servers
-// on (ownerID, hostID, pane). Reports whether at least one row was woken.
+// waiting/blocked/abnormal error). When server == "", clears only legacy
+// empty-server rows (server = '') on (ownerID, hostID, pane) so it never
+// clears a snooze belonging to another canonical multi-socket server.
+// Reports whether at least one row was woken.
 func (s *Store) ClearAgentSnooze(ctx context.Context, ownerID, hostID int64, server, pane string, version int64) (bool, error) {
 	if pane == "" {
 		return false, nil
@@ -282,14 +284,14 @@ func (s *Store) ClearAgentSnooze(ctx context.Context, ownerID, hostID int64, ser
 				`UPDATE agent_seen
 				 SET snoozed_until = 0,
 				     version = CASE WHEN ? > version THEN ? ELSE version + 1 END
-				 WHERE owner_id = ? AND host_id = ? AND pane = ? AND snoozed_until > 0`,
+				 WHERE owner_id = ? AND host_id = ? AND server = '' AND pane = ? AND snoozed_until > 0`,
 				version, version, ownerID, hostID, pane,
 			)
 		} else {
 			res, err = s.db.ExecContext(ctx,
 				`UPDATE agent_seen
 				 SET snoozed_until = 0
-				 WHERE owner_id = ? AND host_id = ? AND pane = ? AND snoozed_until > 0`,
+				 WHERE owner_id = ? AND host_id = ? AND server = '' AND pane = ? AND snoozed_until > 0`,
 				ownerID, hostID, pane,
 			)
 		}

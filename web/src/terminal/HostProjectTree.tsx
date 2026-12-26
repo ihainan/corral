@@ -312,7 +312,12 @@ export const HostProjectTree = memo(function HostProjectTree({
                   >
                     <span className={'wb-tree-dot ' + statusDotCls} aria-hidden="true" />
                     <AgentIcon program={it.program} size={14} bare />
-                    <span className="wb-tree-session-title">{it.title}</span>
+                    <span className="wb-tree-session-text">
+                      <span className="wb-tree-session-title">{it.title}</span>
+                      {it.where && it.where !== it.title && (
+                        <span className="wb-tree-session-sub">{it.where}</span>
+                      )}
+                    </span>
                     {node.foldedChildAskCount > 0 && (
                       <span className="wb-tree-child-badge is-ask">
                         {t('inbox.childAskCount', { n: node.foldedChildAskCount })}

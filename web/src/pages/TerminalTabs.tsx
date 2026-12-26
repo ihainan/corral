@@ -18,6 +18,7 @@ import { local, onClearUserStorage } from '../storage'
 import { navigate } from '../router'
 import { agentsAddress, takeTabs } from '../notifyopen'
 import { Confirm, copyText, Dialog, isCoarse, LoadError, MenuLayer, useToast, type MenuItem } from '../components/ui'
+import { openAdHocTerminalDialog } from '../components/AdHocTerminalDialog'
 import { terminalsHomeViewState, type TerminalsHomeState } from '../terminal/terminalsHomeState'
 import { openInNewTab } from '../components/AppLink'
 import { estimateSize, useConnect } from '../connect'
@@ -1099,10 +1100,16 @@ function TerminalsHome({
           <div className="agents-chat-empty">
             <p>{hasHosts === false ? t('terms.noneNoHosts') : t('terms.none')}</p>
             {hasHosts === false ? (
-              <button type="button" className="btn btn-primary" onClick={() => navigate('/hosts/new')}>
-                <Plus size={16} aria-hidden="true" />
-                {t('hosts.addFirst')}
-              </button>
+              <>
+                <button type="button" className="btn btn-primary" onClick={() => navigate('/hosts/new')}>
+                  <Plus size={16} aria-hidden="true" />
+                  {t('hosts.addFirst')}
+                </button>
+                <button type="button" className="btn" onClick={openAdHocTerminalDialog}>
+                  <SquareTerminal size={16} aria-hidden="true" />
+                  {t('host.adhocTitle')}
+                </button>
+              </>
             ) : (
               <button type="button" className="btn btn-primary" onClick={onNew}>
                 <Plus size={16} aria-hidden="true" />

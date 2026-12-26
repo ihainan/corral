@@ -982,3 +982,70 @@ func TestHostObserverGitLandedFailureClearsStaleLanded(t *testing.T) {
 		t.Fatalf("expected stale landed overwritten to unknown on fresh probe failure, got %s", meta2)
 	}
 }
+
+func TestM2ObserverEpochFenceAndCloseNoRace(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	ctx := t.Context()
+
+	kr := alice.do("POST", "/api/credentials", map[string]any{"name": "ep-k", "mode": "generate"})
+	mustStatus(t, kr, http.StatusCreated, "create key")
+	credID := int64(kr.json()["id"].(float64))
+
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "ep-box", "address": "127.0.0.1", "port": 2222, "username": "alice",
+		"auth": "key", "credential_id": credID, "auto_discover_agents": true,
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create host")
+	hostID := int64(rHost.json()["id"].(float64))
+	if err := h.store.PinHostKey(ctx, uid, hostID, &store.HostKey{
+		KeyType: "ssh-ed25519", KeyData: []byte("k"), Fingerprint: "SHA256:ep1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.srv.observer.dialFn = func(context.Context, int64, int64, *store.Host) (*ssh.Client, error) { return nil, nil }
+	h.srv.observer.probeFn = func(context.Context, *ssh.Client, string) ([]byte, error) {
+		return []byte("hostnow=1700000100\x00"), nil
+	}
+
+	// Verify InvalidateHost increments hostEpoch and ForgetUser increments userEpoch.
+	k := hostObserverKey{ownerID: uid, hostID: hostID}
+	h.srv.observer.SyncUserHosts(ctx, uid)
+	h.srv.observer.mu.Lock()
+	_, existsBefore := h.srv.observer.hosts[k]
+	epBefore := h.srv.observer.hostEpoch[k]
+	h.srv.observer.mu.Unlock()
+	if !existsBefore {
+		t.Fatal("expected observer created for eligible host")
+	}
+
+	h.srv.observer.InvalidateHost(uid, hostID)
+	h.srv.observer.mu.Lock()
+	_, existsAfter := h.srv.observer.hosts[k]
+	epAfter := h.srv.observer.hostEpoch[k]
+	h.srv.observer.mu.Unlock()
+	if existsAfter {
+		t.Fatal("expected observer removed on InvalidateHost")
+	}
+	if epAfter != epBefore+1 {
+		t.Fatalf("hostEpoch = %d, want %d", epAfter, epBefore+1)
+	}
+
+	// Concurrent EnsureUserObserved / EnsureUserObservedExplicit + Close must not race or panic.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				h.srv.observer.EnsureUserObserved(uid)
+			} else {
+				h.srv.observer.EnsureUserObservedExplicit(uid, hostID)
+			}
+		}(i)
+	}
+	h.srv.observer.Close()
+	wg.Wait()
+}

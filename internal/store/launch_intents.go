@@ -2,8 +2,48 @@ package store
 
 import (
 	"context"
+	"path"
 	"strings"
 )
+
+// normalizeStoreLaunchDir cleans d and expands a leading "~" using home when
+// home is an absolute path, matching web.normalizeLaunchDir so pre-registered
+// "~/repo" intents match expanded "/home/user/repo" claims cleanly.
+func normalizeStoreLaunchDir(d, home string) string {
+	d = strings.TrimSpace(d)
+	if d == "" {
+		return ""
+	}
+	home = strings.TrimSpace(home)
+	if home != "" && strings.HasPrefix(home, "/") {
+		home = path.Clean(home)
+	} else {
+		home = ""
+	}
+	switch {
+	case d == "~":
+		if home != "" {
+			return home
+		}
+		return "~"
+	case strings.HasPrefix(d, "~/"):
+		clean := path.Clean("/" + d[2:])
+		if clean == "/" {
+			if home != "" {
+				return home
+			}
+			return "~"
+		}
+		if home != "" {
+			return path.Clean(home + clean)
+		}
+		return "~" + clean
+	case strings.HasPrefix(d, "/"):
+		return path.Clean(d)
+	default:
+		return path.Clean(d)
+	}
+}
 
 const (
 	LaunchStepPending       = "pending"
@@ -163,7 +203,11 @@ const (
 //   - If prior steps are cleanly 'pending' or 'proven_not_run': atomically
 //     transitions mux_step/cli_step to 'in_flight' and returns
 //     (LaunchClaimProceed, updated, nil).
-func (s *Store) ClaimOrInspectLaunchIntent(ctx context.Context, intent *AgentLaunchIntent) (LaunchIntentClaimOutcome, *AgentLaunchIntent, error) {
+func (s *Store) ClaimOrInspectLaunchIntent(ctx context.Context, intent *AgentLaunchIntent, homeDir ...string) (LaunchIntentClaimOutcome, *AgentLaunchIntent, error) {
+	home := ""
+	if len(homeDir) > 0 {
+		home = homeDir[0]
+	}
 	now := s.unix()
 	promptStep := LaunchStepNotApplicable
 	hasFirst := 0
@@ -227,9 +271,11 @@ func (s *Store) ClaimOrInspectLaunchIntent(ctx context.Context, intent *AgentLau
 
 	existing.HasFirstTurn = existingHasFirst != 0
 
-	// Identity check: host_id, agent_kind, and non-empty cwd must match.
+	// Identity check: host_id, agent_kind, and non-empty normalized cwd must match.
+	existingCwd := normalizeStoreLaunchDir(existing.Cwd, home)
+	incomingCwd := normalizeStoreLaunchDir(intent.Cwd, home)
 	if existing.HostID != intent.HostID || existing.AgentKind != intent.AgentKind ||
-		(existing.Cwd != "" && intent.Cwd != "" && existing.Cwd != intent.Cwd) {
+		(existingCwd != "" && incomingCwd != "" && existingCwd != incomingCwd) {
 		return LaunchClaimConflict, existing, nil
 	}
 

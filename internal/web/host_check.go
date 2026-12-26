@@ -1016,6 +1016,18 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 	var genMade bool
 	var createdCredID int64
 	savedGenCred := false
+	lastMilestone := store.InstallKeyStateFailed
+	if existingOp != nil && (existingOp.State == store.InstallKeyStateKeySaved || existingOp.State == store.InstallKeyStateRemoteInstalled) {
+		lastMilestone = existingOp.State
+	}
+	saveOpProgress := func(credID *int64, fp string) error {
+		if opID == "" {
+			return nil
+		}
+		bg, cancelBg := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancelBg()
+		return s.store.SaveInstallKeyProgress(bg, u.ID, opID, credID, fp)
+	}
 	saveOp := func(state string, credID *int64, fp string, res *hostCheck) error {
 		if opID == "" {
 			return nil
@@ -1059,7 +1071,7 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 		if fp == "" && existingOp != nil {
 			fp = existingOp.PublicKeyFP
 		}
-		_ = saveOp(store.InstallKeyStateFailed, cid, fp, nil)
+		_ = saveOp(lastMilestone, cid, fp, nil)
 	}()
 
 	// If a previous attempt with the same operation_id already saved a generated
@@ -1108,9 +1120,10 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 				savedGenCred = true
 				b.CredentialID = &createdCredID
 				s.audit(r, "credential.create", genName, map[string]any{"mode": "generate", "fingerprint": genFP})
-				if serr := saveOp(store.InstallKeyStateKeySaved, &createdCredID, genFP, nil); serr != nil {
+				if serr := saveOpProgress(&createdCredID, genFP); serr != nil {
 					return nil, "", serr
 				}
+				lastMilestone = store.InstallKeyStateKeySaved
 			}
 			return []byte(sec.PrivateKey), l, nil
 		}
@@ -1153,8 +1166,9 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 				v := *b.CredentialID
 				cid = &v
 			}
-			if serr := saveOp(store.InstallKeyStateRemoteInstalled, cid, genFP, nil); serr != nil && s.log != nil {
-				s.log.Warn("install key op state update failed", "state", store.InstallKeyStateRemoteInstalled, "err", serr)
+			lastMilestone = store.InstallKeyStateRemoteInstalled
+			if serr := saveOpProgress(cid, genFP); serr != nil && s.log != nil {
+				s.log.Warn("install key op progress update failed", "state", store.InstallKeyStateRemoteInstalled, "err", serr)
 			}
 		}
 	}
@@ -1170,8 +1184,8 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 				cid = &v
 			}
 			opFinalized = true
-			if serr := saveOp(store.InstallKeyStateFailed, cid, genFP, nil); serr != nil && s.log != nil {
-				s.log.Warn("install key op state update failed", "state", store.InstallKeyStateFailed, "err", serr)
+			if serr := saveOp(lastMilestone, cid, genFP, nil); serr != nil && s.log != nil {
+				s.log.Warn("install key op state update failed", "state", lastMilestone, "err", serr)
 			}
 		}
 		if ctx.Err() != nil {
@@ -1225,8 +1239,8 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 					cid = &v
 				}
 				opFinalized = true
-				if serr := saveOp(store.InstallKeyStateFailed, cid, genFP, nil); serr != nil && s.log != nil {
-					s.log.Warn("install key op state update failed", "state", store.InstallKeyStateFailed, "err", serr)
+				if serr := saveOp(lastMilestone, cid, genFP, nil); serr != nil && s.log != nil {
+					s.log.Warn("install key op state update failed", "state", lastMilestone, "err", serr)
 				}
 			}
 			return
@@ -1341,7 +1355,7 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 		case c.OK:
 			serr = saveOp(store.InstallKeyStateVerified, cid, genFP, &c)
 		default:
-			serr = saveOp(store.InstallKeyStateFailed, cid, genFP, nil)
+			serr = saveOp(lastMilestone, cid, genFP, nil)
 		}
 		if serr != nil && s.log != nil {
 			s.log.Warn("install key op final state persist failed", "err", serr)

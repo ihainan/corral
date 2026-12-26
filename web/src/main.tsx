@@ -20,7 +20,7 @@ document.documentElement.lang = getLang()
 if (/^\/[tw]\//.test(location.pathname)) void preloadTerminal().catch(() => {})
 else if (location.pathname === '/' || location.pathname === '/hosts') void preloadHosts().catch(() => {})
 else if (location.pathname === '/login' || location.pathname === '/setup' || location.pathname.startsWith('/invite/')) void preloadAuth().catch(() => {})
-askEarly(['/api/bootstrap', '/api/sessions', ...(location.pathname === '/' ? ['/api/hosts', '/api/shared'] : [])])
+askEarly(['/api/bootstrap', '/api/sessions', ...(location.pathname === '/' || location.pathname === '/hosts' ? ['/api/hosts', '/api/shared'] : [])])
 
 // Older versions kept composer drafts in sessionStorage; drafts can hold secrets.
 try {

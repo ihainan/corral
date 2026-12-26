@@ -1161,7 +1161,7 @@ async function runBrowserTests() {
     //             recovers cleanly and HostsPage loads with zero error state
     // -----------------------------------------------------------------------
     await runScenario(async () => {
-      const dest = '/?q=prod#hosts-top'
+      const dest = '/hosts?q=prod#hosts-top'
       scenario = {
         bootstrapHandler: (req, res, n) => {
           if (n === 1) {
@@ -1192,7 +1192,7 @@ async function runBrowserTests() {
     //              ever shown and bounded request counts.
     // -----------------------------------------------------------------------
     await runScenario(async () => {
-      const dest = '/?q=prod-post503#hosts-s4b'
+      const dest = '/hosts?q=prod-post503#hosts-s4b'
       scenario = {
         bootstrapHandler: (req, res, n) => {
           if (n === 1) return sendJson(res, { error: 'restarting' }, 503)
@@ -1239,7 +1239,7 @@ async function runBrowserTests() {
     //              disappears automatically without clicking Retry; bounded reqs.
     // -----------------------------------------------------------------------
     await runScenario(async () => {
-      const dest = '/?q=prod-recover#hosts-s4c'
+      const dest = '/hosts?q=prod-recover#hosts-s4c'
       let allowHosts = false
       scenario = {
         bootstrapHandler: (_req, res) => sendJson(res, bootPayload()),

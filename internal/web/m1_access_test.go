@@ -751,3 +751,92 @@ func TestAdhocTemporaryTerminal(t *testing.T) {
 		t.Fatalf("unexpected Host json: %s", raw)
 	}
 }
+
+func TestM1InstallKeyStaysInFlightDuringRemoteInstall(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	home := t.TempDir()
+	srv := h.sshServer(home)
+	srv.AcceptKeysFrom(filepath.Join(home, ".ssh", "authorized_keys"))
+	baseExec := testutil.ShellExec(home, func(cmd string) bool { return strings.HasPrefix(cmd, "sh -c ") })
+
+	execStarted := make(chan struct{})
+	releaseExec := make(chan struct{})
+	var execOnce sync.Once
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		fn := baseExec(cmd)
+		if fn == nil {
+			return nil
+		}
+		return func(ch ssh.Channel) {
+			execOnce.Do(func() { close(execStarted) })
+			<-releaseExec
+			fn(ch)
+		}
+	})
+	fp := ssh.FingerprintSHA256(srv.HostKey)
+
+	const opID = "op-midflight-key-saved-001"
+	payload := map[string]any{
+		"name":               "midflight-box",
+		"address":            "127.0.0.1",
+		"port":               srv.Addr.Port,
+		"username":           "alice",
+		"auth":               "key",
+		"install_password":   "alice-pass",
+		"generate_key_name":  "midflight-box key",
+		"save_generated_key": true,
+		"operation_id":       opID,
+		"verify_first_use":   true,
+		"accept_fingerprint": fp,
+	}
+
+	firstDone := make(chan resp, 1)
+	go func() {
+		firstDone <- alice.do("POST", "/api/hosts/install-key", payload)
+	}()
+
+	// Wait until genKey has already persisted the generated credential and
+	// remote install exec has started on the SSH server.
+	select {
+	case <-execStarted:
+	case <-time.After(5 * time.Second):
+		close(releaseExec)
+		t.Fatal("timed out waiting for remote install exec to start")
+	}
+
+	// Verify DB row STILL holds state='in_flight' alongside the saved credential_id.
+	opRow, err := h.store.GetInstallKeyOp(t.Context(), uid, opID)
+	if err != nil {
+		close(releaseExec)
+		t.Fatalf("GetInstallKeyOp mid-flight: %v", err)
+	}
+	if opRow.State != store.InstallKeyStateInFlight {
+		close(releaseExec)
+		t.Fatalf("mid-flight state = %q, want %q", opRow.State, store.InstallKeyStateInFlight)
+	}
+	if opRow.CredentialID == nil || *opRow.CredentialID <= 0 {
+		close(releaseExec)
+		t.Fatalf("expected credential_id persisted via SaveInstallKeyProgress mid-flight, got %+v", opRow)
+	}
+
+	// Second concurrent request arriving AFTER key save / during remote install
+	// MUST receive 409 operation_in_flight (not claim concurrently!).
+	r2 := alice.do("POST", "/api/hosts/install-key", payload)
+	close(releaseExec)
+
+	if r2.Status != http.StatusConflict || r2.code() != "operation_in_flight" {
+		t.Fatalf("concurrent mid-flight request: status=%d body=%s, want 409 operation_in_flight", r2.Status, r2.Body)
+	}
+
+	r1 := <-firstDone
+	mustStatus(t, r1, http.StatusOK, "first install-key completes")
+	if r1.json()["ok"] != true {
+		t.Fatalf("first install-key not ok: %s", r1.Body)
+	}
+	creds, err := h.store.ListCredentials(t.Context(), uid)
+	if err != nil || len(creds) != 1 {
+		t.Fatalf("expected exactly 1 generated credential, got %d (err=%v)", len(creds), err)
+	}
+}

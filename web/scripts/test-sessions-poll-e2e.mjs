@@ -610,18 +610,18 @@ async function run() {
       if (mobile) {
         await cdp1.send('Page.navigate', { url: `${baseUrl}/agents` })
         await waitFor(
-          () => cdp1.evalJson(`document.querySelectorAll('button.convo-list-row[data-row]').length >= 5`),
+          () => cdp1.evalJson(`document.querySelectorAll('button.wb-tree-session-main, button.convo-list-row[data-row]').length >= 5`),
           `${label}: phone agent list rows`,
         )
       } else if (width <= 820) {
-        const hasVisibleRows = await cdp1.evalJson(`Array.from(document.querySelectorAll('button.convo-list-row[data-row]')).filter((el) => el.getBoundingClientRect().width > 0).length >= 5`)
+        const hasVisibleRows = await cdp1.evalJson(`Array.from(document.querySelectorAll('button.wb-tree-session-main, button.convo-list-row[data-row]')).filter((el) => el.getBoundingClientRect().width > 0).length >= 5`)
         if (!hasVisibleRows) {
           await cdp1.evalJson(`(() => {
             const btn = document.querySelector('.convo-side-btn, .convo-bar-pick');
             if (btn) btn.click();
           })()`)
           await waitFor(
-            () => cdp1.evalJson(`Array.from(document.querySelectorAll('button.convo-list-row[data-row]')).filter((el) => el.getBoundingClientRect().width > 0).length >= 5`),
+            () => cdp1.evalJson(`Array.from(document.querySelectorAll('button.wb-tree-session-main, button.convo-list-row[data-row]')).filter((el) => el.getBoundingClientRect().width > 0).length >= 5`),
             `${label}: tablet switcher list rows`,
           )
         }
@@ -629,13 +629,13 @@ async function run() {
 
       const geom = await cdp1.evalJson(`(() => {
         const overflow = document.documentElement.scrollWidth - window.innerWidth;
-        const rows = Array.from(document.querySelectorAll('button.convo-list-row[data-row]')).filter((el) => {
+        const rows = Array.from(document.querySelectorAll('button.wb-tree-session-main, button.convo-list-row[data-row]')).filter((el) => {
           const r = el.getBoundingClientRect();
           return r.width > 0 && r.height > 0;
         });
         const sample = rows.slice(0, 5).map((el) => {
           const r = el.getBoundingClientRect();
-          const textEl = el.querySelector('.convo-list-text');
+          const textEl = el.querySelector('.wb-tree-session-text, .convo-list-text');
           const tr = textEl ? textEl.getBoundingClientRect() : r;
           return { w: Math.round(r.width), h: Math.round(r.height), tw: Math.round(tr.width), th: Math.round(tr.height), text: (el.innerText || '').trim().slice(0, 60) };
         });

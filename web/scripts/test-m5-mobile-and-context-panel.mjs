@@ -279,6 +279,23 @@ const diffPol = await loadTs('../src/terminal/threeScopeDiffPolicy.ts')
   assert.ok(mobileTermSrc.includes("'/api/sessions'"))
   assert.ok(mobileTermSrc.includes("'/api/discovered-shells'"))
   assert.ok(mobileTermSrc.includes('`/api/hosts/${sh.host_id}`'))
+  assert.match(
+    mobileTermSrc,
+    /!s\.observed\s*&&\s*!s\.id\.startsWith\('obs_'\)\s*&&\s*s\.state !== 'exited'/,
+    'MobileTerminalsPage must exclude 0-PTY observed sessions from active PTY terminal list',
+  )
+
+  const termTabsSrc = readSrc('../src/pages/TerminalTabs.tsx')
+  assert.match(
+    termTabsSrc,
+    /!x\.observed\s*&&\s*!x\.id\.startsWith\('obs_'\)/,
+    'TerminalTabs must exclude 0-PTY observed sessions from active /t terminal tabs',
+  )
+  assert.match(
+    termTabsSrc,
+    /openAdHocTerminalDialog/,
+    'TerminalTabs 0-host empty state must offer inline AdHocTerminalDialog button',
+  )
 
   const adhocSrc = readSrc('../src/components/AdHocTerminalDialog.tsx')
   assert.ok(adhocSrc.includes("'/api/adhoc/sessions'"))

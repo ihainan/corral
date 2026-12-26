@@ -25,6 +25,15 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-26",
+		Zh: []string{
+			"在主机侧智能体发现中补充采集父子智能体关联环境变量（CORRAL_PARENT_PANE、CORRAL_PARENT_TERM、CORRAL_PARENT_SESSION），使后台观测也能完整识别父子智能体谱系。",
+		},
+		En: []string{
+			"Capture parent-child agent lineage environment variables (CORRAL_PARENT_PANE, CORRAL_PARENT_TERM, CORRAL_PARENT_SESSION) during host-side agent discovery so background observation preserves parent-child agent hierarchy.",
+		},
+	},
+	{
 		Version: "2026-12-23",
 		Zh: []string{
 			"改进向 Antigravity 发送消息前的空输入框核对：若终端仅发生边框或宽度重绘且输入框仍确认空白，不再误判为存在未发草稿，而会按画面刚更新处理并允许安全重试；一旦出现真实草稿或附件仍立即拦截。",

@@ -302,7 +302,8 @@ func (s *Server) verifyCompletedNewAgentRun(ctx context.Context, sess *term.Sess
 		case "found":
 			s.newAgents.clearUncertainForRun(who, run)
 			delete(out, "unconfirmed")
-			if ps, ok := out["prompt_sent"].(bool); ok && !ps && run.prompt != "" {
+			pu, _ := out["prompt_unknown"].(bool)
+			if ps, ok := out["prompt_sent"].(bool); ok && !ps && !pu && run.prompt != "" {
 				out["prompt"] = run.prompt
 			}
 			if run.rewindBack > 0 {
@@ -355,7 +356,8 @@ func (s *Server) verifyCompletedNewAgentRun(ctx context.Context, sess *term.Sess
 	}
 	s.newAgents.clearUncertainForRun(who, run)
 	s.herdrSocks.poke(sess.ID)
-	if ps, ok := out["prompt_sent"].(bool); ok && !ps && run.prompt != "" {
+	pu, _ := out["prompt_unknown"].(bool)
+	if ps, ok := out["prompt_sent"].(bool); ok && !ps && !pu && run.prompt != "" {
 		out["prompt"] = run.prompt
 	}
 	if run.rewindBack > 0 {

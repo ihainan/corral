@@ -781,6 +781,8 @@ async function runUnitRepros() {
     const followFn = new Function('env', `with (env) {\n${transpile('const _fn = ' + followDecl)}\nreturn _fn\n}`)({
       internalNav: { current: false },
       location: { pathname: '/agents', get search() { return curSearch } },
+      isAgentsWorkbenchPath: (p, home) => p === '/agents' || (p === '/' && home !== 'hosts'),
+      getPrefs: () => ({ defaultHome: 'agents' }),
       hasUrlAgentTarget: (q) => !!(q.get('s') || sn.parseStableSessionIdentity(q)),
       named: { current: false },
       setNeedsJump: () => {},

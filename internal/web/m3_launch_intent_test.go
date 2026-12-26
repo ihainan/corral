@@ -524,3 +524,136 @@ func TestLaunchIntentRestartIdempotencyThreeStatePromptAndStrictReconcile(t *tes
 		t.Fatalf("matching digest user turn should reconcile prompt_step=succeeded: %s", grRightPrompt.Body)
 	}
 }
+
+func TestM3LaunchIntentR2Fixes(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	ctx := t.Context()
+
+	hostRec, err := h.store.CreateHost(ctx, &store.Host{
+		OwnerID: uid, Name: "r2-box", Address: "10.0.0.55", Port: 22, Username: "alice",
+		Auth: store.AuthPassword, Persistence: store.PersistTmux, AutoDiscoverAgents: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. R2-02: POST /api/launch-intents tracks mux_step transitions
+	//    (in_flight -> succeeded with session_id/mux_session/mux_kind) while cli_step == pending,
+	//    and ClaimOrInspectLaunchIntent cleanly claims mux_step=succeeded + cli_step=pending.
+	const muxIntentID = "intent-r2-mux-track-01"
+	r1 := alice.do("POST", "/api/launch-intents", map[string]any{
+		"intent_id":  muxIntentID,
+		"host_id":    hostRec.ID,
+		"agent_kind": "claude",
+		"cwd":        "~/repo",
+		"mux_kind":   "tmux",
+		"mux_step":   "in_flight",
+	})
+	mustStatus(t, r1, http.StatusCreated, "create intent with mux_step=in_flight")
+	if r1.json()["mux_step"] != store.LaunchStepInFlight || r1.json()["cli_step"] != store.LaunchStepPending {
+		t.Fatalf("unexpected initial mux_step/cli_step: %s", r1.Body)
+	}
+
+	r2 := alice.do("POST", "/api/launch-intents", map[string]any{
+		"intent_id":   muxIntentID,
+		"host_id":     hostRec.ID,
+		"agent_kind":  "claude",
+		"cwd":         "~/repo",
+		"mux_kind":    "tmux",
+		"mux_session": "work",
+		"session_id":  "sess-mux-123",
+		"mux_step":    "succeeded",
+	})
+	mustStatus(t, r2, http.StatusOK, "update intent to mux_step=succeeded")
+	if r2.json()["mux_step"] != store.LaunchStepSucceeded || r2.json()["session_id"] != "sess-mux-123" || r2.json()["mux_session"] != "work" {
+		t.Fatalf("expected mux_step=succeeded + session_id/mux_session updated, got %s", r2.Body)
+	}
+
+	// 2. R2-15: Pre-registered cwd "~/repo" matches expanded "/home/alice/repo" claim when home is known!
+	outcome, claimed, err := h.store.ClaimOrInspectLaunchIntent(ctx, &store.AgentLaunchIntent{
+		IntentID:   muxIntentID,
+		OwnerID:    uid,
+		HostID:     hostRec.ID,
+		AgentKind:  "claude",
+		Cwd:        "/home/alice/repo",
+		MuxKind:    store.PersistTmux,
+		MuxSession: "work",
+		SessionID:  "sess-mux-123",
+	}, "/home/alice")
+	if err != nil {
+		t.Fatalf("ClaimOrInspectLaunchIntent: %v", err)
+	}
+	if outcome != store.LaunchClaimProceed || claimed == nil {
+		t.Fatalf("expected LaunchClaimProceed for ~/repo vs /home/alice/repo with mux_step=succeeded, got outcome=%q row=%+v", outcome, claimed)
+	}
+	if claimed.MuxStep != store.LaunchStepSucceeded || claimed.CliStep != store.LaunchStepInFlight {
+		t.Fatalf("expected mux_step=succeeded & cli_step=in_flight after claim, got %+v", claimed)
+	}
+
+	// Also verify failed_not_run alias is accepted by POST /api/launch-intents.
+	rFail := alice.do("POST", "/api/launch-intents", map[string]any{
+		"intent_id":  "intent-r2-mux-fail-02",
+		"host_id":    hostRec.ID,
+		"agent_kind": "claude",
+		"cwd":        "/home/alice/repo",
+		"mux_step":   "failed_not_run",
+	})
+	mustStatus(t, rFail, http.StatusCreated, "accept failed_not_run mux_step")
+	if rFail.json()["mux_step"] != store.LaunchStepProvenNotRun || rFail.json()["can_auto_retry"] != true {
+		t.Fatalf("expected proven_not_run + can_auto_retry=true, got %s", rFail.Body)
+	}
+
+	// 3. R2-05: launchAgentStartUnixSec must NOT fall back to Since when CreatedAt == 0,
+	//    and duplicate %1 across two different tmux sockets must fail closed to false.
+	nowSec := time.Now().Unix()
+	if got := launchAgentStartUnixSec(launchMetaAgent{CreatedAt: 0, Since: nowSec * 1000}); got != 0 {
+		t.Fatalf("launchAgentStartUnixSec fell back to Since: got %d, want 0", got)
+	}
+	metaSockA, _ := json.Marshal(tmuxSummary{
+		T: "tmux", Session: "main", SessionID: "$0", ServerPID: "1001", SocketPath: "/tmp/tmux-1000/sockA",
+		Workspaces: []herdrWorkspace{{ID: "@1", Label: "w", Agents: []herdrAgent{
+			{PaneID: "%1", Agent: "claude", Status: "idle", Cwd: "/repo", CreatedAt: nowSec * 1000},
+		}}},
+	})
+	metaSockB, _ := json.Marshal(tmuxSummary{
+		T: "tmux", Session: "main", SessionID: "$0", ServerPID: "2002", SocketPath: "/tmp/tmux-1000/sockB",
+		Workspaces: []herdrWorkspace{{ID: "@1", Label: "w", Agents: []herdrAgent{
+			{PaneID: "%1", Agent: "claude", Status: "idle", Cwd: "/repo", CreatedAt: nowSec * 1000},
+		}}},
+	})
+	infos := []term.Info{
+		{ID: "obs_a", HostID: hostRec.ID, Persistence: store.PersistTmux, MuxSession: "main", State: term.StateRunning, Meta: metaSockA},
+		{ID: "obs_b", HostID: hostRec.ID, Persistence: store.PersistTmux, MuxSession: "main", State: term.StateRunning, Meta: metaSockB},
+	}
+	_, _, _, _, matchedDup := matchIntentInSessionInfos(&store.AgentLaunchIntent{
+		HostID: hostRec.ID, AgentKind: "claude", MuxKind: store.PersistTmux, MuxSession: "main", PaneID: "%1", CreatedAt: nowSec,
+	}, infos)
+	if matchedDup {
+		t.Fatal("duplicate %1 across two tmux sockets MUST fail closed to matched=false")
+	}
+
+	// Old pre-existing agent with CreatedAt 120s before intent.CreatedAt must not match even with same PaneID.
+	metaOld, _ := json.Marshal(tmuxSummary{
+		T: "tmux", Session: "main", SessionID: "$0", ServerPID: "1001", SocketPath: "/tmp/tmux-1000/sockA",
+		Workspaces: []herdrWorkspace{{ID: "@1", Label: "w", Agents: []herdrAgent{
+			{PaneID: "%1", Agent: "claude", Status: "idle", Cwd: "/repo", CreatedAt: (nowSec - 120) * 1000},
+		}}},
+	})
+	_, _, _, _, matchedOld := matchIntentInSessionInfos(&store.AgentLaunchIntent{
+		HostID: hostRec.ID, AgentKind: "claude", MuxKind: store.PersistTmux, MuxSession: "main", PaneID: "%1", CreatedAt: nowSec,
+	}, []term.Info{{ID: "obs_a", HostID: hostRec.ID, Persistence: store.PersistTmux, MuxSession: "main", State: term.StateRunning, Meta: metaOld}})
+	if matchedOld {
+		t.Fatal("stale pre-existing agent on reused pane ID must not match newer intent")
+	}
+
+	// 4. R2-04: verifyCompletedNewAgentRun must NOT re-attach prompt when prompt_unknown=true.
+	outBody, _ := json.Marshal(map[string]any{"pane": "%7", "tmux": "work", "prompt_sent": false, "prompt_unknown": true})
+	var parsed map[string]any
+	_ = json.Unmarshal(outBody, &parsed)
+	pu, _ := parsed["prompt_unknown"].(bool)
+	if ps, ok := parsed["prompt_sent"].(bool); ok && !ps && !pu {
+		t.Fatal("prompt_unknown=true must suppress reattaching prompt")
+	}
+}

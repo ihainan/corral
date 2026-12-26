@@ -815,7 +815,7 @@ try {
       const seed = ${JSON.stringify(seedStorage || {})}
       for (const [k, v] of Object.entries(seed)) localStorage.setItem(k, v)
     })()`)
-    await cdp('Page.navigate', { url: `${baseUrl}/?t=${++navSeq}` })
+    await cdp('Page.navigate', { url: `${baseUrl}/hosts?t=${++navSeq}` })
     await waitFor('!window.__outgoing && document.readyState === "complete" && !!document.querySelector(".hosts-page")', 'hosts page mounted')
     await waitFor(
       `document.documentElement.lang === ${JSON.stringify(lang)} && document.documentElement.dataset.theme === ${JSON.stringify(theme)}`,

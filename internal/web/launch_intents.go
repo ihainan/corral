@@ -154,6 +154,7 @@ func (s *Server) apiCreateLaunchIntent(w http.ResponseWriter, r *http.Request) {
 		MuxKind      string `json:"mux_kind"`
 		MuxSession   string `json:"mux_session"`
 		SessionID    string `json:"session_id"`
+		MuxStep      string `json:"mux_step"`
 		HasFirstTurn bool   `json:"has_first_turn"`
 		PromptSHA256 string `json:"prompt_sha256"`
 		Prompt       string `json:"prompt"` // explicitly rejected so prompt plaintext is never accepted here
@@ -178,6 +179,14 @@ func (s *Server) apiCreateLaunchIntent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid mux_kind")
 		return
 	}
+	muxStep := strings.TrimSpace(b.MuxStep)
+	if muxStep == "failed_not_run" {
+		muxStep = store.LaunchStepProvenNotRun
+	}
+	if muxStep != "" && !store.ValidLaunchStep(muxStep, false) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid mux_step")
+		return
+	}
 	if len(b.Cwd) > maxAgentDir {
 		writeError(w, http.StatusBadRequest, "bad_folder", "directory path is too long")
 		return
@@ -196,20 +205,27 @@ func (s *Server) apiCreateLaunchIntent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "store_error", "failed to load host")
 		return
 	}
+	initMuxStep := store.LaunchStepPending
+	if muxStep != "" {
+		initMuxStep = muxStep
+	}
 	promptStep := store.LaunchStepNotApplicable
 	if b.HasFirstTurn {
 		promptStep = store.LaunchStepPending
 	}
+	reqCwd := strings.TrimSpace(b.Cwd)
+	reqMuxSession := strings.TrimSpace(b.MuxSession)
+	reqSessionID := strings.TrimSpace(b.SessionID)
 	saved, created, err := s.store.CreateLaunchIntent(r.Context(), &store.AgentLaunchIntent{
 		IntentID:     b.IntentID,
 		OwnerID:      u.ID,
 		HostID:       b.HostID,
 		AgentKind:    b.AgentKind,
-		Cwd:          strings.TrimSpace(b.Cwd),
+		Cwd:          reqCwd,
 		MuxKind:      b.MuxKind,
-		MuxSession:   strings.TrimSpace(b.MuxSession),
-		SessionID:    strings.TrimSpace(b.SessionID),
-		MuxStep:      store.LaunchStepPending,
+		MuxSession:   reqMuxSession,
+		SessionID:    reqSessionID,
+		MuxStep:      initMuxStep,
 		CliStep:      store.LaunchStepPending,
 		PromptStep:   promptStep,
 		HasFirstTurn: b.HasFirstTurn,
@@ -218,6 +234,49 @@ func (s *Server) apiCreateLaunchIntent(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "store_error", "failed to persist launch intent")
 		return
+	}
+	if !created {
+		home := ""
+		if reqSessionID != "" {
+			home = s.newAgents.homeOf(reqSessionID)
+		} else if saved.SessionID != "" {
+			home = s.newAgents.homeOf(saved.SessionID)
+		}
+		cwdCompat := saved.Cwd == "" || reqCwd == "" || normalizeLaunchDir(saved.Cwd, home) == normalizeLaunchDir(reqCwd, home)
+		if saved.HostID == b.HostID && saved.AgentKind == b.AgentKind && cwdCompat && saved.CliStep == store.LaunchStepPending {
+			var patch store.LaunchIntentPatch
+			changed := false
+			if muxStep != "" && !(saved.MuxStep == store.LaunchStepSucceeded && (muxStep == store.LaunchStepPending || muxStep == store.LaunchStepInFlight)) && saved.MuxStep != muxStep {
+				v := muxStep
+				patch.MuxStep = &v
+				changed = true
+			}
+			if reqSessionID != "" && saved.SessionID != reqSessionID {
+				v := reqSessionID
+				patch.SessionID = &v
+				changed = true
+			}
+			if reqMuxSession != "" && saved.MuxSession != reqMuxSession {
+				v := reqMuxSession
+				patch.MuxSession = &v
+				changed = true
+			}
+			if b.MuxKind != "" && saved.MuxKind != b.MuxKind {
+				v := b.MuxKind
+				patch.MuxKind = &v
+				changed = true
+			}
+			if changed {
+				updated, uerr := s.store.UpdateLaunchIntent(r.Context(), u.ID, b.IntentID, patch)
+				if uerr != nil {
+					writeError(w, http.StatusInternalServerError, "store_error", "failed to update launch intent")
+					return
+				}
+				if updated != nil {
+					saved = updated
+				}
+			}
+		}
 	}
 	status := http.StatusOK
 	if created {
@@ -265,6 +324,7 @@ type launchMetaWorkspace struct {
 type launchMetaSummary struct {
 	T          string                `json:"t"`
 	Session    string                `json:"session"`
+	SocketPath string                `json:"socket_path"`
 	Lost       bool                  `json:"lost"`
 	Workspaces []launchMetaWorkspace `json:"workspaces"`
 }
@@ -272,7 +332,7 @@ type launchMetaSummary struct {
 func launchAgentStartUnixSec(ag launchMetaAgent) int64 {
 	ts := ag.CreatedAt
 	if ts <= 0 {
-		ts = ag.Since
+		return 0
 	}
 	if ts > 1_000_000_000_000 {
 		ts /= 1000
@@ -334,6 +394,9 @@ func matchIntentInSessionInfos(intent *store.AgentLaunchIntent, infos []term.Inf
 		if err := json.Unmarshal(info.Meta, &meta); err != nil || meta.Lost {
 			continue
 		}
+		if intent.MuxKind != "" && info.Persistence == "" && meta.T != "" && meta.T != intent.MuxKind {
+			continue
+		}
 		if intent.MuxSession != "" && !launchMuxSessionMatches(info.Persistence, intent.MuxSession, info.MuxSession, meta.Session) {
 			continue
 		}
@@ -352,6 +415,9 @@ func matchIntentInSessionInfos(intent *store.AgentLaunchIntent, infos []term.Inf
 						continue
 					}
 					if intent.AgentKind != "" && ag.Agent != "" && !strings.EqualFold(ag.Agent, intent.AgentKind) {
+						continue
+					}
+					if startSec := launchAgentStartUnixSec(ag); startSec > 0 && intent.CreatedAt > 0 && startSec < intent.CreatedAt-30 {
 						continue
 					}
 					matches = append(matches, candidate{
@@ -514,10 +580,19 @@ func (s *Server) reconcileLaunchIntent(ctx context.Context, ownerID int64, inten
 
 // claimNewAgentIntent atomically claims (ownerID, intentID) in SQLite BEFORE
 // any remote mux/CLI write runs. Prompt plaintext is NEVER persisted.
-func (s *Server) claimNewAgentIntent(ctx context.Context, ownerID int64, sess *term.Session, intentID, kind, dir, prompt string) (store.LaunchIntentClaimOutcome, *store.AgentLaunchIntent, error) {
+func (s *Server) claimNewAgentIntent(ctx context.Context, ownerID int64, sess *term.Session, intentID, kind, dir, home, prompt string) (store.LaunchIntentClaimOutcome, *store.AgentLaunchIntent, error) {
 	if intentID == "" || sess == nil || !launchIntentIDRE.MatchString(intentID) {
 		return store.LaunchClaimProceed, nil, nil
 	}
+	if home == "" && dir != "" {
+		if existing, err := s.store.GetLaunchIntent(ctx, ownerID, intentID); err == nil && existing != nil && existing.Cwd != "" {
+			if (strings.HasPrefix(existing.Cwd, "~") && strings.HasPrefix(dir, "/")) ||
+				(strings.HasPrefix(existing.Cwd, "/") && strings.HasPrefix(dir, "~")) {
+				home = s.resolveSessionHome(ctx, sess)
+			}
+		}
+	}
+	normDir := normalizeLaunchDir(dir, home)
 	hasFirst := strings.TrimSpace(prompt) != ""
 	muxSess := sess.CurrentMuxSession()
 	if muxSess == "" && sess.CurrentPersistence() == store.PersistHerdr {
@@ -528,29 +603,33 @@ func (s *Server) claimNewAgentIntent(ctx context.Context, ownerID int64, sess *t
 		OwnerID:      ownerID,
 		HostID:       sess.HostID,
 		AgentKind:    kind,
-		Cwd:          dir,
+		Cwd:          normDir,
 		MuxKind:      sess.CurrentPersistence(),
 		MuxSession:   muxSess,
 		SessionID:    sess.ID,
 		HasFirstTurn: hasFirst,
 		PromptSHA256: launchPromptDigest(intentID, prompt),
-	})
+	}, home)
 }
 
 // revertClaimedNewAgentIntent resets a freshly claimed intent back to
 // proven_not_run when execution is aborted locally before any remote write
 // (e.g., in-memory session busy or recent_uncertain duplicate guard).
-func (s *Server) revertClaimedNewAgentIntent(ctx context.Context, ownerID int64, intentID, errCode string, hasFirstTurn bool) {
+func (s *Server) revertClaimedNewAgentIntent(ctx context.Context, ownerID int64, intentID, errCode string, hasFirstTurn, muxAlreadySucceeded bool) {
 	if intentID == "" || s.store == nil || !launchIntentIDRE.MatchString(intentID) {
 		return
 	}
 	notRun := store.LaunchStepProvenNotRun
+	muxStep := notRun
+	if muxAlreadySucceeded {
+		muxStep = store.LaunchStepSucceeded
+	}
 	promptStep := store.LaunchStepNotApplicable
 	if hasFirstTurn {
 		promptStep = store.LaunchStepProvenNotRun
 	}
 	_, _ = s.store.UpdateLaunchIntent(ctx, ownerID, intentID, store.LaunchIntentPatch{
-		MuxStep:    &notRun,
+		MuxStep:    &muxStep,
 		CliStep:    &notRun,
 		PromptStep: &promptStep,
 		ErrorCode:  &errCode,

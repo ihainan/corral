@@ -440,3 +440,93 @@ func TestInboxMultiSocketTmuxIsolationAndPositiveLiveStateChecks(t *testing.T) {
 		}
 	}
 }
+
+func TestM4InboxR2SnoozeChildAndClearSnoozeAndStaleRound(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	ctx := t.Context()
+
+	kr := alice.do("POST", "/api/credentials", map[string]any{"name": "inbox-r2", "mode": "generate"})
+	mustStatus(t, kr, http.StatusCreated, "create key")
+	credID := int64(kr.json()["id"].(float64))
+
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "r2-inbox-box", "address": "127.0.0.1", "port": 2222, "username": "alice", "auth": "key", "credential_id": credID,
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create host")
+	hostID := int64(rHost.json()["id"].(float64))
+
+	obs := seedObservedHerdrSession(h, uid, hostID, "r2-inbox-box", "default", herdrSummary{
+		T:       "herdr",
+		Session: "default",
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Label: "repo", Number: 1,
+			Agents: []herdrAgent{
+				{PaneID: "p-parent", Agent: "claude", Status: herdr.StatusWorking, Session: "s-parent"},
+				{PaneID: "p-child", Agent: "claude", Status: herdr.StatusWorking, Session: "s-child", ParentPane: "p-parent"},
+				{PaneID: "p-round", Agent: "claude", Status: herdr.StatusDone, Session: "s-round", Round: 5, Mark: "t#5"},
+			},
+		}},
+	})
+	srvKey := obs.Info().InboxServerKey
+
+	// 1. R2-11: Snoozing a child worker returns 409 target_not_parent.
+	rChild := alice.do("POST", "/api/inbox/snooze", map[string]any{
+		"host_id": hostID, "server": srvKey, "pane": "p-child", "session": "s-child", "duration_ms": 3600000,
+	})
+	mustStatus(t, rChild, http.StatusConflict, "reject snoozing child worker")
+	if rChild.code() != "target_not_parent" {
+		t.Fatalf("expected target_not_parent, got %q (%s)", rChild.code(), rChild.Body)
+	}
+
+	// 2. R2-11: mark-outcomes-read skips stale round 4 when live round is 5, and accepts round 5.
+	rStale := alice.do("POST", "/api/inbox/mark-outcomes-read", map[string]any{
+		"items": []map[string]any{
+			{"host_id": hostID, "server": srvKey, "pane": "p-round", "session": "s-round", "round": 4, "mark": "t#4", "read_cursor": "s-round:t#4"},
+		},
+	})
+	mustStatus(t, rStale, http.StatusOK, "stale round mark-outcomes-read")
+	if int(rStale.json()["marked"].(float64)) != 0 {
+		t.Fatalf("expected stale round 4 skipped (marked=0), got %s", rStale.Body)
+	}
+
+	rFresh := alice.do("POST", "/api/inbox/mark-outcomes-read", map[string]any{
+		"items": []map[string]any{
+			{"host_id": hostID, "server": srvKey, "pane": "p-round", "session": "s-round", "round": 5, "mark": "t#5", "read_cursor": "s-round:t#5"},
+		},
+	})
+	mustStatus(t, rFresh, http.StatusOK, "matching round mark-outcomes-read")
+	if int(rFresh.json()["marked"].(float64)) != 1 {
+		t.Fatalf("expected matching round 5 marked=1, got %s", rFresh.Body)
+	}
+
+	// 3. R2-07: ClearAgentSnooze with server == "" MUST only clear server='' rows and never clear canonical server rows.
+	futureMs := time.Now().Add(time.Hour).UnixMilli()
+	if err := h.store.SetAgentSnooze(ctx, uid, hostID, "tmux:/tmp/sockA:$0", "%1", "sA", futureMs, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SetAgentSnooze(ctx, uid, hostID, "", "%1", "sLegacy", futureMs, 10); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := h.store.ClearAgentSnooze(ctx, uid, hostID, "", "%1", 20)
+	if err != nil || !cleared {
+		t.Fatalf("expected legacy empty-server row cleared, cleared=%v err=%v", cleared, err)
+	}
+	states, err := h.store.ListUserInboxSeenStates(ctx, uid, time.Now().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bySrv := map[string]int64{}
+	for _, st := range states {
+		if st.Pane == "%1" {
+			bySrv[st.Server] = st.SnoozedUntil
+		}
+	}
+	if bySrv[""] != 0 {
+		t.Fatalf("expected legacy server='' row cleared, got %d", bySrv[""])
+	}
+	if bySrv["tmux:/tmp/sockA:$0"] <= time.Now().UnixMilli() {
+		t.Fatalf("canonical server snooze MUST NOT be cleared by empty-server ClearAgentSnooze, got %d", bySrv["tmux:/tmp/sockA:$0"])
+	}
+}

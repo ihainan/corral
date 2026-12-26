@@ -201,7 +201,7 @@ function compareStableSessions(a: HostTreeAgentInput, b: HostTreeAgentInput): nu
 
 function matchesSearchQuery(item: HostTreeAgentInput, q: string): boolean {
   if (!q) return true
-  const hay = `${item.title} ${item.hostName} ${item.cwd ?? ''} ${item.where ?? ''} ${item.sourceLabel ?? ''} ${item.program ?? ''}`.toLowerCase()
+  const hay = `${item.title} ${item.hostName} ${item.cwd ?? ''} ${item.where ?? ''} ${item.now ?? ''} ${item.mux ?? ''} ${item.sourceLabel ?? ''} ${item.program ?? ''}`.toLowerCase()
   return hay.includes(q)
 }
 

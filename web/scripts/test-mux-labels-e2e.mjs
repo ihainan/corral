@@ -732,7 +732,7 @@ async function run() {
       await waitFor(
         () =>
           cdp.evalJson(`(() => {
-            const visibleRows = [...document.querySelectorAll('button.convo-list-row[data-row]')].filter((el) => el.getBoundingClientRect().width > 0);
+            const visibleRows = [...document.querySelectorAll('.wb-tree-session, button.convo-list-row[data-row]')].filter((el) => el.getBoundingClientRect().width > 0);
             if (visibleRows.length >= 4) return true;
             const pick = document.querySelector('.convo-side-btn, .convo-bar-pick');
             if (pick) { pick.click(); return false; }
@@ -747,20 +747,20 @@ async function run() {
 
     const ensureSearchOpen = async () => {
       await cdp.evalJson(`(() => {
-        if (!document.querySelector('.list-search input')) {
+        if (!document.querySelector('.wb-tree-search, .list-search input')) {
           const btn = document.querySelector('.list-search-btn');
           if (btn) btn.click();
         }
       })()`)
-      await waitFor(() => cdp.evalJson(`!!document.querySelector('.list-search input')`), 'list search input')
+      await waitFor(() => cdp.evalJson(`!!document.querySelector('.wb-tree-search, .list-search input')`), 'list search input')
     }
 
     const verifyViewport = async (vp) => {
-      // A. Default status grouping with pinned + waiting + child subagent/bg cmd + tmux mixed rows
+      // A. Default view with pinned + waiting + child subagent/bg cmd + tmux mixed rows
       await openListOnViewport({ ...vp, group: 'status' })
       const base = await cdp.evalJson(`(() => {
-        const rows = [...document.querySelectorAll('.convo-list-row')].filter((el) => el.getBoundingClientRect().width > 0);
-        const subRows = [...document.querySelectorAll('.convo-list-row.is-child')].filter((el) => el.getBoundingClientRect().width > 0);
+        const rows = [...document.querySelectorAll('.wb-tree-session, .convo-list-row')].filter((el) => el.getBoundingClientRect().width > 0);
+        const subRows = [...document.querySelectorAll('.wb-tree-session.is-child, .convo-list-row.is-child')].filter((el) => el.getBoundingClientRect().width > 0);
         const rowTexts = rows.map((el) => (el.innerText || '').trim());
         return {
           rowCount: rows.length,
@@ -768,41 +768,42 @@ async function run() {
           hasHerdr: rowTexts.some((t) => t.includes('Review request routing policy')),
           hasWaiting: rowTexts.some((t) => t.includes('Check container health probes')),
           hasTmux: rowTexts.some((t) => t.includes('Inspect queue backlog worker')),
-          rowDataMux: document.querySelectorAll('.convo-list-row [data-mux]').length,
-          rowMuxBadge: document.querySelectorAll('.convo-list-row .mux-badge').length,
-          subDataMux: document.querySelectorAll('.convo-list-row.is-child [data-mux]').length,
-          subMuxBadge: document.querySelectorAll('.convo-list-row.is-child .mux-badge').length,
+          rowDataMux: document.querySelectorAll('.wb-tree-session [data-mux], .convo-list-row [data-mux]').length,
+          rowMuxBadge: document.querySelectorAll('.wb-tree-session .mux-badge, .convo-list-row .mux-badge').length,
+          subDataMux: document.querySelectorAll('.wb-tree-session.is-child [data-mux], .convo-list-row.is-child [data-mux]').length,
+          subMuxBadge: document.querySelectorAll('.wb-tree-session.is-child .mux-badge, .convo-list-row.is-child .mux-badge').length,
         };
       })()`)
       assert.ok(base.rowCount >= 7, `${vp.label}: expected >= 7 mixed rows, got ${base.rowCount}`)
-      assert.ok(base.subRowCount > 0, `${vp.label}: expected rendered .convo-list-row.is-child sub-rows > 0, got ${base.subRowCount}`)
+      assert.ok(base.subRowCount > 0, `${vp.label}: expected rendered .is-child sub-rows > 0, got ${base.subRowCount}`)
       assert.ok(base.hasHerdr && base.hasWaiting && base.hasTmux, `${vp.label}: missing mixed herdr/waiting/tmux rows: ${JSON.stringify(base)}`)
-      assert.equal(base.rowDataMux, 0, `${vp.label}: .convo-list-row [data-mux] must be 0`)
-      assert.equal(base.rowMuxBadge, 0, `${vp.label}: .convo-list-row .mux-badge must be 0`)
-      assert.equal(base.subDataMux, 0, `${vp.label}: .convo-list-row.is-child [data-mux] must be 0`)
-      assert.equal(base.subMuxBadge, 0, `${vp.label}: .convo-list-row.is-child .mux-badge must be 0`)
+      assert.equal(base.rowDataMux, 0, `${vp.label}: sidebar row [data-mux] must be 0`)
+      assert.equal(base.rowMuxBadge, 0, `${vp.label}: sidebar row .mux-badge must be 0`)
+      assert.equal(base.subDataMux, 0, `${vp.label}: child row [data-mux] must be 0`)
+      assert.equal(base.subMuxBadge, 0, `${vp.label}: child row .mux-badge must be 0`)
 
       // B. Filter by "tmux" -> only tmux agent remains, still 0 [data-mux] in rows
       await ensureSearchOpen()
-      await setInputValue('.list-search input', 'tmux')
+      await setInputValue('.wb-tree-search, .list-search input', 'tmux')
       await waitFor(
         () =>
           cdp.evalJson(`(() => {
-            const rows = [...document.querySelectorAll('button.convo-list-row[data-row]')].filter((el) => el.getBoundingClientRect().width > 0);
+            const rows = [...document.querySelectorAll('.wb-tree-session, button.convo-list-row[data-row]')].filter((el) => el.getBoundingClientRect().width > 0);
             return rows.length === 1 && (rows[0].innerText || '').includes('Inspect queue backlog worker');
           })()`),
         `${vp.label}: tmux filter result`,
       )
       const filtered = await cdp.evalJson(`({
-        rowDataMux: document.querySelectorAll('.convo-list-row [data-mux]').length,
-        rowMuxBadge: document.querySelectorAll('.convo-list-row .mux-badge').length,
+        rowDataMux: document.querySelectorAll('.wb-tree-session [data-mux], .convo-list-row [data-mux]').length,
+        rowMuxBadge: document.querySelectorAll('.wb-tree-session .mux-badge, .convo-list-row .mux-badge').length,
       })`)
-      assert.equal(filtered.rowDataMux, 0, `${vp.label}: filtered tmux .convo-list-row [data-mux] must be 0`)
-      assert.equal(filtered.rowMuxBadge, 0, `${vp.label}: filtered tmux .convo-list-row .mux-badge must be 0`)
-      await setInputValue('.list-search input', '')
+      assert.equal(filtered.rowDataMux, 0, `${vp.label}: filtered tmux row [data-mux] must be 0`)
+      assert.equal(filtered.rowMuxBadge, 0, `${vp.label}: filtered tmux row .mux-badge must be 0`)
+      await setInputValue('.wb-tree-search, .list-search input', '')
 
-      // C. Hover card check: desktop non-touch shows .convo-row-tip .convo-list-mux; touch iPad landscape shows NO hover card
-      if (!vp.touch) {
+      // C. Hover card check (when legacy AgentList is rendered)
+      const hasLegacyList = await cdp.evalJson(`document.querySelectorAll('button.convo-list-row[data-row]').length > 0`)
+      if (hasLegacyList && !vp.touch) {
         const rect = await cdp.evalJson(`(() => {
           const row = [...document.querySelectorAll('button.convo-list-row[data-row]')].find((el) => (el.innerText || '').includes('Inspect queue backlog worker'));
           const r = row.getBoundingClientRect();
@@ -814,7 +815,7 @@ async function run() {
           `${vp.label}: desktop hover card shows tmux MuxBadge`,
         )
         await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 2, y: 2 })
-      } else if (vp.width >= 1024) {
+      } else if (hasLegacyList && vp.width >= 1024) {
         const rect = await cdp.evalJson(`(() => {
           const row = [...document.querySelectorAll('button.convo-list-row[data-row]')].find((el) => (el.innerText || '').includes('Inspect queue backlog worker'));
           const r = row.getBoundingClientRect();
@@ -830,7 +831,7 @@ async function run() {
       if (vp.width >= 760) {
         // Click tmux row -> status bar shows tmux
         await cdp.evalJson(`(() => {
-          const row = [...document.querySelectorAll('button.convo-list-row[data-row]')].find((el) => (el.innerText || '').includes('Inspect queue backlog worker'));
+          const row = [...document.querySelectorAll('button.wb-tree-session-main, button.convo-list-row[data-row]')].find((el) => (el.innerText || '').includes('Inspect queue backlog worker'));
           row.click();
         })()`)
         await waitFor(
@@ -841,7 +842,7 @@ async function run() {
         await waitFor(
           () =>
             cdp.evalJson(`(() => {
-              const row = [...document.querySelectorAll('button.convo-list-row[data-row]')].find((el) => el.getBoundingClientRect().width > 0 && (el.innerText || '').includes('Review request routing policy'));
+              const row = [...document.querySelectorAll('button.wb-tree-session-main, button.convo-list-row[data-row]')].find((el) => el.getBoundingClientRect().width > 0 && (el.innerText || '').includes('Review request routing policy'));
               if (row) { row.click(); return true; }
               const pick = document.querySelector('.convo-side-btn, .convo-bar-pick');
               if (pick) pick.click();
@@ -855,23 +856,25 @@ async function run() {
         )
       }
 
-      // E. Session grouping check: .convo-list-gmux[data-mux] present for both herdr and tmux, rows still 0
-      await openListOnViewport({ ...vp, group: 'session' })
-      await waitFor(
-        () =>
-          cdp.evalJson(`document.querySelectorAll('.convo-list-gmux[data-mux="herdr"]').length >= 1 && document.querySelectorAll('.convo-list-gmux[data-mux="tmux"]').length >= 1`),
-        `${vp.label}: session group headers render herdr and tmux MuxBadge`,
-      )
-      const grouped = await cdp.evalJson(`({
-        herdrHeaders: document.querySelectorAll('.convo-list-gmux[data-mux="herdr"]').length,
-        tmuxHeaders: document.querySelectorAll('.convo-list-gmux[data-mux="tmux"]').length,
-        rowDataMux: document.querySelectorAll('.convo-list-row [data-mux]').length,
-        rowMuxBadge: document.querySelectorAll('.convo-list-row .mux-badge').length,
-      })`)
-      assert.ok(grouped.herdrHeaders >= 1, `${vp.label}: session group header must keep herdr MuxBadge`)
-      assert.ok(grouped.tmuxHeaders >= 1, `${vp.label}: session group header must keep tmux MuxBadge`)
-      assert.equal(grouped.rowDataMux, 0, `${vp.label}: grouped view .convo-list-row [data-mux] must be 0`)
-      assert.equal(grouped.rowMuxBadge, 0, `${vp.label}: grouped view .convo-list-row .mux-badge must be 0`)
+      // E. Session grouping check (when legacy AgentList is rendered)
+      if (hasLegacyList) {
+        await openListOnViewport({ ...vp, group: 'session' })
+        await waitFor(
+          () =>
+            cdp.evalJson(`document.querySelectorAll('.convo-list-gmux[data-mux="herdr"]').length >= 1 && document.querySelectorAll('.convo-list-gmux[data-mux="tmux"]').length >= 1`),
+          `${vp.label}: session group headers render herdr and tmux MuxBadge`,
+        )
+        const grouped = await cdp.evalJson(`({
+          herdrHeaders: document.querySelectorAll('.convo-list-gmux[data-mux="herdr"]').length,
+          tmuxHeaders: document.querySelectorAll('.convo-list-gmux[data-mux="tmux"]').length,
+          rowDataMux: document.querySelectorAll('.convo-list-row [data-mux]').length,
+          rowMuxBadge: document.querySelectorAll('.convo-list-row .mux-badge').length,
+        })`)
+        assert.ok(grouped.herdrHeaders >= 1, `${vp.label}: session group header must keep herdr MuxBadge`)
+        assert.ok(grouped.tmuxHeaders >= 1, `${vp.label}: session group header must keep tmux MuxBadge`)
+        assert.equal(grouped.rowDataMux, 0, `${vp.label}: grouped view .convo-list-row [data-mux] must be 0`)
+        assert.equal(grouped.rowMuxBadge, 0, `${vp.label}: grouped view .convo-list-row .mux-badge must be 0`)
+      }
 
       console.log(`PASS: viewport ${vp.label} (${vp.width}x${vp.height}, touch=${vp.touch})`)
     }
@@ -889,7 +892,7 @@ async function run() {
 
     // --- 2. BroadcastDialog real render & tmux filter check (desktop 1440x900) ---
     await openListOnViewport({ width: 1440, height: 900, touch: false, label: 'desktop-dialogs', group: 'status' })
-    await cdp.evalJson(`document.querySelector('.list-broadcast-btn').click()`)
+    await cdp.evalJson(`(() => { const btn = document.querySelector('.list-broadcast-btn'); if (btn) btn.click(); else window.dispatchEvent(new Event('corral:broadcast-agents')); })()`)
     await waitFor(
       () => cdp.evalJson(`document.querySelectorAll('.broadcast-row').length >= 7 && !!document.querySelector('.broadcast-search')`),
       'BroadcastDialog rows (> 6) and search box',
@@ -954,10 +957,10 @@ async function run() {
     console.log('PASS: Quick Switcher searches by tmux and herdr with 0 badges')
 
     // --- 4. New Agent History "Import into" target menu deduplication ---
-    await cdp.evalJson(`document.querySelector('.list-new-btn').click()`)
-    await waitFor(() => cdp.evalJson(`!!document.querySelector('[role="dialog"] [role="tab"]')`), 'NewAgent dialog tabs')
+    await cdp.evalJson(`document.querySelector('.wb-tree-new-btn, .list-new-btn').click()`)
+    await waitFor(() => cdp.evalJson(`!!document.querySelector('.new-agent [role="tab"]')`), 'NewAgent dialog tabs')
     await cdp.evalJson(`(() => {
-      const tabs = [...document.querySelectorAll('[role="dialog"] [role="tab"]')];
+      const tabs = [...document.querySelectorAll('.new-agent [role="tab"]')];
       const histTab = tabs.find((el) => /History|历史/.test(el.textContent || ''));
       if (!histTab) throw new Error('missing History tab');
       histTab.click();
@@ -984,7 +987,7 @@ async function run() {
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' })
     await new Promise((r) => setTimeout(r, 80))
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' })
-    await waitFor(() => cdp.evalJson(`!document.querySelector('[aria-modal="true"]')`), 'NewAgent dialog closed')
+    await waitFor(() => cdp.evalJson(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`), 'NewAgent dialog closed')
     console.log('PASS: History "Import into" menu deduplicated (single trailing MuxBadge, no text repetition)')
 
     // --- 5. UpdateNotice stale-page re-prompt, draft/dialog guard, and >= 30min auto-reload ---
@@ -1015,7 +1018,7 @@ async function run() {
     gatewayVersion = '0.3.1'
     await cdp.send('Page.navigate', { url: `${baseUrl}/agents` })
     await waitFor(
-      () => cdp.evalJson(`document.querySelectorAll('button.convo-list-row[data-row]').length >= 4`),
+      () => cdp.evalJson(`document.querySelectorAll('button.wb-tree-session-main, button.convo-list-row[data-row]').length >= 4`),
       'clean /agents load for UpdateNotice E2E',
     )
 

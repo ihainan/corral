@@ -223,7 +223,7 @@ assert.equal(
   false,
 )
 
-assert.match(paneTerminalSrc, /\(s\.length === 1 && \/\^\[1-9yYnN \]\$\/\.test\(s\)\)\) scheduleSettle\(\)/)
+assert.match(paneTerminalSrc, /\(s\.length === 1 && \/\^\[1-9yYnN \]\$\/\.test\(s\)\)\)+ scheduleSettle\(\)/)
 assert.match(convoSrc, /onReturnFromTerminal\?: \(\) => void/)
 assert.match(agentsChatSrc, /onReturnFromTerminal=\{stableReturnFromTerminal\}/)
 assert.match(agentsChatSrc, /const returnedToActive = !prevActiveForBlockerRef\.current && active[\s\S]*?if \(returnedToActive && !document\.hidden\) \{\s*check\(\)\s*\}/)

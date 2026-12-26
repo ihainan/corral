@@ -37,6 +37,9 @@ const (
 	ReadEnvHerdrSocketPath              = "env:HERDR_SOCKET_PATH"
 	ReadEnvTmux                         = "env:TMUX"
 	ReadEnvTmuxPane                     = "env:TMUX_PANE"
+	ReadEnvCorralParentPane             = "env:CORRAL_PARENT_PANE"
+	ReadEnvCorralParentTerm             = "env:CORRAL_PARENT_TERM"
+	ReadEnvCorralParentSession          = "env:CORRAL_PARENT_SESSION"
 	ReadEnvCorralSideCopy               = "env:CORRAL_SIDE_COPY"
 	ReadEnvAnthropicBaseURL             = "env:ANTHROPIC_BASE_URL"
 	ReadEnvAnthropicAuthToken           = "env:ANTHROPIC_AUTH_TOKEN"
@@ -102,6 +105,9 @@ func DefaultManifest() Manifest {
 			ReadEnvHerdrSocketPath,
 			ReadEnvTmux,
 			ReadEnvTmuxPane,
+			ReadEnvCorralParentPane,
+			ReadEnvCorralParentTerm,
+			ReadEnvCorralParentSession,
 			ReadEnvCorralSideCopy,
 			ReadEnvAnthropicBaseURL,
 			ReadEnvAnthropicAuthToken,

@@ -201,13 +201,25 @@ func (s *Server) countHostMuxSessions(ownerID, hostID int64) int {
 	return count
 }
 
-// inspectLiveAgentInboxStatus checks both live attached sessions and
+type liveAgentInboxInfo struct {
+	foundTarget      bool
+	isHardAsk        bool
+	blockedByChild   bool
+	isChild          bool
+	exited           bool
+	liveRound        int64
+	matchedSessionID string
+	matchedStatus    string
+}
+
+// inspectLiveAgentInboxDetails checks both live attached sessions and
 // HostObserver sessions owned by ownerID to determine whether (hostID, server,
-// pane) exists, its live status, and whether it OR any of its child Workers is
-// currently in a hard-ask state.
-func (s *Server) inspectLiveAgentInboxStatus(ownerID, hostID int64, server, pane string) (foundTarget bool, isHardAsk bool, blockedByChild bool, matchedSessionID string, matchedStatus string) {
+// pane) exists, its live status/round/parentage, and whether it OR any of its
+// child Workers is currently in a hard-ask state.
+func (s *Server) inspectLiveAgentInboxDetails(ownerID, hostID int64, server, pane string) liveAgentInboxInfo {
+	var res liveAgentInboxInfo
 	if s == nil || ownerID <= 0 || hostID <= 0 || pane == "" {
-		return false, false, false, "", ""
+		return res
 	}
 	entries := s.liveHostMuxEntries(ownerID, hostID)
 	unambiguousSingle := len(entries) == 1
@@ -232,16 +244,28 @@ func (s *Server) inspectLiveAgentInboxStatus(ownerID, hostID int64, server, pane
 
 		target, ok := agentsByPane[pane]
 		if ok {
-			foundTarget = true
-			matchedSessionID = info.ID
-			matchedStatus = target.Status
+			res.foundTarget = true
+			res.matchedSessionID = info.ID
+			res.matchedStatus = target.Status
+			res.exited = target.Exited
+			res.isChild = strings.TrimSpace(target.ParentPane) != "" || strings.TrimSpace(target.ParentSession) != ""
+			res.liveRound = target.Round
+			if res.liveRound <= 0 && info.Persistence == store.PersistHerdr {
+				if rs := s.herdrSocks.roundsOf(info.ID); rs != nil {
+					if cur, curOK := rs.current(pane); curOK && cur.n > 0 {
+						res.liveRound = cur.n
+					}
+				}
+			}
 			if target.Exited {
 				if isInboxHardAskAgent(target) {
-					return true, true, false, info.ID, target.Status
+					res.isHardAsk = true
+					return res
 				}
-				matchedStatus = "exited"
+				res.matchedStatus = "exited"
 			} else if isInboxHardAskAgent(target) {
-				return true, true, false, info.ID, target.Status
+				res.isHardAsk = true
+				return res
 			}
 		}
 
@@ -252,13 +276,22 @@ func (s *Server) inspectLiveAgentInboxStatus(ownerID, hostID int64, server, pane
 			}
 			// Direct parent_session match if target was found with a session ID.
 			if ok && target.Session != "" && ag.ParentSession != "" && ag.ParentSession == target.Session && ag.PaneID != pane {
-				return true, true, true, info.ID, ag.Status
+				res.foundTarget = true
+				res.isHardAsk = true
+				res.blockedByChild = true
+				res.matchedSessionID = info.ID
+				res.matchedStatus = ag.Status
+				return res
 			}
 			// Walk parent_pane chain (guard against cycles with depth cap).
 			curParent := ag.ParentPane
 			for depth := 0; depth < 8 && curParent != ""; depth++ {
 				if curParent == pane {
-					return foundTarget, true, true, info.ID, ag.Status
+					res.isHardAsk = true
+					res.blockedByChild = true
+					res.matchedSessionID = info.ID
+					res.matchedStatus = ag.Status
+					return res
 				}
 				parentAg, exists := agentsByPane[curParent]
 				if !exists {
@@ -268,7 +301,16 @@ func (s *Server) inspectLiveAgentInboxStatus(ownerID, hostID int64, server, pane
 			}
 		}
 	}
-	return foundTarget, false, false, matchedSessionID, matchedStatus
+	return res
+}
+
+// inspectLiveAgentInboxStatus checks both live attached sessions and
+// HostObserver sessions owned by ownerID to determine whether (hostID, server,
+// pane) exists, its live status, and whether it OR any of its child Workers is
+// currently in a hard-ask state.
+func (s *Server) inspectLiveAgentInboxStatus(ownerID, hostID int64, server, pane string) (foundTarget bool, isHardAsk bool, blockedByChild bool, matchedSessionID string, matchedStatus string) {
+	info := s.inspectLiveAgentInboxDetails(ownerID, hostID, server, pane)
+	return info.foundTarget, info.isHardAsk, info.blockedByChild, info.matchedSessionID, info.matchedStatus
 }
 
 // GET /api/inbox/state
@@ -320,16 +362,20 @@ func (s *Server) apiInboxSnooze(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if durationMs > 0 {
-		foundTarget, hardAsk, byChild, _, matchedStatus := s.inspectLiveAgentInboxStatus(u.ID, b.HostID, b.Server, b.Pane)
-		if hardAsk {
+		info := s.inspectLiveAgentInboxDetails(u.ID, b.HostID, b.Server, b.Pane)
+		if info.isHardAsk {
 			msg := "cannot snooze an agent awaiting approval or input"
-			if byChild {
+			if info.blockedByChild {
 				msg = "cannot snooze a parent agent while a child worker is blocked or awaiting approval"
 			}
 			writeError(w, http.StatusConflict, "cannot_snooze_blocked", msg)
 			return
 		}
-		if !foundTarget || matchedStatus != herdr.StatusWorking {
+		if info.foundTarget && info.isChild {
+			writeError(w, http.StatusConflict, "target_not_parent", "cannot snooze a child worker; snooze its parent agent instead")
+			return
+		}
+		if !info.foundTarget || info.exited || info.matchedStatus != herdr.StatusWorking {
 			writeError(w, http.StatusConflict, "target_not_running", "cannot snooze an agent that is not currently running")
 			return
 		}
@@ -386,6 +432,7 @@ func (s *Server) apiInboxMarkOutcomesRead(w http.ResponseWriter, r *http.Request
 	allowedReq := make([]inboxOutcomeReadReqItem, 0, len(b.Items))
 	skippedBlocked := make([]string, 0)
 	skippedRunning := make([]string, 0)
+	skippedStale := make([]string, 0)
 	affectedHosts := make(map[int64]struct{})
 
 	for i, it := range b.Items {
@@ -407,16 +454,20 @@ func (s *Server) apiInboxMarkOutcomesRead(w http.ResponseWriter, r *http.Request
 		if !owned {
 			continue
 		}
-		// Never allow batch outcome mark-read to clear a hard-ask pane or an
-		// actively working turn (prevents queued requests from archiving a newly
-		// restarted turn).
-		foundTarget, hardAsk, _, _, matchedStatus := s.inspectLiveAgentInboxStatus(u.ID, it.HostID, it.Server, it.Pane)
-		if hardAsk {
+		// Never allow batch outcome mark-read to clear a hard-ask pane, an
+		// actively working turn, or a newer turn round (prevents delayed
+		// mark-read for round N from marking round N+1 as read).
+		info := s.inspectLiveAgentInboxDetails(u.ID, it.HostID, it.Server, it.Pane)
+		if info.isHardAsk {
 			skippedBlocked = append(skippedBlocked, it.Pane)
 			continue
 		}
-		if foundTarget && matchedStatus == herdr.StatusWorking {
+		if info.foundTarget && info.matchedStatus == herdr.StatusWorking {
 			skippedRunning = append(skippedRunning, it.Pane)
+			continue
+		}
+		if info.foundTarget && it.Round > 0 && info.liveRound > 0 && it.Round != info.liveRound {
+			skippedStale = append(skippedStale, it.Pane)
 			continue
 		}
 		ver := it.Version
@@ -470,6 +521,7 @@ func (s *Server) apiInboxMarkOutcomesRead(w http.ResponseWriter, r *http.Request
 		"marked":          marked,
 		"skipped_blocked": skippedBlocked,
 		"skipped_running": skippedRunning,
+		"skipped_stale":   skippedStale,
 		"states":          states,
 		"now":             nowMs,
 	})

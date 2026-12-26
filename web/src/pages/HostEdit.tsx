@@ -1424,7 +1424,7 @@ export function HostEditPage({ id }: { id?: number }) {
       )}
       {switchingKey && (
         <SwitchToKeyDialog
-          hostName={name}
+          hostName={name.trim() || address}
           user={username}
           address={address}
           keys={keys}
@@ -1927,7 +1927,7 @@ function SwitchToKeyDialog({
         '/api/hosts/install-key',
         {
           ...body(useKeyId),
-          ...(generateNew ? { generate_key_name: generatedKeyName(hostName || address), save_generated_key: true } : {}),
+          ...(generateNew ? { generate_key_name: generatedKeyName(hostName), save_generated_key: true } : {}),
           operation_id: opIdRef.current,
           install_password: pw,
           verify_first_use: true,

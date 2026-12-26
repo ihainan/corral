@@ -407,10 +407,10 @@ export function resolveRouteTitle(
   search: string,
   signedIn: boolean,
   tr: (k: Parameters<typeof t>[0]) => string = t,
-  defaultHome?: DefaultHome,
+  defaultHome: DefaultHome = 'agents',
 ): { scope: string | null; title: string | null } {
   if (!signedIn) return { scope: null, title: null }
-  const home = defaultHome ?? getPrefs().defaultHome
+  const home = defaultHome
   if (isAgentsWorkbenchPath(pathname, home)) return { scope: 'agents', title: tr('nav.agents') }
   if (pathname === '/t' || match('/t/:id', pathname) || match('/w/:id', pathname)) {
     return { scope: 'terminal', title: tr('nav.terminals') }
@@ -450,6 +450,7 @@ export function resolveRouteTitle(
 }
 
 function PageTitleSync({ path, signedIn }: { path: string; signedIn: boolean }) {
+  const prefs = usePrefs()
   const [search, setSearch] = useState(() => (typeof location !== 'undefined' ? location.search : ''))
   const [langTick, setLangTick] = useState(0)
   useEffect(() => {
@@ -470,9 +471,9 @@ function PageTitleSync({ path, signedIn }: { path: string; signedIn: boolean }) 
       setPageLocationTitle(null)
       return
     }
-    const { scope, title } = resolveRouteTitle(path, search, true, t)
+    const { scope, title } = resolveRouteTitle(path, search, true, t, prefs.defaultHome)
     setRouteLocationTitle(scope, title)
-  }, [path, search, signedIn, langTick])
+  }, [path, search, signedIn, langTick, prefs.defaultHome])
   return null
 }
 
@@ -515,7 +516,7 @@ function NewAgentShortcutHost() {
         return
       }
       const decision = decideNewAgentKey(e, {
-        modalOpen: modalShown(),
+        modalOpen: modalShown() || Boolean(document.querySelector('.new-agent-draft-pane')),
         mac: onMac(),
         standalone: isStandalonePWA(),
         inTextField: isTextFieldTarget(e.target),

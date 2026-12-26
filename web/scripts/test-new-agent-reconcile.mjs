@@ -123,7 +123,7 @@ assert.equal(
 
 assert.match(
   dialogSrc,
-  /const reqKey = keyOf\(newAgentRequestSig\(body, targetSess\.id\)\)/,
+  /const reqSig = newAgentRequestSig\(preBodySig, targetSigId\)\s*\n\s*const reqKey = keyOf\(reqSig\)/,
   'NewAgentDialog must compute idempotency signature via newAgentRequestSig (excluding confirm_duplicate)',
 )
 assert.match(

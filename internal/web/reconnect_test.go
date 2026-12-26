@@ -17,6 +17,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/ihainan/corral/internal/config"
+	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 	"github.com/ihainan/corral/internal/testutil"
 )
@@ -95,6 +96,21 @@ printf '$0\0372\0371\0371001\037/tmp/tmux-reconnect/default\037work\n$1\0371\037
 	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
 		return strings.Contains(cmd, "list-sessions") || strings.Contains(cmd, "display-message") || strings.Contains(cmd, "herdr")
 	}, "PATH="+sys))
+	if auth == store.AuthAsk {
+		rec, err := h.store.CreateHost(context.Background(), &store.Host{
+			OwnerID:     h.userID(owner),
+			Name:        "box",
+			Address:     "127.0.0.1",
+			Port:        srv.Addr.Port,
+			Username:    "alice",
+			Auth:        store.AuthAsk,
+			Persistence: store.PersistNone,
+		})
+		if err != nil {
+			t.Fatalf("seed legacy ask host: %v", err)
+		}
+		return srv, float64(rec.ID)
+	}
 	body := map[string]any{"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port, "username": "alice", "auth": auth}
 	if auth == "password" {
 		body["password"] = "alice-pass"

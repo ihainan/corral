@@ -945,7 +945,7 @@ try {
   assert.equal(sbHealthyZh.firstHasSep, false)
   assert.equal(sbHealthyZh.sepInsideSession, false)
   assert.equal(sbHealthyZh.sepInsideQuota, false)
-  assert.ok(sbHealthyZh.quotaText.includes('Claude') && sbHealthyZh.quotaText.includes('本周已用 38%') && sbHealthyZh.quotaText.includes('5 天 2 小时后重置'), `unexpected zh quota text: ${sbHealthyZh.quotaText}`)
+  assert.ok(sbHealthyZh.quotaText.includes('本周剩余 62%'), `unexpected zh quota text: ${sbHealthyZh.quotaText}`)
   assert.ok(sbHealthyZh.quotaAria.includes('Claude') && sbHealthyZh.quotaAria.includes('本周已用 38%') && sbHealthyZh.quotaAria.includes('5 天 2 小时后重置'))
   await snap('agents-1440-zh-light.png')
 
@@ -1043,14 +1043,14 @@ try {
         assert.equal(sb.corraldAria, expectedTip)
       }
       if (cfg.width === 1440) {
-        assert.equal(sb.quotaUntilVisible, true)
-        assert.equal(sb.quotaAgentNameVisible, true)
         if (cfg.lang === 'en') {
-          assert.ok(sb.quotaText.includes('Claude') && sb.quotaText.includes('38% used this week') && sb.quotaText.includes('resets in 5d 2h'), `unexpected en quota: ${sb.quotaText}`)
+          assert.ok(sb.quotaText.includes('Weekly left 62%'), `unexpected en quota: ${sb.quotaText}`)
+          assert.ok(sb.quotaAria.includes('Claude') && sb.quotaAria.includes('38% used this week') && sb.quotaAria.includes('resets in 5d 2h'), `unexpected en quota aria: ${sb.quotaAria}`)
+        } else {
+          assert.ok(sb.quotaText.includes('本周剩余 62%'), `unexpected zh quota: ${sb.quotaText}`)
+          assert.ok(sb.quotaAria.includes('Claude') && sb.quotaAria.includes('本周已用 38%') && sb.quotaAria.includes('后重置'), `unexpected zh quota aria: ${sb.quotaAria}`)
         }
       } else if (cfg.width === 820) {
-        assert.equal(sb.quotaUntilVisible, false, '820px must omit reset time')
-        assert.equal(sb.quotaAgentNameVisible, false, '820px must omit agent name')
         assert.ok(sb.quotaAria.includes('Claude') && (cfg.lang === 'zh-CN' ? sb.quotaAria.includes('后重置') : sb.quotaAria.includes('resets in')), 'aria-label must keep full text at 820px')
       }
     }

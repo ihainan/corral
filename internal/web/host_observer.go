@@ -192,6 +192,8 @@ type hostObserverManager struct {
 	closed    bool
 	nextGen   uint64
 	hosts     map[hostObserverKey]*hostObserver
+	hostEpoch map[hostObserverKey]uint64
+	userEpoch map[int64]uint64
 	bySessID  map[string]*term.Session // obs_* ID -> *term.Session
 	sessOwner map[string]int64         // obs_* ID -> ownerID
 	userSync  map[int64]time.Time
@@ -213,6 +215,8 @@ func newHostObserverManager(s *Server) *hostObserverManager {
 		cancel:    cancel,
 		dialSem:   make(chan struct{}, maxObserverDials),
 		hosts:     map[hostObserverKey]*hostObserver{},
+		hostEpoch: map[hostObserverKey]uint64{},
+		userEpoch: map[int64]uint64{},
 		bySessID:  map[string]*term.Session{},
 		sessOwner: map[string]int64{},
 		userSync:  map[int64]time.Time{},
@@ -304,9 +308,9 @@ func (m *hostObserverManager) EnsureUserObservedExplicit(ownerID, hostID int64) 
 		m.mu.Unlock()
 		return
 	}
+	m.wg.Add(1)
 	m.mu.Unlock()
 
-	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
 		ctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
@@ -344,9 +348,9 @@ func (m *hostObserverManager) EnsureUserObserved(ownerID int64) {
 		return
 	}
 	m.userSync[ownerID] = now
+	m.wg.Add(1)
 	m.mu.Unlock()
 
-	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
 		ctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
@@ -362,6 +366,20 @@ func (m *hostObserverManager) SyncUserHosts(ctx context.Context, ownerID int64) 
 	if m == nil || m.s == nil || m.s.store == nil || ownerID <= 0 {
 		return
 	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	startUserEpoch := m.userEpoch[ownerID]
+	startHostEpochs := make(map[int64]uint64)
+	for k, ep := range m.hostEpoch {
+		if k.ownerID == ownerID {
+			startHostEpochs[k.hostID] = ep
+		}
+	}
+	m.mu.Unlock()
+
 	hosts, err := m.s.store.ListHosts(ctx, ownerID)
 	if err != nil {
 		return
@@ -384,12 +402,15 @@ func (m *hostObserverManager) SyncUserHosts(ctx context.Context, ownerID int64) 
 
 	var toStop []*hostObserver
 	m.mu.Lock()
-	if m.closed {
+	if m.closed || m.userEpoch[ownerID] != startUserEpoch {
 		m.mu.Unlock()
 		return
 	}
 	for k, ob := range m.hosts {
 		if k.ownerID != ownerID {
+			continue
+		}
+		if m.hostEpoch[k] != startHostEpochs[k.hostID] {
 			continue
 		}
 		if _, ok := eligible[k.hostID]; !ok {
@@ -399,6 +420,9 @@ func (m *hostObserverManager) SyncUserHosts(ctx context.Context, ownerID int64) 
 	}
 	for hid, h := range eligible {
 		k := hostObserverKey{ownerID: ownerID, hostID: hid}
+		if m.hostEpoch[k] != startHostEpochs[hid] {
+			continue
+		}
 		cfg := hostConfig(h)
 		if ob, ok := m.hosts[k]; ok {
 			ob.mu.Lock()
@@ -499,6 +523,7 @@ func (m *hostObserverManager) InvalidateHost(ownerID, hostID int64) {
 	m.gitLanded.forgetHost(ownerID, hostID)
 	m.mu.Lock()
 	k := hostObserverKey{ownerID: ownerID, hostID: hostID}
+	m.hostEpoch[k]++
 	ob := m.hosts[k]
 	delete(m.hosts, k)
 	delete(m.userSync, ownerID)
@@ -517,6 +542,7 @@ func (m *hostObserverManager) ForgetUser(ownerID int64) {
 	}
 	m.gitLanded.forgetUser(ownerID)
 	m.mu.Lock()
+	m.userEpoch[ownerID]++
 	delete(m.userSync, ownerID)
 	var list []*hostObserver
 	for k, ob := range m.hosts {
@@ -1062,12 +1088,15 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 			raw, lerr := cc.Locate(lctx, proto.AgentLocateParams{Mode: "tmux_all", TmuxSocket: h.TmuxSocket})
 			lcancel()
 			if lerr == nil && len(raw) > 0 {
-				located = parseConvoLocate(string(raw))
-				o.mu.Lock()
-				cachedHerdr := append([]herdr.SessionInfo(nil), o.cachedHerdrList...)
-				o.mu.Unlock()
-				herdrList = mergeHerdrSessionsFromProcs(cachedHerdr, located.procs)
-				usedCorrald = true
+				parsed := parseConvoLocate(string(raw))
+				if parsed.hasTmuxPanes {
+					located = parsed
+					o.mu.Lock()
+					cachedHerdr := append([]herdr.SessionInfo(nil), o.cachedHerdrList...)
+					o.mu.Unlock()
+					herdrList = mergeHerdrSessionsFromProcs(cachedHerdr, located.procs)
+					usedCorrald = true
+				}
 			}
 		}
 	}
@@ -1487,6 +1516,9 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 
 	// 6. Publish Meta, register herdrSocks, clean up removed sessions, and wake snoozed hard-asks.
 	for i := range herdrBuilds {
+		if !o.mgr.isCurrentObserver(o) {
+			break
+		}
 		b := &herdrBuilds[i]
 		if len(herdrMeta[i]) > 0 {
 			b.sess.PublishMeta(herdrMeta[i])
@@ -1499,6 +1531,9 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 		}
 	}
 	for i := range tmuxBuilds {
+		if !o.mgr.isCurrentObserver(o) {
+			break
+		}
 		b := &tmuxBuilds[i]
 		if len(tmuxMeta[i]) > 0 {
 			b.sess.PublishMeta(tmuxMeta[i])

@@ -321,8 +321,9 @@ func (l *Locator) buildAncestors(pid string) string {
 	return b.String()
 }
 
-// readRecEnv reads the four pane-ownership environment variables for rec():
-// HERDR_PANE_ID, HERDR_SOCKET_PATH, TMUX, TMUX_PANE.
+// readRecEnv reads the pane-ownership and parent-lineage environment variables
+// for rec(): HERDR_PANE_ID, HERDR_SOCKET_PATH, TMUX, TMUX_PANE,
+// CORRAL_PARENT_PANE, CORRAL_PARENT_TERM, CORRAL_PARENT_SESSION.
 func (l *Locator) readRecEnv(pid string) string {
 	kvs, err := l.rd.readProcEnv(
 		filepath.Join(l.procRoot, pid),
@@ -330,6 +331,9 @@ func (l *Locator) readRecEnv(pid string) string {
 		proto.ReadEnvHerdrSocketPath,
 		proto.ReadEnvTmux,
 		proto.ReadEnvTmuxPane,
+		proto.ReadEnvCorralParentPane,
+		proto.ReadEnvCorralParentTerm,
+		proto.ReadEnvCorralParentSession,
 	)
 	if err != nil || len(kvs) == 0 {
 		return ""

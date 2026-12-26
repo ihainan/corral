@@ -426,9 +426,9 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
       await loadPath('/settings/sysconf/storage')
       await waitFor(`Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`, 'Case 1 settings storage page loaded')
 
-      // Navigate /settings/sysconf/storage -> /agents via real app link
-      await evalJson(`document.querySelector('a[href="/agents"]').click()`)
-      await waitFor(`location.pathname === '/agents'`, 'Case 1 navigated to /agents')
+      // Navigate /settings/sysconf/storage -> / (Agents) via real app link
+      await evalJson(`document.querySelector('a[href="/"]').click()`)
+      await waitFor(`location.pathname === '/'`, 'Case 1 navigated to /')
 
       // Back to /settings/sysconf/storage (clean)
       await evalJson(`history.back()`)
@@ -437,7 +437,7 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
       // Make unsaved edit
       await editRetentionDays('.sm-shell.is-page', '42')
 
-      // Forward to /agents -> blocked -> Cancel -> stays on /settings & preserves /agents in forward history
+      // Forward to / -> blocked -> Cancel -> stays on /settings & preserves / in forward history
       await evalJson(`history.forward()`)
       await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, 'Case 1 Forward opened discard confirm')
       await waitFor(`location.pathname === '/settings/sysconf/storage'`, 'Case 1 URL reverted to /settings/sysconf/storage while confirm open')
@@ -445,28 +445,28 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
       assert.equal(await evalJson(`location.pathname`), '/settings/sysconf/storage', `[${mode}] Case 1 Cancel keeps /settings/sysconf/storage`)
       assert.equal(await evalJson(`document.querySelector('.sm-shell.is-page input[type="number"]')?.value`), '42', `[${mode}] Case 1 Cancel preserves dirty value 42`)
 
-      // Forward again -> proves /agents is STILL in Forward history! -> Confirm Discard -> lands on /agents
+      // Forward again -> proves / is STILL in Forward history! -> Confirm Discard -> lands on /
       await evalJson(`history.forward()`)
       await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, 'Case 1 second Forward opened discard confirm (forward history preserved)')
       await clickDiscardInConfirm()
-      await waitFor(`location.pathname === '/agents'`, 'Case 1 Confirm landed on /agents')
+      await waitFor(`location.pathname === '/'`, 'Case 1 Confirm landed on /')
 
       // Pressing Forward AGAIN must be a no-op (MUST NOT loop back to /settings/sysconf/storage!)
       await evalJson(`history.forward()`)
       await new Promise((r) => setTimeout(r, 250))
-      assert.equal(await evalJson(`location.pathname`), '/agents', `[${mode}] Case 1 Forward after Discard must stay on /agents (no duplicate /settings loop)`)
+      assert.equal(await evalJson(`location.pathname`), '/', `[${mode}] Case 1 Forward after Discard must stay on / (no duplicate /settings loop)`)
 
       // And Back returns cleanly to /settings/sysconf/storage
       await evalJson(`history.back()`)
       await waitFor(`location.pathname === '/settings/sysconf/storage'`, 'Case 1 Back after Discard returns to /settings/sysconf/storage')
 
-      // Case 1b: Multi-step history.go(2) from dirty /settings/sysconf/storage -> /agents -> /keys
+      // Case 1b: Multi-step history.go(2) from dirty /settings/sysconf/storage -> / -> /hosts
       await loadPath('/settings/sysconf/storage')
       await waitFor(`Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`, 'Case 1b loaded storage')
-      await evalJson(`document.querySelector('a[href="/agents"]').click()`)
-      await waitFor(`location.pathname === '/agents'`, 'Case 1b navigated to /agents')
-      await evalJson(`document.querySelector('a[href="/keys"]').click()`)
-      await waitFor(`location.pathname === '/keys'`, 'Case 1b navigated to /keys')
+      await evalJson(`document.querySelector('a[href="/"]').click()`)
+      await waitFor(`location.pathname === '/'`, 'Case 1b navigated to /')
+      await evalJson(`document.querySelector('a[href="/hosts"]').click()`)
+      await waitFor(`location.pathname === '/hosts'`, 'Case 1b navigated to /hosts')
       await evalJson(`history.go(-2)`)
       await waitFor(`location.pathname === '/settings/sysconf/storage' && Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`, 'Case 1b go(-2) back to storage')
       await editRetentionDays('.sm-shell.is-page', '55')
@@ -474,10 +474,10 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
       await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, 'Case 1b go(2) opened discard confirm')
       await waitFor(`location.pathname === '/settings/sysconf/storage'`, 'Case 1b URL reverted to storage during go(2) confirm')
       await clickDiscardInConfirm()
-      await waitFor(`location.pathname === '/keys'`, 'Case 1b Confirm replayed full +2 delta to /keys')
+      await waitFor(`location.pathname === '/hosts'`, 'Case 1b Confirm replayed full +2 delta to /hosts')
       await evalJson(`history.forward()`)
       await new Promise((r) => setTimeout(r, 200))
-      assert.equal(await evalJson(`location.pathname`), '/keys', `[${mode}] Case 1b Forward after go(2) Discard stays on /keys`)
+      assert.equal(await evalJson(`location.pathname`), '/hosts', `[${mode}] Case 1b Forward after go(2) Discard stays on /hosts`)
     }
 
     // -------------------------------------------------------------------------
@@ -776,8 +776,8 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
     {
       await loadPath('/')
       await waitFor(`location.pathname === '/'`, 'Case 5 loaded /')
-      await evalJson(`document.querySelector('a[href="/agents"]').click()`)
-      await waitFor(`location.pathname === '/agents'`, 'Case 5 navigated to /agents')
+      await evalJson(`document.querySelector('a[href="/hosts"]').click()`)
+      await waitFor(`location.pathname === '/hosts'`, 'Case 5 navigated to /hosts')
       await evalJson(`(() => {
         window.history.pushState(null, '', '/admin/settings#storage');
         window.dispatchEvent(new PopStateEvent('popstate'));
@@ -848,8 +848,8 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
         window.dispatchEvent(new PopStateEvent('popstate'));
       })()`)
       await waitFor(`location.pathname === '/agents'`, 'Case 6 unmarked pushState to /agents')
-      await evalJson(`document.querySelector('a[href="/keys"]').click()`)
-      await waitFor(`location.pathname === '/keys'`, 'Case 6 navigated to /keys')
+      await evalJson(`document.querySelector('a[href="/hosts"]').click()`)
+      await waitFor(`location.pathname === '/hosts'`, 'Case 6 navigated to /hosts')
 
       await evalJson(`history.go(-2)`)
       await waitFor(
@@ -875,9 +875,9 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
         assert.equal(await evalJson(`history.state`), null, `[${mode}] Case 6 unmarked /agents history.state remains null`)
       }
 
-      // One more Forward MUST land on /keys (NOT truncated and NOT looping to duplicate /settings!)
+      // One more Forward MUST land on /hosts (NOT truncated and NOT looping to duplicate /settings!)
       await evalJson(`history.forward()`)
-      await waitFor(`location.pathname === '/keys'`, 'Case 6 Forward after /agents landed on /keys (forward history preserved)')
+      await waitFor(`location.pathname === '/hosts'`, 'Case 6 Forward after /agents landed on /hosts (forward history preserved)')
     }
 
     // -------------------------------------------------------------------------
@@ -889,17 +889,17 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
     {
       await loadPath('/')
       await waitFor(`location.pathname === '/'`, 'Case 7 loaded /')
-      await evalJson(`document.querySelector('a[href="/agents"]').click()`)
-      await waitFor(`location.pathname === '/agents'`, 'Case 7 navigated to /agents (index 1)')
+      await evalJson(`document.querySelector('a[href="/hosts"]').click()`)
+      await waitFor(`location.pathname === '/hosts'`, 'Case 7 navigated to /hosts (index 1)')
       // Simulate Conversation.tsx:1122 cloning history.state onto a subpanel entry
       await evalJson(`history.pushState({ ...(history.state ?? {}), corralSub: true }, '')`)
       assert.equal(await evalJson(`Boolean(history.state?.corralSub)`), true, `[${mode}] Case 7 subpanel entry pushed`)
-      await evalJson(`document.querySelector('a[href="/keys"]').click()`)
-      await waitFor(`location.pathname === '/keys'`, 'Case 7 navigated to /keys (index 3)')
+      await evalJson(`document.querySelector('a[href="/t"]').click()`)
+      await waitFor(`location.pathname === '/t'`, 'Case 7 navigated to /t (index 3)')
 
-      // Open Settings modal on /keys via Ctrl+, switch to Storage, edit dirty draft
+      // Open Settings modal on /t via Ctrl+, switch to Storage, edit dirty draft
       await evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true, bubbles: true }))`)
-      await waitFor(`Boolean(document.querySelector('.dialog.settings-modal'))`, 'Case 7 opened settings modal on /keys')
+      await waitFor(`Boolean(document.querySelector('.dialog.settings-modal'))`, 'Case 7 opened settings modal on /t')
       await evalJson(`(() => {
         const nav = [...document.querySelectorAll('.dialog.settings-modal .sm-nav-item, .dialog.settings-modal button')];
         const sysBtn = nav.find((el) => /System settings|系统设置/.test(el.textContent || ''));
@@ -916,23 +916,23 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
       })()`)
       await editRetentionDays('.dialog.settings-modal', '42')
 
-      // history.go(-2) from index 3 (/keys) -> index 1 (/agents, NOT index 2 corralSub!)
+      // history.go(-2) from index 3 (/t) -> index 1 (/hosts, NOT index 2 corralSub!)
       await evalJson(`history.go(-2)`)
       await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 7 go(-2) opened discard confirm')
-      await waitFor(`location.pathname === '/keys'`, 'Case 7 go(-2) reverted cleanly to /keys (index 3)')
+      await waitFor(`location.pathname === '/t'`, 'Case 7 go(-2) reverted cleanly to /t (index 3)')
       await clickCancelInConfirm()
-      assert.equal(await evalJson(`location.pathname`), '/keys', `[${mode}] Case 7 Cancel stays on /keys`)
+      assert.equal(await evalJson(`location.pathname`), '/t', `[${mode}] Case 7 Cancel stays on /t`)
       assert.equal(await evalJson(`document.querySelector('.dialog.settings-modal input[type="number"]')?.value`), '42', `[${mode}] Case 7 Cancel preserves draft 42`)
 
-      // go(-2) again -> Confirm Discard -> lands on index 1 (/agents, !corralSub)
+      // go(-2) again -> Confirm Discard -> lands on index 1 (/hosts, !corralSub)
       await evalJson(`history.go(-2)`)
       await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 7 second go(-2) opened confirm')
       await clickDiscardInConfirm()
-      await waitFor(`location.pathname === '/agents' && !document.querySelector('.dialog.settings-modal')`, 'Case 7 Confirm landed on /agents and closed modal')
+      await waitFor(`location.pathname === '/hosts' && !document.querySelector('.dialog.settings-modal')`, 'Case 7 Confirm landed on /hosts and closed modal')
       assert.equal(
         await evalJson(`Boolean(history.state?.corralSub)`),
         false,
-        `[${mode}] Case 7 Confirm must land on index 1 (/agents), not index 2 corralSub subpanel`,
+        `[${mode}] Case 7 Confirm must land on index 1 (/hosts), not index 2 corralSub subpanel`,
       )
     }
 
@@ -1003,8 +1003,8 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
     {
       await loadPath('/')
       await waitFor(`location.pathname === '/'`, 'Case 9 loaded /')
-      await evalJson(`document.querySelector('a[href="/agents"]').click()`)
-      await waitFor(`location.pathname === '/agents'`, 'Case 9 navigated to /agents (1)')
+      await evalJson(`document.querySelector('a[href="/hosts"]').click()`)
+      await waitFor(`location.pathname === '/hosts'`, 'Case 9 navigated to /hosts (1)')
       await evalJson(`(() => {
         window.history.pushState(null, '', '/admin/settings#storage');
         window.dispatchEvent(new PopStateEvent('popstate'));
@@ -1107,11 +1107,11 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
         history.pushState({ ...(history.state ?? {}), corralSub: true }, '');
       })()`)
       assert.equal(await evalJson(`Boolean(history.state?.agentsFromList && history.state?.corralSub)`), true, `[${mode}] Case 11 subpanel cloned state`)
-      await evalJson(`document.querySelector('a[href="/keys"]').click()`)
-      await waitFor(`location.pathname === '/keys'`, 'Case 11 navigated to /keys (index 3)')
+      await evalJson(`document.querySelector('a[href="/hosts"]').click()`)
+      await waitFor(`location.pathname === '/hosts'`, 'Case 11 navigated to /hosts (index 3)')
 
       await evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true, bubbles: true }))`)
-      await waitFor(`Boolean(document.querySelector('.dialog.settings-modal'))`, 'Case 11 opened settings modal on /keys')
+      await waitFor(`Boolean(document.querySelector('.dialog.settings-modal'))`, 'Case 11 opened settings modal on /hosts')
       await evalJson(`(() => {
         const nav = [...document.querySelectorAll('.dialog.settings-modal .sm-nav-item, .dialog.settings-modal button')];
         const sysBtn = nav.find((el) => /System settings|系统设置/.test(el.textContent || ''));
@@ -1130,9 +1130,9 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
 
       await evalJson(`history.go(-2)`)
       await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 11 go(-2) opened confirm')
-      await waitFor(`location.pathname === '/keys'`, 'Case 11 go(-2) reverted cleanly to /keys')
+      await waitFor(`location.pathname === '/hosts'`, 'Case 11 go(-2) reverted cleanly to /hosts')
       await clickCancelInConfirm()
-      assert.equal(await evalJson(`location.pathname`), '/keys', `[${mode}] Case 11 Cancel stays on /keys`)
+      assert.equal(await evalJson(`location.pathname`), '/hosts', `[${mode}] Case 11 Cancel stays on /hosts`)
 
       await evalJson(`history.go(-2)`)
       await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 11 second go(-2) opened confirm')
@@ -1287,8 +1287,8 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
     {
       await loadPath('/settings/sysconf/storage')
       await waitFor(`Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`, 'Case 14 loaded storage (0)')
-      await evalJson(`document.querySelector('a[href="/keys"]').click()`)
-      await waitFor(`location.pathname === '/keys'`, 'Case 14 navigated to /keys (1)')
+      await evalJson(`document.querySelector('a[href="/hosts"]').click()`)
+      await waitFor(`location.pathname === '/hosts'`, 'Case 14 navigated to /hosts (1)')
       await evalJson(`history.back()`)
       await waitFor(
         `location.pathname === '/settings/sysconf/storage' && Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`,
@@ -1296,7 +1296,7 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
       )
       await editRetentionDays('.sm-shell.is-page', '42')
 
-      // In-place replaceState + synthetic popstate -> Cancel -> must stay on /settings & preserve /keys ahead!
+      // In-place replaceState + synthetic popstate -> Cancel -> must stay on /settings & preserve /hosts ahead!
       await evalJson(`(() => {
         history.replaceState(null, '', '/agents');
         window.dispatchEvent(new PopStateEvent('popstate'));
@@ -1307,13 +1307,13 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
       assert.equal(await evalJson(`location.pathname`), '/settings/sysconf/storage', `[${mode}] Case 14 Cancel stays on /settings/sysconf/storage`)
       assert.equal(await evalJson(`document.querySelector('.sm-shell.is-page input[type="number"]')?.value`), '42', `[${mode}] Case 14 Cancel keeps draft 42`)
 
-      // Forward MUST still reach /keys (not truncated by pushState!)
+      // Forward MUST still reach /hosts (not truncated by pushState!)
       await evalJson(`history.forward()`)
-      await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, 'Case 14 Forward to /keys opened confirm (forward history intact)')
+      await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, 'Case 14 Forward to /hosts opened confirm (forward history intact)')
       await clickDiscardInConfirm()
-      await waitFor(`location.pathname === '/keys'`, 'Case 14 Confirm Forward landed on /keys')
+      await waitFor(`location.pathname === '/hosts'`, 'Case 14 Confirm Forward landed on /hosts')
 
-      // Also verify in-place replaceState + Confirm lands on /agents while keeping /keys in Forward!
+      // Also verify in-place replaceState + Confirm lands on /agents while keeping /hosts in Forward!
       await evalJson(`history.back()`)
       await waitFor(`location.pathname === '/settings/sysconf/storage' && Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`, 'Case 14b Back to storage')
       await editRetentionDays('.sm-shell.is-page', '48')
@@ -1325,13 +1325,13 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
       await clickDiscardInConfirm()
       await waitFor(`location.pathname === '/agents'`, 'Case 14b Confirm landed on /agents in-place')
       await evalJson(`history.forward()`)
-      await waitFor(`location.pathname === '/keys'`, 'Case 14b Forward after in-place Confirm still lands on /keys')
+      await waitFor(`location.pathname === '/hosts'`, 'Case 14b Forward after in-place Confirm still lands on /hosts')
     }
 
     // -------------------------------------------------------------------------
     // Case 15 (Round 5 Fix 3): Empty object {} and nested object/array state via
-    //         replaceState on /settings before /agents -> /keys -> dirty Forward
-    //         Cancel preserves /keys in Forward history.
+    //         replaceState on /settings before / -> /hosts -> dirty Forward
+    //         Cancel preserves /hosts in Forward history.
     // -------------------------------------------------------------------------
     for (const [label, stateExpr] of [
       ['empty-object', '{}'],
@@ -1340,10 +1340,10 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
       await loadPath('/settings/sysconf/storage')
       await waitFor(`Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`, `Case 15 (${label}) loaded storage`)
       await evalJson(`history.replaceState(${stateExpr}, '')`)
-      await evalJson(`document.querySelector('a[href="/agents"]').click()`)
-      await waitFor(`location.pathname === '/agents'`, `Case 15 (${label}) navigated to /agents`)
-      await evalJson(`document.querySelector('a[href="/keys"]').click()`)
-      await waitFor(`location.pathname === '/keys'`, `Case 15 (${label}) navigated to /keys`)
+      await evalJson(`document.querySelector('a[href="/"]').click()`)
+      await waitFor(`location.pathname === '/'`, `Case 15 (${label}) navigated to /`)
+      await evalJson(`document.querySelector('a[href="/hosts"]').click()`)
+      await waitFor(`location.pathname === '/hosts'`, `Case 15 (${label}) navigated to /hosts`)
 
       await evalJson(`history.go(-2)`)
       await waitFor(
@@ -1368,9 +1368,9 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
       await evalJson(`history.forward()`)
       await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, `Case 15 (${label}) second Forward opened confirm`)
       await clickDiscardInConfirm()
-      await waitFor(`location.pathname === '/agents'`, `Case 15 (${label}) Confirm landed on /agents`)
+      await waitFor(`location.pathname === '/'`, `Case 15 (${label}) Confirm landed on /`)
       await evalJson(`history.forward()`)
-      await waitFor(`location.pathname === '/keys'`, `Case 15 (${label}) Forward after /agents landed on /keys`)
+      await waitFor(`location.pathname === '/hosts'`, `Case 15 (${label}) Forward after / landed on /hosts`)
     }
 
     // -------------------------------------------------------------------------

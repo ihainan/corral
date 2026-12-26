@@ -186,6 +186,7 @@ export interface DraftTabSnapshot {
   historyHostScope: 'current' | 'all'
   activeIntentId?: string
   pendingReqKey?: string
+  pendingReqSig?: string
   launchRecovery?: LaunchIntentRecoveryUi | null
 }
 
@@ -212,6 +213,7 @@ export function createFreshDraftState(seed?: Partial<DraftTabSnapshot>): DraftTa
     historyHostScope: seed?.historyHostScope === 'all' ? 'all' : 'current',
     activeIntentId: undefined,
     pendingReqKey: undefined,
+    pendingReqSig: undefined,
     launchRecovery: null,
   }
 }

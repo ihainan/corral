@@ -2145,7 +2145,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
               title: (d.querySelector('h1, h2, .dlg-title, .dialog-title')?.textContent || d.getAttribute('aria-label') || '').trim().slice(0, 120),
             })),
             newAgentDialog: (() => {
-              const d = document.querySelector('.new-agent-dialog');
+              const d = document.querySelector('.new-agent-dialog, .new-agent-draft-pane');
               if (!d) return null;
               const submit = d.querySelector('button[type="submit"]');
               return {
@@ -2638,7 +2638,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
 
       const openFullNewAgentDialog = async (label) => {
         await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
-        await waitFor(`!document.querySelector('.dialog.quick-new') && Boolean(document.querySelector('.new-agent-dialog'))`, `${label}: NewAgentDialog opened directly`)
+        await waitFor(`!document.querySelector('.dialog.quick-new') && Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`, `${label}: NewAgentDialog opened directly`)
       }
 
       try {
@@ -2676,7 +2676,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         )
         await waitHostsSynced()
         await waitFor(
-          `Boolean(document.querySelector('.new-agent-dialog [data-hosts-loaded="1"]')) && document.getElementById('new-agent-session-select')?.getAttribute('data-option-count') === '4'`,
+          `Boolean(document.querySelector('.new-agent-dialog [data-hosts-loaded="1"], .new-agent-draft-pane [data-hosts-loaded="1"]')) && document.getElementById('new-agent-session-select')?.getAttribute('data-option-count') === '4'`,
           'mux live: NewAgentDialog hosts loaded and 4 existing options committed',
         )
 
@@ -2702,32 +2702,37 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         const afterAl = await evalJson(`document.getElementById('new-agent-session-select')?.textContent || ''`)
         assert.ok(afterAl.includes('alpha') && !afterAl.includes('alpine'), `[mux live F2] closed "al" must stay on alpha, not jump to alpine (got "${afterAl}")`)
 
-        // Finding 6 & Finding 9: Open desktop popover -> verify DOM inside aria-modal dialog AND AX tree containment + separated AX names
+        // Finding 6 & Finding 9: Open desktop popover -> verify DOM containment (when modal dialog) AND AX tree + separated AX names
         await pressKey('ArrowDown', 'ArrowDown', 40)
         await waitFor(`Boolean(document.querySelector('.listbox-select-pop[role="listbox"]'))`, 'mux live F6: desktop popover opened')
-        const domContained = await evalJson(`(() => {
+        const modalHostInfo = await evalJson(`(() => {
           const dlg = document.querySelector('.new-agent-dialog[aria-modal="true"]');
           const lb = document.querySelector('.listbox-select-pop[role="listbox"]');
-          return Boolean(dlg && lb && dlg.contains(lb));
+          return { isModal: Boolean(dlg), contained: Boolean(dlg && lb && dlg.contains(lb)), hasLb: Boolean(lb) };
         })()`)
-        assert.equal(domContained, true, '[mux live F6] desktop listbox must mount inside aria-modal="true" dialog')
+        assert.equal(modalHostInfo.hasLb, true, '[mux live F6] desktop listbox must mount')
+        if (modalHostInfo.isModal) {
+          assert.equal(modalHostInfo.contained, true, '[mux live F6] desktop listbox must mount inside aria-modal="true" dialog')
+        }
 
         const axRes = await cdp('Accessibility.getFullAXTree', {})
         const axNodes = axRes.nodes || []
         const byId = new Map(axNodes.map((n) => [n.nodeId, n]))
         const lbNode = axNodes.find((n) => n.role?.value === 'listbox')
         assert.ok(lbNode, '[mux live F6] AX tree must expose listbox node')
-        let curAx = lbNode
-        let insideDialogAx = false
-        while (curAx?.parentId) {
-          const parent = byId.get(curAx.parentId)
-          if (parent?.role?.value === 'dialog') {
-            insideDialogAx = true
-            break
+        if (modalHostInfo.isModal) {
+          let curAx = lbNode
+          let insideDialogAx = false
+          while (curAx?.parentId) {
+            const parent = byId.get(curAx.parentId)
+            if (parent?.role?.value === 'dialog') {
+              insideDialogAx = true
+              break
+            }
+            curAx = parent
           }
-          curAx = parent
+          assert.equal(insideDialogAx, true, '[mux live F6] listbox AX node must be a descendant of dialog AX node')
         }
-        assert.equal(insideDialogAx, true, '[mux live F6] listbox AX node must be a descendant of dialog AX node')
 
         // Finding 9: AX option name for workstation / alpha / tmux must NOT concatenate host & session
         const optAxNames = axNodes.filter((n) => n.role?.value === 'option').map((n) => n.name?.value || '')
@@ -2750,7 +2755,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
 
         // Close popover via Escape without closing NewAgentDialog
         await pressKey('Escape', 'Escape', 27)
-        await waitFor(`!document.querySelector('.listbox-select-pop') && Boolean(document.querySelector('.new-agent-dialog'))`, 'mux live: Esc closes only popover')
+        await waitFor(`!document.querySelector('.listbox-select-pop') && Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`, 'mux live: Esc closes only popover')
 
         // Round 3 Item 1: Short viewports (820x390, 1440x600) keep sticky Cancel/Start buttons inside dialog viewport when dropdown opens
         for (const [vw, vh] of [
@@ -2763,7 +2768,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           const footerCheck = await waitGeometryStable(
             evalJson,
             `(() => {
-              const dlg = document.querySelector('.new-agent-dialog');
+              const dlg = document.querySelector('.new-agent-dialog, .new-agent-draft-pane');
               const actions = dlg?.querySelector('.dialog-actions');
               const pop = document.querySelector('.listbox-select-pop[role="listbox"]');
               if (!dlg || !actions || !pop) return null;
@@ -2773,6 +2778,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
               const pRect = pop.getBoundingClientRect();
               const aStyle = getComputedStyle(actions);
               return {
+                isDraftPane: dlg.classList.contains('new-agent-draft-pane'),
                 sticky: aStyle.position === 'sticky',
                 btnCount: btns.length,
                 innerHeight: window.innerHeight,
@@ -2793,7 +2799,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             `mux live R3-1 ${vw}x${vh} dialog footer geometry`,
           )
           assert.equal(footerCheck.sticky, true, `[mux live R3-1 ${vw}x${vh}] dialog-actions stays position:sticky with popover open`)
-          assert.ok(footerCheck.btnCount >= 2, `[mux live R3-1 ${vw}x${vh}] Cancel and Start buttons present`)
+          assert.ok(footerCheck.btnCount >= (footerCheck.isDraftPane ? 1 : 2), `[mux live R3-1 ${vw}x${vh}] submit action button(s) present`)
           assert.equal(footerCheck.actionsInsideDialog, true, `[mux live R3-1 ${vw}x${vh}] dialog-actions stays within dialog visible rect (${JSON.stringify(footerCheck)})`)
           assert.equal(footerCheck.actionsInsideViewport, true, `[mux live R3-1 ${vw}x${vh}] dialog-actions stays within viewport (${JSON.stringify(footerCheck)})`)
           assert.equal(footerCheck.btnsVisible, true, `[mux live R3-1 ${vw}x${vh}] Cancel/Start buttons remain visible inside dialog (${JSON.stringify(footerCheck)})`)
@@ -2832,7 +2838,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         await waitFor(`Boolean(document.querySelector('.new-agent-session-static'))`, 'mux live F3 desktop: replaced with static session box')
         await new Promise((r) => setTimeout(r, 50))
         const focusInsideDesk = await evalJson(`(() => {
-          const dlg = document.querySelector('.new-agent-dialog');
+          const dlg = document.querySelector('.new-agent-dialog, .new-agent-draft-pane');
           const ae = document.activeElement;
           return { inside: Boolean(dlg && ae && dlg.contains(ae)), tag: ae?.tagName || '', cls: ae?.className || '' };
         })()`)
@@ -2897,7 +2903,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
 
         // Close dialog, test Round 3 Item 5 (510 <-> 530 resize breakpoint) on mouse narrow viewport
         await pressKey('Escape', 'Escape', 27)
-        await waitFor(`!document.querySelector('.new-agent-dialog')`, 'mux live: closed desktop dialog')
+        await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'mux live: closed desktop dialog')
 
         await setViewport(510, 700, false)
         await setLiveSessions([sAlpha, sAlpine])
@@ -2937,7 +2943,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         await pressKey('Escape', 'Escape', 27)
         await waitFor(`!document.querySelector('.listbox-select-pop')`, 'mux live R3-5: popover closed at 510px')
         await pressKey('Escape', 'Escape', 27)
-        await waitFor(`!document.querySelector('.new-agent-dialog')`, 'mux live R3-5: closed 510px dialog')
+        await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'mux live R3-5: closed 510px dialog')
 
         // Test Finding 7, Round 3 Item 1 (390x700 touch), & Finding 3 on touch bottom sheet
         await setViewport(390, 700, true)
@@ -2957,7 +2963,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         const touchFooterCheck = await waitGeometryStable(
           evalJson,
           `(() => {
-            const dlg = document.querySelector('.new-agent-dialog');
+            const dlg = document.querySelector('.new-agent-dialog, .new-agent-draft-pane');
             const actions = dlg?.querySelector('.dialog-actions');
             const sheet = document.querySelector('.listbox-select-sheet');
             const cancelBtn = sheet?.querySelector('button.btn-block');
@@ -3016,13 +3022,13 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         await waitFor(`Boolean(document.querySelector('.new-agent-session-static'))`, 'mux live F3 touch: replaced with static session box')
         await new Promise((r) => setTimeout(r, 50))
         const focusInsideTouch = await evalJson(`(() => {
-          const dlg = document.querySelector('.new-agent-dialog');
+          const dlg = document.querySelector('.new-agent-dialog, .new-agent-draft-pane');
           const ae = document.activeElement;
           return { inside: Boolean(dlg && ae && dlg.contains(ae)), tag: ae?.tagName || '', cls: ae?.className || '' };
         })()`)
         assert.equal(focusInsideTouch.inside, true, `[mux live F3 touch] focus must stay inside NewAgentDialog after sole session selected in sheet (${JSON.stringify(focusInsideTouch)})`)
         await pressKey('Escape', 'Escape', 27)
-        await waitFor(`!document.querySelector('.new-agent-dialog')`, 'mux live: closed touch dialog')
+        await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'mux live: closed touch dialog')
 
         // Round 3 Item 3 (live sidebar fold migration): legacy saved display-text fold ID keeps group collapsed after upgrade and migrates to canonical key
         await setViewport(1440, 900, false)
@@ -3038,6 +3044,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           localStorage.setItem('corral.convo.sideFold', legacyFold);
         })()`)
         await navigateLiveApp('/agents', { warmup: false })
+        await evalJson(`window.dispatchEvent(new Event('corral-open-picker'))`)
         await waitFor(`Boolean(document.querySelector('.convo-list-group[data-group="sess:1|herdr|"]'))`, 'mux live R3-3: session groups rendered')
         const foldMigrated = await evalJson(`(() => {
           const grp = document.querySelector('.convo-list-group[data-group="sess:1|herdr|"]');
@@ -3058,6 +3065,8 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         // Clicking header expands cleanly
         await evalJson(`document.querySelector('.convo-list-group[data-group="sess:1|herdr|"] .convo-list-head').click()`)
         await waitFor(`document.querySelector('.convo-list-group[data-group="sess:1|herdr|"] .convo-list-head')?.getAttribute('aria-expanded') === 'true'`, 'mux live R3-3: clicking migrated header expands group')
+        await pressKey('Escape', 'Escape', 27)
+        await waitFor(`!document.querySelector('.convo-picker')`, 'mux live R3-3: picker closed')
         // Restore sidebarGroup to default so subsequent checks aren't affected
         await evalJson(`(() => {
           for (const pk of ['corral.prefs.1', 'corral.prefs.last']) {
@@ -3114,7 +3123,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           await setLiveSessions([hDef, hNum, hRaw, hNamed, tWork, tDef])
 
           // 1) Hosts page Running list: unified titles + single trailing MuxBadge on all 6 mux rows, zero leading inline herdr icons
-          await navigateLiveApp('/', { warmup: false })
+          await navigateLiveApp('/hosts', { warmup: false })
           await waitFor(`document.querySelectorAll('.hosts-row-title').length >= 6`, 'hostsess E2E: Hosts running list rendered')
           const hostsCheck = await evalJson(`(() => {
             const runningSection = document.querySelectorAll('.hosts-section')[0] || document;
@@ -3168,7 +3177,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           await waitFor(`Boolean(document.getElementById('new-agent-session-select')) && Boolean(document.getElementById('new-agent-dir-input'))`, 'hostsess E2E: NewAgentDialog opened')
           await waitHostsSynced()
           await waitFor(
-            `Boolean(document.querySelector('.new-agent-dialog [data-hosts-loaded="1"]')) && Number(document.getElementById('new-agent-session-select')?.getAttribute('data-option-count') || '0') >= 8`,
+            `Boolean(document.querySelector('.new-agent-dialog [data-hosts-loaded="1"], .new-agent-draft-pane [data-hosts-loaded="1"]')) && Number(document.getElementById('new-agent-session-select')?.getAttribute('data-option-count') || '0') >= 8`,
             'hostsess E2E: NewAgentDialog synced 6 sessions + host capabilities',
           )
           await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
@@ -3252,7 +3261,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
                   await waitGeometryStable(
                     evalJson,
                     `(() => {
-                      const dlg = document.querySelector('.new-agent-dialog');
+                      const dlg = document.querySelector('.new-agent-dialog, .new-agent-draft-pane');
                       if (!dlg) return null;
                       const r = dlg.getBoundingClientRect();
                       return { top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) };
@@ -3317,7 +3326,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             setter.call(el, 'bad.herdr');
             el.dispatchEvent(new Event('input', { bubbles: true }));
           })()`)
-          await waitFor(`Boolean(document.getElementById('new-agent-new-session-err')) && document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled === true`, 'hostsess E2E: invalid herdr name blocks submit')
+          await waitFor(`Boolean(document.getElementById('new-agent-new-session-err')) && document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled === true`, 'hostsess E2E: invalid herdr name blocks submit')
 
           // Valid herdr name -> submit -> creates herdr session then launches agent
           await evalJson(`(() => {
@@ -3330,9 +3339,9 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             setInput('new-agent-new-session-name', 'work_01');
             setInput('new-agent-dir-input', '/srv/project-a');
           })()`)
-          await waitFor(`document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled === false`, 'hostsess E2E: valid herdr name enables submit')
-          await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
-          await waitFor(`!document.querySelector('.new-agent-dialog')`, 'hostsess E2E: herdr create+launch closed dialog')
+          await waitFor(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled === false`, 'hostsess E2E: valid herdr name enables submit')
+          await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
+          await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'hostsess E2E: herdr create+launch closed dialog')
           const herdrOps = await getSessionOps()
           assert.equal(herdrOps.creates.length, 1, `expected 1 POST /api/sessions for herdr_new (${JSON.stringify(herdrOps)})`)
           assert.equal(herdrOps.creates[0].open?.kind, 'herdr_new')
@@ -3365,9 +3374,9 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             setInput('new-agent-new-session-name', 'gpu-run');
             setInput('new-agent-dir-input', '/srv/train');
           })()`)
-          await waitFor(`document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled === false`, 'hostsess E2E: valid tmux name enables submit')
-          await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
-          await waitFor(`!document.querySelector('.new-agent-dialog')`, 'hostsess E2E: tmux create+launch closed dialog')
+          await waitFor(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled === false`, 'hostsess E2E: valid tmux name enables submit')
+          await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
+          await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'hostsess E2E: tmux create+launch closed dialog')
           const tmuxOps = await getSessionOps()
           assert.equal(tmuxOps.creates.length, 1, `tmux_new with in_session must only call POST /api/sessions once (${JSON.stringify(tmuxOps)})`)
           assert.equal(tmuxOps.creates[0].open?.kind, 'tmux_new')
@@ -3405,7 +3414,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             await new Promise((r) => setTimeout(r, 80))
           }
           await waitFor(
-            `Boolean(document.querySelector('.new-agent-dialog [data-hosts-loaded="1"]'))`,
+            `Boolean(document.querySelector('.new-agent-dialog [data-hosts-loaded="1"], .new-agent-draft-pane [data-hosts-loaded="1"]'))`,
             'hostsess E2E: late host list committed in NewAgentDialog',
           )
           assert.equal(await evalJson(`document.getElementById('new-agent-dir-input')?.value || ''`), '/srv/typed-first', '[hostsess E2E] a typed folder survives the host list arriving late')
@@ -3413,7 +3422,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           // (A typed folder asks first whether to discard it.)
           await waitFor(`[...document.querySelectorAll('.dialog')].some((d) => d.querySelector('.btn-danger, button.danger'))`, 'hostsess E2E: discard prompt shown')
           await evalJson(`[...document.querySelectorAll('.dialog')].map((d) => d.querySelector('.btn-danger, button.danger')).find(Boolean).click()`)
-          await waitFor(`!document.querySelector('.new-agent-dialog')`, 'hostsess E2E: late-list dialog closed')
+          await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'hostsess E2E: late-list dialog closed')
 
           // 5) Create failure shows error AND preserves all user inputs
           await setSessionOps({ reset: true, behavior: { mode: 'fail', delayMs: 0 } })
@@ -3432,14 +3441,14 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             setInput('new-agent-new-session-name', 'taken-name');
             setInput('new-agent-dir-input', '/srv/preserve-me');
           })()`)
-          await waitFor(`document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled === false`, 'hostsess E2E: failure test enables submit')
-          await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
-          await waitFor(`Boolean(document.querySelector('.new-agent-dialog .new-agent-err'))`, 'hostsess E2E: create failure error displayed')
+          await waitFor(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled === false`, 'hostsess E2E: failure test enables submit')
+          await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
+          await waitFor(`Boolean(document.querySelector('.new-agent-dialog .new-agent-err, .new-agent-draft-pane .new-agent-err'))`, 'hostsess E2E: create failure error displayed')
           const preserved = await evalJson(`({
-            dialogOpen: Boolean(document.querySelector('.new-agent-dialog')),
+            dialogOpen: Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane')),
             nameVal: document.getElementById('new-agent-new-session-name')?.value || '',
             dirVal: document.getElementById('new-agent-dir-input')?.value || '',
-            errText: document.querySelector('.new-agent-dialog .new-agent-err')?.textContent?.trim() || '',
+            errText: document.querySelector('.new-agent-dialog .new-agent-err, .new-agent-draft-pane .new-agent-err')?.textContent?.trim() || '',
           })`)
           assert.equal(preserved.dialogOpen, true, '[hostsess E2E] dialog stays open on session create failure')
           assert.equal(preserved.nameVal, 'taken-name', '[hostsess E2E] session name preserved on create failure')
@@ -3455,16 +3464,16 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             el.dispatchEvent(new Event('input', { bubbles: true }));
           })()`)
           await evalJson(`(() => {
-            const form = document.querySelector('.new-agent-dialog form');
-            const btn = document.querySelector('.new-agent-dialog button[type="submit"]');
+            const form = document.querySelector('.new-agent-dialog form, .new-agent-draft-pane form');
+            const btn = document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]');
             btn.click();
             btn.click();
             form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
           })()`)
-          await waitFor(`document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled === true`, 'hostsess E2E: creating state disables submit')
-          const creatingBtnText = await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]')?.textContent?.trim() || ''`)
+          await waitFor(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled === true`, 'hostsess E2E: creating state disables submit')
+          const creatingBtnText = await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.textContent?.trim() || ''`)
           assert.match(creatingBtnText, /Creating session|Starting/i, `[hostsess E2E] in-progress label shown (got "${creatingBtnText}")`)
-          await waitFor(`!document.querySelector('.new-agent-dialog')`, 'hostsess E2E: dedup create+launch succeeded')
+          await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'hostsess E2E: dedup create+launch succeeded')
           const dedupOps = await getSessionOps()
           assert.equal(dedupOps.creates.length, 1, `[hostsess E2E] rapid repeated submit clicks must only create 1 session (got ${dedupOps.creates.length})`)
           assert.equal(dedupOps.launches.length, 1, '[hostsess E2E] rapid repeated submit clicks must only launch 1 agent')
@@ -4428,7 +4437,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         railsByRole[role] = railInfo
         assert.deepEqual(
           railInfo.keyLinks.map((x) => x.href),
-          ['/agents', '/t', '/', '/keys', '/recordings'],
+          ['/', '/t', '/hosts', '/recordings'],
           `[R7 ${cfg.label} ${role}] rail must only list non-admin navigation links`,
         )
         assert.equal(
@@ -4437,9 +4446,9 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           `[R7 ${cfg.label} ${role}] rail must not contain any /admin/* link`,
         )
         assert.equal(
-          railInfo.keyLinks.filter((x) => x.href !== '/agents' && x.badge).length,
+          railInfo.keyLinks.filter((x) => x.href !== '/' && x.href !== '/agents' && x.badge).length,
           0,
-          `[R7 ${cfg.label} ${role}] only /agents carries a rail badge`,
+          `[R7 ${cfg.label} ${role}] only Agents carries a rail badge`,
         )
         if (cfg.label === '1440-light-en' || cfg.label === '1024-dark-zh') {
           await maybeShot(`r7-rail-${cfg.label}-${role}`)

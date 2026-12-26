@@ -372,6 +372,11 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
   // ColdStartHostCard & AdHocTerminalDialog API endpoint + host_key_unknown extra.got contracts:
   const coldStartSrc = readSrc('../src/components/ColdStartHostCard.tsx')
   assert.ok(coldStartSrc.includes("'/api/hosts/test'"), 'ColdStartHostCard must call POST /api/hosts/test')
+  assert.match(
+    coldStartSrc,
+    /'\/api\/hosts\/test',\s*\{\s*\.\.\.body,\s*verify_first_use:\s*true/,
+    'R2-10: ColdStartHostCard runCheckAndSave must send verify_first_use: true',
+  )
   assert.equal(coldStartSrc.includes("'/api/hosts/check'"), false, 'ColdStartHostCard must not call non-existent /api/hosts/check')
   assert.ok(coldStartSrc.includes("'/api/adhoc/sessions'"), 'ColdStartHostCard must call POST /api/adhoc/sessions')
   assert.equal(coldStartSrc.includes("'/api/sessions/adhoc'"), false, 'ColdStartHostCard must not call non-existent /api/sessions/adhoc')
@@ -381,7 +386,7 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
   assert.ok(adhocSrc.includes("'/api/adhoc/sessions'"), 'AdHocTerminalDialog must call POST /api/adhoc/sessions')
   assert.match(adhocSrc, /err\.extra\?\.got/, 'AdHocTerminalDialog must extract host key fingerprint from err.extra.got')
 
-  // newAgent.tsx write-ahead launch_intent ordering (P1-02) & remount reconciliation (P2-01) & honest permission copy (P2-02):
+  // newAgent.tsx write-ahead launch_intent ordering (P1-02) & remount reconciliation (P2-01) & honest permission copy (P2-02) & R2 fixes:
   const newAgentSrc = readSrc('../src/terminal/newAgent.tsx')
   const postIntentIdx = newAgentSrc.indexOf("'/api/launch-intents'")
   const createMuxIdx = newAgentSrc.indexOf('await createMuxSession(')
@@ -391,9 +396,77 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
     'POST /api/launch-intents MUST be awaited BEFORE createMuxSession() so remote host is not mutated before write-ahead registration',
   )
   assert.match(newAgentSrc, /await api<LaunchIntentStatusResponse>\(\s*'POST',\s*'\/api\/launch-intents'/, 'POST /api/launch-intents must be awaited, not fire-and-forget')
+  assert.match(newAgentSrc, /mux_step:\s*'in_flight'/, 'R2-02: write-ahead launch_intent must mark mux_step=in_flight when creating mux')
+  assert.match(newAgentSrc, /mux_step:\s*'succeeded'/, 'R2-02: launch_intent must update mux_step=succeeded after createMuxSession')
   assert.match(newAgentSrc, /activeIntentId:\s*activeIntentId \|\| undefined/, 'draft snapshot must persist activeIntentId across tab switches')
+  assert.match(newAgentSrc, /pendingReqSig:\s*pendingReqSig \|\| undefined/, 'R2-03: draft snapshot must persist pendingReqSig across tab switches')
+  assert.match(newAgentSrc, /sig:\s*initialDraft\?\.pendingReqSig \?\? ''/, 'R2-03: keyFor must hydrate pendingReqSig on remount')
+  assert.match(newAgentSrc, /if \(intentLockResend\) return/, 'R2-03: startSession must hard-block when intentLockResend is active')
   assert.match(newAgentSrc, /initialDraft\?\.activeIntentId/, 'newAgent.tsx must reconcile persisted activeIntentId on remount')
   assert.match(newAgentSrc, /newAgent\.permissionPostLaunch/, 'newAgent.tsx must display honest post-launch permission notice for non-agy tools')
+
+  // R2-08: agy (auto) -> claude -> agy must reset BOTH permissionMode === 'default' and agyMode === ''
+  {
+    let permissionMode = 'auto'
+    let agyMode = 'auto'
+    let kind = 'agy'
+    const applyKindSwitch = (nextKind) => {
+      const res = draftPolicy.resetHighRiskPermissionOnContextChange(
+        { hostId: 1, dir: '/repo', worktree: false, kind, permissionMode },
+        { hostId: 1, dir: '/repo', worktree: false, kind: nextKind },
+      )
+      kind = nextKind
+      if (res.permissionMode !== permissionMode) {
+        permissionMode = res.permissionMode
+        if (res.permissionMode === 'default') agyMode = ''
+        else if (kind === 'agy') agyMode = res.permissionMode
+      } else if (kind !== 'agy' && agyMode !== '') {
+        agyMode = ''
+      }
+    }
+    applyKindSwitch('claude')
+    assert.equal(permissionMode, 'default', 'R2-08: switching agy(auto) -> claude resets permissionMode')
+    assert.equal(agyMode, '', 'R2-08: switching agy(auto) -> claude unconditionally clears agyMode')
+    applyKindSwitch('agy')
+    assert.equal(permissionMode, 'default', 'R2-08: switching back claude -> agy keeps permissionMode=default')
+    assert.equal(agyMode, '', 'R2-08: switching back claude -> agy keeps agyMode empty')
+    assert.match(
+      newAgentSrc,
+      /if \(res\.permissionMode === 'default'\)\s*\{\s*setAgyMode\(''\)/,
+      'R2-08: newAgent.tsx must unconditionally clear agyMode whenever permissionMode resets to default',
+    )
+  }
+
+  // R2-04: promptUnknown === true must never re-populate a sendable composer draft
+  {
+    const newAgentPol = await import(loadTs('../src/terminal/newAgentPolicy.ts'))
+    assert.equal(
+      newAgentPol.resolveNewAgentDraft({
+        kind: 'devin',
+        resume: '',
+        fork: false,
+        dialogFirst: 'deploy to staging',
+        promptSent: false,
+        promptUnknown: true,
+        returnedPrompt: 'deploy to staging',
+      }),
+      '',
+      'R2-04: promptUnknown=true must return empty draft (never dialogFirst or returnedPrompt)',
+    )
+    assert.equal(
+      newAgentPol.resolveNewAgentDraft({
+        kind: 'devin',
+        resume: '',
+        fork: false,
+        dialogFirst: 'deploy to staging',
+        promptSent: false,
+        promptUnknown: false,
+        returnedPrompt: 'deploy to staging',
+      }),
+      'deploy to staging',
+      'R2-04: confirmed promptSent=false with promptUnknown=false still restores returnedPrompt',
+    )
+  }
 }
 
 console.log('test-m3-workbench-draft: all assertions passed')

@@ -403,11 +403,15 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	// True write-ahead claim in SQLite BEFORE reserving or executing any remote
 	// launch so retries across gateway restarts never spawn duplicate agents.
+	claimedMuxSucceeded := false
 	if b.IntentID != "" {
-		outcome, existingIntent, cerr := s.claimNewAgentIntent(r.Context(), u.ID, sess, b.IntentID, b.Kind, normDir, devinPrompt)
+		outcome, existingIntent, cerr := s.claimNewAgentIntent(r.Context(), u.ID, sess, b.IntentID, b.Kind, dir, home, devinPrompt)
 		if cerr != nil {
 			writeError(w, http.StatusInternalServerError, "store_error", "failed to persist launch intent")
 			return
+		}
+		if existingIntent != nil && existingIntent.MuxStep == store.LaunchStepSucceeded {
+			claimedMuxSucceeded = true
 		}
 		switch outcome {
 		case store.LaunchClaimConflict:
@@ -450,13 +454,13 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case busy:
 		if b.IntentID != "" {
-			s.revertClaimedNewAgentIntent(r.Context(), u.ID, b.IntentID, "busy", devinPrompt != "")
+			s.revertClaimedNewAgentIntent(r.Context(), u.ID, b.IntentID, "busy", devinPrompt != "", claimedMuxSucceeded)
 		}
 		writeError(w, http.StatusTooManyRequests, "busy", "another agent is being started in this session")
 		return
 	case dup != nil:
 		if b.IntentID != "" {
-			s.revertClaimedNewAgentIntent(r.Context(), u.ID, b.IntentID, "recent_uncertain", devinPrompt != "")
+			s.revertClaimedNewAgentIntent(r.Context(), u.ID, b.IntentID, "recent_uncertain", devinPrompt != "", claimedMuxSucceeded)
 		}
 		extra := map[string]any{"key": dup.key}
 		if dup.pane != "" {
