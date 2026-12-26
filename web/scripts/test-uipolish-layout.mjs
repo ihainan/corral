@@ -4071,9 +4071,9 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       assert.deepEqual(deepInfo.activeRail, ['/settings'], `[${label}] /admin/settings#storage highlights Settings gear, not Hosts`)
       assert.match(deepInfo.crumb, /Storage|存储/, `[${label}] deep link opens Storage subpage (got "${deepInfo.crumb}")`)
       assert.ok(deepInfo.backW >= 44 && deepInfo.backH >= 44, `[${label}] sub-back hit area >= 44x44 (got ${deepInfo.backW}x${deepInfo.backH})`)
-      // Close deep-link modal -> returns cleanly to / with Hosts highlighted
+      // Close deep-link modal -> returns cleanly to / (or /agents when workbench auto-picks a session) with primary nav highlighted
       await evalJson(`document.querySelector('.dialog.settings-modal .sm-close').click()`)
-      await waitFor(`!document.querySelector('.dialog.settings-modal') && location.pathname === '/'`, `${label} deep-link modal closed back to /`)
+      await waitFor(`!document.querySelector('.dialog.settings-modal') && (location.pathname === '/' || location.pathname === '/agents')`, `${label} deep-link modal closed back to /`)
       const railAfterClose = await evalJson(`[...document.querySelectorAll('.wb-rail a[aria-current="page"]')].map((a) => a.getAttribute('href'))`)
       assert.deepEqual(railAfterClose, ['/'], `[${label}] closing /admin/settings modal returns to Hosts highlight`)
     }
@@ -4650,7 +4650,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     await setRoleAndPrefs('member', 'en', 'light')
     await setViewport(1024, 768, false)
     await navigateLiveApp('/admin/users')
-    await waitFor(`location.pathname === '/'`, 'R7 member redirected from /admin/users to /')
+    await waitFor(`location.pathname === '/' || location.pathname === '/agents'`, 'R7 member redirected from /admin/users to /')
 
     // Restore admin / en / light before Round 8 review4 checks & (7) B.1 logout test
     await setRoleAndPrefs('admin', 'en', 'light')
@@ -4678,7 +4678,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       assert.equal(r8Deep.pathname, '/admin/settings', '[R8-4] desktop /admin/settings keeps sensible URL while modal is open')
       assert.deepEqual(r8Deep.activeRail, ['/settings'], '[R8-4] desktop /admin/settings highlights Settings gear, not Hosts')
       await evalJson(`document.querySelector('.dialog.settings-modal .sm-close').click()`)
-      await waitFor(`!document.querySelector('.dialog.settings-modal') && location.pathname === '/'`, 'R8-4 desktop /admin/settings closes to /')
+      await waitFor(`!document.querySelector('.dialog.settings-modal') && (location.pathname === '/' || location.pathname === '/agents')`, 'R8-4 desktop /admin/settings closes to /')
       const r8AfterClose = await evalJson(`[...document.querySelectorAll('.wb-rail a[aria-current="page"]')].map((a) => a.getAttribute('href'))`)
       assert.deepEqual(r8AfterClose, ['/'], '[R8-4] closing /admin/settings modal returns rail highlight to Hosts')
 
@@ -6479,10 +6479,10 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     //     host names on /login).
     await setViewport(1024, 768, false)
     await spaNavigate('/')
-    await waitFor(`document.querySelector('.dialog .btn-danger') || location.pathname === '/'`, 'B.1 leave desktop draft')
+    await waitFor(`document.querySelector('.dialog .btn-danger') || location.pathname === '/' || location.pathname === '/agents'`, 'B.1 leave desktop draft')
     if (await evalJson(`Boolean(document.querySelector('.dialog .btn-danger'))`)) {
       await evalJson(`document.querySelector('.dialog .btn-danger').click()`)
-      await waitFor(`location.pathname === '/'`, 'B.1 confirmed leaving desktop draft')
+      await waitFor(`location.pathname === '/' || location.pathname === '/agents'`, 'B.1 confirmed leaving desktop draft')
     }
     await waitFor(`document.querySelector('.wb-rail-me')`, 'B.1 desktop rail account button')
     await evalJson(`(async () => {

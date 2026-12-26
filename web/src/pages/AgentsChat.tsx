@@ -1230,13 +1230,22 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // is gone to (or opened in split view when spawned under the active parent on desktop),
   // its first message waiting in its composer.
   const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent | NewAgentAsk>(false)
-  const draftMapRef = useRef(new Map<string, { snap: DraftTabSnapshot; ask?: NewAgentAsk }>())
+  const draftMapRef = useRef(
+    new Map<string, { snap: DraftTabSnapshot; ask?: NewAgentAsk; originSessionId?: string; originDir?: string }>(),
+  )
   const discoveredShellCount = useDiscoveredShellCount()
   const openDraftTab = (groupId?: string, ask?: NewAgentAsk) => {
     if (stack) {
       setNewAgent(ask ?? true)
       return
     }
+    const prevFront = getFocusedTab(workspaceRef.current)
+    const srcEntry =
+      (prevFront && !isDraftTabKey(prevFront.key) ? resolveTabEntry(prevFront, entriesRef.current) : undefined) ??
+      cur ??
+      lastCur.current
+    const originSessionId = srcEntry?.s.id
+    const originDir = srcEntry?.row?.a.cwd || undefined
     const id = newTabId()
     const key = makeDraftTabKey(id)
     const freshSnap = createFreshDraftState({
@@ -1246,7 +1255,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       dir: ask?.dir,
       kind: ask?.kind,
     })
-    draftMapRef.current.set(key, { snap: freshSnap, ask })
+    draftMapRef.current.set(key, { snap: freshSnap, ask, originSessionId, originDir })
     hadTabs.current = true
     const res = openAgentInWorkspace(workspaceRef.current, { key, s: '' }, 'pinned', newTabId, groupId)
     if (res.changed) putWorkspace(res.state)
@@ -4102,8 +4111,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           sessionsLoaded={sessions !== null}
           initialHosts={emptyHosts.length > 0 ? emptyHosts : readCachedHosts()}
           onHostsLoaded={noteCachedHosts}
-          currentSessionId={focusedEntry?.s.id ?? cur?.s.id}
-          currentDir={ask?.skipCurrentDir ? undefined : currentConvoDir}
+          currentSessionId={draftEntry.originSessionId ?? focusedEntry?.s.id ?? cur?.s.id ?? lastCur.current?.s.id}
+          currentDir={ask?.skipCurrentDir ? undefined : (draftEntry.originDir ?? currentConvoDir ?? lastCur.current?.row?.a.cwd)}
           initialHostId={ask?.hostId}
           initialHostName={ask?.hostName}
           initialSessionId={ask?.sessionId}

@@ -3382,8 +3382,8 @@ try {
             await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
           }
           await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-          if (await evalJson(`document.querySelectorAll('[role="dialog"]').length > 1`)) {
-            await evalJson(`document.querySelectorAll('[role="dialog"]')[1]?.querySelector('.btn-primary, .btn-danger')?.click()`)
+          if (await evalJson(`[...document.querySelectorAll('[role="dialog"]')].some((d) => !d.classList.contains('new-agent-dialog'))`)) {
+            await evalJson(`[...document.querySelectorAll('[role="dialog"]')].find((d) => !d.classList.contains('new-agent-dialog'))?.querySelector('.btn-primary, .btn-danger')?.click()`)
           }
         }
       }
