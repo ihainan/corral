@@ -515,8 +515,10 @@ function NewAgentShortcutHost() {
         openSettingsModal('subscriptions')
         return
       }
+      const draftPane = document.querySelector('.new-agent-draft-pane')
+      const draftPaneVisible = Boolean(draftPane && draftPane.getBoundingClientRect().width > 0)
       const decision = decideNewAgentKey(e, {
-        modalOpen: modalShown() || Boolean(document.querySelector('.new-agent-draft-pane')),
+        modalOpen: modalShown() || draftPaneVisible,
         mac: onMac(),
         standalone: isStandalonePWA(),
         inTextField: isTextFieldTarget(e.target),

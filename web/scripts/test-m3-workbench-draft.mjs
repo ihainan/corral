@@ -154,8 +154,13 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
   assert.equal(rKind.didResetHighRisk, true)
   assert.deepEqual(rKind.changedDimensions, ['kind'])
 
-  // (e) Fresh "+" draft NEVER inherits high-risk auto-approve or pending launch intent
+  // (e) Fresh "+" draft NEVER inherits high-risk auto-approve or pending launch intent,
+  //     and leaves `kind` undefined when unseeded so per-host remembered CLI tool is honored
+  const unseededFresh = draftPolicy.createFreshDraftState()
+  assert.equal(unseededFresh.kind, undefined, 'unseeded fresh draft must leave kind undefined for host-remembered default')
+  assert.equal(unseededFresh.permissionMode, 'default')
   const fresh = draftPolicy.createFreshDraftState({ kind: 'agy', permissionMode: 'auto', activeIntentId: 'li_old' })
+  assert.equal(fresh.kind, 'agy')
   assert.equal(fresh.permissionMode, 'default')
   assert.equal(fresh.worktree, false)
   assert.equal(fresh.activeIntentId, undefined)

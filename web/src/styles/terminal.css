@@ -8647,13 +8647,38 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 .wb-inbox-card {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
   border: 1px solid var(--term-line);
   border-radius: var(--r);
   background: var(--term-bg);
   color: var(--term-fg);
+}
+
+.wb-inbox-card-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wb-inbox-card-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: var(--r);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   cursor: pointer;
+}
+
+.wb-inbox-card.is-outcome .wb-inbox-archive-btn {
+  margin: 8px 8px 0 0;
 }
 
 .wb-inbox-card:hover {
@@ -8669,7 +8694,8 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   border-color: var(--term-accent-text);
 }
 
-.wb-inbox-card:focus-visible {
+.wb-inbox-card:focus-visible,
+.wb-inbox-card-main:focus-visible {
   outline: 2px solid var(--term-accent-text);
   outline-offset: -2px;
 }

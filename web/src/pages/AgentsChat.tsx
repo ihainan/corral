@@ -69,7 +69,7 @@ import { choiceText } from '../terminal/askText'
 import { ApprovalStatusIcon, ApprovalStatusRow, outcomeTextFor, StructuredPermissionStack, useActivePermissionOutcome } from '../terminal/structuredPermCard'
 import { activeHeldPermissionRequests, isFallbackOutcome, isSubagentPermissionRequest, latestConvoEntryMs, mergeSubagentPermRequests, sameStructuredSessionCtx, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
 import { SessionOpDialog, type SessionOp } from '../terminal/sessionOps'
-import { askNewAgent, NEW_AGENT, NewAgentDialog, NewAgentDraftPane, takeNewAgentAsk, type NewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
+import { askNewAgent, hasPendingNewAgentAsk, NEW_AGENT, NewAgentDialog, NewAgentDraftPane, takeNewAgentAsk, type NewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
 import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDialog, type RenameTarget, RewindDialog, type RewindTarget } from '../terminal/agentOps'
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
@@ -1084,7 +1084,22 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }, [waiting, holding, pick?.s, pick?.pane, pick?.inst]) // (another waited for: its own while)
   // (The first only where no tab ever was: once there were, none open is an empty page, and one ended stays so.)
   const provisional = resolveProvisionalEntry(pick, picked, arriving) as Entry | undefined
-  const cur = picked ?? provisional ?? kept ?? (sessions && !waiting && !holding && !reconnectingPick && !pick?.explicit && !hadTabs.current && !tabs.length ? entries[0] : undefined)
+  const focusedNowForCur = getFocusedTab(workspaceRef.current)
+  const cur =
+    picked ??
+    provisional ??
+    kept ??
+    (sessions &&
+    !waiting &&
+    !holding &&
+    !reconnectingPick &&
+    !pick?.explicit &&
+    !hadTabs.current &&
+    !tabs.length &&
+    !hasPendingNewAgentAsk() &&
+    !isDraftTabKey(focusedNowForCur?.key)
+      ? entries[0]
+      : undefined)
   // The pick not found, nor waited for: of the tab in front, it ended (said so,
   // the tab kept till closed); else (an address naming one gone) the tab in front again.
   const unresolved = !!sessions && !!pick && !cur && !waiting && !holding && !reconnectingPick
@@ -1232,6 +1247,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       kind: ask?.kind,
     })
     draftMapRef.current.set(key, { snap: freshSnap, ask })
+    hadTabs.current = true
     const res = openAgentInWorkspace(workspaceRef.current, { key, s: '' }, 'pinned', newTabId, groupId)
     if (res.changed) putWorkspace(res.state)
     const tab = findTabInWorkspace(res.state, res.tabId)?.tab ?? null
@@ -2190,6 +2206,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // not another shown as if it were it.)
   useEffect(() => {
     if (!active || !cur || (stack && screen === 'list') || holding) return // (behind a terminal tab: its address is not ours)
+    const focusedNow = getFocusedTab(workspaceRef.current)
+    if ((focusedNow && isDraftTabKey(focusedNow.key) && !pick?.explicit && !named.current) || hasPendingNewAgentAsk()) return
     const curInst = entryInst(cur, exitedAgentsOn)
     if (!(pick && pick.s === cur.s.id && (pick.pane ?? '') === (cur.pane ?? '') && (pick.inst ?? '') === (curInst ?? ''))) {
       if (named.current && pick && !picked) toast(t('agents.namedGone')) // (found under another connection of it: no)
@@ -2267,7 +2285,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const hasTarget = hasUrlAgentTarget(q)
       if (!hasTarget && q.get('alert_tag')?.trim()) return
       const focusedNow = getFocusedTab(workspaceRef.current)
-      if (!hasTarget && focusedNow && isDraftTabKey(focusedNow.key)) return
+      if (!hasTarget && ((focusedNow && isDraftTabKey(focusedNow.key)) || hasPendingNewAgentAsk())) return
       named.current = hasTarget
       if (q.get('group') === 'needs') {
         setNeedsJump((n) => n + 1)

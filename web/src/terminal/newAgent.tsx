@@ -130,6 +130,9 @@ export function takeNewAgentAsk(): NewAgentAsk | null {
   newAgentAsked = null
   return v
 }
+export function hasPendingNewAgentAsk(): boolean {
+  return newAgentAsked !== null
+}
 export function clearNewAgentAsk() {
   newAgentAsked = null
 }

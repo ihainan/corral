@@ -3797,8 +3797,8 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     if (!onlyR9) {
     // (2) Desktop 1440x900 mouse: reuse warmed page, verify real mixed stack follows split-pane drag
     //     and clears visible .inpage-alerts without overlapping.
-    //     Navigate away from /agents to / BEFORE widening to desktop so AgentsChat does not mount a live pane.
-    await spaNavigate('/')
+    //     Navigate away from /agents to /hosts BEFORE widening to desktop so AgentsChat does not mount a live pane.
+    await spaNavigate('/hosts')
     await waitFor(`!document.querySelector('.agents-phone')`, 'left phone agents list')
     await setViewport(1440, 900, false)
     await waitFor(`document.querySelector('.wb-rail')`, 'desktop workbench rail')
@@ -3882,7 +3882,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       [1180, 820, 'tablet-landscape-1180x820', false],
     ]) {
       await setViewport(vw, vh, true)
-      await spaNavigate('/')
+      await spaNavigate('/hosts')
       await waitFor(`document.querySelector('.wb-rail a[href="/settings"]')`, `${label} rail settings icon`)
 
       // Scroll background page first so we can verify no page-behind scroll while modal is open.
@@ -3975,7 +3975,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         };
       })()`)
 
-      assert.equal(modalInfo.pathname, '/', `[${label}] Rail settings opens modal without navigating away from /`)
+      assert.equal(modalInfo.pathname, '/hosts', `[${label}] Rail settings opens modal without navigating away from /hosts`)
       assert.ok(modalInfo.sideRect.right <= modalInfo.mainRect.left + 1, `[${label}] two-column layout: side beside main`)
       assert.equal(modalInfo.kbdHidden, true, `[${label}] keyboard-only Ctrl+F / ⌘F hint hidden on coarse pointer`)
       assert.equal(modalInfo.activeIsTextInput, false, `[${label}] opening modal on touch does not auto-focus text input`)
@@ -4041,7 +4041,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       // Close modal via close button -> returns to workspace at preserved scroll position
       await evalJson(`document.querySelector('.dialog.settings-modal .sm-close').click()`)
       await waitFor(`!document.querySelector('.dialog.settings-modal')`, `${label} modal closed`)
-      assert.equal(await evalJson(`location.pathname`), '/', `[${label}] closing modal stays on /`)
+      assert.equal(await evalJson(`location.pathname`), '/hosts', `[${label}] closing modal stays on /hosts`)
       assert.equal(await evalJson(`window.scrollY`), bgScrollBefore, `[${label}] closing modal preserves background scroll position`)
 
       // Deep link (/admin/settings#storage) on tablet keeps URL at /admin/settings,
@@ -4180,7 +4180,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
 
     // (4c) Round 5 B.5: Short modal (500x170) resets .sm-shell scrollTop to 0 on subpage change & back.
     await setViewport(820, 1180, true)
-    await spaNavigate('/')
+    await spaNavigate('/hosts')
     await waitFor(`document.querySelector('.wb-rail a[href="/settings"]')`, 'B.5 rail settings')
     await evalJson(`document.querySelector('.wb-rail a[href="/settings"]').click()`)
     await waitFor(`document.querySelector('.dialog.settings-modal')`, 'B.5 modal opened')
@@ -4217,7 +4217,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     // (5) Item 6: Closing Settings modal via Escape after shrinking from 820px to 500px
     //     restores focus to a visible fallback (tabbar settings entry, never document.body).
     await setViewport(820, 1180, false)
-    await spaNavigate('/')
+    await spaNavigate('/hosts')
     await waitFor(`document.querySelector('.wb-rail a[href="/settings"]')`, 'focus-restore rail settings')
     await evalJson(`(() => {
       const link = document.querySelector('.wb-rail a[href="/settings"]');
@@ -4301,20 +4301,20 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
     // (6) Item 3 + Round 5 B.6: Phone landscape (844x390) stays full page (not modal), Ctrl+,/Cmd+,
     //     opens settings in whichever presentation applies, AND crossing 820px locks only while dirty.
     await setViewport(844, 390, true)
-    await spaNavigate('/')
+    await spaNavigate('/hosts')
     await waitFor(`document.querySelector('.wb-rail a[href="/settings"], .tabbar a[href="/settings"]')`, 'phone landscape settings entry')
     // B.6: Ctrl+, at 844x390 must open full-page settings (never do nothing)
     await evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true, bubbles: true, cancelable: true }))`)
     await waitFor(`location.pathname === '/settings' || location.pathname.startsWith('/settings/')`, 'B.6 Ctrl+, opens full-page settings in landscape phone')
     assert.equal(await evalJson(`Boolean(document.querySelector('.dialog.settings-modal'))`), false, '[844x390 B.6] Ctrl+, in landscape phone opens full-page, not modal')
     // Also Cmd+, at 844x390
-    await spaNavigate('/')
-    await waitFor(`location.pathname === '/'`, 'B.6 returned to / for Cmd+, check')
+    await spaNavigate('/hosts')
+    await waitFor(`location.pathname === '/hosts'`, 'B.6 returned to /hosts for Cmd+, check')
     await evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', metaKey: true, bubbles: true, cancelable: true }))`)
     await waitFor(`location.pathname === '/settings' || location.pathname.startsWith('/settings/')`, 'B.6 Cmd+, opens full-page settings in landscape phone')
     assert.equal(await evalJson(`Boolean(document.querySelector('.dialog.settings-modal'))`), false, '[844x390 B.6] Cmd+, in landscape phone opens full-page, not modal')
 
-    await spaNavigate('/')
+    await spaNavigate('/hosts')
     await waitFor(`document.querySelector('.wb-rail a[href="/settings"], .tabbar a[href="/settings"]')`, 'phone landscape settings entry click')
     await evalJson(`document.querySelector('.wb-rail a[href="/settings"], .tabbar a[href="/settings"]').click()`)
     await waitFor(`location.pathname === '/settings'`, 'phone landscape navigates to full-page /settings')
@@ -4337,8 +4337,8 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
 
     // Crossing 390x844 -> 820x1180 on /settings/account preserves unsaved display name draft
     await setViewport(390, 844, true)
-    await spaNavigate('/')
-    await waitFor(`location.pathname === '/'`, 'left settings before phone draft check')
+    await spaNavigate('/hosts')
+    await waitFor(`location.pathname === '/hosts'`, 'left settings before phone draft check')
     await spaNavigate('/settings/account')
     await waitFor(`document.querySelector('.page-settings #s-display')`, 'phone full-page account display input')
     await evalJson(`(() => {
@@ -4358,12 +4358,12 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
 
     // Reverse direction: desktop full-page /settings (1024x768) -> narrow (500x820) preserves unsaved draft
     await setViewport(1024, 768, false)
-    await spaNavigate('/')
-    await waitFor(`document.querySelector('.dialog .btn-danger') || location.pathname === '/'`, 'leave phone draft check')
+    await spaNavigate('/hosts')
+    await waitFor(`document.querySelector('.dialog .btn-danger') || location.pathname === '/hosts'`, 'leave phone draft check')
     const hasLeaveConfirm = await evalJson(`Boolean(document.querySelector('.dialog .btn-danger'))`)
     if (hasLeaveConfirm) {
       await evalJson(`document.querySelector('.dialog .btn-danger').click()`)
-      await waitFor(`location.pathname === '/'`, 'confirmed leaving unsaved phone settings')
+      await waitFor(`location.pathname === '/hosts'`, 'confirmed leaving unsaved phone settings')
     }
     await spaNavigate('/settings')
     await waitFor(`document.querySelector('.page-settings-desktop .sm-nav-item')`, 'desktop full-page settings workbench')
@@ -4410,11 +4410,11 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
 
     // Leave any unsaved desktop settings draft from earlier test cleanly first.
     await setViewport(1440, 900, false)
-    await spaNavigate('/')
-    await waitFor(`document.querySelector('.dialog .btn-danger') || location.pathname === '/'`, 'R7 leave previous draft')
+    await spaNavigate('/hosts')
+    await waitFor(`document.querySelector('.dialog .btn-danger') || location.pathname === '/hosts'`, 'R7 leave previous draft')
     if (await evalJson(`Boolean(document.querySelector('.dialog .btn-danger'))`)) {
       await evalJson(`document.querySelector('.dialog .btn-danger').click()`)
-      await waitFor(`location.pathname === '/'`, 'R7 confirmed leaving previous draft')
+      await waitFor(`location.pathname === '/hosts'`, 'R7 confirmed leaving previous draft')
     }
 
     const r7RailMatrix = [

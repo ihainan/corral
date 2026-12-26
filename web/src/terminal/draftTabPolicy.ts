@@ -173,7 +173,7 @@ export interface DraftTabSnapshot {
   hostId?: number
   sessionId?: string
   dir: string
-  kind: DraftAgentKind
+  kind?: DraftAgentKind
   modelChoice: string
   customModel: string
   effortChoice: string
@@ -193,8 +193,11 @@ export interface DraftTabSnapshot {
 // Creates a fresh draft tab snapshot (e.g., when clicking "+" after a launch).
 // Always starts in safe 'default' permission mode and never carries over a
 // high-risk auto-approve mode from a previous launch or draft.
+// Leaves `kind` undefined unless explicitly seeded so NewAgentDialog can honor
+// the host's remembered CLI tool on first mount while still restoring the
+// user's selected kind across subsequent tab-switch remounts.
 export function createFreshDraftState(seed?: Partial<DraftTabSnapshot>): DraftTabSnapshot {
-  const kind: DraftAgentKind = seed?.kind && isLaunchableAgentKind(seed.kind) ? seed.kind : 'claude'
+  const kind: DraftAgentKind | undefined = seed?.kind && isLaunchableAgentKind(seed.kind) ? seed.kind : undefined
   return {
     tabMode: seed?.tabMode === 'resume' ? 'resume' : 'new',
     hostId: seed?.hostId,
@@ -204,7 +207,7 @@ export function createFreshDraftState(seed?: Partial<DraftTabSnapshot>): DraftTa
     modelChoice: seed?.modelChoice ?? '',
     customModel: seed?.customModel ?? '',
     effortChoice: seed?.effortChoice ?? '',
-    permissionMode: getCliDraftCapabilities(kind).defaultPermissionMode,
+    permissionMode: getCliDraftCapabilities(kind ?? 'claude').defaultPermissionMode,
     worktree: false,
     worktreeBranch: '',
     agySandbox: false,

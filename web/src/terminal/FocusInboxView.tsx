@@ -247,49 +247,47 @@ export const FocusInboxView = memo(function FocusInboxView({
                         role="listitem"
                         className={'wb-inbox-card is-ask' + (isSelected ? ' is-selected' : '')}
                         aria-current={isSelected ? 'true' : undefined}
-                        onClick={() => handleCardClick(card)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault()
-                            handleCardClick(card)
-                          }
-                        }}
-                        tabIndex={0}
                       >
-                        <div className="wb-inbox-card-top">
-                          <span className="wb-inbox-card-ico">
-                            <AgentIcon program={card.program} size={15} bare />
-                          </span>
-                          <span className="wb-inbox-card-title">{card.title}</span>
-                        </div>
-                        <div className="wb-inbox-card-loc">
-                          <span>{card.hostName}</span>
-                          {dirShort && (
-                            <>
-                              <span aria-hidden="true"> · </span>
-                              <span className="wb-inbox-card-dir" title={card.cwd}>
-                                {dirShort}
-                              </span>
-                            </>
-                          )}
-                          {card.sourceLabel && (
-                            <>
-                              <span aria-hidden="true"> · </span>
-                              <span className="wb-inbox-card-src">{card.sourceLabel}</span>
-                            </>
-                          )}
-                        </div>
-                        {card.aggregatedChild && (
-                          <div className="wb-inbox-child-pill">
-                            <Sparkles size={12} aria-hidden="true" />
-                            <span>
-                              {card.aggregatedChild.count > 1
-                                ? t('inbox.childAskCount', { n: card.aggregatedChild.count })
-                                : t('inbox.childAskBadge', { title: card.aggregatedChild.title })}
+                        <button
+                          type="button"
+                          className="wb-inbox-card-main"
+                          onClick={() => handleCardClick(card)}
+                        >
+                          <span className="wb-inbox-card-top">
+                            <span className="wb-inbox-card-ico">
+                              <AgentIcon program={card.program} size={15} bare />
                             </span>
-                          </div>
-                        )}
-                        {card.askSummary && <div className="wb-inbox-card-summary">{card.askSummary}</div>}
+                            <span className="wb-inbox-card-title">{card.title}</span>
+                          </span>
+                          <span className="wb-inbox-card-loc">
+                            <span>{card.hostName}</span>
+                            {dirShort && (
+                              <>
+                                <span aria-hidden="true"> · </span>
+                                <span className="wb-inbox-card-dir" title={card.cwd}>
+                                  {dirShort}
+                                </span>
+                              </>
+                            )}
+                            {card.sourceLabel && (
+                              <>
+                                <span aria-hidden="true"> · </span>
+                                <span className="wb-inbox-card-src">{card.sourceLabel}</span>
+                              </>
+                            )}
+                          </span>
+                          {card.aggregatedChild && (
+                            <span className="wb-inbox-child-pill">
+                              <Sparkles size={12} aria-hidden="true" />
+                              <span>
+                                {card.aggregatedChild.count > 1
+                                  ? t('inbox.childAskCount', { n: card.aggregatedChild.count })
+                                  : t('inbox.childAskBadge', { title: card.aggregatedChild.title })}
+                              </span>
+                            </span>
+                          )}
+                          {card.askSummary && <span className="wb-inbox-card-summary">{card.askSummary}</span>}
+                        </button>
                       </div>
                     )
                   })}
@@ -325,20 +323,56 @@ export const FocusInboxView = memo(function FocusInboxView({
                         role="listitem"
                         className={'wb-inbox-card is-outcome' + (isSelected ? ' is-selected' : '')}
                         aria-current={isSelected ? 'true' : undefined}
-                        onClick={() => handleCardClick(card)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault()
-                            handleCardClick(card)
-                          }
-                        }}
-                        tabIndex={0}
                       >
-                        <div className="wb-inbox-card-top">
-                          <span className="wb-inbox-card-ico">
-                            <AgentIcon program={card.program} size={15} bare />
-                          </span>
-                          <span className="wb-inbox-card-title">{card.title}</span>
+                        <div className="wb-inbox-card-row">
+                          <button
+                            type="button"
+                            className="wb-inbox-card-main"
+                            onClick={() => handleCardClick(card)}
+                          >
+                            <span className="wb-inbox-card-top">
+                              <span className="wb-inbox-card-ico">
+                                <AgentIcon program={card.program} size={15} bare />
+                              </span>
+                              <span className="wb-inbox-card-title">{card.title}</span>
+                            </span>
+                            <span className="wb-inbox-card-loc">
+                              <span>{card.hostName}</span>
+                              {dirShort && (
+                                <>
+                                  <span aria-hidden="true"> · </span>
+                                  <span className="wb-inbox-card-dir" title={card.cwd}>
+                                    {dirShort}
+                                  </span>
+                                </>
+                              )}
+                              {card.sourceLabel && (
+                                <>
+                                  <span aria-hidden="true"> · </span>
+                                  <span className="wb-inbox-card-src">{card.sourceLabel}</span>
+                                </>
+                              )}
+                            </span>
+                            <span className="wb-inbox-card-foot">
+                              {card.gitLandedBadge && (
+                                <span className={'wb-inbox-git-pill is-' + card.gitLandedBadge.tone}>
+                                  <GitBranch size={11} aria-hidden="true" />
+                                  <span>{renderGitLandedLabel(card.gitLandedBadge)}</span>
+                                </span>
+                              )}
+                              {card.turnStats && (card.turnStats.added || card.turnStats.removed) ? (
+                                <span className="wb-inbox-diff-pill">
+                                  +{card.turnStats.added ?? 0} / -{card.turnStats.removed ?? 0}
+                                </span>
+                              ) : null}
+                              {card.since ? (
+                                <span className="wb-inbox-time">
+                                  <Clock size={11} aria-hidden="true" />
+                                  <span>{formatSnoozeTime(card.since)}</span>
+                                </span>
+                              ) : null}
+                            </span>
+                          </button>
                           <button
                             type="button"
                             className="wb-inbox-archive-btn"
@@ -348,42 +382,6 @@ export const FocusInboxView = memo(function FocusInboxView({
                             <Check size={12} aria-hidden="true" />
                             <span>{t('inbox.markOutcomeDone')}</span>
                           </button>
-                        </div>
-                        <div className="wb-inbox-card-loc">
-                          <span>{card.hostName}</span>
-                          {dirShort && (
-                            <>
-                              <span aria-hidden="true"> · </span>
-                              <span className="wb-inbox-card-dir" title={card.cwd}>
-                                {dirShort}
-                              </span>
-                            </>
-                          )}
-                          {card.sourceLabel && (
-                            <>
-                              <span aria-hidden="true"> · </span>
-                              <span className="wb-inbox-card-src">{card.sourceLabel}</span>
-                            </>
-                          )}
-                        </div>
-                        <div className="wb-inbox-card-foot">
-                          {card.gitLandedBadge && (
-                            <span className={'wb-inbox-git-pill is-' + card.gitLandedBadge.tone}>
-                              <GitBranch size={11} aria-hidden="true" />
-                              <span>{renderGitLandedLabel(card.gitLandedBadge)}</span>
-                            </span>
-                          )}
-                          {card.turnStats && (card.turnStats.added || card.turnStats.removed) ? (
-                            <span className="wb-inbox-diff-pill">
-                              +{card.turnStats.added ?? 0} / -{card.turnStats.removed ?? 0}
-                            </span>
-                          ) : null}
-                          {card.since ? (
-                            <span className="wb-inbox-time">
-                              <Clock size={11} aria-hidden="true" />
-                              <span>{formatSnoozeTime(card.since)}</span>
-                            </span>
-                          ) : null}
                         </div>
                       </div>
                     )
