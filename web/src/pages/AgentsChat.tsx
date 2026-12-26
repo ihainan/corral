@@ -1196,8 +1196,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           const updated = mapWorkspaceTabs(res.state, (x) => (x.id === syncedTab.id ? syncedTab : x))
           if (updated.changed) putWorkspace(updated.state)
         }
+        const hasUrlQuery = typeof location !== 'undefined' ? Boolean(location.search) : true
         const sameFront =
           !res.changed &&
+          hasUrlQuery &&
           !pick?.explicit &&
           (pick?.key
             ? pick.key === e.key
