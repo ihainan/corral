@@ -40,6 +40,7 @@ import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePre
 import { isAgentsWorkbenchPath, primaryNavHref } from '../routePolicy'
 import { ColdStartHostCard } from '../components/ColdStartHostCard'
 import { createFreshDraftState, isDraftTabKey, makeDraftTabKey, type DraftTabSnapshot } from '../terminal/draftTabPolicy'
+import { shouldShowMobileNewAgentFab } from '../terminal/mobileRoundTripPolicy'
 import { local } from '../storage'
 import { CLOSE_MENUS, Confirm, copyText, Dialog, Menu, useToast, type MenuItem, type ToastAction } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
@@ -1536,7 +1537,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }, [])
   const paletteActRef = useRef<(a: PaletteAction) => void>(() => {})
   paletteActRef.current = (a) => {
-    if (!activeRef.current || stack) return
+    if (!activeRef.current) return
+    if (a.type === 'open-draft-tab') {
+      if (stack) {
+        askNewAgent()
+      } else {
+        openDraftTab()
+      }
+      return
+    }
+    if (stack) return
     const ws = workspaceRef.current
     if (a.type === 'step-tab') {
       const g = getFocusedGroup(ws)
@@ -5112,6 +5122,21 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           {phoneHeaderBar}
           {banners}
           <div className="term-body">{phoneBody}</div>
+          {shouldShowMobileNewAgentFab({
+            isPhone: stack,
+            screen,
+            isColdStart: emptyHostsLoaded && emptyHosts.length === 0 && displayEntries.length === 0,
+          }) && (
+            <button
+              type="button"
+              className="agents-phone-fab"
+              onClick={() => askNewAgent()}
+              aria-label={t('newAgent.title')}
+              title={t('newAgent.title')}
+            >
+              <Plus size={22} strokeWidth={2} aria-hidden="true" />
+            </button>
+          )}
           {screen === 'list' && <PhoneTabBar active="agents" />}
         </>
       ) : (

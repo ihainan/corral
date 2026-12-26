@@ -29,6 +29,7 @@ import {
   OctagonX,
   Palette as PaletteIcon,
   PanelLeft,
+  PanelRight,
   Pin,
   PinOff,
   Plus,
@@ -63,6 +64,7 @@ import { AgentIcon } from './terminal/agentIcons'
 import { askNewAgent } from './terminal/newAgent'
 import { buildTerminalNewAgentAsk, NEW_AGENT_KEY } from './terminal/newAgentPolicy'
 import { openSettingsModal } from './pages/settingsModal'
+import { openAdHocTerminalDialog } from './components/AdHocTerminalDialog'
 import { OPEN_PICKER, readFront, readTabs, readWorkspace } from './pages/agentTabs'
 import { flattenWorkspaceTabs } from './terminal/agentTabPolicy'
 import { toggleConvoSidebar } from './terminal/Conversation'
@@ -569,6 +571,15 @@ function Palette({
           run: () => dispatchPaletteAction({ type: 'find-in-convo', targetKey: currentAgentKey ?? undefined }),
         })
         pushCmd({
+          key: 'c toggle-dock',
+          icon: <PanelRight size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.toggleDock'),
+          sub: catConvo,
+          keywords: 'dock right panel context auxiliary toggle 辅助 面板 右侧 展开 收起',
+          contextBoost: 0,
+          run: () => dispatchPaletteAction({ type: 'toggle-dock', targetKey: currentAgentKey ?? undefined }),
+        })
+        pushCmd({
           key: 'c files',
           icon: <FolderOpen size={15} strokeWidth={1.75} aria-hidden="true" />,
           title: t('palette.openFiles'),
@@ -858,6 +869,58 @@ function Palette({
       }
 
       // 4. Global & context-boosted core commands
+      pushCmd({
+        key: 'c wb-inbox',
+        icon: <Bot size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.switchToInbox'),
+        sub: catView,
+        badge: prefs.sidebarView === 'inbox' ? 'current' : undefined,
+        keywords: 'focus inbox view switch 聚焦 收件箱 视图 切换',
+        contextBoost: context === 'agents-list' || context === 'agent-convo' ? 0 : 1,
+        run: () => {
+          setPrefs({ sidebarView: 'inbox' })
+          if (!isAgentsPage) navigate(primaryNavHref('agents', getPrefs().defaultHome))
+        },
+      })
+      pushCmd({
+        key: 'c wb-tree',
+        icon: <Server size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.switchToTree'),
+        sub: catView,
+        badge: prefs.sidebarView !== 'inbox' ? 'current' : undefined,
+        keywords: 'host project tree view switch 主机 项目树 视图 切换',
+        contextBoost: context === 'agents-list' || context === 'agent-convo' ? 0 : 1,
+        run: () => {
+          setPrefs({ sidebarView: 'tree' })
+          if (!isAgentsPage) navigate(primaryNavHref('agents', getPrefs().defaultHome))
+        },
+      })
+      pushCmd({
+        key: 'c wb-draft-tab',
+        icon: <Plus size={15} aria-hidden="true" />,
+        title: t('palette.newDraftTab'),
+        sub: catConvo,
+        keywords: 'new blank conversation draft tab 新建 空白 对话 标签',
+        contextBoost: context === 'agents-list' || context === 'agent-convo' ? 0 : 1,
+        run: () => {
+          if (isAgentsPage) {
+            dispatchPaletteAction({ type: 'open-draft-tab' })
+          } else {
+            navigate(primaryNavHref('agents', getPrefs().defaultHome), false, null, false, () =>
+              queuePendingPaletteAction({ type: 'open-draft-tab' }),
+            )
+          }
+        },
+      })
+      pushCmd({
+        key: 'c adhoc-term',
+        icon: <SquareTerminal size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.openAdhocTerminal'),
+        sub: catTerm,
+        keywords: 'adhoc temporary standalone ssh terminal 独立 临时 终端',
+        contextBoost: context === 'terminal' ? 0 : 1,
+        run: () => openAdHocTerminalDialog(),
+      })
       pushCmd({
         key: 'c new',
         icon: <Plus size={15} aria-hidden="true" />,
@@ -1305,6 +1368,7 @@ function Palette({
     hasMultiTabs,
     hasMultiGroupTabs,
     prefs.theme,
+    prefs.sidebarView,
     railShortcut,
     boot.recordings,
     boot.forwarding,

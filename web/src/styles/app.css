@@ -410,6 +410,65 @@ html.has-corrald-banner .wb-rail { padding-top: 8px; }
 .wb-quota.is-stale { opacity: 0.6; }
 .wb-quota-win.is-warn { color: var(--wb-warn, var(--warn)); }
 .wb-quota-win.is-danger { color: var(--wb-danger, var(--danger)); font-weight: 500; }
+.wb-quota.is-warn .wb-quota-win-quiet { color: var(--wb-warn, var(--warn)); }
+.wb-quota.is-danger .wb-quota-win-quiet { color: var(--wb-danger, var(--danger)); font-weight: 500; }
+.wb-quota-win-quiet { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.wb-quota-wrap { position: relative; display: inline-flex; align-items: center; }
+.wb-quota-pop {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 40;
+  width: 280px;
+  max-width: calc(100vw - 24px);
+  padding: 12px;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+}
+.wb-quota-pop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.wb-quota-pop-title { font-size: var(--fs-sm); line-height: var(--lh-sm); font-weight: 600; color: var(--fg); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wb-quota-pop-acts { display: inline-flex; align-items: center; gap: 8px; flex: none; font-size: var(--fs-xs); line-height: var(--lh-xs); }
+.wb-quota-pop-rows { display: flex; flex-direction: column; gap: 10px; }
+.wb-quota-pop-row { display: flex; flex-direction: column; gap: 4px; }
+.wb-quota-pop-row-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-xs); line-height: var(--lh-xs); }
+.wb-quota-pop-name { color: var(--fg-2); font-weight: 500; }
+.wb-quota-pop-pct { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
+.wb-quota-pop-row.is-warn .wb-quota-pop-pct { color: var(--warn); }
+.wb-quota-pop-row.is-danger .wb-quota-pop-pct { color: var(--danger); }
+.wb-quota-pop-track { height: 6px; border-radius: 999px; background: var(--bg-2); overflow: hidden; }
+.wb-quota-pop-fill { height: 100%; border-radius: 999px; background: var(--accent); }
+.wb-quota-pop-row.is-warn .wb-quota-pop-fill { background: var(--warn); }
+.wb-quota-pop-row.is-danger .wb-quota-pop-fill { background: var(--danger); }
+.wb-quota-pop-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-2xs); line-height: var(--lh-2xs); color: var(--fg-3); }
+.wb-quota-pop-fc { font-size: var(--fs-2xs); line-height: var(--lh-2xs); color: var(--fg-3); }
+
+.mobile-terminals-page { padding-bottom: 64px; }
+.mobile-term-sec { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
+.mobile-term-sec-head { margin: 0; font-size: var(--fs-xs); line-height: var(--lh-xs); font-weight: 600; color: var(--fg-3); }
+.mobile-term-list { display: flex; flex-direction: column; gap: 8px; }
+.mobile-term-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+}
+.mobile-term-row:active { background: var(--bg-2); }
+.mobile-term-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.mobile-term-row-title { font-size: var(--fs-sm); line-height: var(--lh-sm); font-weight: 500; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mobile-term-row-sub { font-size: var(--fs-xs); line-height: var(--lh-xs); color: var(--fg-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mobile-term-badge { flex: none; padding: 2px 8px; border-radius: 999px; background: var(--bg-2); color: var(--fg-2); font-size: var(--fs-2xs); line-height: var(--lh-2xs); font-weight: 500; }
+.mobile-term-adhoc-btn { width: 100%; justify-content: center; gap: 8px; min-height: 44px; }
 .wb-via {
   text-decoration: underline; text-decoration-style: dashed; text-underline-offset: 3px;
   text-decoration-thickness: 1px;

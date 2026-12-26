@@ -2,9 +2,10 @@ import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, X } from 'lucide-react'
+import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, ExternalLink, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, X } from 'lucide-react'
 import { effortName, getI18nRev, getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
-import { api, authGen, errorText, onAuthChange } from '../api'
+import { api, authGen, errorText, onAuthChange, type Forward } from '../api'
+import { useSession } from '../app'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/settingsModal'
 import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind } from './subscriptions'
@@ -20,7 +21,7 @@ import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countB
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
 import { Confirm, copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { placePopoverLeft, shouldCloseOnScroll, type PopoverSide } from '../components/popoverScroll'
-import { AppLink } from '../components/AppLink'
+import { AppLink, openInNewTab } from '../components/AppLink'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
 import { saveFile } from '../saveFile'
@@ -38,6 +39,8 @@ import { Hunks } from './hunks'
 import { ChangesView, type ChangesAgainst, type ChangesReviewSend } from './changesView'
 import { SideQuestion } from './sideQuestion'
 import { Dock, dockKept, keepDock, shouldConfirmDockClose, type DockSink, type DockTab, type FilesAsk } from './dock'
+import { extractAllTurnEdits, type ThreeScopeAgainst } from './threeScopeDiffPolicy'
+import { canShowInlineTerminalToggle } from './mobileRoundTripPolicy'
 import { useSubConvo } from './subagent'
 import { advanceSubagentTrail, supportsSubScan, useSubScan, type SubScanAgent } from './subscan'
 import { deduplicateSubagentTools, isPureSubagentWorkGroup, isSubagentDispatchTool, isSubBatchExpanded, setSubBatchExpanded, subBatchExpandKey, summarizeDispatchedSubagents } from './subagentSummary'
@@ -834,7 +837,14 @@ export function ConversationView({
     window.addEventListener(TERM_VIEWS_EVENT, again)
     return () => window.removeEventListener(TERM_VIEWS_EVENT, again)
   }, [])
-  const canTermView = !!dockTerminal?.can && !!viewOf && !!convo.of && (wbW || viewW) >= TERM_VIEW_MIN
+  const canTermView = canShowInlineTerminalToggle({
+    canDockTerminal: !!dockTerminal?.can,
+    hasViewOf: !!viewOf,
+    hasConvoOf: !!convo.of,
+    splitShown: false,
+  })
+  void TERM_VIEW_MIN
+  void wbW
   const termShown = canTermView && termViews.includes(viewOf!)
   const termShownNow = useRef(termShown)
   termShownNow.current = termShown
@@ -1303,9 +1313,14 @@ export function ConversationView({
   const [subs, setSubs] = useState<Sub[] | null>(null)
   const subsNow = useRef<Sub[] | null>(subs) // (a subagent's conversation, or a command's, in front: the thread's keys are not the thread's)
   subsNow.current = subs ?? (bgCmd ? [] : null)
+  const dockOpenTurnRef = useRef<((key: string, path?: string) => boolean) | null>(null)
   const show = useCallback((key: string, path?: string) => {
     setSubs(null)
     setBgCmd(null)
+    if (dockOpenTurnRef.current?.(key, path)) {
+      setChanges(null)
+      return
+    }
     setChanges({ key, path })
   }, [])
   const unshow = useCallback(() => setChanges(null), [])
@@ -3057,7 +3072,8 @@ export function ConversationView({
   const [confirmCloseDock, setConfirmCloseDock] = useState(false)
   const [dockTab, setDockTabState] = useState<DockTab>(() => dockKept().tab)
   const [dockW, setDockWState] = useState(() => dockKept().width)
-  const [dockStart, setDockStart] = useState<{ against: ChangesAgainst; base?: string; n: number } | undefined>()
+  const [dockStart, setDockStart] = useState<{ against: ThreeScopeAgainst; base?: string; turnKey?: string; focusPath?: string; n: number } | undefined>()
+  const dockTurnEdits = useMemo(() => extractAllTurnEdits(list, dockStart?.turnKey), [list, dockStart?.turnKey])
   // (Over the whole of the thread's column, for a screen wider than the dock: kept, as the dock's being open is — for
   // every agent, and when it is shut and opened again; only its own button, or Esc, takes it back. Doc item 39, 11-24.)
   // (Read as each agent comes in, not said live to the other conversation of a split: expanded there, the
@@ -3141,6 +3157,13 @@ export function ConversationView({
   const setDockW = (v: number) => {
     setDockWState(v)
     keepDock({ width: v })
+  }
+  dockOpenTurnRef.current = (key: string, path?: string) => {
+    if (!dockHere) return false
+    setDockStart({ against: 'turn', turnKey: key, focusPath: path, n: ++dockTaps })
+    setDockTab('changes')
+    setDockOpen(true)
+    return true
   }
   useEffectOnChange(() => {
     setGitChanges(null)
@@ -3699,7 +3722,12 @@ export function ConversationView({
   const paletteActionRef = useRef<(a: PaletteAction) => void>(() => {})
   paletteActionRef.current = (a) => {
     if (a.type === 'open-dock') toggleDockPanel(a.tab, !!a.toggle)
-    else if (a.type === 'toggle-term-view') {
+    else if (a.type === 'toggle-dock') {
+      if (dockHere) {
+        if (dockOpen) requestCloseDock()
+        else setDockOpen(true)
+      }
+    } else if (a.type === 'toggle-term-view') {
       if (canTermView) termToggle.current()
     } else if (a.type === 'find-in-convo') {
       setTurnsShown(false)
@@ -4246,6 +4274,7 @@ export function ConversationView({
               </button>
             )
           })()}
+          {agent?.hostId && agent.hostId > 0 && <HostPortForwardChip hostId={agent.hostId} active={active} />}
           {canTermView && !splitShown && (
             <div className="convo-viewseg" role="radiogroup" aria-label={t('convo.view.label')}>
               {([false, true] as const).map((on) => (
@@ -5026,6 +5055,21 @@ export function ConversationView({
           tab={dockTab}
           onTab={setDockTab}
           info={sessionCardData ? { data: sessionCardData, acts: sessionCardActs, quota: dockCardQuota } : undefined}
+          turnEdits={dockTurnEdits}
+          terminal={
+            dockTerminal
+              ? {
+                  can: dockTerminal.can,
+                  agent: convo.bind?.agent,
+                  who: convo.bind?.agent === 'claude' ? 'Claude Code' : agentName(convo.bind?.agent),
+                  letters: dockTerminal.letters,
+                  press: dockTerminal.press,
+                  onSettled: dockTerminal.onSettled ?? convo.refresh,
+                  onInput: dockTerminal.onInput,
+                  onFull: dockTerminal.onFull,
+                }
+              : undefined
+          }
           start={dockStart}
           ask={filesAsk}
           onInsert={(p) => dockSink?.insert(p)}
@@ -7727,6 +7771,125 @@ function QuotaSection({ quota, where, passive = false, active = true }: { quota?
 }
 
 // How a window's use is coloured, wherever it is shown (the details' bars, the status bar).
+const FORWARDS_CACHE_TTL_MS = 30_000
+let forwardsCache: { at: number; items: Forward[] } | null = null
+let forwardsInFlight: Promise<Forward[]> | null = null
+onAuthChange(() => {
+  forwardsCache = null
+  forwardsInFlight = null
+})
+
+function fetchForwardsCached(): Promise<Forward[]> {
+  if (forwardsCache && Date.now() - forwardsCache.at < FORWARDS_CACHE_TTL_MS) {
+    return Promise.resolve(forwardsCache.items)
+  }
+  forwardsInFlight ??= api<Forward[]>('GET', '/api/forwards', undefined, { timeoutMs: 12000 })
+    .then((list) => {
+      const items = Array.isArray(list) ? list : []
+      forwardsCache = { at: Date.now(), items }
+      return items
+    })
+    .catch(() => forwardsCache?.items ?? [])
+    .finally(() => {
+      forwardsInFlight = null
+    })
+  return forwardsInFlight
+}
+
+function HostPortForwardChip({ hostId, active }: { hostId: number; active: boolean }) {
+  const { boot } = useSession()
+  const [list, setList] = useState<Forward[]>(() => (forwardsCache?.items ?? []).filter((f) => f.host_id === hostId))
+  const [popOpen, setPopOpen] = useState(false)
+  const wrapRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!boot?.forwarding || !active || hostId <= 0) return
+    let live = true
+    const load = () => {
+      if (document.hidden) return
+      void fetchForwardsCached().then((all) => {
+        if (!live) return
+        setList(all.filter((f) => f.host_id === hostId))
+      })
+    }
+    load()
+    window.addEventListener('focus', load)
+    return () => {
+      live = false
+      window.removeEventListener('focus', load)
+    }
+  }, [boot?.forwarding, hostId, active])
+
+  useEffect(() => {
+    if (!popOpen) return
+    const onDown = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setPopOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPopOpen(false)
+    }
+    window.addEventListener('pointerdown', onDown, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [popOpen])
+
+  if (!boot?.forwarding || list.length === 0) return null
+  const first = list[0]
+  if (list.length === 1) {
+    return (
+      <button
+        type="button"
+        className="convo-port-chip"
+        onClick={() => openInNewTab(first.url)}
+        title={t('ports.openPreview', { port: first.port })}
+        aria-label={t('ports.openPreview', { port: first.port })}
+      >
+        <span>:{first.port}</span>
+        <ExternalLink size={12} strokeWidth={1.75} aria-hidden="true" />
+      </button>
+    )
+  }
+  return (
+    <div className="convo-port-chip-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className="convo-port-chip"
+        aria-haspopup="menu"
+        aria-expanded={popOpen}
+        onClick={() => setPopOpen((v) => !v)}
+        title={t('ports.multiPreview', { n: list.length })}
+      >
+        <span>
+          :{first.port} +{list.length - 1}
+        </span>
+        <ExternalLink size={12} strokeWidth={1.75} aria-hidden="true" />
+      </button>
+      {popOpen && (
+        <div className="convo-port-pop" role="menu" aria-label={t('ports.title')}>
+          {list.map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              role="menuitem"
+              className="convo-port-pop-item"
+              onClick={() => {
+                setPopOpen(false)
+                openInNewTab(f.url)
+              }}
+            >
+              <span>:{f.port}</span>
+              <ExternalLink size={13} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
 const quotaTone = (used: number) => (used >= 95 ? ' is-danger' : used >= 80 ? ' is-warn' : '')
 
 // The quota on the workbench's status bar: the two windows' use, short,
@@ -7742,6 +7905,24 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
   const key = codex ? '' : of.sid + ' ' + of.session + (of.agent ? ' ' + of.agent : '')
   const hostId = codex ? undefined : of.hostId
   const [seen, setSeen] = useState(() => (key ? quotaSeen.get(key) : undefined))
+  const [popOpen, setPopOpen] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  useEffect(() => {
+    if (!popOpen) return
+    const onDown = (e: PointerEvent) => {
+      const tgt = e.target instanceof Element ? e.target : null
+      if (!tgt?.closest('.wb-quota-wrap')) setPopOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPopOpen(false)
+    }
+    document.addEventListener('pointerdown', onDown, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [popOpen])
   useEffect(() => {
     if (codex || !key) return
     const seeded = registerQuotaKeyMeta(key, {
@@ -7888,16 +8069,20 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     const tone = isExpired ? '' : effectiveWindowTone(baseTone, fc)
     const fcText = isExpired ? null : formatForecastSummary(fc, now, lang)
     const pct = Math.round(used)
+    const remainingPct = isExpired ? 100 : Math.max(0, Math.min(100, 100 - pct))
     const usedText = isExpired
       ? t(kind === 'five_hour' ? 'wb.quotaResetFiveHour' : 'wb.quotaResetWeekly')
       : t(kind === 'five_hour' ? 'wb.quotaUsedFiveHour' : 'wb.quotaUsedWeekly', { n: pct })
+    const remainingText = t(kind === 'five_hour' ? 'wb.quotaRemainingFiveHour' : 'wb.quotaRemainingWeekly', { n: remainingPct })
     const resetText = !isExpired && end > now ? t('wb.quotaResetsIn', { d: untilShort(end - now) }) : ''
-    return { name, kind, used, pct, end, tone, fcText, usedText, resetText, groupName }
+    return { name, kind, used, pct, remainingPct, isExpired, end, tone, fcText, usedText, remainingText, resetText, groupName }
   })
+  const primaryWin = winViews[0]
   const agentProgram = codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'antigravity' : 'claude'
   const agentName = agentProgram === 'codex' ? 'Codex' : agentProgram === 'antigravity' ? 'Antigravity' : 'Claude'
   const ariaSummary = [
     agentName,
+    primaryWin.remainingText,
     ...winViews.map(({ usedText, resetText }) => (resetText ? `${usedText} · ${resetText}` : usedText)),
   ].join(' · ')
   const title = [
@@ -7910,28 +8095,73 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     }),
     [at ? t('wb.quotaAt', { at: quotaClock(at) }) : '', failed ? t('quota.failed') : ''].filter(Boolean).join(' · '),
   ].filter(Boolean).join('\n')
+  const refreshNow = () => {
+    if (codex || refreshing || !key) return
+    setRefreshing(true)
+    void askQuota(of.sid, of.session, key, of.agent, false)
+      .then((v) => {
+        setSeen(v)
+        if (of.agent === 'agy' && v.q !== 'failed' && v.q.known && !v.q.read_failed && v.q.updated_at && hostId && hostId > 0) {
+          emitSubscriptionQuotaSync({
+            provider: 'agy',
+            host_id: hostId,
+            updated_at: v.q.updated_at,
+            quota: v.q,
+          })
+        }
+      })
+      .finally(() => setRefreshing(false))
+  }
   return (
-    <StatusItem title={title} ariaLabel={ariaSummary} onClick={() => openSettingsModal('subscriptions')}>
-      <span className={'wb-quota' + (failed ? ' is-stale' : '')}>
-        <span className="wb-quota-label">
-          <AgentIcon program={agentProgram} size={12} bare />
-          <span className="wb-quota-agent-name">{agentName}</span>
-          <span className="wb-quota-agent-sep" aria-hidden="true">·</span>
+    <span className="wb-quota-wrap">
+      <StatusItem title={title} ariaLabel={ariaSummary} onClick={() => setPopOpen((v) => !v)}>
+        <span className={'wb-quota' + (failed ? ' is-stale' : '') + (primaryWin.tone ? ' is-' + primaryWin.tone : '')}>
+          <span className="wb-quota-win-quiet">{primaryWin.remainingText}</span>
         </span>
-        {winViews.map(({ name, usedText, resetText, tone }, idx) => (
-          <span key={name} className={'wb-quota-win' + (tone ? ' is-' + tone : '')}>
-            {idx > 0 && <span className="wb-quota-win-sep" aria-hidden="true">·</span>}
-            <span>{usedText}</span>
-            {resetText && (
-              <span className="wb-quota-until">
-                <span aria-hidden="true">·</span>
-                <span>{resetText}</span>
-              </span>
-            )}
-          </span>
-        ))}
-      </span>
-    </StatusItem>
+      </StatusItem>
+      {popOpen && (
+        <div className="wb-quota-pop" role="dialog" aria-label={quotaTitleText(t('quota.title'), shown?.plan)}>
+          <div className="wb-quota-pop-head">
+            <span className="wb-quota-pop-title">{quotaTitleText(agentName, shown?.plan)}</span>
+            <div className="wb-quota-pop-acts">
+              {!codex && (
+                <button type="button" className="link-btn" disabled={refreshing} onClick={refreshNow}>
+                  {refreshing ? t('common.loading') : t('preview.reload')}
+                </button>
+              )}
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => {
+                  setPopOpen(false)
+                  openSettingsModal('subscriptions')
+                }}
+              >
+                {t('nav.subscriptions')}
+              </button>
+            </div>
+          </div>
+          <div className="wb-quota-pop-rows">
+            {winViews.map(({ name, pct, remainingText, usedText, resetText, tone, fcText, groupName }) => (
+              <div key={name} className={'wb-quota-pop-row' + (tone ? ' is-' + tone : '')}>
+                <div className="wb-quota-pop-row-top">
+                  <span className="wb-quota-pop-name">{groupName ? `${t(name)} (${groupName})` : t(name)}</span>
+                  <span className="wb-quota-pop-pct">{remainingText}</span>
+                </div>
+                <div className="wb-quota-pop-track" aria-hidden="true">
+                  <div className="wb-quota-pop-fill" style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} />
+                </div>
+                <div className="wb-quota-pop-meta">
+                  <span>{usedText}</span>
+                  {resetText && <span>{resetText}</span>}
+                </div>
+                {fcText && <div className="wb-quota-pop-fc">{fcText}</div>}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </span>
   )
 }
 

@@ -15,6 +15,16 @@ import { chromeVars, darkTheme } from './themes'
 import type { PanelLive } from './PanelWindow'
 import { PanelTouchKeys } from './panelTouchKeys'
 import { classifyPaneWsMessage } from './paneWsMsg'
+import {
+  applyPaneLeaseEvent,
+  canTransmitPaneAction,
+  describePaneLeaseBanner,
+  initialPaneLease,
+  isTerminalAutoReplyPayload,
+  shouldRequestReadonlyOnConnect,
+  type PaneLeaseEvent,
+  type PaneLeaseSnapshot,
+} from './paneLeasePolicy'
 import { handleTerminalCopyShortcut } from './copyShortcut'
 import { fitToEdge } from './fit'
 import { terminalCtrlEnterBytes } from './sendNowKeys'
@@ -37,15 +47,16 @@ const PANEL_THEME = {
 }
 
 // Live single-pane terminal backed by GET /api/sessions/{id}/pane-ws
-// (`herdr terminal attach <terminal_id> --takeover`). Gives Chat Mode's dock
-// and inline terminal panels the same WebSocket + PTY interactivity as the
-// full CLI terminal without changing herdr's focused workspace or layout.
+// (`herdr terminal attach <terminal_id> --takeover`). Multiplexed across
+// concurrent viewers with a 5-state single-controller lease and strict
+// read-only auto-reply / input / resize isolation.
 export function PaneTerminal({
   sid,
   pane,
   agent,
   active,
   visible = true,
+  initialReadonly = false,
   live,
   fullAction,
   backToCard,
@@ -59,6 +70,8 @@ export function PaneTerminal({
   active: boolean
   /** Explicit layout visibility decoupled from keyboard focus `active`. */
   visible?: boolean
+  /** Start attached as a passive read-only viewer without stealing control. */
+  initialReadonly?: boolean
   live?: PanelLive
   fullAction?: () => void
   backToCard?: () => void
@@ -68,8 +81,6 @@ export function PaneTerminal({
 }) {
   const prefs = usePrefs()
   const toast = useToast()
-  // (The main view's colours follow the user's terminal scheme; inline panels
-  // also honour dark terminal schemes so padding and viewport match the pane.)
   const currentScheme = termScheme()
   const mainScheme = live?.main ? currentScheme : currentScheme.dark ? currentScheme : null
   const schemeId = mainScheme ? mainScheme.id : ''
@@ -79,9 +90,22 @@ export function PaneTerminal({
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
   const [status, setStatus] = useState<'connecting' | 'open' | 'closed' | 'channels_busy'>('connecting')
+  const [leaseState, setLeaseState] = useState<PaneLeaseSnapshot>(() => initialPaneLease(active && visible))
   const [taking, setTaking] = useState(false)
   const [connSeq, setConnSeq] = useState(0)
   const [blankTrim, setBlankTrim] = useState<{ topPx: number; clipHeight?: number }>({ topPx: 0 })
+
+  const leaseRef = useRef<PaneLeaseSnapshot>(leaseState)
+  const priorLeaseBeforeConnectRef = useRef<PaneLeaseSnapshot['lease']>('connecting')
+  const explicitTakeoverNextRef = useRef(false)
+
+  const dispatchLease = useCallback((ev: PaneLeaseEvent) => {
+    setLeaseState((prev) => {
+      const next = applyPaneLeaseEvent(prev, ev)
+      leaseRef.current = next
+      return next
+    })
+  }, [])
 
   const onSettledRef = useRef(onSettled)
   onSettledRef.current = onSettled
@@ -105,6 +129,10 @@ export function PaneTerminal({
   const appliedPrefsRef = useRef<{ fontSize: number; optionIsMeta: boolean; schemeId: string } | null>(null)
   const settleTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
 
+  useEffect(() => {
+    dispatchLease({ type: 'tab_active', active: active && visible })
+  }, [active, visible, dispatchLease])
+
   const syncFit = useCallback((sendResize: boolean) => {
     if (!visibleRef.current) return
     const el = hostRef.current
@@ -116,7 +144,7 @@ export function PaneTerminal({
       if (dims && dims.cols > 0 && dims.rows > 0 && (dims.cols !== term.cols || dims.rows !== term.rows)) {
         term.resize(dims.cols, dims.rows)
       }
-      if (sendResize) {
+      if (sendResize && canTransmitPaneAction(leaseRef.current, 'resize')) {
         const ws = wsRef.current
         const next: TermDims = { cols: term.cols, rows: term.rows }
         if (ws && ws.readyState === WebSocket.OPEN && shouldResizePty(lastSentSizeRef.current, next)) {
@@ -136,18 +164,49 @@ export function PaneTerminal({
 
   const sendBytes = useCallback(
     (s: string) => {
+      if (!s) return
+      const actionKind = isTerminalAutoReplyPayload(s) ? 'auto_reply' : 'input'
+      if (!canTransmitPaneAction(leaseRef.current, actionKind)) return
       const ws = wsRef.current
       if (!ws || ws.readyState !== WebSocket.OPEN) return
       const encoded = new TextEncoder().encode(s)
       for (let off = 0; off < encoded.byteLength; off += MAX_INPUT_CHUNK) {
         ws.send(encoded.subarray(off, Math.min(off + MAX_INPUT_CHUNK, encoded.byteLength)))
       }
-      if (s.includes('\r') || s.includes('\x1b') || s.includes('\x03') || s.includes('\x7f') || s.includes('\x18\x13') || (s.length === 1 && /^[1-9yYnN ]$/.test(s))) scheduleSettle()
+      if (actionKind === 'input' && (s.includes('\r') || s.includes('\x1b') || s.includes('\x03') || s.includes('\x7f') || s.includes('\x18\x13') || (s.length === 1 && /^[1-9yYnN ]$/.test(s)))) scheduleSettle()
     },
     [scheduleSettle],
   )
   const sendBytesRef = useRef(sendBytes)
   sendBytesRef.current = sendBytes
+
+  const requestTakeover = useCallback(() => {
+    const ws = wsRef.current
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      explicitTakeoverNextRef.current = true
+      termRef.current?.reset()
+      setConnSeq((n) => n + 1)
+      return
+    }
+    const term = termRef.current
+    const cols = term?.cols ?? 80
+    const rows = term?.rows ?? 24
+    lastSentSizeRef.current = { cols, rows }
+    ws.send(JSON.stringify({ t: 'takeover', cols, rows }))
+    term?.focus()
+  }, [])
+
+  const requestRelease = useCallback(() => {
+    const ws = wsRef.current
+    if (!ws || ws.readyState !== WebSocket.OPEN) return
+    ws.send(JSON.stringify({ t: 'release' }))
+  }, [])
+
+  const requestReconnect = useCallback(() => {
+    priorLeaseBeforeConnectRef.current = leaseRef.current.lease
+    termRef.current?.reset()
+    setConnSeq((n) => n + 1)
+  }, [])
 
   useEffect(() => () => clearTimeout(settleTimer.current), [])
   useEffect(() => {
@@ -213,6 +272,17 @@ export function PaneTerminal({
       ) {
         return false
       }
+      if (e.type === 'keydown' && liveRef.current && e.key === 'F6' && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        e.preventDefault()
+        e.stopPropagation()
+        if (liveRef.current.onLeave) liveRef.current.onLeave()
+        else el.closest('.convo-panelwin')?.querySelector<HTMLElement>('.convo-panelwin-head button')?.focus()
+        return false
+      }
+      // Strictly block all keyboard input in non-controller states (readonly/replaced/connecting/closed).
+      if (!canTransmitPaneAction(leaseRef.current, 'input')) {
+        return false
+      }
       if (e.type === 'keydown' && !e.isComposing) {
         const sendNowBytes = terminalCtrlEnterBytes({
           key: e.key,
@@ -238,32 +308,49 @@ export function PaneTerminal({
         sendBytesRef.current('\x1b\r')
         return false
       }
-      if (e.type === 'keydown' && liveRef.current && e.key === 'F6' && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
-        e.preventDefault()
-        e.stopPropagation()
-        if (liveRef.current.onLeave) liveRef.current.onLeave()
-        else el.closest('.convo-panelwin')?.querySelector<HTMLElement>('.convo-panelwin-head button')?.focus()
-        return false
-      }
       keyGate.arm(e)
       return true
     })
 
     const dataSub = term.onData((data) => {
-      if (data && keyGate.consume()) onInputRef.current?.()
+      if (!data) return
+      const isAuto = isTerminalAutoReplyPayload(data)
+      if (!canTransmitPaneAction(leaseRef.current, isAuto ? 'auto_reply' : 'input')) {
+        keyGate.reset()
+        return
+      }
+      if (!isAuto && keyGate.consume()) onInputRef.current?.()
       sendBytesRef.current(data)
     })
-    // Embedded pane terminals never allow remote OSC 52 clipboard reads or writes.
+    // Embedded pane terminals never allow remote OSC 52 clipboard reads or writes,
+    // and suppress OSC 4/10/11/12 colour queries whenever this viewer is not the active controller.
     const osc52Sub = term.parser.registerOscHandler(52, () => true)
+    const blockColorQueryIfReadonly = () => !canTransmitPaneAction(leaseRef.current, 'auto_reply')
+    const osc4Sub = term.parser.registerOscHandler(4, blockColorQueryIfReadonly)
+    const osc10Sub = term.parser.registerOscHandler(10, blockColorQueryIfReadonly)
+    const osc11Sub = term.parser.registerOscHandler(11, blockColorQueryIfReadonly)
+    const osc12Sub = term.parser.registerOscHandler(12, blockColorQueryIfReadonly)
 
     const ta = term.textarea
     const onFocus = () => setTaking(true)
     const onBlur = () => setTaking(false)
-    const onPaste = () => onInputRef.current?.()
+    const onPaste = (ev: ClipboardEvent) => {
+      if (!canTransmitPaneAction(leaseRef.current, 'input')) {
+        ev.preventDefault()
+        ev.stopPropagation()
+        return
+      }
+      onInputRef.current?.()
+    }
     const onCompositionEnd = (e: CompositionEvent) => {
+      if (!canTransmitPaneAction(leaseRef.current, 'input')) return
       if (e.data) onInputRef.current?.()
     }
     const onBeforeInput = (e: InputEvent) => {
+      if (!canTransmitPaneAction(leaseRef.current, 'input')) {
+        e.preventDefault()
+        return
+      }
       if (isTerminalBeforeInput(e)) onInputRef.current?.()
     }
     ta?.addEventListener('focus', onFocus)
@@ -317,7 +404,7 @@ export function PaneTerminal({
     })
     prevActiveRef.current = activeRef.current && visibleRef.current
     prevVisibleRef.current = visibleRef.current
-    if (act === 'focus') term.focus()
+    if (act === 'focus' && canTransmitPaneAction(leaseRef.current, 'input')) term.focus()
 
     let fitTimer: ReturnType<typeof setTimeout> | undefined
     const ro = new ResizeObserver(() => {
@@ -341,6 +428,10 @@ export function PaneTerminal({
       keyGate.reset()
       dataSub.dispose()
       osc52Sub.dispose()
+      osc4Sub.dispose()
+      osc10Sub.dispose()
+      osc11Sub.dispose()
+      osc12Sub.dispose()
       ta?.removeEventListener('focus', onFocus)
       ta?.removeEventListener('blur', onBlur)
       ta?.removeEventListener('paste', onPaste)
@@ -383,7 +474,7 @@ export function PaneTerminal({
       modalOpen: modalShown(),
       hasFocus: !!term.textarea && document.activeElement === term.textarea,
     })
-    if (act === 'focus') term.focus()
+    if (act === 'focus' && canTransmitPaneAction(leaseRef.current, 'input')) term.focus()
     else if (act === 'blur') term.blur()
   }, [active, visible])
 
@@ -415,6 +506,7 @@ export function PaneTerminal({
     let pongTimer: ReturnType<typeof setTimeout> | undefined
     let openFallbackTimer: ReturnType<typeof setTimeout> | undefined
     setStatus('connecting')
+    dispatchLease({ type: 'connecting' })
 
     const el = hostRef.current
     if (el && el.clientWidth > 0 && el.clientHeight > 0) {
@@ -424,8 +516,17 @@ export function PaneTerminal({
     const cols = term?.cols ?? 80
     const rows = term?.rows ?? 24
     lastSentSizeRef.current = { cols, rows }
+    const wantTakeoverNow = explicitTakeoverNextRef.current
+    explicitTakeoverNextRef.current = false
+    const readonlyConnect = !wantTakeoverNow && shouldRequestReadonlyOnConnect({
+      initialReadonly,
+      priorLease: priorLeaseBeforeConnectRef.current,
+    })
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const url = `${proto}//${location.host}/api/sessions/${encodeURIComponent(sid)}/pane-ws?pane=${encodeURIComponent(pane)}&cols=${cols}&rows=${rows}`
+    const url =
+      `${proto}//${location.host}/api/sessions/${encodeURIComponent(sid)}/pane-ws` +
+      `?pane=${encodeURIComponent(pane)}&cols=${cols}&rows=${rows}` +
+      (readonlyConnect ? '&readonly=1' : '')
     const ws = new WebSocket(url)
     ws.binaryType = 'arraybuffer'
     wsRef.current = ws
@@ -460,6 +561,7 @@ export function PaneTerminal({
       pongTimer = setTimeout(() => {
         if (!alive) return
         setStatus('closed')
+        dispatchLease({ type: 'closed' })
         try {
           ws.close()
         } catch {
@@ -480,6 +582,9 @@ export function PaneTerminal({
           gotOutput = true
           setStatus('open')
         }, 1500)
+      }
+      if (wantTakeoverNow) {
+        ws.send(JSON.stringify({ t: 'takeover', cols, rows }))
       }
       syncFit(true)
     }
@@ -503,7 +608,6 @@ export function PaneTerminal({
             ackPending += len
             flushAck(len >= ACK_BATCH_BYTES || ackPending >= ACK_BATCH_BYTES)
           })
-          // Flush smaller writes promptly after the microtask/frame so small bursts stay unblocked.
           if (len < ACK_BATCH_BYTES) {
             setTimeout(() => alive && flushAck(true), 50)
           }
@@ -515,9 +619,31 @@ export function PaneTerminal({
       }
       if (typeof ev.data === 'string') {
         const evKind = classifyPaneWsMessage(ev.data, receivedBytes)
+        if (evKind.kind === 'lease') {
+          priorLeaseBeforeConnectRef.current = evKind.state
+          dispatchLease({ type: 'lease', state: evKind.state, hasController: evKind.hasController })
+          if (evKind.state === 'control') {
+            setTimeout(() => alive && syncFit(true), 0)
+          }
+          return
+        }
+        if (evKind.kind === 'replay_start') {
+          dispatchLease({ type: 'replay_start' })
+          return
+        }
+        if (evKind.kind === 'replay_end') {
+          const tRef = termRef.current
+          if (tRef) {
+            tRef.write('', () => alive && dispatchLease({ type: 'replay_end' }))
+          } else {
+            dispatchLease({ type: 'replay_end' })
+          }
+          return
+        }
         if (evKind.kind === 'channels_busy') {
           terminalError = true
           setStatus('channels_busy')
+          dispatchLease({ type: 'closed' })
           return
         }
         if (evKind.kind === 'fallback') {
@@ -526,6 +652,7 @@ export function PaneTerminal({
         }
         if (evKind.kind === 'closed') {
           setStatus('closed')
+          dispatchLease({ type: 'closed' })
           onSettledRef.current()
         }
       }
@@ -544,7 +671,10 @@ export function PaneTerminal({
         triggerFallback()
         return
       }
-      if (!fellBack) setStatus('closed')
+      if (!fellBack) {
+        setStatus('closed')
+        dispatchLease({ type: 'closed' })
+      }
     }
 
     return () => {
@@ -560,10 +690,18 @@ export function PaneTerminal({
         /* ignore */
       }
     }
-  }, [sid, pane, connSeq, syncFit])
+  }, [sid, pane, connSeq, initialReadonly, syncFit, dispatchLease])
 
   const who = live?.who || t('panel.whoTerminal')
   const keyBar = isCoarse()
+  const leaseBanner = describePaneLeaseBanner(leaseState)
+  const canTypeNow = leaseState.lease === 'control'
+
+  const onLeaseAction = () => {
+    if (leaseBanner.action === 'takeover' || leaseBanner.action === 'reclaim') requestTakeover()
+    else if (leaseBanner.action === 'release') requestRelease()
+    else if (leaseBanner.action === 'reconnect') requestReconnect()
+  }
 
   return (
     <div className={'convo-panelwin' + (live?.main ? ' is-main' : '')} role="group" aria-label={t(live ? 'panel.liveTitle' : 'panel.title')}>
@@ -603,8 +741,17 @@ export function PaneTerminal({
         </div>
       </div>
       )}
+      <div className={'convo-pane-lease-bar is-' + leaseBanner.tone} role="status" aria-live="polite">
+        <span className="convo-pane-lease-dot" aria-hidden="true" />
+        <span className="convo-pane-lease-text">{t(leaseBanner.labelKey)}</span>
+        {leaseBanner.action && leaseBanner.actionKey && (
+          <button type="button" className="link-btn convo-pane-lease-act" onClick={onLeaseAction}>
+            {t(leaseBanner.actionKey)}
+          </button>
+        )}
+      </div>
       {live?.note && <p className="convo-panelwin-note">{live.note}</p>}
-      {live && !live.main && taking && !isCoarse() && (
+      {live && !live.main && taking && canTypeNow && !isCoarse() && (
         <div className="convo-panelwin-taking" id={screenId + '-taking'}>
           <span>{t('panel.taking', { who })}</span>
           {live.onComposer && (
@@ -629,7 +776,7 @@ export function PaneTerminal({
             ref={hostRef}
             className="convo-pty-term"
             style={!live?.main && blankTrim.topPx ? { marginTop: `-${blankTrim.topPx}px` } : undefined}
-            onMouseDown={() => termRef.current?.focus()}
+            onMouseDown={() => canTypeNow && termRef.current?.focus()}
             onKeyDown={(e) => {
               if (e.key === 'Escape') e.stopPropagation()
             }}
@@ -642,10 +789,7 @@ export function PaneTerminal({
               <button
                 type="button"
                 className="link-btn"
-                onClick={() => {
-                  termRef.current?.reset()
-                  setConnSeq((n) => n + 1)
-                }}
+                onClick={requestReconnect}
               >
                 {t('panel.ptyReconnect')}
               </button>
@@ -660,17 +804,14 @@ export function PaneTerminal({
             <button
               type="button"
               className="link-btn"
-              onClick={() => {
-                termRef.current?.reset()
-                setConnSeq((n) => n + 1)
-              }}
+              onClick={requestReconnect}
             >
               {t('panel.ptyReconnect')}
             </button>
           )}
         </div>
       )}
-      {keyBar && (
+      {keyBar && canTypeNow && (
         <PanelTouchKeys
           who={who}
           dark={mainScheme ? mainScheme.dark : true}

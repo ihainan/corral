@@ -1,26 +1,36 @@
-// The dock: a panel beside the thread on a wide screen (over it, from the
-// right, where the thread would keep too little of its own — as the turn's
-// panels are), its tabs what the agent's work is looked at in without a
-// dialog over it: its Info, the Changes of its folder, and its Files. Shown
-// in the slot those panels are in, and put aside while one of them is open.
-// Opened from the bar's toggle or the card's counts; whether it is open, its
-// tab and its width are the person's (kept in this browser); what each tab
-// shows is per conversation, kept while the page is.
+// The right-hand session context dock: collapsed by default, expanding on
+// demand with 3 core workbench tabs (Changes 3-scope diff [turn|work|base],
+// Files with directory pinning, and Side-by-Side Terminal) plus Info overview.
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
-import { FolderOpen, GitCompareArrows, Info, Maximize2, Minimize2, X } from 'lucide-react'
+import { ChevronRight, Eye, FolderOpen, GitCompareArrows, Info, Maximize2, Minimize2, Pin, PinOff, SquareTerminal, X } from 'lucide-react'
 import { api } from '../api'
 import { t } from '../i18n'
-import { refreshChromeColor, usePrefs } from '../prefs'
+import { isDark, refreshChromeColor, usePrefs } from '../prefs'
+import { useToast } from '../components/ui'
 import { ChangesBody, useChanges, type ChangesActs, type ChangesAgainst, type ChangesReviewSend } from './changesView'
 import { FilesBrowser } from './FilesDialog'
+import { Hunks } from './hunks'
+import { PanelWindow } from './PanelWindow'
 import { TextPreview } from './textPreview'
 import { CardBody, type CardActs, type CardData } from './sessionCard'
 import type { LineSpan } from './paths'
 import { DOCK_TABS, DOCK_W, dockKept, keepDock, normalizeDockTab, shouldConfirmDockClose, type DockTab } from './dockState'
+import {
+  normalizeDiffScope,
+  resolveInitialDiffScope,
+  type ThreeScopeAgainst,
+  type TurnDiffBundle,
+  type TurnDiffToolEdit,
+} from './threeScopeDiffPolicy'
 
-export { DOCK_W, dockKept, keepDock, shouldConfirmDockClose, type DockTab }
+export { DOCK_W, dockKept, keepDock, shouldConfirmDockClose, type DockTab, type ThreeScopeAgainst }
 
-const TAB_WORD = { info: 'dock.info', changes: 'dock.changes', files: 'dock.files' } as const
+const TAB_WORD = {
+  changes: 'dock.changes',
+  files: 'dock.files',
+  terminal: 'dock.terminal',
+  info: 'dock.info',
+} as const
 
 // What the page asks of the Files tab (AgentsChat's file acts, where there is
 // a dock): a text file looked at (at its lines), a folder opened, a file shown
@@ -28,14 +38,59 @@ const TAB_WORD = { info: 'dock.info', changes: 'dock.changes', files: 'dock.file
 export type FilesAsk = { kind: 'file' | 'open' | 'reveal'; path: string; lines?: LineSpan; n: number }
 export type DockSink = { file: (path: string, lines?: LineSpan) => void; files: (path: string, dir: boolean) => void }
 
-// Per conversation, while the page is: which of the Changes it showed; and
-// the card's tap last taken (each taken once: a later remount shows what was
-// chosen since, not the tap again).
-const against = new Map<string, ChangesAgainst>()
+export interface DockTerminalSpec {
+  can: boolean
+  agent?: string
+  who?: string
+  letters?: boolean
+  press: () => Record<string, unknown>
+  onSettled: () => void
+  onInput?: () => void
+  onFull?: () => void
+}
+
+// Per conversation, while the page is: which of the 3 Changes scopes it showed;
+// and the tap last taken (each taken once: a later remount shows what was chosen since).
+const scopeKept = new Map<string, ThreeScopeAgainst>()
 const tapTaken = new Map<string, number>()
-// The Files tab's, per conversation: the folder it was in, the file it showed.
+// The Files tab's, per conversation: the folder it was in, pinned folder, the file it showed.
 const filesKept = new Map<string, { dir?: string; file?: { path: string; size?: number; lines?: LineSpan } }>()
+const filesPinned = new Map<string, string>()
 const askTaken = new Map<string, number>()
+
+const PIN_DIR_PREFIX = 'corral.dock.pinDir.'
+
+function readPinnedDir(key: string): string | undefined {
+  if (filesPinned.has(key)) return filesPinned.get(key)
+  try {
+    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(PIN_DIR_PREFIX + key) : null
+    if (saved) {
+      filesPinned.set(key, saved)
+      return saved
+    }
+  } catch {
+    /* storage unavailable */
+  }
+  return undefined
+}
+
+function writePinnedDir(key: string, dir: string | undefined) {
+  if (dir) {
+    filesPinned.set(key, dir)
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(PIN_DIR_PREFIX + key, dir)
+    } catch {
+      /* storage unavailable */
+    }
+  } else {
+    filesPinned.delete(key)
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.removeItem(PIN_DIR_PREFIX + key)
+    } catch {
+      /* storage unavailable */
+    }
+  }
+}
 
 // The base the card names (the remote's default branch): asked as the card
 // asks, for the tab to offer it.
@@ -61,6 +116,8 @@ export function Dock({
   tab: tabAsked,
   onTab,
   info,
+  turnEdits,
+  terminal,
   start,
   ask,
   onInsert,
@@ -82,7 +139,9 @@ export function Dock({
   tab: DockTab
   onTab: (t: DockTab) => void
   info?: { data: CardData; acts: CardActs; quota?: ReactNode }
-  start?: { against: ChangesAgainst; base?: string; n: number } // (the card's counts tapped: that reading, n each time)
+  turnEdits?: TurnDiffBundle | null
+  terminal?: DockTerminalSpec
+  start?: { against: ThreeScopeAgainst; base?: string; turnKey?: string; focusPath?: string; n: number }
   ask?: FilesAsk // (the Files tab asked for a file or a folder)
   onInsert: (path: string) => void // (a path put in the composer, from the Files tab)
   acts?: ChangesActs
@@ -98,9 +157,10 @@ export function Dock({
   active: boolean
 }) {
   usePrefs()
+  const toast = useToast()
   const tabs = DOCK_TABS
   const tab: DockTab = normalizeDockTab(tabAsked)
-  const uid = useId() // (its tabs' and panels' ids its own: another agent's dock, kept in a tab behind, or the split's, has its own)
+  const uid = useId()
   const sid = of.split(' ')[0]
   const [filesShown, setFilesShown] = useState(tab === 'files')
   useEffect(() => {
@@ -117,7 +177,6 @@ export function Dock({
     return () => refreshChromeColor()
   }, [isOver])
   const root = useRef<HTMLElement>(null)
-  // (Tabs as a tablist: the arrows between them, Home and End; the one shown the one reached by Tab.)
   const tabKeys = (e: ReactKeyboardEvent) => {
     const i = tabs.indexOf(tab)
     const to = e.key === 'ArrowRight' ? tabs[(i + 1) % tabs.length] : e.key === 'ArrowLeft' ? tabs[(i + tabs.length - 1) % tabs.length] : e.key === 'Home' ? tabs[0] : e.key === 'End' ? tabs[tabs.length - 1] : null
@@ -126,17 +185,13 @@ export function Dock({
     onTab(to)
     requestAnimationFrame(() => root.current?.querySelector<HTMLElement>(`[data-tab="${to}"]`)?.focus())
   }
-  // (Esc closes it only from within it — the composer's Esc stops the agent. The
-  // terminal's screen takes its own keys, Esc too, before they come here.)
   const onKey = (e: ReactKeyboardEvent) => {
     if (e.key !== 'Escape' || e.defaultPrevented) return
     e.preventDefault()
     e.stopPropagation()
-    // (Expanded: back beside the thread first.)
     if (expanded) onExpand(false)
     else onClose()
   }
-  // Its edge, to make it wider or narrower: by a drag, or the arrows when focused.
   const drag = (e: React.PointerEvent) => {
     e.preventDefault()
     const x0 = e.clientX
@@ -158,7 +213,6 @@ export function Dock({
   }
   return (
     <aside className={'convo-panel convo-tray' + (over || expanded ? ' is-over' : '') + (expanded ? ' is-expanded' : '')} style={{ width: expanded || width }} aria-label={t('dock.title')} ref={root} onKeyDown={onKey}>
-      {/* (Its edge kept over the thread too: one gone over it as it widened can be made narrower again.) */}
       {!expanded && (
         <div
           className="convo-tray-grip"
@@ -188,7 +242,15 @@ export function Dock({
               tabIndex={tab === k ? 0 : -1}
               onClick={() => onTab(k)}
             >
-              {k === 'info' ? <Info size={14} strokeWidth={1.75} /> : k === 'changes' ? <GitCompareArrows size={14} strokeWidth={1.75} /> : <FolderOpen size={14} strokeWidth={1.75} />}
+              {k === 'changes' ? (
+                <GitCompareArrows size={14} strokeWidth={1.75} />
+              ) : k === 'files' ? (
+                <FolderOpen size={14} strokeWidth={1.75} />
+              ) : k === 'terminal' ? (
+                <SquareTerminal size={14} strokeWidth={1.75} />
+              ) : (
+                <Info size={14} strokeWidth={1.75} />
+              )}
               {t(TAB_WORD[k])}
             </button>
           ))}
@@ -217,52 +279,250 @@ export function Dock({
               </div>
             </div>
           ) : null
+        ) : tab === 'terminal' ? (
+          terminal?.can ? (
+            <div className="convo-tray-term">
+              <PanelWindow
+                key={'dock-term ' + of + ' ' + ident}
+                sid={sid}
+                agent={terminal.agent}
+                active={active && tab === 'terminal'}
+                keys={active && tab === 'terminal'}
+                visible={active && tab === 'terminal'}
+                press={terminal.press}
+                onSettled={terminal.onSettled}
+                onInput={terminal.onInput}
+                toast={toast}
+                live={{
+                  bare: true,
+                  onFull: terminal.onFull,
+                  letters: terminal.letters,
+                  who: terminal.who,
+                  onLeave: () => root.current?.querySelector<HTMLElement>('[data-tab="terminal"]')?.focus(),
+                }}
+              />
+            </div>
+          ) : (
+            <p className="convo-tray-note">{t('dock.noTerminal')}</p>
+          )
         ) : (
-          <DockChanges key={of + ' ' + ident} of={of} sid={sid} pane={pane} start={start} acts={acts} review={review} />
+          <DockChanges key={of + ' ' + ident} of={of} sid={sid} pane={pane} turnEdits={turnEdits} start={start} acts={acts} review={review} />
         )}
       </div>
     </aside>
   )
 }
 
-// The Changes tab: the view's body, its reading the one this conversation
-// showed last (or the card's, tapped), a line over it to read again.
-function DockChanges({ of, sid, pane, start, acts, review }: { of: string; sid: string; pane: string; start?: { against: ChangesAgainst; base?: string; n: number }; acts?: ChangesActs; review?: ChangesReviewSend }) {
+function TurnToolDiffBlock({ tl }: { tl: TurnDiffToolEdit }) {
+  if (tl.same) return <div className="convo-hunk-gap">{t('convo.noChange')}</div>
+  if (tl.patch?.length) return <Hunks hunks={tl.patch} cut={tl.patch_cut} className="is-whole" />
+  if (tl.deleted) return <div className="convo-hunk-gap">{t('convo.deletedNoLines')}</div>
+  if (tl.patch_cut) return <div className="convo-hunk-gap">{t('convo.patchCut')}</div>
+  const oldLines = (tl.old ?? '').split('\n')
+  const newLines = (tl.new ?? '').split('\n')
+  if (!tl.old && !tl.new) return <div className="convo-hunk-gap">{t('gch.noLines')}</div>
+  return (
+    <div className="convo-hunks is-whole">
+      {tl.old &&
+        oldLines.map((line, i) => (
+          <div key={'d' + i} className="convo-diff-line is-del">
+            <span className="convo-diff-sig">−</span>
+            <span className="convo-diff-code">{line}</span>
+          </div>
+        ))}
+      {tl.new &&
+        newLines.map((line, i) => (
+          <div key={'a' + i} className="convo-diff-line is-add">
+            <span className="convo-diff-sig">+</span>
+            <span className="convo-diff-code">{line}</span>
+          </div>
+        ))}
+    </div>
+  )
+}
+
+// The Changes tab: genuine 3-scope diff (本轮改动 turn | 工作区 work | 对比 base).
+function DockChanges({
+  of,
+  sid,
+  pane,
+  turnEdits,
+  start,
+  acts,
+  review,
+}: {
+  of: string
+  sid: string
+  pane: string
+  turnEdits?: TurnDiffBundle | null
+  start?: { against: ThreeScopeAgainst; base?: string; turnKey?: string; focusPath?: string; n: number }
+  acts?: ChangesActs
+  review?: ChangesReviewSend
+}) {
   const base = useBase(sid, pane, true, start?.base)
   const fresh = (s?: { n: number }) => !!s && tapTaken.get(of) !== s.n
-  const [first] = useState(() => (fresh(start) ? start!.against : against.get(of) ?? 'work'))
-  const c = useChanges(sid, pane, first)
-  // (The card's counts tapped — at the first or again, the dock open already: that reading, once.)
+  const [scope, setScope] = useState<ThreeScopeAgainst>(() =>
+    resolveInitialDiffScope({
+      requested: fresh(start) ? start!.against : undefined,
+      remembered: scopeKept.get(of),
+      hasTurnEdits: Boolean(turnEdits && turnEdits.files.length > 0),
+      hasBase: Boolean(base || start?.base),
+    }),
+  )
+  const gitAgainst: ChangesAgainst = scope === 'base' ? 'base' : 'work'
+  const c = useChanges(sid, pane, gitAgainst)
+  const [turnOpen, setTurnOpen] = useState<Record<string, boolean>>(() =>
+    start?.focusPath ? { [start.focusPath]: true } : {},
+  )
+
   useEffect(() => {
     if (!start || !fresh(start)) return
     tapTaken.set(of, start.n)
-    if (c.against !== start.against) c.setAgainst(start.against)
+    const nextScope = normalizeDiffScope(start.against, { hasBase: Boolean(base || start.base || c.read?.base) })
+    setScope(nextScope)
+    if (nextScope === 'work' || nextScope === 'base') {
+      if (c.against !== nextScope) c.setAgainst(nextScope)
+    }
+    if (start.focusPath) {
+      setTurnOpen((prev) => ({ ...prev, [start.focusPath!]: true }))
+    }
   })
-  useEffect(() => void against.set(of, c.against), [of, c.against])
-  const loading = !c.read && !c.error
-  const subText = loading ? t('common.loading') : c.sub ?? (c.root || '')
+
+  useEffect(() => {
+    scopeKept.set(of, scope)
+    if ((scope === 'work' || scope === 'base') && c.against !== scope) {
+      c.setAgainst(scope)
+    }
+  }, [of, scope, c])
+
+  const shownBase = base ?? start?.base ?? c.read?.base
+  const loading = scope !== 'turn' && !c.read && !c.error
+  const subText =
+    scope === 'turn'
+      ? turnEdits
+        ? t('gch.scopeTurnSummary', { n: turnEdits.totalFiles })
+        : t('gch.scopeTurnEmpty')
+      : loading
+        ? t('common.loading')
+        : c.sub ?? (c.root || '')
+
   return (
     <>
       <div className="convo-tray-bar">
         <span className="convo-tray-sub" title={c.root || undefined}>
           {subText}
         </span>
-        <button type="button" className="link-btn" onClick={c.reload}>
-          {t('preview.reload')}
-        </button>
+        {scope !== 'turn' && (
+          <button type="button" className="link-btn" onClick={c.reload}>
+            {t('preview.reload')}
+          </button>
+        )}
       </div>
-      <ChangesBody c={c} base={base} acts={acts} review={review} className="is-docked" />
+      <div className="convo-tray-scopes" role="tablist" aria-label={t('gch.title')}>
+        <button
+          type="button"
+          role="tab"
+          className={'convo-tray-scope-btn' + (scope === 'turn' ? ' is-on' : '')}
+          aria-selected={scope === 'turn'}
+          onClick={() => setScope('turn')}
+        >
+          {t('gch.scopeTurn')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          className={'convo-tray-scope-btn' + (scope === 'work' ? ' is-on' : '')}
+          aria-selected={scope === 'work'}
+          onClick={() => setScope('work')}
+        >
+          {t('gch.scopeWork')}
+        </button>
+        {shownBase && (
+          <button
+            type="button"
+            role="tab"
+            className={'convo-tray-scope-btn' + (scope === 'base' ? ' is-on' : '')}
+            aria-selected={scope === 'base'}
+            onClick={() => setScope('base')}
+          >
+            {t('card.vsBase', { base: shownBase })}
+          </button>
+        )}
+      </div>
+      {scope === 'turn' ? (
+        <div className={'gch term-vars ' + (isDark() ? 'dark' : 'light') + ' is-docked'}>
+          {!turnEdits || turnEdits.files.length === 0 ? (
+            <p className="gch-note">{t('gch.scopeTurnEmpty')}</p>
+          ) : (
+            <>
+              <div className="gch-bar">
+                <span className="gch-what">{t('gch.scopeTurnSummary', { n: turnEdits.totalFiles })}</span>
+                <span className="gch-counts">
+                  <span className="gch-add">+{turnEdits.add}</span>{' '}
+                  <span className="gch-del">−{turnEdits.del}</span>
+                </span>
+              </div>
+              {turnEdits.files.map((f) => {
+                const isOpen = turnOpen[f.path] ?? (turnEdits.files.length <= 5)
+                const slash = f.path.lastIndexOf('/')
+                return (
+                  <section key={f.path} className="gch-file">
+                    <div className="gch-file-head">
+                      <button
+                        type="button"
+                        className="gch-file-btn"
+                        aria-expanded={isOpen}
+                        onClick={() => setTurnOpen((prev) => ({ ...prev, [f.path]: !isOpen }))}
+                        title={f.path}
+                      >
+                        <ChevronRight size={14} className="gch-chev" aria-hidden="true" />
+                        <span className={'gch-st ' + (f.deleted ? 'is-D' : 'is-M')}>{f.deleted ? 'D' : 'M'}</span>
+                        <span className="gch-path">
+                          {slash >= 0 && <span className="gch-dir">{f.path.slice(0, slash + 1)}</span>}
+                          <span className="gch-name">{f.path.slice(slash + 1)}</span>
+                        </span>
+                        <span className="gch-counts">
+                          <span className="gch-add">+{f.add}</span>{' '}
+                          <span className="gch-del">−{f.del}</span>
+                        </span>
+                      </button>
+                      {acts?.view && !f.deleted && (
+                        <button
+                          type="button"
+                          className="icon-btn gch-file-tool"
+                          onClick={() => acts.view!(f.path)}
+                          aria-label={t('gch.open')}
+                          title={t('gch.open')}
+                        >
+                          <Eye size={16} />
+                        </button>
+                      )}
+                    </div>
+                    {isOpen && (
+                      <div className="convo-tray-turn-diff">
+                        {f.tools.map((tl, idx) => (
+                          <div key={tl.id ? `${tl.id}-${idx}` : idx} className="convo-panel-edit">
+                            {f.tools.length > 1 && <div className="convo-hunk-gap">{t('convo.editN', { n: idx + 1 })}</div>}
+                            <TurnToolDiffBlock tl={tl} />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                )
+              })}
+            </>
+          )}
+        </div>
+      ) : (
+        <ChangesBody c={c} base={shownBase} acts={acts} review={review} className="is-docked is-scoped" />
+      )}
     </>
   )
 }
 
-// The Files tab: the file panel's browser, in the conversation's folder at
-// first (its pane's, asked of the host — never the focused one's: none known,
-// none asked, and said so), where it was after; a text file looked at shown
-// in the tab (its close, or Esc, back to the folder). What the page asks
-// (ask) is taken once, and gone to in the same browser — an upload going is
-// not dropped for it. Kept per agent: the conversation's pane, and its agent
-// there (another, /resume, starts anew — review, 11-15).
+// The Files tab: supports pinning the current browsed directory across refreshes
+// and tab switches, or unpinning to follow the agent's live working directory.
 function DockFiles({
   of,
   mem,
@@ -284,12 +544,15 @@ function DockFiles({
 }) {
   const root = useRef<HTMLDivElement>(null)
   const kept = filesKept.get(mem) ?? {}
+  const [pinnedDir, setPinnedDir] = useState<string | undefined>(() => readPinnedDir(mem))
+  const [curDir, setCurDir] = useState<string | undefined>(() => pinnedDir ?? kept.dir)
   const fresh = !!ask && askTaken.get(of) !== ask.n
   const [view, setView] = useState(() => {
     if (fresh) askTaken.set(of, ask!.n)
-    return fresh ? fromAsk(ask!, kept) : { start: kept.dir ?? null, reveal: undefined as string | undefined, file: kept.file, n: 0, asked: 0 }
+    return fresh
+      ? fromAsk(ask!, kept)
+      : { start: pinnedDir ?? kept.dir ?? null, reveal: undefined as string | undefined, file: kept.file, n: 0, asked: 0 }
   })
-  // (Another ask, the tab open already: that one — a folder gone to in the same browser, a file asked again scrolled to again.)
   useEffect(() => {
     if (!ask || askTaken.get(of) === ask.n) return
     askTaken.set(of, ask.n)
@@ -299,7 +562,6 @@ function DockFiles({
     })
   }, [ask, of, mem])
   useEffect(() => void filesKept.set(mem, { ...(filesKept.get(mem) ?? {}), file: view.file }), [mem, view.file])
-  // (Its folder at first: the pane's, asked; not known — no pane, or the host said none: home, said so.)
   const [cwd, setCwd] = useState<string | null | undefined>(view.start || view.reveal ? null : pane ? undefined : null)
   useEffect(() => {
     if (cwd !== undefined) return
@@ -310,28 +572,59 @@ function DockFiles({
     )
     return () => ctl.abort()
   }, [cwd, sid, pane])
-  // (Said as it is found — the home folder listed after does not make it known.)
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const unknown = useMemo(() => cwd === null && !view.start && !view.reveal && !filesKept.get(mem)?.dir, [cwd])
+  const unknown = useMemo(() => cwd === null && !view.start && !view.reveal && !filesKept.get(mem)?.dir && !pinnedDir, [cwd])
   if (cwd === undefined) return <p className="convo-tray-note">{t('common.loading')}</p>
   const back = () => {
     setView((v) => ({ ...v, file: undefined }))
-    // (Its focus to the folder: a second Esc there shuts the dock.)
     requestAnimationFrame(() => root.current?.querySelector<HTMLElement>('.files-list button, .crumb')?.focus())
+  }
+  const activeDir = curDir ?? pinnedDir ?? cwd ?? ''
+  const isPinnedHere = Boolean(pinnedDir && (!activeDir || pinnedDir === activeDir))
+  const togglePinDir = () => {
+    if (isPinnedHere) {
+      writePinnedDir(mem, undefined)
+      setPinnedDir(undefined)
+      if (cwd) {
+        setView((v) => ({ ...v, start: cwd, reveal: undefined, n: v.n + 1 }))
+      }
+    } else if (activeDir) {
+      writePinnedDir(mem, activeDir)
+      setPinnedDir(activeDir)
+    }
   }
   return (
     <>
       <div className="convo-tray-files" hidden={!!view.file} ref={root}>
+        <div className="convo-tray-bar convo-tray-files-bar">
+          <span className="convo-tray-sub" title={pinnedDir || activeDir || undefined}>
+            {pinnedDir ? t('dock.pinnedDirLabel', { dir: pinnedDir }) : activeDir || t('dock.followCwd')}
+          </span>
+          <button
+            type="button"
+            className={'link-btn convo-tray-pin-btn' + (isPinnedHere ? ' is-pinned' : '')}
+            aria-pressed={isPinnedHere}
+            disabled={!activeDir && !pinnedDir}
+            onClick={togglePinDir}
+            title={t(isPinnedHere ? 'dock.unpinDir' : 'dock.pinDir')}
+          >
+            {isPinnedHere ? <PinOff size={13} strokeWidth={1.75} aria-hidden="true" /> : <Pin size={13} strokeWidth={1.75} aria-hidden="true" />}
+            <span>{t(isPinnedHere ? 'dock.unpinDir' : 'dock.pinDir')}</span>
+          </button>
+        </div>
         {unknown && <p className="convo-tray-hint">{t('dock.noCwd')}</p>}
         <FilesBrowser
           sessionId={sid}
-          start={view.start ?? cwd}
+          start={view.start ?? pinnedDir ?? cwd}
           reveal={view.reveal}
           insertTarget="composer"
           pane={pane || null}
           go={view.n}
           active={active}
-          onPath={(p) => filesKept.set(mem, { ...(filesKept.get(mem) ?? {}), dir: p })}
+          onPath={(p) => {
+            setCurDir(p)
+            filesKept.set(mem, { ...(filesKept.get(mem) ?? {}), dir: p })
+          }}
           onInsert={onInsert}
           onFile={(p, size) => setView((v) => ({ ...v, file: { path: p, size } }))}
           onUploadingChange={onUploadingChange}

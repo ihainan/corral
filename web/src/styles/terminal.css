@@ -9148,6 +9148,203 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   color: var(--term-fg-3);
 }
 
+/* M5: PaneTerminal 1-line single-controller lease bar */
+.convo-pane-lease-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--term-line);
+  background: var(--term-bg-2);
+  color: var(--term-fg-2);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-xs);
+}
+.convo-pane-lease-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--term-fg-3);
+}
+.convo-pane-lease-bar.is-control .convo-pane-lease-dot { background: var(--term-ok, var(--ok)); }
+.convo-pane-lease-bar.is-readonly .convo-pane-lease-dot { background: var(--term-warn, var(--warn)); }
+.convo-pane-lease-bar.is-replaced .convo-pane-lease-dot { background: var(--term-danger, var(--danger)); }
+.convo-pane-lease-bar.is-closed .convo-pane-lease-dot { background: var(--term-fg-3); }
+.convo-pane-lease-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.convo-pane-lease-act {
+  flex: none;
+  font-size: var(--fs-xs);
+  line-height: var(--lh-xs);
+  font-weight: 500;
+  color: var(--term-accent);
+}
+@media (pointer: coarse), (any-pointer: coarse) {
+  .convo-pane-lease-act {
+    min-height: 44px;
+    padding: 0 6px;
+    display: inline-flex;
+    align-items: center;
+  }
+}
+
+/* M5: Right context dock 3-scope diff bar, directory pin, and side-by-side terminal */
+.convo-tray-scopes {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--term-line);
+  background: var(--term-bg);
+}
+.convo-tray-scope-btn {
+  flex: none;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--term-fg-2);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-xs);
+  font-weight: 500;
+  cursor: pointer;
+}
+.convo-tray-scope-btn:hover { background: var(--term-bg-2); color: var(--term-fg); }
+.convo-tray-scope-btn.is-on {
+  background: var(--term-accent-soft);
+  color: var(--term-accent);
+  border-color: var(--term-line);
+}
+.gch.is-scoped .gch-bar .gch-tabs,
+.gch.is-scoped .gch-bar .gch-what {
+  display: none;
+}
+.convo-tray-turn-diff {
+  padding: 4px 0 8px;
+}
+.convo-tray-term {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.convo-tray-term > .convo-panelwin {
+  flex: 1;
+  min-height: 0;
+}
+.convo-tray-files-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.convo-tray-pin-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-xs);
+  line-height: var(--lh-xs);
+  color: var(--term-fg-2);
+}
+.convo-tray-pin-btn.is-pinned {
+  color: var(--term-accent);
+  font-weight: 500;
+}
+
+/* M5: Compact :port preview chip in conversation context bar */
+.convo-port-chip-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.convo-port-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--term-line);
+  border-radius: 999px;
+  background: var(--term-bg-2);
+  color: var(--term-fg-2);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-xs);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.convo-port-chip:hover {
+  background: var(--term-accent-soft);
+  color: var(--term-accent);
+}
+.convo-port-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 30;
+  min-width: 120px;
+  padding: 4px;
+  border: 1px solid var(--term-line-strong, var(--term-line));
+  border-radius: var(--r-md);
+  background: var(--term-bg);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.convo-port-pop-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--term-fg);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-xs);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.convo-port-pop-item:hover {
+  background: var(--term-bg-2);
+  color: var(--term-accent);
+}
+
+/* M5: Mobile thumb-zone bottom-right + FAB above PhoneTabBar */
+.agents-phone-fab {
+  position: fixed;
+  right: 16px;
+  bottom: calc(56px + 16px + env(safe-area-inset-bottom, 0px));
+  z-index: 25;
+  width: 52px;
+  height: 52px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--term-accent);
+  color: var(--accent-fg, var(--term-bg));
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.agents-phone-fab:active {
+  transform: scale(0.96);
+}
+
 
 
 

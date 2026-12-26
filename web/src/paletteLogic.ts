@@ -537,6 +537,8 @@ export type PaletteAction =
   | { type: 'toggle-split'; tabId?: string }
   | { type: 'focus-other-split' }
   | { type: 'open-dock'; tab: 'files' | 'changes'; toggle?: boolean; targetKey?: string }
+  | { type: 'toggle-dock'; targetKey?: string }
+  | { type: 'open-draft-tab' }
   | { type: 'toggle-term-view'; targetKey?: string }
   | { type: 'find-in-convo'; targetKey?: string }
   | { type: 'open-model'; targetKey?: string }

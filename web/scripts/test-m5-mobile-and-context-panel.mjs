@@ -1,0 +1,238 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript-api'
+
+const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
+
+function loadTs(rel) {
+  const { outputText } = ts.transpileModule(readSrc(rel), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  })
+  return import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
+}
+
+const lease = await loadTs('../src/terminal/paneLeasePolicy.ts')
+const paneWsMsg = await loadTs('../src/terminal/paneWsMsg.ts')
+const mobile = await loadTs('../src/terminal/mobileRoundTripPolicy.ts')
+const diffPol = await loadTs('../src/terminal/threeScopeDiffPolicy.ts')
+
+// ============================================================================
+// 1. 5-state x 3-action PaneTerminal lease matrix + auto-reply & replaced guard
+// ============================================================================
+{
+  const actions = ['input', 'auto_reply', 'resize']
+  const states = [
+    { name: 'control_active', snap: { lease: 'control', hasActiveController: true, historyReplaying: false, tabActive: true }, allow: true },
+    { name: 'control_replaying', snap: { lease: 'control', hasActiveController: true, historyReplaying: true, tabActive: true }, allow: false },
+    { name: 'control_bg_tab', snap: { lease: 'control', hasActiveController: true, historyReplaying: false, tabActive: false }, allow: false },
+    { name: 'readonly_other', snap: { lease: 'readonly', hasActiveController: true, historyReplaying: false, tabActive: true }, allow: false },
+    { name: 'readonly_none', snap: { lease: 'readonly', hasActiveController: false, historyReplaying: false, tabActive: true }, allow: false },
+    { name: 'replaced', snap: { lease: 'replaced', hasActiveController: true, historyReplaying: false, tabActive: true }, allow: false },
+    { name: 'connecting', snap: { lease: 'connecting', hasActiveController: false, historyReplaying: false, tabActive: true }, allow: false },
+    { name: 'closed', snap: { lease: 'closed', hasActiveController: false, historyReplaying: false, tabActive: true }, allow: false },
+  ]
+  for (const row of states) {
+    for (const act of actions) {
+      assert.equal(
+        lease.canTransmitPaneAction(row.snap, act),
+        row.allow,
+        `state=${row.name} action=${act} should be ${row.allow}`,
+      )
+    }
+  }
+
+  // Replaced terminal state NEVER auto-reclaims on reconnect.
+  assert.equal(lease.shouldAutoReclaimOnReconnect('control'), true)
+  assert.equal(lease.shouldAutoReclaimOnReconnect('replaced'), false)
+  assert.equal(lease.shouldAutoReclaimOnReconnect('readonly'), false)
+  assert.equal(lease.shouldRequestReadonlyOnConnect({ priorLease: 'replaced' }), true)
+  assert.equal(lease.shouldRequestReadonlyOnConnect({ priorLease: 'readonly' }), true)
+  assert.equal(lease.shouldRequestReadonlyOnConnect({ priorLease: 'control' }), false)
+  assert.equal(lease.shouldRequestReadonlyOnConnect({ initialReadonly: true }), true)
+
+  // Honest lease banner distinguishes readonly with active controller vs no active controller.
+  assert.equal(
+    lease.describePaneLeaseBanner({ lease: 'readonly', hasActiveController: true, historyReplaying: false, tabActive: true }).labelKey,
+    'paneLease.readonlyOther',
+  )
+  assert.equal(
+    lease.describePaneLeaseBanner({ lease: 'readonly', hasActiveController: false, historyReplaying: false, tabActive: true }).labelKey,
+    'paneLease.readonlyNone',
+  )
+  assert.equal(
+    lease.describePaneLeaseBanner({ lease: 'replaced', hasActiveController: true, historyReplaying: false, tabActive: true }).action,
+    'reclaim',
+  )
+  assert.equal(
+    lease.describePaneLeaseBanner({ lease: 'control', hasActiveController: true, historyReplaying: false, tabActive: true }).action,
+    'release',
+  )
+
+  // Auto-reply detector matches DA1/DA2/DA3, DSR/CPR, DECRPM, XTVERSION, OSC 4/10/11/12/52.
+  const autoReplies = [
+    '\x1b[?62;22c', // DA1
+    '\x1b[>0;276;0c', // DA2
+    '\x1b[=0c', // DA3
+    '\x1b[0n', // DSR
+    '\x1b[12;34R', // CPR
+    '\x1b[?2004;2$y', // DECRPM
+    '\x1bP>|xterm.js(5.5.0)\x1b\\', // XTVERSION
+    '\x1b]10;rgb:ffff/ffff/ffff\x07', // OSC 10 BEL
+    '\x1b]11;rgb:1414/1616/1a1a\x1b\\', // OSC 11 ST
+    '\x1b]4;1;rgb:cc/00/00\x07', // OSC 4
+    '\x1b]52;c;aGVsbG8=\x07', // OSC 52
+    '\x1b[?62;22c\x1b[1;1R', // concatenated DA1 + CPR
+  ]
+  for (const seq of autoReplies) {
+    assert.equal(lease.isTerminalAutoReplyPayload(seq), true, `expected auto-reply match for ${JSON.stringify(seq)}`)
+  }
+  for (const normal of ['a', 'ls -la\r', '\x1b', '\x1b[A', '\x03', 'y\r', '\x1b\r']) {
+    assert.equal(lease.isTerminalAutoReplyPayload(normal), false, `expected normal input for ${JSON.stringify(normal)}`)
+  }
+
+  // Reducer transitions & paneWsMsg classification
+  let s = lease.initialPaneLease(true)
+  assert.equal(s.lease, 'connecting')
+  s = lease.applyPaneLeaseEvent(s, { type: 'lease', state: 'control', hasController: true })
+  assert.equal(lease.canTransmitPaneAction(s, 'input'), true)
+  s = lease.applyPaneLeaseEvent(s, { type: 'replay_start' })
+  assert.equal(lease.canTransmitPaneAction(s, 'auto_reply'), false)
+  s = lease.applyPaneLeaseEvent(s, { type: 'replay_end' })
+  assert.equal(lease.canTransmitPaneAction(s, 'auto_reply'), true)
+  s = lease.applyPaneLeaseEvent(s, { type: 'lease', state: 'replaced', hasController: true })
+  assert.equal(lease.canTransmitPaneAction(s, 'input'), false)
+
+  assert.deepEqual(
+    paneWsMsg.classifyPaneWsMessage(JSON.stringify({ t: 'lease', state: 'readonly', has_controller: true }), 0),
+    { kind: 'lease', state: 'readonly', hasController: true },
+  )
+  assert.deepEqual(paneWsMsg.classifyPaneWsMessage(JSON.stringify({ t: 'replay_start' }), 0), { kind: 'replay_start' })
+  assert.deepEqual(paneWsMsg.classifyPaneWsMessage(JSON.stringify({ t: 'replay_end' }), 0), { kind: 'replay_end' })
+}
+
+// ============================================================================
+// 2. Mobile (< 700px) single-hand round-trip & per-session isolation
+// ============================================================================
+{
+  // Bottom nav visible on mobile top-level lists, hidden inside conversation detail or active /t/:id terminal.
+  assert.equal(mobile.shouldShowMobileBottomNav({ path: '/', inMobileDetail: false, isPhone: true }), true)
+  assert.equal(mobile.shouldShowMobileBottomNav({ path: '/t', inMobileDetail: false, isPhone: true }), true)
+  assert.equal(mobile.shouldShowMobileBottomNav({ path: '/agents', inMobileDetail: true, isPhone: true }), false)
+  assert.equal(mobile.shouldShowMobileBottomNav({ path: '/t/sess-123', inMobileDetail: false, isPhone: true }), false)
+  assert.equal(mobile.shouldShowMobileBottomNav({ path: '/w/sess-123', inMobileDetail: false, isPhone: true }), false)
+  assert.equal(mobile.shouldShowMobileBottomNav({ path: '/', inMobileDetail: false, isPhone: false }), false)
+
+  // Thumb-zone + FAB visible on mobile Agents list when not cold-start.
+  assert.equal(mobile.shouldShowMobileNewAgentFab({ isPhone: true, screen: 'list', isColdStart: false }), true)
+  assert.equal(mobile.shouldShowMobileNewAgentFab({ isPhone: true, screen: 'chat', isColdStart: false }), false)
+  assert.equal(mobile.shouldShowMobileNewAgentFab({ isPhone: true, screen: 'list', isColdStart: true }), false)
+  assert.equal(mobile.shouldShowMobileNewAgentFab({ isPhone: false, screen: 'list', isColdStart: false }), false)
+
+  // Inline [Chat | Terminal] toggle allowed on narrow phones (no 900px gate).
+  assert.equal(
+    mobile.canShowInlineTerminalToggle({ canDockTerminal: true, hasViewOf: true, hasConvoOf: true, splitShown: false }),
+    true,
+  )
+  assert.equal(
+    mobile.canShowInlineTerminalToggle({ canDockTerminal: true, hasViewOf: true, hasConvoOf: true, splitShown: true }),
+    false,
+  )
+
+  // Per-session isolation across Corral Dev, newly created agent, and resumed historical conversation.
+  let rt = mobile.createMobileRoundTripState()
+  rt = mobile.setMobileSessionDraft(rt, 'corral-dev', 'half typed approval note')
+  rt = mobile.switchMobileSessionView(rt, 'corral-dev', 'terminal', { top: 420, pinned: false })
+  assert.equal(mobile.getMobileConvoView(rt.views, 'corral-dev'), 'terminal')
+  assert.equal(mobile.getMobileConvoView(rt.views, 'new-agent-1'), 'chat')
+  assert.equal(mobile.getMobileConvoView(rt.views, 'resumed-hist-2'), 'chat')
+  assert.equal(mobile.getMobileSessionDraft(rt, 'new-agent-1'), '')
+  // Return to corral-dev chat: draft and scroll preserved 100%.
+  rt = mobile.switchMobileSessionView(rt, 'corral-dev', 'chat')
+  assert.equal(mobile.getMobileConvoView(rt.views, 'corral-dev'), 'chat')
+  assert.equal(mobile.getMobileSessionDraft(rt, 'corral-dev'), 'half typed approval note')
+  assert.deepEqual(rt.scrolls['corral-dev'], { top: 420, pinned: false })
+}
+
+// ============================================================================
+// 3. 3-scope diff (turn | work | base) full file list & cross-session reset + quiet QuotaChip
+// ============================================================================
+{
+  const fiveFiles = Array.from({ length: 5 }, (_, i) => ({
+    path: `src/file_${i + 1}.ts`,
+    add: 10 + i,
+    del: i,
+    tools: [{ id: `t${i}`, patch: [] }],
+  }))
+  const items = [
+    { kind: 'answer', key: 'turn-1', edits: { files: fiveFiles.slice(0, 2), add: 21, del: 1 } },
+    { kind: 'answer', key: 'turn-2', edits: { files: fiveFiles, add: 60, del: 10 } },
+  ]
+  // Never truncated to top-3; returns all 5 files.
+  const latest = diffPol.extractAllTurnEdits(items)
+  assert.equal(latest.turnKey, 'turn-2')
+  assert.equal(latest.files.length, 5)
+  assert.equal(latest.totalFiles, 5)
+  assert.equal(latest.add, 60)
+  assert.equal(latest.del, 10)
+
+  // Preferred turn key selects that specific turn.
+  const specific = diffPol.extractAllTurnEdits(items, 'turn-1')
+  assert.equal(specific.turnKey, 'turn-1')
+  assert.equal(specific.files.length, 2)
+
+  // Switching to a conversation with no turn edits resets cleanly to null (no bleed).
+  assert.equal(diffPol.extractAllTurnEdits([{ kind: 'answer', key: 'empty-turn' }]), null)
+  assert.equal(diffPol.extractAllTurnEdits([]), null)
+
+  // 3 scopes available when base exists; 2 scopes when no base.
+  assert.deepEqual([...diffPol.resolveAvailableDiffScopes({ hasBase: true })], ['turn', 'work', 'base'])
+  assert.deepEqual([...diffPol.resolveAvailableDiffScopes({ hasBase: false })], ['turn', 'work'])
+  assert.equal(diffPol.normalizeDiffScope('base', { hasBase: false }), 'work')
+  assert.equal(diffPol.normalizeDiffScope('turn', { hasBase: false }), 'turn')
+
+  // Quiet QuotaChip remaining % calculation: 100 - clamp(round(used), 0, 100).
+  assert.deepEqual(
+    diffPol.computeQuietQuotaRemaining({ fiveHour: { used: 22, expired: false }, weekly: { used: 41, expired: false } }),
+    { windowKind: 'five_hour', usedPct: 22, remainingPct: 78, expired: false },
+  )
+  assert.deepEqual(
+    diffPol.computeQuietQuotaRemaining({ fiveHour: { used: 112, expired: false } }),
+    { windowKind: 'five_hour', usedPct: 100, remainingPct: 0, expired: false },
+  )
+  assert.deepEqual(
+    diffPol.computeQuietQuotaRemaining({ fiveHour: { used: 85, expired: true } }),
+    { windowKind: 'five_hour', usedPct: 0, remainingPct: 100, expired: true },
+  )
+  assert.deepEqual(
+    diffPol.computeQuietQuotaRemaining({ weekly: { used: 41, expired: false } }),
+    { windowKind: 'weekly', usedPct: 41, remainingPct: 59, expired: false },
+  )
+  assert.equal(diffPol.computeQuietQuotaRemaining({}), null)
+}
+
+// ============================================================================
+// 4. Static wiring verification across app.tsx, palette.tsx, dock.tsx, Conversation.tsx
+// ============================================================================
+{
+  const appSrc = readSrc('../src/app.tsx')
+  assert.match(appSrc, /path === '\/t'\) return tabs \? <TerminalTabs current=\{TERMINALS\} \/> : <Shell active="terminals"><MobileTerminalsPage \/><\/Shell>/)
+  assert.match(appSrc, /key: 'terminals', href: '\/t'/)
+
+  const paletteSrc = readSrc('../src/palette.tsx')
+  for (const key of ['c wb-inbox', 'c wb-tree', 'c wb-draft-tab', 'c toggle-dock', 'c adhoc-term']) {
+    assert.ok(paletteSrc.includes(`'${key}'`), `palette.tsx must expose command ${key}`)
+  }
+
+  const dockSrc = readSrc('../src/terminal/dock.tsx')
+  assert.match(dockSrc, /dock\.pinDir/)
+  assert.match(dockSrc, /gch\.scopeTurn/)
+  assert.match(dockSrc, /tab === 'terminal'/)
+
+  const convoSrc = readSrc('../src/terminal/Conversation.tsx')
+  assert.match(convoSrc, /HostPortForwardChip/)
+  assert.match(convoSrc, /wb\.quotaRemainingFiveHour/)
+  assert.match(convoSrc, /wb-quota-pop/)
+}
+
+console.log('m5 mobile & context panel tests: ok')

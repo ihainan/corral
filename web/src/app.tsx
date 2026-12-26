@@ -24,6 +24,8 @@ import { AppLink, openInNewTab } from './components/AppLink'
 import { isPlainPrimaryClick } from './linkPolicy'
 import { disablePush, syncPush } from './push'
 import { AgentsChat } from './pages/AgentsChat'
+import { MobileTerminalsPage } from './pages/MobileTerminalsPage'
+import { AdHocTerminalHost } from './components/AdHocTerminalDialog'
 import { isDesktopSettings, OPEN_SETTINGS, openSettingsModal, type SettingsCatId, type SettingsSubId } from './pages/settingsModal'
 import { buildSettingsPath, parseLegacyAdminSettingsTarget } from './pages/settingsNav'
 import {
@@ -373,6 +375,7 @@ export function App() {
         {activeUserId && <WaitingTitleSync />}
         {activeUserId && <SettingsModalHost />}
         {activeUserId && <PaletteHost />}
+        {activeUserId && <AdHocTerminalHost />}
         {activeUserId && <NewAgentShortcutHost />}
         {route(path, boot, me, tabs, prefs.defaultHome)}
       </ToastProvider>
@@ -728,8 +731,8 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean, defa
   if (isServerRoute(path)) return <Redirect to={path + location.search} />
 
   if ((m = match('/t/:id', path))) return tabs ? <TerminalTabs current={m.id} /> : <TerminalPage key={m.id} id={m.id} />
-  // (The terminals' page, a terminal's tab in front or none running; a phone has no such page: its hosts list has them.)
-  if (path === '/t') return tabs ? <TerminalTabs current={TERMINALS} /> : <Redirect to="/hosts" />
+  // Desktop/tablet uses TerminalTabs; narrow phones get the dedicated MobileTerminalsPage list.
+  if (path === '/t') return tabs ? <TerminalTabs current={TERMINALS} /> : <Shell active="terminals"><MobileTerminalsPage /></Shell>
   if ((m = match('/w/:id', path))) return <TerminalPage key={'w' + m.id} id={m.id} watch />
   if ((m = match('/recordings/:id', path))) return <RecordingPlayerPage key={m.id} id={m.id} />
   if (path === '/recordings') return <Shell active="recordings"><RecordingsPage /></Shell>
@@ -811,12 +814,11 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
   const agentsHref = primaryNavHref('agents', prefs.defaultHome)
   const main: { key: NavKey; href: string; label: string; icon: ReactNode }[] = [
     { key: 'agents', href: agentsHref, label: t('nav.agents'), icon: <Bot size={17} strokeWidth={1.75} /> },
+    { key: 'terminals', href: '/t', label: t('nav.terminals'), icon: <SquareTerminal size={17} strokeWidth={1.75} /> },
     { key: 'hosts', href: '/hosts', label: t('nav.hosts'), icon: <Server size={17} strokeWidth={1.75} /> },
     { key: 'settings', href: '/settings', label: t('nav.settings'), icon: <Settings size={17} strokeWidth={1.75} /> },
   ]
-  // The terminals' page: where there are tabs (700 and up); a phone's terminals are its hosts list's.
-  const tabsMode = useTabsMode()
-  const side: typeof main = tabsMode ? [main[0], { key: 'terminals', href: '/t', label: t('nav.terminals'), icon: <SquareTerminal size={17} strokeWidth={1.75} /> }, ...main.slice(1)] : main
+  const side: typeof main = main
   // Recordings: only where sessions are recorded; on phones under Settings.
   const extra: typeof main = boot.recordings
     ? [{ key: 'recordings', href: '/recordings', label: t('nav.recordings'), icon: <Film size={17} strokeWidth={1.75} /> }]
@@ -921,6 +923,7 @@ export function PhoneTabBar({ active }: { active: NavKey }) {
   const prefs = usePrefs()
   const items: { key: NavKey; href: string; label: string; icon: ReactNode }[] = [
     { key: 'agents', href: primaryNavHref('agents', prefs.defaultHome), label: t('nav.agents'), icon: <Bot size={17} strokeWidth={1.75} /> },
+    { key: 'terminals', href: '/t', label: t('nav.terminals'), icon: <SquareTerminal size={17} strokeWidth={1.75} /> },
     { key: 'hosts', href: '/hosts', label: t('nav.hosts'), icon: <Server size={17} strokeWidth={1.75} /> },
     { key: 'settings', href: '/settings', label: t('nav.settings'), icon: <Settings size={17} strokeWidth={1.75} /> },
   ]
