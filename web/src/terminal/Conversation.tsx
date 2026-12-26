@@ -10912,6 +10912,9 @@ export function AgentSidePane({
   hasConversation = false,
   onShownChange,
   empty,
+  sidebarHeader,
+  customBody,
+  isInboxView = false,
 }: {
   rows: ConvoListRow[]
   query: string
@@ -10920,6 +10923,9 @@ export function AgentSidePane({
   hasConversation?: boolean
   onShownChange?: (shown: boolean) => void
   empty?: ReactNode
+  sidebarHeader?: ReactNode
+  customBody?: ReactNode
+  isInboxView?: boolean
 }) {
   const anchorEl = useRef<HTMLSpanElement>(null)
   const sideEl = useRef<HTMLElement>(null)
@@ -10932,7 +10938,9 @@ export function AgentSidePane({
   const picking: boolean | 'search' = pickerState ? (pickerState.search ? 'search' : true) : false
   const openTaskIds = useVisibleOpenTaskIds()
 
-  const sideWidth = sideWidthOf(sideW, viewW || SIDE_MIN)
+  const hasSavedSideW = !!Number(local.get(SIDE_W_KEY))
+  const effectiveDefaultW = isInboxView && !hasSavedSideW ? 344 : sideW
+  const sideWidth = sideWidthOf(effectiveDefaultW, viewW || SIDE_MIN)
   const sideShown = wide && !folded
   const sideShownNow = useRef(sideShown)
   sideShownNow.current = sideShown
@@ -11103,8 +11111,11 @@ export function AgentSidePane({
       <span ref={anchorEl} hidden />
       {sideShown && (
         <>
-          <nav className="convo-side" aria-label={t('convo.agents')} style={{ width: sideWidth }} ref={sideEl}>
-            <AgentList rows={rows} menus query={query} onQuery={onQuery} search={searchAsked} onSearchLeft={handleSearchLeft} hint={!isTouchOnly} compact showNew empty={empty} openTaskIds={openTaskIds} />
+          <nav className={'convo-side' + (isInboxView ? ' is-inbox' : '')} aria-label={t('convo.agents')} style={{ width: sideWidth }} ref={sideEl}>
+            {sidebarHeader}
+            {customBody ?? (
+              <AgentList rows={rows} menus query={query} onQuery={onQuery} search={searchAsked} onSearchLeft={handleSearchLeft} hint={!isTouchOnly} compact showNew empty={empty} openTaskIds={openTaskIds} />
+            )}
           </nav>
           <div
             className="convo-side-grip"

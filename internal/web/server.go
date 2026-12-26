@@ -508,6 +508,9 @@ func (s *Server) registerRoutes() {
 
 	s.handle("GET /api/sessions", SignedIn, s.apiListSessions)
 	s.handle("GET /api/discovered-shells", SignedIn, s.apiListDiscoveredShells)
+	s.handle("GET /api/inbox/state", SignedIn, s.apiGetInboxState)
+	s.handle("POST /api/inbox/snooze", SignedIn, s.apiInboxSnooze)
+	s.handle("POST /api/inbox/mark-outcomes-read", SignedIn, s.apiInboxMarkOutcomesRead)
 	if s.exitedAgentsEnabled() {
 		s.handle("GET /api/exited-agents", SignedIn, s.apiListExitedAgents)
 		s.handle("POST /api/exited-agents/seen", SignedIn, s.apiExitedAgentSeen)

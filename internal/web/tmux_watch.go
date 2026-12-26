@@ -59,19 +59,19 @@ var (
 // Its workspaces/agents layout mirrors herdrSummary so the frontend list,
 // sorting, badges, grouping and search work uniformly across both multiplexers.
 type tmuxSummary struct {
-	T             string           `json:"t"`
-	Session       string           `json:"session"`
-	SessionID     string           `json:"session_id,omitempty"`
-	ServerPID     string           `json:"server_pid,omitempty"`
-	SocketPath    string           `json:"socket_path,omitempty"`
-	HostShort     string           `json:"host_short,omitempty"`
-	Workspaces    []herdrWorkspace `json:"workspaces"`
-	Waiting       int              `json:"waiting"`
-	FocusedWindow string           `json:"focused_window,omitempty"`
-	FocusedPane   string           `json:"focused_pane,omitempty"`
-	FocusedAgent  string           `json:"focused_agent,omitempty"`
-	FocusedCmd    string           `json:"focused_cmd,omitempty"`
-	ScanSeq       uint64           `json:"scan_seq,omitempty"`
+	T              string                    `json:"t"`
+	Session        string                    `json:"session"`
+	SessionID      string                    `json:"session_id,omitempty"`
+	ServerPID      string                    `json:"server_pid,omitempty"`
+	SocketPath     string                    `json:"socket_path,omitempty"`
+	HostShort      string                    `json:"host_short,omitempty"`
+	Workspaces     []herdrWorkspace          `json:"workspaces"`
+	Waiting        int                       `json:"waiting"`
+	FocusedWindow  string                    `json:"focused_window,omitempty"`
+	FocusedPane    string                    `json:"focused_pane,omitempty"`
+	FocusedAgent   string                    `json:"focused_agent,omitempty"`
+	FocusedCmd     string                    `json:"focused_cmd,omitempty"`
+	ScanSeq        uint64                    `json:"scan_seq,omitempty"`
 	FGInputSeq     uint64                    `json:"fg_input_seq,omitempty"`
 	Lost           bool                      `json:"lost,omitempty"`
 	LostAt         int64                     `json:"lost_at,omitempty"`
@@ -3218,6 +3218,9 @@ func (ws *tmuxWatchedSession) publishMeta(seq uint64, b []byte, events *eventHub
 	ws.sess.PublishMeta(b)
 	ws.pubMu.Unlock()
 	if events != nil {
+		if events.s != nil {
+			events.s.autoWakeSnoozedFromRawMeta(ws.sess.OwnerID, ws.sess.HostID, b)
+		}
 		events.NotifyAgentsChanged(ws.sess.OwnerID, ws.sess.HostID)
 	}
 }

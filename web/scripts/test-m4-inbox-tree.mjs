@@ -1,0 +1,560 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript-api'
+
+const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
+
+function loadModule(rel) {
+  const src = readSrc(rel)
+  const { outputText } = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  })
+  return import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
+}
+
+const inbox = await loadModule('../src/terminal/inboxPolicy.ts')
+const tree = await loadModule('../src/terminal/hostTreePolicy.ts')
+const push = await loadModule('../src/terminal/pushEventsLogic.ts')
+
+const NOW = 1_750_000_000_000
+
+function makeInput(overrides = {}) {
+  return {
+    key: 'sess-1:p1',
+    hostId: 1,
+    hostName: 'alpha',
+    server: 'herdr:default',
+    pane: 'p1',
+    sessionId: 'sess-1',
+    agentSession: 'ag-1',
+    sourceLabel: 'herdr:default',
+    cwd: '/work/corral',
+    title: 'Parent Task',
+    where: 'alpha · corral',
+    program: 'claude',
+    mux: 'herdr',
+    status: 'working',
+    since: NOW - 5_000,
+    createdAt: NOW - 60_000,
+    mark: 'term#1',
+    round: 1,
+    ...overrides,
+  }
+}
+
+// ============================================================================
+// 1. Parent-only admission & child-Worker hard-ask aggregation
+// ============================================================================
+{
+  const items = [
+    makeInput({ key: 's1:p-parent', pane: 'p-parent', title: 'Build API', status: 'working', since: NOW - 20_000 }),
+    makeInput({
+      key: 's1:p-child-run',
+      pane: 'p-child-run',
+      parentKey: 's1:p-parent',
+      title: 'Worker Lint',
+      status: 'working',
+    }),
+    makeInput({
+      key: 's1:p-child-ask',
+      pane: 'p-child-ask',
+      parentKey: 's1:p-parent',
+      title: 'Worker Migration',
+      status: 'blocked',
+      now: 'Approve: rm -rf tmp/',
+      waitKind: 'approve',
+      waitingSince: NOW - 2_000,
+    }),
+    makeInput({
+      key: 's1:p-done',
+      pane: 'p-done',
+      title: 'Docs Update',
+      status: 'done',
+      mark: 'term#9',
+      gitLanded: { state: 'ahead', branch: 'feat/docs', base_branch: 'main', ahead: 3, checked_at: NOW },
+    }),
+    makeInput({
+      key: 's1:p-done-unknown',
+      pane: 'p-done-unknown',
+      title: 'Scratch Task',
+      status: 'done',
+      mark: 'term#10',
+      gitLanded: { state: 'unknown', checked_at: NOW },
+    }),
+    makeInput({
+      key: 's1:p-run-ok',
+      pane: 'p-run-ok',
+      title: 'Background Indexer',
+      status: 'working',
+    }),
+    makeInput({
+      key: 's1:p-run-snoozed',
+      pane: 'p-run-snoozed',
+      title: 'Long Benchmark',
+      status: 'working',
+    }),
+    makeInput({
+      key: 's1:p-idle-read',
+      pane: 'p-idle-read',
+      title: 'Old Idle',
+      status: 'idle',
+    }),
+  ]
+
+  const persisted = new Map([
+    [
+      inbox.inboxStateLookupKey(1, 'herdr:default', 'p-run-snoozed'),
+      {
+        hostId: 1,
+        server: 'herdr:default',
+        pane: 'p-run-snoozed',
+        snoozedUntil: NOW + 3_600_000,
+      },
+    ],
+    // Even if persisted snooze existed on p-parent before child blocked,
+    // projection MUST auto-wake it into asks with canSnooze === false!
+    [
+      inbox.inboxStateLookupKey(1, 'herdr:default', 'p-parent'),
+      {
+        hostId: 1,
+        server: 'herdr:default',
+        pane: 'p-parent',
+        snoozedUntil: NOW + 7_200_000,
+      },
+    ],
+  ])
+
+  const proj = inbox.buildInboxProjection(items, persisted, NOW)
+
+  // Child workers must NEVER appear as standalone rows in any section.
+  const allProjectedKeys = [
+    ...proj.asks.map((c) => c.key),
+    ...proj.outcomes.map((c) => c.key),
+    ...proj.runningActive.map((c) => c.key),
+    ...proj.runningSnoozed.map((c) => c.key),
+  ]
+  assert.equal(allProjectedKeys.includes('s1:p-child-run'), false, 'child running worker must not be top-level row')
+  assert.equal(allProjectedKeys.includes('s1:p-child-ask'), false, 'child blocked worker must not be top-level row')
+  assert.equal(allProjectedKeys.includes('s1:p-idle-read'), false, 'read idle row must be excluded')
+
+  // Parent carrying blocked child aggregates into asks with canSnooze === false.
+  assert.equal(proj.asks.length, 1)
+  assert.equal(proj.asks[0].key, 's1:p-parent')
+  assert.equal(proj.asks[0].canSnooze, false, 'hard ask parent MUST have canSnooze === false')
+  assert.equal(proj.asks[0].isSnoozed, false, 'hard ask parent MUST be auto-woken')
+  assert.deepEqual(proj.asks[0].aggregatedChild, {
+    key: 's1:p-child-ask',
+    title: 'Worker Migration',
+    pane: 'p-child-ask',
+    sessionId: 'sess-1',
+    commandOrQuestionSummary: 'Approve: rm -rf tmp/',
+    waitKind: 'approve',
+    count: 1,
+  })
+
+  // Outcomes carry accurate Git landed badges (unknown => null, no false badge!).
+  assert.equal(proj.outcomes.length, 2)
+  const docsCard = proj.outcomes.find((c) => c.key === 's1:p-done')
+  const scratchCard = proj.outcomes.find((c) => c.key === 's1:p-done-unknown')
+  assert.equal(docsCard.canSnooze, false)
+  assert.deepEqual(docsCard.gitLandedBadge, { kind: 'ahead', tone: 'warn', baseBranch: 'main', count: 3 })
+  assert.equal(scratchCard.gitLandedBadge, null, 'unknown git landed state must not show a false badge')
+
+  // Running shelf splits active vs snoozed, both with canSnooze === true, plus wall-clock wake delay.
+  assert.equal(proj.runningActive.length, 1)
+  assert.equal(proj.runningActive[0].key, 's1:p-run-ok')
+  assert.equal(proj.runningActive[0].canSnooze, true)
+  assert.equal(proj.runningSnoozed.length, 1)
+  assert.equal(proj.runningSnoozed[0].key, 's1:p-run-snoozed')
+  assert.equal(proj.runningSnoozed[0].canSnooze, true)
+  assert.equal(proj.nextSnoozeWakeMs, 3_600_000)
+
+  // Wall-clock expiry: at NOW + 3_600_001, p-run-snoozed wakes back into runningActive automatically!
+  const projAfterExpiry = inbox.buildInboxProjection(items, persisted, NOW + 3_600_001)
+  assert.equal(projAfterExpiry.runningSnoozed.length, 0)
+  assert.equal(projAfterExpiry.runningActive.length, 2)
+  assert.equal(projAfterExpiry.nextSnoozeWakeMs, null)
+
+  // Archiving outcomes via readCursor clears outcomes while leaving asks untouched!
+  const persistedRead = new Map(persisted)
+  persistedRead.set(inbox.inboxStateLookupKey(1, 'herdr:default', 'p-done'), {
+    hostId: 1,
+    server: 'herdr:default',
+    pane: 'p-done',
+    unread: false,
+    readCursor: docsCard.readCursor,
+  })
+  persistedRead.set(inbox.inboxStateLookupKey(1, 'herdr:default', 'p-done-unknown'), {
+    hostId: 1,
+    server: 'herdr:default',
+    pane: 'p-done-unknown',
+    unread: false,
+    readCursor: scratchCard.readCursor,
+  })
+  // Even if someone erroneously wrote a readCursor on an ask pane, asks MUST NOT disappear!
+  persistedRead.set(inbox.inboxStateLookupKey(1, 'herdr:default', 'p-parent'), {
+    hostId: 1,
+    server: 'herdr:default',
+    pane: 'p-parent',
+    unread: false,
+    readCursor: proj.asks[0].readCursor,
+  })
+  const projAfterRead = inbox.buildInboxProjection(items, persistedRead, NOW)
+  assert.equal(projAfterRead.outcomes.length, 0, 'archived outcomes cleared by readCursor')
+  assert.equal(projAfterRead.asks.length, 1, 'mark-outcomes-read must never clear hard asks')
+}
+
+// ============================================================================
+// 2. Git landed badge mapping (dirty / ahead / landed / unknown)
+// ============================================================================
+{
+  assert.deepEqual(
+    inbox.formatGitLandedBadge({ state: 'dirty', dirty_count: 4, base_branch: 'main', checked_at: NOW }),
+    { kind: 'dirty', tone: 'warn', baseBranch: 'main', count: 4 },
+  )
+  assert.deepEqual(
+    inbox.formatGitLandedBadge({ state: 'ahead', ahead: 2, base_branch: 'main', checked_at: NOW }),
+    { kind: 'ahead', tone: 'warn', baseBranch: 'main', count: 2 },
+  )
+  assert.deepEqual(
+    inbox.formatGitLandedBadge({ state: 'landed', base_branch: 'main', checked_at: NOW }),
+    { kind: 'landed', tone: 'muted', baseBranch: 'main', count: 0 },
+  )
+  assert.equal(inbox.formatGitLandedBadge({ state: 'unknown', checked_at: NOW }), null)
+  assert.equal(inbox.formatGitLandedBadge(undefined), null)
+}
+
+// ============================================================================
+// 3. 2000ms Exit Settle Grace (holds flicker, immediate on ask & user bypass)
+// ============================================================================
+{
+  assert.equal(inbox.SETTLE_GRACE_MS, 2000)
+  const workingProj = inbox.buildInboxProjection(
+    [makeInput({ key: 's1:p1', pane: 'p1', status: 'working' })],
+    undefined,
+    NOW,
+  )
+  const r0 = inbox.applyInboxSettleGrace({}, workingProj, NOW)
+  assert.equal(r0.projection.runningActive.length, 1)
+  assert.equal(r0.projection.outcomes.length, 0)
+
+  // Brief flicker to 'done' at NOW + 500ms -> held in running_shelf during 2000ms grace!
+  const doneProj = inbox.buildInboxProjection(
+    [makeInput({ key: 's1:p1', pane: 'p1', status: 'done' })],
+    undefined,
+    NOW + 500,
+  )
+  const r1 = inbox.applyInboxSettleGrace(r0.state, doneProj, NOW + 500)
+  assert.equal(r1.projection.runningActive.length, 1, 'flicker held in running_shelf before 2000ms')
+  assert.equal(r1.projection.outcomes.length, 0)
+  assert.equal(r1.nextCheckDelayMs, 2000)
+
+  // Still held at NOW + 2400ms (1900ms elapsed since flicker start at NOW + 500)
+  const r2 = inbox.applyInboxSettleGrace(r1.state, doneProj, NOW + 2400)
+  assert.equal(r2.projection.runningActive.length, 1)
+  assert.equal(r2.nextCheckDelayMs, 100)
+
+  // Commits to outcome at NOW + 2500ms (2000ms elapsed)
+  const r3 = inbox.applyInboxSettleGrace(r2.state, doneProj, NOW + 2500)
+  assert.equal(r3.projection.runningActive.length, 0)
+  assert.equal(r3.projection.outcomes.length, 1, 'commits to outcome after 2000ms grace')
+
+  // Urgent transition into 'ask' bypasses grace immediately (0ms)!
+  const askProj = inbox.buildInboxProjection(
+    [makeInput({ key: 's1:p1', pane: 'p1', status: 'blocked', now: 'Allow bash?' })],
+    undefined,
+    NOW + 2600,
+  )
+  const rAsk = inbox.applyInboxSettleGrace(r0.state, askProj, NOW + 2600)
+  assert.equal(rAsk.projection.asks.length, 1, 'urgent ask bypasses settle grace immediately')
+
+  // Explicit user action (bypassKeys) bypasses grace immediately!
+  const emptyProj = inbox.buildInboxProjection([], undefined, NOW + 2700)
+  const rBypass = inbox.applyInboxSettleGrace(r3.state, emptyProj, NOW + 2700, {
+    bypassKeys: new Set(['s1:p1']),
+  })
+  assert.equal(rBypass.projection.outcomes.length, 0, 'user mark-read bypasses settle grace immediately')
+}
+
+// ============================================================================
+// 4. Auto-Wake Focus Preservation & User-Resolve Auto-Advance
+// ============================================================================
+{
+  const asks = [{ key: 'ask-new' }, { key: 'ask-old' }]
+  const outcomes = [{ key: 'out-1' }]
+
+  // External wake inserts 'ask-new' at top while user is reviewing 'out-1':
+  // focus MUST NOT be hijacked!
+  assert.equal(
+    inbox.resolveInboxActiveSelection('out-1', asks, outcomes, 'external_wake'),
+    'out-1',
+    'external_wake must preserve current focus without hijacking right pane',
+  )
+  assert.equal(
+    inbox.resolveInboxActiveSelection('ask-old', asks, outcomes, 'external_wake'),
+    'ask-old',
+  )
+
+  // User resolves currently focused 'ask-new' -> auto-advances to 'ask-old'!
+  assert.equal(
+    inbox.resolveInboxActiveSelection('ask-new', asks, outcomes, 'user_resolved_current'),
+    'ask-old',
+  )
+  // User resolves last ask -> auto-advances to 'out-1'!
+  assert.equal(
+    inbox.resolveInboxActiveSelection('ask-old', [{ key: 'ask-old' }], outcomes, 'user_resolved_current'),
+    'out-1',
+  )
+  // User resolves last outcome -> returns null (empty inbox)!
+  assert.equal(
+    inbox.resolveInboxActiveSelection('out-1', [], [{ key: 'out-1' }], 'user_resolved_current'),
+    null,
+  )
+}
+
+// ============================================================================
+// 5. 500ms Non-Voluntary Displacement ShiftGuard across BOTH asks & outcomes
+// ============================================================================
+{
+  assert.equal(inbox.SHIFT_GUARD_MS, 500)
+  let sg = inbox.createShiftGuardState()
+
+  // Initial layout: 1 ask at index 0, 2 outcomes at index 1 and 2.
+  sg = inbox.recordRowPositions(
+    sg,
+    [
+      { key: 'ask-1', index: 0, section: 'ask', top: 100 },
+      { key: 'out-1', index: 1, section: 'outcome', top: 200 },
+      { key: 'out-2', index: 2, section: 'outcome', top: 290 },
+    ],
+    NOW,
+  )
+  assert.equal(inbox.shouldBlockShiftedClick(sg, 'ask-1', NOW), false)
+  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-1', NOW), false)
+
+  // Non-voluntary external wake inserts 'ask-top' at index 0, displacing ask-1, out-1, out-2!
+  sg = inbox.recordRowPositions(
+    sg,
+    [
+      { key: 'ask-top', index: 0, section: 'ask', top: 100 },
+      { key: 'ask-1', index: 1, section: 'ask', top: 190 },
+      { key: 'out-1', index: 2, section: 'outcome', top: 290 },
+      { key: 'out-2', index: 3, section: 'outcome', top: 380 },
+    ],
+    NOW + 100,
+    { voluntary: false },
+  )
+  // Newly inserted top row wasn't displaced; ALL shifted rows in BOTH sections are guarded for 500ms!
+  assert.equal(inbox.shouldBlockShiftedClick(sg, 'ask-top', NOW + 150), false)
+  assert.equal(inbox.shouldBlockShiftedClick(sg, 'ask-1', NOW + 150), true, 'displaced ask row blocked within 500ms')
+  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-1', NOW + 150), true, 'displaced outcome row & archive button blocked within 500ms')
+  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-2', NOW + 599), true, 'still blocked at 499ms')
+  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-2', NOW + 600), false, 'unblocked at exactly 500ms')
+  assert.equal(inbox.shouldBlockShiftedClick(sg, 'ask-1', NOW + 600), false)
+
+  // Voluntary user action must NOT arm ShiftGuard!
+  sg = inbox.recordRowPositions(
+    sg,
+    [
+      { key: 'ask-1', index: 0, section: 'ask', top: 100 },
+      { key: 'out-1', index: 1, section: 'outcome', top: 200 },
+    ],
+    NOW + 1000,
+    { voluntary: true },
+  )
+  assert.equal(inbox.shouldBlockShiftedClick(sg, 'ask-1', NOW + 1010), false, 'voluntary shift must not block clicks')
+  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-1', NOW + 1010), false)
+}
+
+// ============================================================================
+// 6. Bottom Statusbar Synchronization (including empty-inbox reset!)
+// ============================================================================
+{
+  const projWithItems = inbox.buildInboxProjection(
+    [
+      makeInput({ key: 's1:p1', hostName: 'gpu-1', sourceLabel: 'herdr:main', title: 'Train LoRA', status: 'blocked' }),
+      makeInput({ key: 's1:p2', hostName: 'gpu-2', sourceLabel: 'tmux:eval', title: 'Eval Suite', status: 'done' }),
+    ],
+    undefined,
+    NOW,
+  )
+  const sb1 = inbox.resolveWorkbenchStatusBarSummary({
+    sidebarView: 'inbox',
+    inboxProjection: projWithItems,
+    activeInboxKey: 's1:p1',
+  })
+  assert.equal(sb1.isGlobalReady, false)
+  assert.equal(sb1.hostName, 'gpu-1')
+  assert.equal(sb1.sourceLabel, 'herdr:main')
+  assert.equal(sb1.agentTitle, 'Train LoRA')
+
+  // Switching to s1:p2 updates statusbar cleanly.
+  const sb2 = inbox.resolveWorkbenchStatusBarSummary({
+    sidebarView: 'inbox',
+    inboxProjection: projWithItems,
+    activeInboxKey: 's1:p2',
+  })
+  assert.equal(sb2.hostName, 'gpu-2')
+  assert.equal(sb2.sourceLabel, 'tmux:eval')
+
+  // Empty inbox (asks === 0 && outcomes === 0) MUST reset to clean global ready with ZERO stale session leftovers!
+  const emptyProj = inbox.buildInboxProjection(
+    [makeInput({ key: 's1:p-bg', hostName: 'gpu-1', status: 'working' })],
+    undefined,
+    NOW,
+  )
+  const sbEmpty = inbox.resolveWorkbenchStatusBarSummary({
+    sidebarView: 'inbox',
+    inboxProjection: emptyProj,
+    activeInboxKey: 's1:p2', // stale key from before last card was archived!
+  })
+  assert.equal(sbEmpty.isGlobalReady, true, 'empty inbox must switch statusbar to clean global ready')
+  assert.equal(sbEmpty.hostName, '', 'zero stale hostName leftover')
+  assert.equal(sbEmpty.sessionLabel, '', 'zero stale sessionLabel leftover')
+  assert.equal(sbEmpty.sourceLabel, '', 'zero stale sourceLabel leftover')
+  assert.equal(sbEmpty.agentTitle, '', 'zero stale agentTitle leftover')
+  assert.equal(sbEmpty.runningCount, 1)
+}
+
+// ============================================================================
+// 7. Stable Host -> Directory -> Session Tree, Folded Child Badges & >100 Virtualization
+// ============================================================================
+{
+  const mkTreeItem = (key, hostId, hostName, cwd, title, status, extra = {}) => ({
+    key,
+    hostId,
+    hostName,
+    cwd,
+    title,
+    status,
+    createdAt: NOW - 100_000,
+    since: NOW - 5_000,
+    ...extra,
+  })
+
+  const baseItems = [
+    mkTreeItem('b-parent', 2, 'beta', '/repo/web', 'Web UI', 'working', { createdAt: 1000 }),
+    mkTreeItem('a-parent-2', 1, 'alpha', '/repo/api', 'Second Task', 'idle', { createdAt: 2000 }),
+    mkTreeItem('a-parent-1', 1, 'alpha', '/repo/api', 'First Task', 'working', { createdAt: 1000 }),
+    mkTreeItem('a-child-1', 1, 'alpha', '/repo/api', 'Child Approver', 'blocked', { parentKey: 'a-parent-1', createdAt: 1500 }),
+    mkTreeItem('a-old-idle', 1, 'alpha', '/repo/api', 'Ancient Idle', 'idle', { createdAt: 500, since: NOW - 2 * 3600_000 }),
+  ]
+
+  const t1 = tree.buildHostProjectTree(baseItems, { filter: 'all', nowMs: NOW })
+  const sessionOrder1 = t1.nodes.filter((n) => n.kind === 'session').map((n) => n.key)
+  assert.deepEqual(sessionOrder1, ['a-parent-1', 'a-child-1', 'a-parent-2', 'b-parent'])
+
+  // Long-idle row is grouped into a default-collapsed idle_group!
+  const idleGroupNode = t1.nodes.find((n) => n.kind === 'idle_group')
+  assert.ok(idleGroupNode, 'long-idle session must be grouped into collapsible idle_group')
+  assert.equal(idleGroupNode.collapsed, true)
+  assert.equal(idleGroupNode.count, 1)
+
+  // Flip statuses drastically (working <-> blocked <-> done): row order MUST NOT JUMP!
+  const flippedItems = baseItems.map((it) => {
+    if (it.key === 'a-parent-2') return { ...it, status: 'blocked', since: NOW }
+    if (it.key === 'a-parent-1') return { ...it, status: 'done', since: NOW - 1000 }
+    if (it.key === 'b-parent') return { ...it, status: 'done', since: NOW }
+    return it
+  })
+  const t2 = tree.buildHostProjectTree(flippedItems, { filter: 'all', nowMs: NOW })
+  const sessionOrder2 = t2.nodes.filter((n) => n.kind === 'session').map((n) => n.key)
+  assert.deepEqual(sessionOrder2, sessionOrder1, 'status changes must NEVER cause rows to jump in Host Project Tree')
+
+  // Folding parent 'a-parent-1' exposes explicit foldedChildAskCount === 1 so child approvals are never missed!
+  const tFolded = tree.buildHostProjectTree(baseItems, {
+    filter: 'all',
+    nowMs: NOW,
+    collapsedParents: new Set(['a-parent-1']),
+  })
+  const parentNode = tFolded.nodes.find((n) => n.kind === 'session' && n.key === 'a-parent-1')
+  assert.equal(parentNode.childrenCollapsed, true)
+  assert.equal(parentNode.foldedChildAskCount, 1, 'folded parent must display waiting child count badge')
+  assert.equal(tFolded.nodes.some((n) => n.kind === 'session' && n.key === 'a-child-1'), false)
+
+  // Filter pill 'needs' returns parents with self-ask OR waiting child Workers!
+  const tNeeds = tree.buildHostProjectTree(baseItems, { filter: 'needs', nowMs: NOW })
+  assert.deepEqual(
+    tNeeds.nodes.filter((n) => n.kind === 'session' && !n.isChild).map((n) => n.key),
+    ['a-parent-1'],
+  )
+
+  // >100-row virtualization: 250 sessions -> renders ONLY visible viewport slice + exact spacers!
+  const manyItems = []
+  for (let i = 0; i < 250; i++) {
+    manyItems.push(
+      mkTreeItem(
+        `sess-${String(i).padStart(3, '0')}`,
+        (i % 5) + 1,
+        `host-${(i % 5) + 1}`,
+        `/repo/proj-${i % 10}`,
+        `Task ${i}`,
+        i % 3 === 0 ? 'working' : 'done',
+        { createdAt: 1000 + i },
+      ),
+    )
+  }
+  const bigTree = tree.buildHostProjectTree(manyItems, { filter: 'all', nowMs: NOW })
+  assert.ok(bigTree.nodes.length > 250, `expected >250 flattened tree rows, got ${bigTree.nodes.length}`)
+
+  const winSmall = tree.computeVirtualTreeWindow({
+    totalRows: 80,
+    scrollTop: 0,
+    viewportHeight: 600,
+    rowHeight: 36,
+    overscan: 8,
+    threshold: 100,
+  })
+  assert.equal(winSmall.virtualized, false, '<=100 rows should not virtualize')
+  assert.equal(winSmall.endIndex - winSmall.startIndex, 80)
+
+  const winBig = tree.computeVirtualTreeWindow({
+    totalRows: bigTree.nodes.length,
+    scrollTop: 3600, // scrolled to row 100
+    viewportHeight: 600, // ~17 rows visible
+    rowHeight: 36,
+    overscan: 8,
+    threshold: 100,
+  })
+  assert.equal(winBig.virtualized, true, '>100 rows MUST activate virtual scrolling')
+  const renderedCount = winBig.endIndex - winBig.startIndex
+  assert.ok(renderedCount > 0 && renderedCount < 45, `expected bounded visible slice (<45), got ${renderedCount}`)
+  assert.equal(winBig.topSpacerPx, winBig.startIndex * 36)
+  assert.equal(winBig.bottomSpacerPx, (bigTree.nodes.length - winBig.endIndex) * 36)
+  assert.equal(
+    winBig.topSpacerPx + renderedCount * 36 + winBig.bottomSpacerPx,
+    bigTree.nodes.length * 36,
+    'virtual spacers + rendered slice must equal exact total height',
+  )
+}
+
+// ============================================================================
+// 8. PushEvent inbox_state_changed parsing
+// ============================================================================
+{
+  const parsed = push.parsePushMessage(JSON.stringify({ t: 'inbox_state_changed', reason: 'auto_wake', host: 7, pane: 'p1' }))
+  assert.deepEqual(parsed, { t: 'inbox_state_changed', reason: 'auto_wake', host: 7, pane: 'p1' })
+}
+
+// ============================================================================
+// 9. Static wiring checks on FocusInboxView, HostProjectTree, AgentsChat
+// ============================================================================
+{
+  const inboxSrc = readSrc('../src/terminal/FocusInboxView.tsx')
+  const treeSrc = readSrc('../src/terminal/HostProjectTree.tsx')
+  const agentsChatSrc = readSrc('../src/pages/AgentsChat.tsx')
+
+  assert.match(inboxSrc, /shouldBlockShiftedClick\(/, 'FocusInboxView must wire ShiftGuard')
+  assert.match(inboxSrc, /inbox\.markAllOutcomesRead/, 'FocusInboxView must render batch mark-outcomes-read action')
+  assert.match(inboxSrc, /inbox\.markOutcomeDone/, 'FocusInboxView must render inline 办结收起 button')
+  assert.match(treeSrc, /computeVirtualTreeWindow\(/, 'HostProjectTree must wire >100-row virtual windowing')
+  assert.match(treeSrc, /inbox\.childAskCount/, 'HostProjectTree must render folded child approval badge')
+  assert.match(agentsChatSrc, /wb\.view\.inbox/, 'AgentsChat must render Focus Inbox view switch tab')
+  assert.match(agentsChatSrc, /wb\.view\.tree/, 'AgentsChat must render Host Project Tree view switch tab')
+  assert.match(agentsChatSrc, /resolveWorkbenchStatusBarSummary\(/, 'AgentsChat must synchronize bottom statusbar via resolveWorkbenchStatusBarSummary')
+  assert.match(agentsChatSrc, /applyInboxSettleGrace\(/, 'AgentsChat must apply 2000ms settle grace')
+  assert.match(agentsChatSrc, /resolveInboxActiveSelection\(/, 'AgentsChat must wire auto-advance selection')
+}
+
+console.log('m4-inbox-tree: all assertions passed')

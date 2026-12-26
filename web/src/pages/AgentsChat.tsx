@@ -11,6 +11,21 @@ import { registerReloadBlocker } from '../leaveGuard'
 import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
 import { estimateSize, useConnect } from '../connect'
 import { isObservedSession, observedSourceLabel } from '../terminal/observerDeltaLogic'
+import { FocusInboxView } from '../terminal/FocusInboxView'
+import { HostProjectTree } from '../terminal/HostProjectTree'
+import {
+  DEFAULT_SNOOZE_MS,
+  applyInboxSettleGrace,
+  buildInboxProjection,
+  lookupInboxPersistedState,
+  resolveInboxActiveSelection,
+  resolveWorkbenchStatusBarSummary,
+  type InboxAgentInput,
+  type InboxCard,
+  type InboxSettleState,
+} from '../terminal/inboxPolicy'
+import type { HostTreeAgentInput } from '../terminal/hostTreePolicy'
+import { markInboxOutcomesRead, snoozeInboxAgent, useInboxPersistedStates } from '../terminal/inboxStore'
 import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState, pickHerdrReadyHosts, pickInstallHerdrTarget, pickPlainSessionHostIds, plainOnlyNeedsMuxInstall } from '../terminal/accessHint'
 import { filterWorkbenchSessions } from './m1HostAccessLogic'
 import { classifyMissingAgentView } from '../terminal/agentMissingState'
@@ -3242,6 +3257,434 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }, [sessions, displayEntries, prefs.pinnedAgents, effectiveFocusedKey, splitKeysSig, arrivingKeyUpgrades, placedAs, liveStatuses, keptConvoVer, wtCacheVer, lang, exitedAgentsOn])
   const sideEmpty = useMemo(() => <p className="agents-list-none">{t('agents.sideEmpty')}</p>, [lang])
   const focusedRow = effectiveFocusedKey ? sidebarRows.find((r) => r.key === effectiveFocusedKey) : undefined
+
+  // M4: Unified Focus Inbox & Host Project Tree store backed by the exact same
+  // shared `displayEntries` + `sidebarRows` + server snooze/read-cursor state.
+  const sidebarView: 'inbox' | 'tree' = prefs.sidebarView === 'inbox' ? 'inbox' : 'tree'
+  const inboxPersisted = useInboxPersistedStates(active)
+  const [inboxClockMs, setInboxClockMs] = useState(() => Date.now())
+  const [inboxBusyKeys, setInboxBusyKeys] = useState<Set<string>>(() => new Set())
+  const [markingAllOutcomes, setMarkingAllOutcomes] = useState(false)
+  const settleStateRef = useRef<InboxSettleState>({})
+  const settleBypassRef = useRef<Set<string>>(new Set())
+
+  const entryByKey = useMemo(() => {
+    const map = new Map<string, Entry>()
+    for (const e of displayEntries) map.set(e.key, e)
+    return map
+  }, [displayEntries])
+
+  const rowByKey = useMemo(() => {
+    const map = new Map<string, ConvoListRow>()
+    for (const r of sidebarRows) map.set(r.key, r)
+    return map
+  }, [sidebarRows])
+
+  const inboxServerOf = useCallback((e: Entry): string => {
+    if (e.s.source_label && e.s.source_label.trim()) return e.s.source_label.trim()
+    if (e.s.persistence === 'herdr' || e.s.persistence === 'tmux') {
+      return `${e.s.persistence}:${e.s.mux_session || 'default'}`
+    }
+    return e.s.id
+  }, [])
+
+  const gitLandedOf = useCallback((e: Entry) => {
+    if (e.row?.a.git_landed) return e.row.a.git_landed
+    const cwd = e.row?.a.cwd
+    if (cwd && (e.s.meta?.t === 'herdr' || e.s.meta?.t === 'tmux') && e.s.meta.git_landed_by_cwd) {
+      return e.s.meta.git_landed_by_cwd[cwd]
+    }
+    return undefined
+  }, [])
+
+  const inboxInputs = useMemo((): InboxAgentInput[] => {
+    return sidebarRows.map((row) => {
+      const e = entryByKey.get(row.key)
+      const server = e ? inboxServerOf(e) : ''
+      const pane = e?.pane ?? e?.row?.a.pane_id ?? ''
+      const sourceLabel = e ? observedSourceLabel(e.s) || server : ''
+      return {
+        key: row.key,
+        hostId: row.hostId ?? e?.s.host_id ?? 0,
+        hostName: row.hostName ?? e?.s.host_name ?? '',
+        server,
+        pane,
+        sessionId: e?.s.id ?? '',
+        agentSession: e?.row?.a.session ?? '',
+        sourceLabel,
+        cwd: e?.row?.a.cwd ?? row.projectKey ?? '',
+        title: row.title,
+        where: row.where,
+        program: row.program,
+        mux: row.mux,
+        status: row.status,
+        liveStatus: row.liveStatus,
+        waitKind: row.waitKind,
+        now: row.now,
+        failed: row.failed,
+        exited: row.exited,
+        exitAbnormal: row.exitAbnormal,
+        interrupted: row.interrupted,
+        lost: row.lost,
+        reconnecting: row.reconnecting,
+        parentKey: row.parentKey,
+        since: row.since,
+        waitingSince: row.waitingSince,
+        createdAt: row.createdAt,
+        mark: '',
+        round: e?.row?.a.round ?? 0,
+        bg: row.bg,
+        bgN: row.bgN,
+        cmdsCount: row.cmds?.n ?? 0,
+        gitLanded: e ? gitLandedOf(e) : undefined,
+      }
+    })
+  }, [sidebarRows, entryByKey, inboxServerOf, gitLandedOf])
+
+  const rawInboxProjection = useMemo(
+    () => buildInboxProjection(inboxInputs, inboxPersisted, inboxClockMs),
+    [inboxInputs, inboxPersisted, inboxClockMs],
+  )
+
+  const settledInbox = useMemo(() => {
+    const res = applyInboxSettleGrace(settleStateRef.current, rawInboxProjection, inboxClockMs, {
+      bypassKeys: settleBypassRef.current,
+    })
+    settleStateRef.current = res.state
+    settleBypassRef.current.clear()
+    return res
+  }, [rawInboxProjection, inboxClockMs])
+  const inboxProjection = settledInbox.projection
+
+  // Schedule wall-clock wakeup timers for both 2000ms exit settle grace and 2h snooze expirations.
+  useEffect(() => {
+    const delays = [settledInbox.nextCheckDelayMs, inboxProjection.nextSnoozeWakeMs].filter(
+      (d): d is number => typeof d === 'number' && Number.isFinite(d) && d > 0,
+    )
+    if (delays.length === 0) return
+    const nextMs = Math.min(...delays)
+    const timer = window.setTimeout(() => setInboxClockMs(Date.now()), Math.min(nextMs, 60_000))
+    return () => window.clearTimeout(timer)
+  }, [settledInbox.nextCheckDelayMs, inboxProjection.nextSnoozeWakeMs])
+
+  const outcomeKeySet = useMemo(() => new Set(inboxProjection.outcomes.map((c) => c.key)), [inboxProjection.outcomes])
+
+  const treeInputs = useMemo((): HostTreeAgentInput[] => {
+    return sidebarRows.map((row) => {
+      const e = entryByKey.get(row.key)
+      const server = e ? inboxServerOf(e) : ''
+      const pane = e?.pane ?? e?.row?.a.pane_id ?? ''
+      const persisted = lookupInboxPersistedState(inboxPersisted, row.hostId ?? e?.s.host_id ?? 0, server, pane)
+      return {
+        key: row.key,
+        hostId: row.hostId ?? e?.s.host_id ?? 0,
+        hostName: row.hostName ?? e?.s.host_name ?? '',
+        cwd: e?.row?.a.cwd ?? row.projectKey ?? '',
+        title: row.title,
+        where: row.where,
+        program: row.program,
+        mux: row.mux,
+        sourceLabel: e ? observedSourceLabel(e.s) || server : '',
+        status: row.status,
+        liveStatus: row.liveStatus,
+        lost: row.lost,
+        reconnecting: row.reconnecting,
+        exited: row.exited,
+        exitAbnormal: row.exitAbnormal,
+        failed: row.failed,
+        interrupted: row.interrupted,
+        parentKey: row.parentKey,
+        createdAt: row.createdAt,
+        since: row.since,
+        current: row.current,
+        inSplit: row.inSplit,
+        pinned: row.pinned,
+        snoozedUntil: persisted?.snoozedUntil ?? 0,
+        gitLanded: e ? gitLandedOf(e) : undefined,
+        isOutcomeUnread: outcomeKeySet.has(row.key),
+        bg: row.bg,
+        cmdsCount: row.cmds?.n ?? 0,
+        now: row.now,
+        waitKind: row.waitKind,
+      }
+    })
+  }, [sidebarRows, entryByKey, inboxServerOf, inboxPersisted, gitLandedOf, outcomeKeySet])
+
+  const selectEntryByInboxCard = useCallback(
+    (card: InboxCard) => {
+      const targetKey = card.aggregatedChild ? card.aggregatedChild.key : card.key
+      const target = entryByKey.get(targetKey) ?? entryByKey.get(card.key)
+      if (!target) return
+      chooseFromListRef.current(target)
+      if (stack) setScreen('chat')
+    },
+    [entryByKey, stack],
+  )
+
+  const advanceInboxAfterUserResolve = useCallback(
+    (resolvedKey: string, nextAsks: readonly InboxCard[], nextOutcomes: readonly InboxCard[]) => {
+      if (sidebarView !== 'inbox') return
+      const nextKey = resolveInboxActiveSelection(resolvedKey, nextAsks, nextOutcomes, 'user_resolved_current')
+      if (!nextKey) return
+      const nextCard = nextAsks.find((c) => c.key === nextKey) ?? nextOutcomes.find((c) => c.key === nextKey)
+      if (nextCard) selectEntryByInboxCard(nextCard)
+    },
+    [sidebarView, selectEntryByInboxCard],
+  )
+
+  const handleArchiveInboxOutcome = useCallback(
+    (card: InboxCard) => {
+      settleBypassRef.current.add(card.key)
+      setInboxBusyKeys((prev) => new Set(prev).add(card.key))
+      void markInboxOutcomesRead([
+        {
+          host_id: card.hostId,
+          server: card.server,
+          pane: card.pane,
+          session: card.agentSession,
+          session_id: card.sessionId,
+          round: card.round,
+          mark: card.mark,
+          read_cursor: card.readCursor,
+        },
+      ])
+        .then(
+          () => {
+            setInboxClockMs(Date.now())
+            readSessionsNow()
+            if (effectiveFocusedKey === card.key) {
+              advanceInboxAfterUserResolve(
+                card.key,
+                inboxProjection.asks,
+                inboxProjection.outcomes.filter((o) => o.key !== card.key),
+              )
+            }
+          },
+          (err) => {
+            toast(errorText(err), true)
+          },
+        )
+        .finally(() => {
+          setInboxBusyKeys((prev) => {
+            const next = new Set(prev)
+            next.delete(card.key)
+            return next
+          })
+        })
+    },
+    [effectiveFocusedKey, inboxProjection.asks, inboxProjection.outcomes, advanceInboxAfterUserResolve, toast],
+  )
+
+  const handleMarkAllInboxOutcomesRead = useCallback(() => {
+    const items = inboxProjection.outcomes
+    if (items.length === 0 || markingAllOutcomes) return
+    for (const it of items) settleBypassRef.current.add(it.key)
+    setMarkingAllOutcomes(true)
+    void markInboxOutcomesRead(
+      items.map((card) => ({
+        host_id: card.hostId,
+        server: card.server,
+        pane: card.pane,
+        session: card.agentSession,
+        session_id: card.sessionId,
+        round: card.round,
+        mark: card.mark,
+        read_cursor: card.readCursor,
+      })),
+    )
+      .then(
+        (res) => {
+          setInboxClockMs(Date.now())
+          readSessionsNow()
+          if (res.marked > 0) toast(t('inbox.markedAllOutcomesRead', { n: res.marked }))
+          if (effectiveFocusedKey && items.some((o) => o.key === effectiveFocusedKey)) {
+            advanceInboxAfterUserResolve(effectiveFocusedKey, inboxProjection.asks, [])
+          }
+        },
+        (err) => {
+          toast(errorText(err), true)
+        },
+      )
+      .finally(() => setMarkingAllOutcomes(false))
+  }, [inboxProjection.outcomes, inboxProjection.asks, markingAllOutcomes, effectiveFocusedKey, advanceInboxAfterUserResolve, toast])
+
+  const handleSnoozeInboxCard = useCallback(
+    (card: { key: string; hostId: number; server: string; pane: string; agentSession: string }, durationMs: number) => {
+      settleBypassRef.current.add(card.key)
+      setInboxBusyKeys((prev) => new Set(prev).add(card.key))
+      void snoozeInboxAgent({
+        hostId: card.hostId,
+        server: card.server,
+        pane: card.pane,
+        session: card.agentSession,
+        durationMs,
+      })
+        .then(
+          () => {
+            setInboxClockMs(Date.now())
+            toast(t(durationMs > 0 ? 'inbox.snoozedToast' : 'inbox.unsnoozedToast'))
+          },
+          (err) => {
+            if (err instanceof ApiError && err.code === 'cannot_snooze_blocked') {
+              toast(t('inbox.cannotSnoozeBlocked'), true)
+            } else {
+              toast(errorText(err), true)
+            }
+          },
+        )
+        .finally(() => {
+          setInboxBusyKeys((prev) => {
+            const next = new Set(prev)
+            next.delete(card.key)
+            return next
+          })
+        })
+    },
+    [toast],
+  )
+
+  const handleSnoozeByKey = useCallback(
+    (key: string, durationMs: number) => {
+      const e = entryByKey.get(key)
+      if (!e) return
+      const pane = e.pane ?? e.row?.a.pane_id ?? ''
+      if (!pane) return
+      handleSnoozeInboxCard(
+        {
+          key,
+          hostId: e.s.host_id,
+          server: inboxServerOf(e),
+          pane,
+          agentSession: e.row?.a.session ?? '',
+        },
+        durationMs,
+      )
+    },
+    [entryByKey, inboxServerOf, handleSnoozeInboxCard],
+  )
+
+  const handleAskResolvedInChat = useCallback(
+    (resolvedKey: string) => {
+      settleBypassRef.current.add(resolvedKey)
+      const matchedAsk = inboxProjection.asks.find(
+        (c) => c.key === resolvedKey || c.aggregatedChild?.key === resolvedKey,
+      )
+      if (matchedAsk) settleBypassRef.current.add(matchedAsk.key)
+      if (sidebarView !== 'inbox' || !matchedAsk) return
+      const remainingAsks = inboxProjection.asks.filter((c) => c.key !== matchedAsk.key)
+      advanceInboxAfterUserResolve(matchedAsk.key, remainingAsks, inboxProjection.outcomes)
+    },
+    [inboxProjection.asks, inboxProjection.outcomes, sidebarView, advanceInboxAfterUserResolve],
+  )
+
+  const handleSelectTreeKey = useCallback(
+    (key: string, how?: 'tab' | 'split' | 'pin') => {
+      const e = entryByKey.get(key)
+      if (!e) return
+      chooseFromListRef.current(e, how)
+      if (stack) setScreen('chat')
+    },
+    [entryByKey, stack],
+  )
+
+  const sidebarViewSwitcher = useMemo(
+    () => (
+      <div className="wb-view-switch" role="tablist" aria-label={t('wb.viewSwitchAria')}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={sidebarView === 'inbox'}
+          className={'wb-view-switch-btn' + (sidebarView === 'inbox' ? ' is-on' : '')}
+          onClick={() => setPrefs({ sidebarView: 'inbox' })}
+        >
+          <span className="wb-view-switch-label">{t('wb.view.inbox')}</span>
+          {inboxProjection.badgeCount > 0 && (
+            <span className={'wb-view-switch-badge' + (inboxProjection.hasUrgentAsks ? ' is-urgent' : '')}>
+              {inboxProjection.badgeCount}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={sidebarView === 'tree'}
+          className={'wb-view-switch-btn' + (sidebarView === 'tree' ? ' is-on' : '')}
+          onClick={() => setPrefs({ sidebarView: 'tree' })}
+        >
+          <span className="wb-view-switch-label">{t('wb.view.tree')}</span>
+        </button>
+      </div>
+    ),
+    [sidebarView, inboxProjection.badgeCount, inboxProjection.hasUrgentAsks],
+  )
+
+  const sidebarCustomBody = useMemo(() => {
+    if (sidebarView === 'inbox') {
+      return (
+        <FocusInboxView
+          projection={inboxProjection}
+          activeKey={effectiveFocusedKey}
+          busyKeys={inboxBusyKeys}
+          markingAllOutcomes={markingAllOutcomes}
+          onSelectCard={selectEntryByInboxCard}
+          onArchiveOutcome={handleArchiveInboxOutcome}
+          onMarkAllOutcomesRead={handleMarkAllInboxOutcomesRead}
+          onSnooze={(card) => handleSnoozeInboxCard(card, DEFAULT_SNOOZE_MS)}
+          onUnsnooze={(card) => handleSnoozeInboxCard(card, 0)}
+        />
+      )
+    }
+    return (
+      <HostProjectTree
+        items={treeInputs}
+        query={sideQuery}
+        onQuery={setSideQuery}
+        onSelect={handleSelectTreeKey}
+        menuOf={(key) => {
+          const e = entryByKey.get(key)
+          if (!e) return []
+          return sidebarRowMenuRef.current ? sidebarRowMenuRef.current(e) : fallbackRowMenuRef.current(e)
+        }}
+        onSnoozeKey={(key) => handleSnoozeByKey(key, DEFAULT_SNOOZE_MS)}
+        onUnsnoozeKey={(key) => handleSnoozeByKey(key, 0)}
+        showNew
+      />
+    )
+  }, [
+    sidebarView,
+    inboxProjection,
+    effectiveFocusedKey,
+    inboxBusyKeys,
+    markingAllOutcomes,
+    selectEntryByInboxCard,
+    handleArchiveInboxOutcome,
+    handleMarkAllInboxOutcomesRead,
+    handleSnoozeInboxCard,
+    treeInputs,
+    sideQuery,
+    handleSelectTreeKey,
+    entryByKey,
+    handleSnoozeByKey,
+  ])
+
+  const wbStatusSummary = useMemo(
+    () =>
+      resolveWorkbenchStatusBarSummary({
+        sidebarView,
+        inboxProjection,
+        activeInboxKey: effectiveFocusedKey,
+        activeTreeRow: cur
+          ? {
+              key: cur.key,
+              hostName: cur.s.host_name,
+              sessionLabel: sessionOptionParts(cur.s).name,
+              sourceLabel: observedSourceLabel(cur.s),
+              title: focusedRow?.title ?? rowByKey.get(cur.key)?.title ?? '',
+            }
+          : null,
+      }),
+    [sidebarView, inboxProjection, effectiveFocusedKey, cur, focusedRow, rowByKey],
+  )
   // Resolve a corrald push notification click (/agents?group=needs&alert_tag=...)
   // once sessions are loaded: jump directly to the matching agent if present,
   // wait for /api/exited-agents or pending herdr summaries before giving up,
@@ -3672,6 +4115,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onQuery={setSideQuery}
           onPick={choose}
           menuOf={(e) => (sidebarRowMenuRef.current ? sidebarRowMenuRef.current(e) : fallbackRowMenuRef.current(e))}
+          viewSwitcher={sidebarViewSwitcher}
+          customListBody={sidebarCustomBody}
         />
       )
     }
@@ -4085,6 +4530,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           else showConvoSidebar()
         }}
         onClosed={handleAgentClosed}
+        onAskResolved={handleAskResolvedInChat}
         revivingKeys={revivingKeys}
         onReviveEntry={reviveEntry}
         onDismissExited={dismissExitedEntry}
@@ -4652,7 +5098,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         <div className="wb-agent-layout">
           <div className="wb-side-slot">
             {sessions !== null && (
-              <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={active} hasConversation={!!sidebarOwnerGroupId} onShownChange={setFallbackSideShown} empty={sideEmpty} />
+              <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={active} hasConversation={!!sidebarOwnerGroupId} onShownChange={setFallbackSideShown} empty={sideEmpty} sidebarHeader={sidebarViewSwitcher} customBody={sidebarCustomBody} isInboxView={sidebarView === 'inbox'} />
             )}
           </div>
           <div className="wb-agent-main">
@@ -4671,7 +5117,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       ) : (
         <>
           {!sidebarOwnerGroupId && sessions !== null && (
-            <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={active} hasConversation={false} onShownChange={setFallbackSideShown} empty={sideEmpty} />
+            <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={active} hasConversation={false} onShownChange={setFallbackSideShown} empty={sideEmpty} sidebarHeader={sidebarViewSwitcher} customBody={sidebarCustomBody} isInboxView={sidebarView === 'inbox'} />
           )}
           {banners}
           {groupsContent}
@@ -4690,33 +5136,51 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       {wbOn && <Rail active="agents" shown={active} />}
       {wbOn && (
         <StatusBar>
-          {cur && (() => {
-            const parts = sessionOptionParts(cur.s)
-            const tip = failed ? t('agents.failed') : parts.fullText
-            return (
-              <StatusItem className="wb-status-session" mark={failed ? 'trouble' : 'on'} title={tip}>
-                <span className="wb-status-session-main mux-name">
-                  {parts.host}
-                  {parts.name ? (
-                    <>
-                      <span aria-hidden="true"> · </span>
-                      <span className="sr-only">, </span>
-                      {parts.name}
-                    </>
-                  ) : null}
-                </span>
-                {parts.mux && (
-                  <>
-                    <span className="sr-only">, </span>
-                    <MuxBadge kind={parts.mux} size={11} className="wb-status-session-kind" />
-                  </>
-                )}
-              </StatusItem>
-            )
-          })()}
-          {cur && <CorraldStatusBarItem hostId={cur.s.host_id} hostName={cur.s.host_name} />}
-          {/* (The focused conversation fills this: its branch, the quota.) */}
-          <span className="wb-status-slot" />
+          {sidebarView === 'inbox' && wbStatusSummary.isGlobalReady ? (
+            <StatusItem className="wb-status-session is-inbox-ready" mark={failed ? 'trouble' : 'on'} title={t('inbox.statusReady')}>
+              <span className="wb-status-session-main">
+                {wbStatusSummary.runningCount > 0
+                  ? t('inbox.statusReadyRunning', { n: wbStatusSummary.runningCount })
+                  : t('inbox.statusReady')}
+              </span>
+            </StatusItem>
+          ) : (
+            <>
+              {cur && (() => {
+                const parts = sessionOptionParts(cur.s)
+                const tip = failed ? t('agents.failed') : parts.fullText
+                return (
+                  <StatusItem className="wb-status-session" mark={failed ? 'trouble' : 'on'} title={tip}>
+                    <span className="wb-status-session-main mux-name">
+                      {parts.host}
+                      {parts.name ? (
+                        <>
+                          <span aria-hidden="true"> · </span>
+                          <span className="sr-only">, </span>
+                          {parts.name}
+                        </>
+                      ) : null}
+                      {wbStatusSummary.aggregatedChildTitle ? (
+                        <>
+                          <span aria-hidden="true"> · </span>
+                          <span>{wbStatusSummary.aggregatedChildTitle}</span>
+                        </>
+                      ) : null}
+                    </span>
+                    {parts.mux && (
+                      <>
+                        <span className="sr-only">, </span>
+                        <MuxBadge kind={parts.mux} size={11} className="wb-status-session-kind" />
+                      </>
+                    )}
+                  </StatusItem>
+                )
+              })()}
+              {cur && <CorraldStatusBarItem hostId={cur.s.host_id} hostName={cur.s.host_name} />}
+              {/* (The focused conversation fills this: its branch, the quota.) */}
+              <span className="wb-status-slot" />
+            </>
+          )}
         </StatusBar>
       )}
     </div>
@@ -5188,7 +5652,7 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onStarted, onViewList, revivingKeys, onReviveEntry, onDismissExited, liveAgentsRef, starting, query, onQuery }: {
+function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onStarted, onViewList, revivingKeys, onReviveEntry, onDismissExited, liveAgentsRef, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
@@ -5206,6 +5670,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   ambiguousImageSubs: Map<string, Map<number, number>> // sticky latch for unresolved [Image #N] conflicts
   lead?: ReactNode
   onClosed: (key: string) => void // (a pane closed from here: this one's, or another's from its row's menu)
+  onAskResolved?: (key: string) => void
   onStarted: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void // (a copy of one started: gone to, its first message in its composer)
   onViewList?: () => void
   revivingKeys?: ReadonlySet<string>
@@ -7159,6 +7624,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         const remaining = structuredPerms.filter((r) => r.id !== requestId)
         if (remaining.length === 0) {
           setAnswered(true)
+          onAskResolved?.(cur.key)
           const pane = cur.pane
           if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
         }
@@ -9776,6 +10242,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
                 // (Answered: not waiting in the list and the title either, at once — not at its next read. 11-14.)
                 const pane = cur.pane
                 if (yes) {
+                  onAskResolved?.(cur.key)
                   setAnsweredGrace({
                     bind: bindKey,
                     atMs: Date.now(),
@@ -11356,6 +11823,8 @@ function PhoneList({
   onQuery,
   onPick,
   menuOf,
+  viewSwitcher,
+  customListBody,
 }: {
   entries: Entry[]
   all: SessionInfo[]
@@ -11363,6 +11832,8 @@ function PhoneList({
   onQuery: (q: string) => void
   onPick: (e: Entry) => void
   menuOf?: (e: Entry) => (MenuItem | null)[]
+  viewSwitcher?: ReactNode
+  customListBody?: ReactNode
 }) {
   // A phone's list of the agents: the side list's own (AgentList), the
   // whole screen — its groups, its rows, its search — as the switcher in a
@@ -11477,19 +11948,24 @@ function PhoneList({
           </button>
         </div>
       )}
-      {/* (Its toolbar as the side list's: search, order, broadcast, new; status & host filter pills share one scrollable strip below.) */}
-      <AgentList
-        rows={shown}
-        menus
-        totalCount={rows.length}
-        query={query}
-        onQuery={onQuery}
-        compact
-        showNew
-        showSearch={rows.length > SEARCH_FROM}
-        statusFilters={statusFilters}
-        empty={<p className="agents-list-none">{t(phoneFilter === 'unseen' ? 'agents.noneUnseen' : 'agents.noneWaiting')}</p>}
-      />
+      {viewSwitcher}
+      {customListBody ? (
+        customListBody
+      ) : (
+        /* (Its toolbar as the side list's: search, order, broadcast, new; status & host filter pills share one scrollable strip below.) */
+        <AgentList
+          rows={shown}
+          menus
+          totalCount={rows.length}
+          query={query}
+          onQuery={onQuery}
+          compact
+          showNew
+          showSearch={rows.length > SEARCH_FROM}
+          statusFilters={statusFilters}
+          empty={<p className="agents-list-none">{t(phoneFilter === 'unseen' ? 'agents.noneUnseen' : 'agents.noneWaiting')}</p>}
+        />
+      )}
     </div>
   )
 }

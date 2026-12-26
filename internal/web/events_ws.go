@@ -691,6 +691,30 @@ func (h *eventHub) BroadcastHostAgentsDelta(userID, hostID int64, upserts []term
 	}
 }
 
+// BroadcastInboxStateChanged notifies all connected /api/events/ws tabs for
+// userID that persisted Focus Inbox state (snooze, auto-wake, or batch outcome
+// read cursors) has changed so every device re-syncs immediately.
+func (h *eventHub) BroadcastInboxStateChanged(userID int64, reason string, hostID int64, pane string) {
+	if h == nil || userID <= 0 {
+		return
+	}
+	payload, err := json.Marshal(struct {
+		T      string `json:"t"`
+		Reason string `json:"reason,omitempty"`
+		Host   int64  `json:"host,omitempty"`
+		Pane   string `json:"pane,omitempty"`
+	}{
+		T:      "inbox_state_changed",
+		Reason: reason,
+		Host:   hostID,
+		Pane:   pane,
+	})
+	if err != nil {
+		return
+	}
+	h.broadcastRawToUsers([]int64{userID}, payload)
+}
+
 // BroadcastSessionState pushes a session's state transition (e.g. reconnecting
 // progress, reattach back to running, or final ended state) to every connected
 // /api/events/ws tab for userID, independent of corrald host coverage.

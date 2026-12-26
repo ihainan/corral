@@ -1268,12 +1268,18 @@ func (o *hostObserver) ScanOnce(ctx context.Context) {
 			b.sess.PublishMeta(raw)
 		}
 		o.registerObservedHerdrSocks(b.sess, h, b.socket, b.snap, now)
+		if o.mgr.s != nil {
+			o.mgr.s.autoWakeSnoozedIfHardAsk(o.key.ownerID, h.ID, b.sess.Info().SourceLabel, b.sum.Workspaces)
+		}
 	}
 	for i := range tmuxBuilds {
 		b := &tmuxBuilds[i]
 		b.sum.GitLandedByCwd = attachGitLandedToWorkspaces(b.sum.Workspaces, gitByCwd)
 		if raw, merr := json.Marshal(b.sum); merr == nil {
 			b.sess.PublishMeta(raw)
+		}
+		if o.mgr.s != nil {
+			o.mgr.s.autoWakeSnoozedIfHardAsk(o.key.ownerID, h.ID, b.sess.Info().SourceLabel, b.sum.Workspaces)
 		}
 	}
 

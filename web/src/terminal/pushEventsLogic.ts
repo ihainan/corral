@@ -74,6 +74,13 @@ export interface PushHostAgentsDeltaMsg {
   shell_count: number
 }
 
+export interface PushInboxStateChangedMsg {
+  t: 'inbox_state_changed'
+  reason?: string
+  host?: number
+  pane?: string
+}
+
 export type PushServerMsg =
   | { t: 'convo'; session: string; pane: string }
   | { t: 'agents'; host: number }
@@ -83,6 +90,7 @@ export type PushServerMsg =
   | PushSessionStateMsg
   | PushApprovalReceiptMsg
   | PushHostAgentsDeltaMsg
+  | PushInboxStateChangedMsg
   | { t: 'pong' }
 
 export type ConvoRequestSource = 'push' | 'poll' | 'other'
@@ -240,6 +248,13 @@ export function parsePushMessage(raw: string): PushServerMsg | null {
           return { t: 'host_agents_delta', host: v.host, upserts, removed, shell_count: shellCount }
         }
         return null
+      }
+      case 'inbox_state_changed': {
+        const msg: PushInboxStateChangedMsg = { t: 'inbox_state_changed' }
+        if (typeof v.reason === 'string' && v.reason) msg.reason = v.reason
+        if (typeof v.host === 'number' && Number.isFinite(v.host) && v.host > 0) msg.host = v.host
+        if (typeof v.pane === 'string' && v.pane) msg.pane = v.pane
+        return msg
       }
       case 'pong':
         return { t: 'pong' }
@@ -518,6 +533,7 @@ export class PushEventClient {
   private sessionStateListeners = new Set<(msg: PushSessionStateMsg) => void>()
   private approvalReceiptListeners = new Set<(receipt: PushApprovalReceipt) => void>()
   private hostAgentsDeltaListeners = new Set<(msg: PushHostAgentsDeltaMsg) => void>()
+  private inboxStateListeners = new Set<(msg: PushInboxStateChangedMsg) => void>()
   private stateListeners = new Set<() => void>()
   private readonly createSocket: () => SocketLike
   private readonly isHidden: () => boolean
@@ -629,6 +645,11 @@ export class PushEventClient {
   onHostAgentsDelta(fn: (msg: PushHostAgentsDeltaMsg) => void): () => void {
     this.hostAgentsDeltaListeners.add(fn)
     return () => void this.hostAgentsDeltaListeners.delete(fn)
+  }
+
+  onInboxStateChanged(fn: (msg: PushInboxStateChangedMsg) => void): () => void {
+    this.inboxStateListeners.add(fn)
+    return () => void this.inboxStateListeners.delete(fn)
   }
 
   onStateChange(fn: () => void): () => void {
@@ -802,6 +823,10 @@ export class PushEventClient {
         }
         case 'host_agents_delta': {
           this.hostAgentsDeltaListeners.forEach((fn) => fn(msg))
+          break
+        }
+        case 'inbox_state_changed': {
+          this.inboxStateListeners.forEach((fn) => fn(msg))
           break
         }
         case 'pong':
