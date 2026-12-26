@@ -629,7 +629,7 @@ async function run() {
 
       const geom = await cdp1.evalJson(`(() => {
         const overflow = document.documentElement.scrollWidth - window.innerWidth;
-        const rows = Array.from(document.querySelectorAll('button.wb-tree-session-main, button.convo-list-row[data-row]')).filter((el) => {
+        const rows = Array.from(document.querySelectorAll('.wb-tree-session, button.convo-list-row[data-row]')).filter((el) => {
           const r = el.getBoundingClientRect();
           return r.width > 0 && r.height > 0;
         });

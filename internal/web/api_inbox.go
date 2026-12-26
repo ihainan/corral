@@ -578,8 +578,14 @@ func (s *Server) syncMarkedOutcomesToLiveWatchers(ctx context.Context, ownerID i
 				}
 			}
 		case store.PersistTmux:
-			s.tmuxWatch.markSeen(targetSess, it.Pane)
-			s.onPaneMarkedSeen(targetSess, it.Pane)
+			if it.Round > 0 {
+				if marked, _ := s.tmuxWatch.markSeenRound(ctx, targetSess, it.Pane, it.Round, it.Session); marked {
+					s.onPaneMarkedSeen(targetSess, it.Pane)
+				}
+			} else {
+				s.tmuxWatch.markSeen(targetSess, it.Pane)
+				s.onPaneMarkedSeen(targetSess, it.Pane)
+			}
 		}
 	}
 }

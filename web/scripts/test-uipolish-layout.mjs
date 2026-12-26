@@ -3152,8 +3152,13 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
 
           // 2) AgentsChat bottom status bar: single trailing MuxBadge (zero duplicate leading MuxIcon)
           await navigateLiveApp('/agents', { warmup: false })
-          await waitFor(`document.querySelectorAll('.convo-list-row').length >= 1`, 'hostsess E2E: Agents list rendered')
-          await evalJson(`document.querySelector('.convo-list-row')?.click()`)
+          await evalJson(`(() => {
+            const tabs = [...document.querySelectorAll('.wb-view-switch [role="tab"]')];
+            const treeTab = tabs[1];
+            if (treeTab && treeTab.getAttribute('aria-selected') !== 'true') treeTab.click();
+          })()`)
+          await waitFor(`document.querySelectorAll('.wb-tree-session-main, .wb-inbox-card, .convo-list-row').length >= 1`, 'hostsess E2E: Agents list rendered')
+          await evalJson(`document.querySelector('.wb-tree-session-main, .wb-inbox-card, .convo-list-row')?.click()`)
           await waitFor(`Boolean(document.querySelector('.wb-status-session'))`, 'hostsess E2E: Agents status bar rendered')
           const statusBarCheck = await evalJson(`(() => {
             const el = document.querySelector('.wb-status-session');

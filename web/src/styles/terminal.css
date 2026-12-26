@@ -5542,7 +5542,8 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   gap: 8px;
   min-width: 0;
 }
-.hist-dd {
+.hist-dd,
+.hist-scope-btn {
   display: inline-flex;
   align-items: center;
   justify-content: space-between;
@@ -5561,15 +5562,19 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   cursor: pointer;
   transition: background-color 0.12s var(--ease), border-color 0.12s var(--ease), color 0.12s var(--ease);
 }
-.hist-dd:hover { background: var(--bg-hover); color: var(--fg); }
-.hist-dd:focus-visible { outline: none; border-color: var(--accent); box-shadow: var(--focus); }
-.hist-dd.is-on {
+.hist-dd:hover,
+.hist-scope-btn:hover { background: var(--bg-hover); color: var(--fg); }
+.hist-dd:focus-visible,
+.hist-scope-btn:focus-visible { outline: none; border-color: var(--accent); box-shadow: var(--focus); }
+.hist-dd.is-on,
+.hist-scope-btn.is-on {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--fg);
   font-weight: 500;
 }
-.hist-dd > svg { flex: none; color: var(--fg-3); }
+.hist-dd > svg,
+.hist-scope-btn > svg { flex: none; color: var(--fg-3); }
 .hist-dd-txt {
   min-width: 0;
   overflow: hidden;
@@ -6194,7 +6199,8 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 8px;
   }
-  .hist-dd {
+  .hist-dd,
+  .hist-scope-btn {
     max-width: none;
     width: 100%;
     min-height: 44px;

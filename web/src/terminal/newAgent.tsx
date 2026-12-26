@@ -392,6 +392,11 @@ export function NewAgentDialog({
     const ids = new Set(sessions.map((s) => s.id))
     return [...sessions, ...createdSessions.filter((s) => !ids.has(s.id))]
   }, [sessions, createdSessions])
+  const allSessionsRef = useRef(allSessions)
+  allSessionsRef.current = allSessions
+  const draftHostId = initialHostId ?? initialDraft?.hostId
+  const draftSessionId = initialSessionId ?? initialDraft?.sessionId
+  const draftKind = initialKind ?? initialDraft?.kind
   // (Where one may be started: herdr's sessions, and tmux's — locked to parent's herdr session for subagents.)
   const { ready: classifiedHerdrs, pendingState: sessionPendingState } = classifyNewAgentSessions(allSessions, {
     parentSessionId: parent?.sessionId,
@@ -488,14 +493,14 @@ export function NewAgentDialog({
     const res = resolveInitialAgentSession({
       herdrs,
       parentSessionId: parent?.sessionId,
-      initialHostId: resolvedTerminalHostId ?? initialHostId,
-      initialSessionId: resolvedTerminalSessionId ?? initialSessionId,
+      initialHostId: resolvedTerminalHostId ?? draftHostId,
+      initialSessionId: resolvedTerminalSessionId ?? draftSessionId,
       currentSessionId,
       lastUsedSessionId: readLastSession(),
     })
     return res.sid
   })
-  const [newHostId, setNewHostId] = useState<number>(() => resolvedTerminalHostId ?? initialHostId ?? 0)
+  const [newHostId, setNewHostId] = useState<number>(() => resolvedTerminalHostId ?? draftHostId ?? 0)
   const [newSessionName, setNewSessionName] = useState('')
   const [newSessionNameErr, setNewSessionNameErr] = useState('')
   const [creatingSession, setCreatingSession] = useState(false)
@@ -860,7 +865,7 @@ export function NewAgentDialog({
   const [manualKindByHost, setManualKindByHost] = useState<Record<number, Kind>>({})
   const pinnedInitialKindRef = useRef<boolean>(!!initialKind)
   const manualKindByHostRef = useRef<Record<number, Kind>>({})
-  const lastKindAutoHostRef = useRef<number>(activeHostId)
+  const lastKindAutoHostRef = useRef<number>(initialDraft?.hostId ?? activeHostId)
   const sessId = sess?.id ?? hostHelperSess?.id ?? ''
   const sessHostId = sess?.host_id ?? activeHostId
   const launchInfo = launchInfoRec && launchInfoRec.hostId === sessHostId ? launchInfoRec.data : null
@@ -897,7 +902,7 @@ export function NewAgentDialog({
   const unknownKindSet = useMemo(() => new Set(unknownKinds), [unknownKinds])
   const noneInstalled = kindsKnown && visibleKinds.length === 0
   const [kind, setKind] = useState<Kind>(
-    () => initialKind ?? pickDefaultAgentKind(visibleKinds, readLastKindForHost(local, activeHostId || undefined), unknownKinds) ?? 'claude',
+    () => draftKind ?? pickDefaultAgentKind(visibleKinds, readLastKindForHost(local, activeHostId || undefined), unknownKinds) ?? 'claude',
   )
   useEffect(() => {
     if (waitingPreflight || waitingPreflightRef.current !== null) return
@@ -1284,11 +1289,13 @@ export function NewAgentDialog({
   // Mandatory High-Risk Auto-Approve Reset Guard:
   // Any change to Host, Directory, Worktree, or Agent CLI tool automatically
   // resets high-risk auto-approve permission modes back to safe default.
+  // Seeded from initialDraft when remounting a draft tab so any host/dir/kind
+  // fallback across remount immediately clears stale high-risk permissions.
   const prevPermCtxRef = useRef({
-    hostId: activeHostId,
-    dir,
-    worktree,
-    kind,
+    hostId: initialDraft?.hostId ?? activeHostId,
+    dir: initialDraft?.dir ?? dir,
+    worktree: initialDraft?.worktree ?? worktree,
+    kind: initialDraft?.kind ?? kind,
   })
   useEffect(() => {
     const prev = prevPermCtxRef.current
@@ -1377,12 +1384,21 @@ export function NewAgentDialog({
         if (!alive || !mountedRef.current || authGen() !== startAuthGen) return
         const recUi = resolveLaunchIntentRecoveryUi(intentSnap)
         if (intentSnap.status === 'succeeded') {
+          setFirst('')
           setActiveIntentId('')
           setPendingReqKey('')
           setPendingReqSig('')
           setLaunchRecovery(null)
           setIntentLockMsg('')
           setIntentLockResend(false)
+          if (intentSnap.session_id) {
+            const targetSess = allSessionsRef.current.find((s) => s.id === intentSnap.session_id)
+            if (targetSess) {
+              onOpen(targetSess, intentSnap.pane_id ?? '')
+              return
+            }
+          }
+          if (mode === 'tab') onClose()
           return
         }
         setLaunchRecovery(recUi)
@@ -2210,18 +2226,31 @@ export function NewAgentDialog({
     if (typeof document !== 'undefined' && document.querySelector('[aria-modal="true"], [role="dialog"], .menu[role="menu"], .listbox-select-pop')) return
     handleDialogDismiss()
   }
+  const tabAutoFocusedRef = useRef(false)
+  useEffect(() => {
+    if (mode !== 'tab' || tabAutoFocusedRef.current) return
+    if (typeof window === 'undefined' || typeof document === 'undefined') return
+    const isTouch = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
+    if (isTouch) {
+      tabAutoFocusedRef.current = true
+      return
+    }
+    const form = formRef.current
+    if (!form) return
+    const ae = document.activeElement
+    if (ae && form.contains(ae)) {
+      tabAutoFocusedRef.current = true
+      return
+    }
+    const target = form.querySelector<HTMLElement>('.new-agent-kinds [role="radio"][aria-checked="true"]')
+    if (target) {
+      target.focus()
+      tabAutoFocusedRef.current = true
+    }
+  })
   useEffect(() => {
     if (mode !== 'tab') return
     if (typeof window === 'undefined' || typeof document === 'undefined') return
-    const isTouch = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
-    if (!isTouch) {
-      const form = formRef.current
-      const ae = document.activeElement
-      if (form && (!ae || !form.contains(ae))) {
-        const target = form.querySelector<HTMLElement>('.new-agent-kinds [role="radio"][aria-checked="true"]')
-        target?.focus()
-      }
-    }
     const onWinKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
       if (e.key !== 'Escape') return
@@ -2564,7 +2593,7 @@ export function NewAgentDialog({
       fromDupCheck: opts?.fromDupCheck,
     })
     if (useKind === 'devin' && (r.prompt_sent === false || r.prompt_unknown === true)) {
-      toast(t(said ? 'newAgent.devinPromptDraft' : 'newAgent.devinPromptManual'))
+      toast(t(r.prompt_unknown ? 'newAgent.devinPromptUnknown' : said ? 'newAgent.devinPromptDraft' : 'newAgent.devinPromptManual'))
     }
     if (r.tmux) {
       if (r.in_session) {
@@ -2904,7 +2933,7 @@ export function NewAgentDialog({
       // Write-ahead zero-secret launch_intent MUST complete BEFORE calling
       // createMuxSession() or any remote host mutation. Never sends prompt plaintext.
       try {
-        await api<LaunchIntentStatusResponse>(
+        const reg = await api<LaunchIntentStatusResponse>(
           'POST',
           '/api/launch-intents',
           {
@@ -2921,6 +2950,35 @@ export function NewAgentDialog({
           { timeoutMs: 8000 },
         )
         if (isStale()) return
+        if (reg && reg.status === 'succeeded') {
+          setFirst('')
+          setActiveIntentId('')
+          setPendingReqKey('')
+          setPendingReqSig('')
+          setLaunchRecovery(null)
+          setIntentLockMsg('')
+          setIntentLockResend(false)
+          setBusy(false)
+          submittingRef.current = false
+          if (reg.session_id) {
+            const existingSess = allSessionsRef.current.find((s) => s.id === reg.session_id)
+            if (existingSess) {
+              onOpen(existingSess, reg.pane_id ?? '')
+              return
+            }
+          }
+          if (mode === 'tab') onClose()
+          return
+        }
+        if (reg && reg.status === 'reconciling' && (reg.cli_step === 'in_flight' || reg.cli_step === 'unknown')) {
+          const recUi = resolveLaunchIntentRecoveryUi({ ...reg, lock_resend: true })
+          setLaunchRecovery(recUi)
+          if (recUi.bannerKey) setIntentLockMsg(t(recUi.bannerKey))
+          setIntentLockResend(true)
+          setBusy(false)
+          submittingRef.current = false
+          return
+        }
       } catch (err) {
         if (isStale()) return
         if (!(err instanceof ApiError && err.status === 409 && err.code !== 'read_only_agent')) {
@@ -5169,7 +5227,7 @@ export function NewAgentDialog({
                   {hostScopedExisting.length > 1 && (
                     <button
                       type="button"
-                      className={'hist-dd' + (historyHostScope === 'all' ? ' is-on' : '')}
+                      className={'hist-scope-btn' + (historyHostScope === 'all' ? ' is-on' : '')}
                       aria-pressed={historyHostScope === 'all'}
                       onClick={() => setHistoryHostScope((s) => (s === 'all' ? 'current' : 'all'))}
                     >

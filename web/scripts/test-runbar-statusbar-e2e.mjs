@@ -1575,13 +1575,20 @@ try {
   await waitFor('Boolean(document.querySelector(".convo-work.is-solo .convo-step-head"))', 'R4-9 pane 1 solo')
   await evalJson('document.querySelector(".convo-work.is-solo .convo-step-head").click()')
   await waitFor('Boolean(document.querySelector(".convo-work.is-solo .convo-step-body"))', 'R4-9 pane 1 expanded')
+  // Ensure Host Project Tree sidebar is active so idle/done panes are selectable.
+  await evalJson(`(() => {
+    const tabs = [...document.querySelectorAll('.wb-view-switch [role="tab"]')];
+    const treeTab = tabs[1];
+    if (treeTab && treeTab.getAttribute('aria-selected') !== 'true') treeTab.click();
+  })()`)
+  await waitFor('document.querySelectorAll(".wb-tree-session-main, .convo-list-row").length >= 2', 'R4-9 sidebar rows ready')
   // Switch to pane 2 (same seq=2, part=0, missing tool.id) via sidebar click (in-app navigation, same JS runtime!).
-  await evalJson('[...document.querySelectorAll(".convo-list-row")].find(r => r.innerText.includes("Second session pane"))?.click()')
+  await evalJson('[...document.querySelectorAll(".wb-tree-session-main, .convo-list-row")].find(r => r.innerText.includes("Second session pane"))?.click()')
   await waitFor('document.body.innerText.includes("Pane 2 command without id")', 'R4-9 pane 2 loaded')
   const pane2Expanded = await evalJson('document.querySelector(".convo-work.is-solo .convo-step-head")?.getAttribute("aria-expanded")')
   assert.equal(pane2Expanded, 'false', 'R4-9: missing-id tool in pane 2 must NOT inherit expanded state from pane 1')
   // Switch back to pane 1 -> pane 1's expanded state is still preserved!
-  await evalJson('[...document.querySelectorAll(".convo-list-row")].find(r => r.innerText.includes("Inspect sheet pipeline"))?.click()')
+  await evalJson('[...document.querySelectorAll(".wb-tree-session-main, .convo-list-row")].find(r => r.innerText.includes("Inspect sheet pipeline"))?.click()')
   await waitFor('document.body.innerText.includes("Pane 1 command without id")', 'R4-9 pane 1 restored')
   const pane1Restored = await evalJson('document.querySelector(".convo-work.is-solo .convo-step-head")?.getAttribute("aria-expanded")')
   assert.equal(pane1Restored, 'true', 'R4-9: returning to pane 1 must preserve its expanded missing-id tool')

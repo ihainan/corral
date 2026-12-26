@@ -1385,6 +1385,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       return
     }
     const f = getFocusedTab(ws)
+    // Never hijack an actively focused inline Draft Tab ("新对话") when
+    // sessions load or background `cur` resolves with no explicit URL target.
+    if (f && isDraftTabKey(f.key) && !pick?.explicit && !named.current) return
     if (f && f.key === cur.key) {
       if (f.s !== cur.s.id || (f.pane ?? '') !== (cur.pane ?? '')) {
         const synced = mapWorkspaceTabs(ws, (x) => (x.id === f.id ? { ...x, s: cur.s.id, pane: cur.pane } : x))
@@ -2263,6 +2266,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const q = new URLSearchParams(location.search)
       const hasTarget = hasUrlAgentTarget(q)
       if (!hasTarget && q.get('alert_tag')?.trim()) return
+      const focusedNow = getFocusedTab(workspaceRef.current)
+      if (!hasTarget && focusedNow && isDraftTabKey(focusedNow.key)) return
       named.current = hasTarget
       if (q.get('group') === 'needs') {
         setNeedsJump((n) => n + 1)

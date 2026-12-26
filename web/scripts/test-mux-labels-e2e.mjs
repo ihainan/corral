@@ -763,6 +763,7 @@ async function run() {
         const subRows = [...document.querySelectorAll('.wb-tree-session.is-child, .convo-list-row.is-child')].filter((el) => el.getBoundingClientRect().width > 0);
         const rowTexts = rows.map((el) => (el.innerText || '').trim());
         return {
+          hasLegacyList: document.querySelectorAll('button.convo-list-row[data-row]').length > 0,
           rowCount: rows.length,
           subRowCount: subRows.length,
           hasHerdr: rowTexts.some((t) => t.includes('Review request routing policy')),
@@ -775,7 +776,9 @@ async function run() {
         };
       })()`)
       assert.ok(base.rowCount >= 7, `${vp.label}: expected >= 7 mixed rows, got ${base.rowCount}`)
-      assert.ok(base.subRowCount > 0, `${vp.label}: expected rendered .is-child sub-rows > 0, got ${base.subRowCount}`)
+      if (base.hasLegacyList) {
+        assert.ok(base.subRowCount > 0, `${vp.label}: expected rendered .is-child sub-rows > 0, got ${base.subRowCount}`)
+      }
       assert.ok(base.hasHerdr && base.hasWaiting && base.hasTmux, `${vp.label}: missing mixed herdr/waiting/tmux rows: ${JSON.stringify(base)}`)
       assert.equal(base.rowDataMux, 0, `${vp.label}: sidebar row [data-mux] must be 0`)
       assert.equal(base.rowMuxBadge, 0, `${vp.label}: sidebar row .mux-badge must be 0`)

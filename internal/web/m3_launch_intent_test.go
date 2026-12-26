@@ -656,4 +656,92 @@ func TestM3LaunchIntentR2Fixes(t *testing.T) {
 	if ps, ok := parsed["prompt_sent"].(bool); ok && !ps && !pu {
 		t.Fatal("prompt_unknown=true must suppress reattaching prompt")
 	}
+
+	// 5. R3-03: When the original tmux socket is offline and infos only contains a
+	//    single candidate with matching pane_id "%1" on a DIFFERENT session_id /
+	//    mux_session, reconcileLaunchIntent MUST stay unknown (never falsely succeed).
+	t.Run("offline original socket never matches sole pane on different session", func(t *testing.T) {
+		otherObs := seedObservedTmuxSession(h, uid, hostRec.ID, "r2-box", "/tmp/tmux-1000/other", "3003", "$9", "other-sess", tmuxSummary{
+			T: "tmux", Session: "other-sess", SessionID: "$9", ServerPID: "3003", SocketPath: "/tmp/tmux-1000/other",
+			Workspaces: []herdrWorkspace{{
+				ID: "@1", Label: "other-sess", Number: 0,
+				Agents: []herdrAgent{
+					{PaneID: "%1", Agent: "claude", Status: "idle", Cwd: "/repo", CreatedAt: nowSec * 1000},
+				},
+			}},
+		})
+		_ = otherObs
+
+		cases := []struct {
+			name   string
+			intent store.AgentLaunchIntent
+		}{
+			{
+				name: "different mux_session and session_id",
+				intent: store.AgentLaunchIntent{
+					IntentID:   "intent-r3-offline-01",
+					OwnerID:    uid,
+					HostID:     hostRec.ID,
+					AgentKind:  "claude",
+					Cwd:        "/repo",
+					MuxKind:    store.PersistTmux,
+					MuxSession: "orig-sess",
+					SessionID:  "obs_orig_offline",
+					PaneID:     "%1",
+					MuxStep:    store.LaunchStepUnknown,
+					CliStep:    store.LaunchStepUnknown,
+					PromptStep: store.LaunchStepNotApplicable,
+					CreatedAt:  nowSec,
+				},
+			},
+			{
+				name: "empty mux_session with different session_id",
+				intent: store.AgentLaunchIntent{
+					IntentID:   "intent-r3-offline-02",
+					OwnerID:    uid,
+					HostID:     hostRec.ID,
+					AgentKind:  "claude",
+					Cwd:        "/repo",
+					MuxKind:    store.PersistTmux,
+					MuxSession: "",
+					SessionID:  "obs_orig_offline",
+					PaneID:     "%1",
+					MuxStep:    store.LaunchStepUnknown,
+					CliStep:    store.LaunchStepUnknown,
+					PromptStep: store.LaunchStepNotApplicable,
+					CreatedAt:  nowSec,
+				},
+			},
+			{
+				name: "empty mux_session and empty session_id",
+				intent: store.AgentLaunchIntent{
+					IntentID:   "intent-r3-offline-03",
+					OwnerID:    uid,
+					HostID:     hostRec.ID,
+					AgentKind:  "claude",
+					Cwd:        "/repo",
+					MuxKind:    store.PersistTmux,
+					MuxSession: "",
+					SessionID:  "",
+					PaneID:     "%1",
+					MuxStep:    store.LaunchStepUnknown,
+					CliStep:    store.LaunchStepUnknown,
+					PromptStep: store.LaunchStepNotApplicable,
+					CreatedAt:  nowSec,
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				row := tc.intent
+				if err := h.store.UpsertLaunchIntent(ctx, &row); err != nil {
+					t.Fatal(err)
+				}
+				rec := h.srv.reconcileLaunchIntent(ctx, uid, &row)
+				if rec.MuxStep != store.LaunchStepUnknown || rec.CliStep != store.LaunchStepUnknown {
+					t.Fatalf("offline original socket falsely reconciled to mux=%q cli=%q (session=%q)", rec.MuxStep, rec.CliStep, rec.SessionID)
+				}
+			})
+		}
+	})
 }

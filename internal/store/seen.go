@@ -250,7 +250,7 @@ func (s *Store) SetAgentSnooze(ctx context.Context, ownerID, hostID int64, serve
 // ClearAgentSnooze clears snoozed_until = 0 for an existing snoozed pane (used
 // for automatic wake when a parent agent or one of its child Workers enters
 // waiting/blocked/abnormal error). When server == "", clears only legacy
-// empty-server rows (server = '') on (ownerID, hostID, pane) so it never
+// empty-server rows (server = ”) on (ownerID, hostID, pane) so it never
 // clears a snooze belonging to another canonical multi-socket server.
 // Reports whether at least one row was woken.
 func (s *Store) ClearAgentSnooze(ctx context.Context, ownerID, hostID int64, server, pane string, version int64) (bool, error) {

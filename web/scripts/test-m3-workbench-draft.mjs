@@ -467,6 +467,45 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
       'R2-04: confirmed promptSent=false with promptUnknown=false still restores returnedPrompt',
     )
   }
+
+  // R3-04: Remounting a Draft Tab hydrates hostId/sessionId/kind from initialDraft
+  // and immediately resets high-risk permission if resolved host/dir/kind differs from saved draft
+  {
+    assert.match(newAgentSrc, /const draftHostId = initialHostId \?\? initialDraft\?\.hostId/, 'R3-04: hydrate hostId from initialDraft')
+    assert.match(newAgentSrc, /const draftSessionId = initialSessionId \?\? initialDraft\?\.sessionId/, 'R3-04: hydrate sessionId from initialDraft')
+    assert.match(newAgentSrc, /const draftKind = initialKind \?\? initialDraft\?\.kind/, 'R3-04: hydrate kind from initialDraft')
+    assert.match(
+      newAgentSrc,
+      /const prevPermCtxRef = useRef\(\{\s*hostId:\s*initialDraft\?\.hostId \?\? activeHostId,\s*dir:\s*initialDraft\?\.dir \?\? dir,\s*worktree:\s*initialDraft\?\.worktree \?\? worktree,\s*kind:\s*initialDraft\?\.kind \?\? kind,\s*\}\)/,
+      'R3-04: prevPermCtxRef must seed from initialDraft so remount fallback triggers high-risk reset',
+    )
+    // Behavioral simulation: saved draft had hostId=1, kind=agy, permissionMode=auto;
+    // on remount Host 1 is gone so activeHostId resolves to 2 -> resets permissionMode=default & agyMode=''
+    const savedDraft = { hostId: 1, dir: '/repo-a', worktree: false, kind: 'agy', permissionMode: 'auto' }
+    let perm = savedDraft.permissionMode
+    let agyM = 'auto'
+    const resRemount = draftPolicy.resetHighRiskPermissionOnContextChange(
+      { hostId: savedDraft.hostId, dir: savedDraft.dir, worktree: savedDraft.worktree, kind: savedDraft.kind, permissionMode: perm },
+      { hostId: 2, dir: savedDraft.dir, worktree: savedDraft.worktree, kind: savedDraft.kind },
+    )
+    if (resRemount.permissionMode !== perm) {
+      perm = resRemount.permissionMode
+      if (resRemount.permissionMode === 'default') agyM = ''
+    }
+    assert.equal(resRemount.didResetHighRisk, true, 'R3-04: host fallback across remount must flag didResetHighRisk')
+    assert.equal(perm, 'default', 'R3-04: host fallback across remount resets permissionMode to default')
+    assert.equal(agyM, '', 'R3-04: host fallback across remount clears agyMode')
+  }
+
+  // R3-01 & R3-02: Already-succeeded or reconciling launch_intent must short-circuit before createMuxSession & clear first prompt
+  assert.match(newAgentSrc, /const reg = await api<LaunchIntentStatusResponse>\(\s*'POST',\s*'\/api\/launch-intents'/, 'R3-01: startSession must inspect POST /api/launch-intents response')
+  assert.match(newAgentSrc, /if \(reg && reg\.status === 'succeeded'\)/, 'R3-01: short-circuit when POST /api/launch-intents returns succeeded')
+  assert.match(newAgentSrc, /if \(reg && reg\.status === 'reconciling' && \(reg\.cli_step === 'in_flight' \|\| reg\.cli_step === 'unknown'\)\)/, 'R3-01: lock resend and stop before createMuxSession when cli_step is in_flight/unknown')
+  assert.match(newAgentSrc, /if \(intentSnap\.status === 'succeeded'\)\s*\{\s*setFirst\(''\)/, 'R3-02: remount reconciliation must clear first prompt when launch_intent already succeeded')
+
+  // R3-05: prompt_unknown uses dedicated honest toast key present in both zh-CN and en i18n dictionaries
+  assert.match(newAgentSrc, /r\.prompt_unknown \? 'newAgent\.devinPromptUnknown'/, 'R3-05: newAgent.tsx must use newAgent.devinPromptUnknown toast when prompt_unknown=true')
+  assert.equal((i18nSrc.match(/'newAgent\.devinPromptUnknown':/g) || []).length, 2, 'R3-05: newAgent.devinPromptUnknown must exist in both zh-CN and en')
 }
 
 console.log('test-m3-workbench-draft: all assertions passed')

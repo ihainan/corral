@@ -401,7 +401,7 @@ func matchIntentInSessionInfos(intent *store.AgentLaunchIntent, infos []term.Inf
 			continue
 		}
 		if intent.SessionID != "" && info.ID != intent.SessionID {
-			if intent.MuxSession == "" || !launchMuxSessionMatches(info.Persistence, intent.MuxSession, info.MuxSession, meta.Session) {
+			if intent.MuxSession == "" || intent.MuxKind == "" || info.Persistence != intent.MuxKind || !launchMuxSessionMatches(info.Persistence, intent.MuxSession, info.MuxSession, meta.Session) {
 				continue
 			}
 		}
@@ -412,6 +412,16 @@ func matchIntentInSessionInfos(intent *store.AgentLaunchIntent, infos []term.Inf
 				}
 				if intent.PaneID != "" {
 					if ag.PaneID != intent.PaneID {
+						continue
+					}
+					if intent.MuxKind != "" && info.Persistence != intent.MuxKind {
+						continue
+					}
+					if intent.MuxSession != "" {
+						if !launchMuxSessionMatches(info.Persistence, intent.MuxSession, info.MuxSession, meta.Session) {
+							continue
+						}
+					} else if intent.SessionID == "" || info.ID != intent.SessionID {
 						continue
 					}
 					if intent.AgentKind != "" && ag.Agent != "" && !strings.EqualFold(ag.Agent, intent.AgentKind) {
