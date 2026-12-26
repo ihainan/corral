@@ -365,6 +365,45 @@ function makeInput(overrides = {}) {
   )
   assert.equal(inbox.shouldBlockShiftedClick(sg, 'ask-1', NOW + 1010), false, 'voluntary shift must not block clicks')
   assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-1', NOW + 1010), false)
+
+  // Stationary container/banner layout shift (same rows, same index & section, top moves 100 -> 124)
+  // must NOT arm ShiftGuard or block clicks on stationary rows!
+  sg = inbox.recordRowPositions(
+    sg,
+    [
+      { key: 'ask-1', index: 0, section: 'ask', top: 124 },
+      { key: 'out-1', index: 1, section: 'outcome', top: 224 },
+    ],
+    NOW + 1200,
+    { voluntary: false },
+  )
+  assert.equal(inbox.shouldBlockShiftedClick(sg, 'ask-1', NOW + 1210), false, 'stationary layout top shift must not block ask click')
+  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-1', NOW + 1210), false, 'stationary layout top shift must not block outcome click')
+
+  // Reordering rows (same set, changed index) still arms 500ms ShiftGuard.
+  sg = inbox.recordRowPositions(
+    sg,
+    [
+      { key: 'out-1', index: 0, section: 'outcome', top: 124 },
+      { key: 'ask-1', index: 1, section: 'ask', top: 224 },
+    ],
+    NOW + 1500,
+    { voluntary: false },
+  )
+  assert.equal(inbox.shouldBlockShiftedClick(sg, 'ask-1', NOW + 1510), true, 'reordered ask row must arm ShiftGuard')
+  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-1', NOW + 1510), true, 'reordered outcome row must arm ShiftGuard')
+  assert.equal(inbox.shouldBlockShiftedClick(sg, 'ask-1', NOW + 2000), false, 'reordered ask row unblocks at 500ms')
+
+  // Removing a row (rowSetChanged === true) that shifts a remaining row's top by >= 12px still arms 500ms ShiftGuard,
+  // even if the remaining row's index stays 0.
+  sg = inbox.recordRowPositions(
+    sg,
+    [{ key: 'out-1', index: 0, section: 'outcome', top: 100 }],
+    NOW + 2100,
+    { voluntary: false },
+  )
+  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-1', NOW + 2110), true, 'top shift with changed row set must arm ShiftGuard')
+  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-1', NOW + 2600), false, 'top shift guard expires at 500ms')
 }
 
 // ============================================================================

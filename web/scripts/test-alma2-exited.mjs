@@ -1070,7 +1070,10 @@ async function runR38BrowserChecks(bin) {
         const el = [...document.querySelectorAll('button, [role="button"], li, a')].find((n) => (n.textContent || '').includes('Old Crashed Run'));
         if (el) el.click();
       })()`)
-      await waitFor(`(document.body?.innerText || '').includes('Exited abnormally (code 1)') || (document.body?.innerText || '').includes('This agent has exited')`, `${label} r38a exited view shown`)
+      await waitFor(
+        `location.href.includes('inst=' + ${JSON.stringify(exitedInstSole)}) && ((document.body?.innerText || '').includes('Exited abnormally (code 1)') || (document.body?.innerText || '').includes('This agent has exited'))`,
+        `${label} r38a exited view shown`,
+      )
 
       // Now a new live agent starts in the EXACT same pane w1:p1!
       mode = 'r38_live_plus_exited'

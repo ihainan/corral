@@ -712,15 +712,19 @@ export function recordRowPositions(
   }
 
   if (!opts?.voluntary && guardMs > 0) {
+    const prevKeys = Object.keys(prev.positions)
+    const rowSetChanged =
+      prevKeys.length !== rows.length || rows.some((r) => prev.positions[r.key] === undefined)
     for (const r of rows) {
       const before = prev.positions[r.key]
       if (!before) continue
       const indexMoved = before.index !== r.index
       const sectionMoved = before.section !== r.section
       const topMoved =
+        rowSetChanged &&
         before.top !== undefined &&
         r.top !== undefined &&
-        Math.abs(before.top - r.top) >= 1
+        Math.abs(before.top - r.top) >= 12
       if (indexMoved || sectionMoved || topMoved) {
         nextBlocked[r.key] = Math.max(nextBlocked[r.key] ?? 0, nowMs + guardMs)
       }
