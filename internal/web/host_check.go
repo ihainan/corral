@@ -921,60 +921,6 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	u := currentUser(r)
-	opID := strings.TrimSpace(b.OperationID)
-	var reqHash string
-	var existingOp *store.HostInstallKeyOp
-	if opID != "" {
-		if !operationIDRE.MatchString(opID) {
-			writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "invalid operation_id", map[string]string{"field": "operation_id"})
-			return
-		}
-		reqHash = installKeyRequestHash(&b)
-		if op, err := s.store.GetInstallKeyOp(ctx, u.ID, opID); err == nil {
-			if op.RequestHash != reqHash {
-				writeError(w, http.StatusConflict, "operation_conflict", "operation_id was already used with different request parameters")
-				return
-			}
-			existingOp = op
-		} else if !errors.Is(err, store.ErrNotFound) {
-			s.internalError(w, r, err)
-			return
-		}
-	}
-
-	if existingOp != nil {
-		if existingOp.State == store.InstallKeyStateBound && existingOp.ResultJSON != "" {
-			var cached hostCheck
-			if json.Unmarshal([]byte(existingOp.ResultJSON), &cached) == nil {
-				cached.OperationID = opID
-				if b.ID != 0 {
-					if refreshed, err := s.store.Host(ctx, u.ID, b.ID); err == nil {
-						s.enrichHosts(ctx, u.ID, refreshed)
-						cached.Host = refreshed
-					}
-				}
-				writeJSON(w, http.StatusOK, cached)
-				return
-			}
-		}
-		if existingOp.State == store.InstallKeyStateVerified && !b.SwitchToKey && existingOp.ResultJSON != "" {
-			credOK := true
-			if existingOp.CredentialID != nil {
-				if _, err := s.store.Credential(ctx, u.ID, *existingOp.CredentialID); err != nil {
-					credOK = false
-				}
-			}
-			if credOK {
-				var cached hostCheck
-				if json.Unmarshal([]byte(existingOp.ResultJSON), &cached) == nil {
-					cached.OperationID = opID
-					writeJSON(w, http.StatusOK, cached)
-					return
-				}
-			}
-		}
-	}
-
 	if b.SwitchToKey && b.ID != 0 && b.Version != nil {
 		if cur, err := s.store.Host(ctx, u.ID, b.ID); err == nil && *b.Version != cur.Version {
 			writeHostChanged(w)
@@ -993,6 +939,128 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	opID := strings.TrimSpace(b.OperationID)
+	var reqHash string
+	var existingOp *store.HostInstallKeyOp
+	opClaimed := false
+	opFinalized := false
+	claimPort := b.Port
+	if claimPort == 0 {
+		claimPort = 22
+	}
+	targetLabel := fmt.Sprintf("%s@%s:%d", strings.TrimSpace(b.Username), strings.TrimSpace(b.Address), claimPort)
+	if opID != "" {
+		if !operationIDRE.MatchString(opID) {
+			writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "invalid operation_id", map[string]string{"field": "operation_id"})
+			return
+		}
+		reqHash = installKeyRequestHash(&b)
+		claimed, op, err := s.store.ClaimInstallKeyOp(ctx, u.ID, opID, b.ID, targetLabel, reqHash)
+		if err != nil {
+			s.internalError(w, r, err)
+			return
+		}
+		existingOp = op
+		if !claimed {
+			if existingOp == nil {
+				s.internalError(w, r, errors.New("install key operation claim failed"))
+				return
+			}
+			if existingOp.RequestHash != reqHash {
+				writeError(w, http.StatusConflict, "operation_conflict", "operation_id was already used with different request parameters")
+				return
+			}
+			if existingOp.State == store.InstallKeyStateInFlight {
+				writeError(w, http.StatusConflict, "operation_in_flight", "this key installation is already in progress")
+				return
+			}
+			if existingOp.State == store.InstallKeyStateBound && existingOp.ResultJSON != "" {
+				var cached hostCheck
+				if json.Unmarshal([]byte(existingOp.ResultJSON), &cached) == nil {
+					cached.OperationID = opID
+					if b.ID != 0 {
+						if refreshed, err := s.store.Host(ctx, u.ID, b.ID); err == nil {
+							s.enrichHosts(ctx, u.ID, refreshed)
+							cached.Host = refreshed
+						}
+					}
+					writeJSON(w, http.StatusOK, cached)
+					return
+				}
+			}
+			if existingOp.State == store.InstallKeyStateVerified && !b.SwitchToKey && existingOp.ResultJSON != "" {
+				credOK := true
+				if existingOp.CredentialID != nil {
+					if _, err := s.store.Credential(ctx, u.ID, *existingOp.CredentialID); err != nil {
+						credOK = false
+					}
+				}
+				if credOK {
+					var cached hostCheck
+					if json.Unmarshal([]byte(existingOp.ResultJSON), &cached) == nil {
+						cached.OperationID = opID
+						writeJSON(w, http.StatusOK, cached)
+						return
+					}
+				}
+			}
+			writeError(w, http.StatusConflict, "operation_conflict", "operation_id cannot be reused in its current state")
+			return
+		}
+		opClaimed = true
+	}
+
+	var genSec secret
+	var genPubLine, genFP string
+	var genMade bool
+	var createdCredID int64
+	savedGenCred := false
+	saveOp := func(state string, credID *int64, fp string, res *hostCheck) error {
+		if opID == "" {
+			return nil
+		}
+		var resJSON string
+		if res != nil {
+			if raw, merr := json.Marshal(res); merr == nil {
+				resJSON = string(raw)
+			}
+		}
+		bg, cancelBg := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancelBg()
+		return s.store.UpsertInstallKeyOp(bg, &store.HostInstallKeyOp{
+			OperationID:  opID,
+			OwnerID:      u.ID,
+			HostID:       b.ID,
+			Target:       targetLabel,
+			RequestHash:  reqHash,
+			State:        state,
+			CredentialID: credID,
+			PublicKeyFP:  fp,
+			ResultJSON:   resJSON,
+		})
+	}
+	defer func() {
+		if !opClaimed || opFinalized {
+			return
+		}
+		var cid *int64
+		if savedGenCred && createdCredID != 0 {
+			v := createdCredID
+			cid = &v
+		} else if existingOp != nil && existingOp.CredentialID != nil {
+			v := *existingOp.CredentialID
+			cid = &v
+		} else if b.CredentialID != nil {
+			v := *b.CredentialID
+			cid = &v
+		}
+		fp := genFP
+		if fp == "" && existingOp != nil {
+			fp = existingOp.PublicKeyFP
+		}
+		_ = saveOp(store.InstallKeyStateFailed, cid, fp, nil)
+	}()
 
 	// If a previous attempt with the same operation_id already saved a generated
 	// credential, reuse that credential instead of generating a duplicate key.
@@ -1014,37 +1082,8 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	targetLabel = fmt.Sprintf("%s@%s:%d", form.Username, form.Address, form.Port)
 	var line string
-	var genSec secret
-	var genPubLine, genFP string
-	var genMade bool
-	var createdCredID int64
-	savedGenCred := false
-	targetLabel := fmt.Sprintf("%s@%s:%d", form.Username, form.Address, form.Port)
-	saveOp := func(state string, credID *int64, fp string, res *hostCheck) {
-		if opID == "" {
-			return
-		}
-		var resJSON string
-		if res != nil {
-			if raw, merr := json.Marshal(res); merr == nil {
-				resJSON = string(raw)
-			}
-		}
-		bg, cancelBg := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancelBg()
-		_ = s.store.UpsertInstallKeyOp(bg, &store.HostInstallKeyOp{
-			OperationID:  opID,
-			OwnerID:      u.ID,
-			HostID:       b.ID,
-			Target:       targetLabel,
-			RequestHash:  reqHash,
-			State:        state,
-			CredentialID: credID,
-			PublicKeyFP:  fp,
-			ResultJSON:   resJSON,
-		})
-	}
 
 	var genKey func() ([]byte, string, error)
 	if wantGen && reusedCred == nil {
@@ -1069,7 +1108,9 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 				savedGenCred = true
 				b.CredentialID = &createdCredID
 				s.audit(r, "credential.create", genName, map[string]any{"mode": "generate", "fingerprint": genFP})
-				saveOp(store.InstallKeyStateKeySaved, &createdCredID, genFP, nil)
+				if serr := saveOp(store.InstallKeyStateKeySaved, &createdCredID, genFP, nil); serr != nil {
+					return nil, "", serr
+				}
 			}
 			return []byte(sec.PrivateKey), l, nil
 		}
@@ -1112,7 +1153,9 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 				v := *b.CredentialID
 				cid = &v
 			}
-			saveOp(store.InstallKeyStateRemoteInstalled, cid, genFP, nil)
+			if serr := saveOp(store.InstallKeyStateRemoteInstalled, cid, genFP, nil); serr != nil && s.log != nil {
+				s.log.Warn("install key op state update failed", "state", store.InstallKeyStateRemoteInstalled, "err", serr)
+			}
 		}
 	}
 	c, err := s.installKey(ctx, form, t, b.InstallPassword, line, genKey, onRemoteInstalled)
@@ -1126,7 +1169,10 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 				v := *b.CredentialID
 				cid = &v
 			}
-			saveOp(store.InstallKeyStateFailed, cid, genFP, nil)
+			opFinalized = true
+			if serr := saveOp(store.InstallKeyStateFailed, cid, genFP, nil); serr != nil && s.log != nil {
+				s.log.Warn("install key op state update failed", "state", store.InstallKeyStateFailed, "err", serr)
+			}
 		}
 		if ctx.Err() != nil {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
@@ -1178,7 +1224,10 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 					v := *b.CredentialID
 					cid = &v
 				}
-				saveOp(store.InstallKeyStateFailed, cid, genFP, nil)
+				opFinalized = true
+				if serr := saveOp(store.InstallKeyStateFailed, cid, genFP, nil); serr != nil && s.log != nil {
+					s.log.Warn("install key op state update failed", "state", store.InstallKeyStateFailed, "err", serr)
+				}
 			}
 			return
 		}
@@ -1284,13 +1333,18 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 			v := *b.CredentialID
 			cid = &v
 		}
+		opFinalized = true
+		var serr error
 		switch {
 		case c.OK && c.Switched:
-			saveOp(store.InstallKeyStateBound, cid, genFP, &c)
+			serr = saveOp(store.InstallKeyStateBound, cid, genFP, &c)
 		case c.OK:
-			saveOp(store.InstallKeyStateVerified, cid, genFP, &c)
+			serr = saveOp(store.InstallKeyStateVerified, cid, genFP, &c)
 		default:
-			saveOp(store.InstallKeyStateFailed, cid, genFP, nil)
+			serr = saveOp(store.InstallKeyStateFailed, cid, genFP, nil)
+		}
+		if serr != nil && s.log != nil {
+			s.log.Warn("install key op final state persist failed", "err", serr)
 		}
 	}
 	s.audit(r, "host.install_key", hostTarget(form), checkDetail(b.ID, c))

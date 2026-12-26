@@ -14,7 +14,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -317,6 +319,78 @@ func TestInstallKeyIdempotencyAndNoneAuthGuard(t *testing.T) {
 		mustStatus(t, cr, http.StatusCreated, "follow-up create host")
 		if cr.json()["host_key_trusted"] != true || cr.json()["access_state"] != store.AccessReady {
 			t.Fatalf("expected trusted ready host, got %s", cr.Body)
+		}
+	})
+
+	t.Run("concurrent identical operation_id claims atomically and creates at most 1 credential", func(t *testing.T) {
+		h := newHarness(t)
+		alice := h.member(h.admin(), "alice")
+		uid := h.userID(alice)
+		home := t.TempDir()
+		srv := h.sshServer(home)
+		srv.AcceptKeysFrom(filepath.Join(home, ".ssh", "authorized_keys"))
+		baseExec := testutil.ShellExec(home, func(cmd string) bool { return strings.HasPrefix(cmd, "sh -c ") })
+		srv.HandleExec(func(cmd string) func(ssh.Channel) {
+			fn := baseExec(cmd)
+			if fn == nil {
+				return nil
+			}
+			return func(ch ssh.Channel) {
+				// Hold the first request in-flight briefly so the second goroutine overlaps.
+				time.Sleep(120 * time.Millisecond)
+				fn(ch)
+			}
+		})
+		fp := ssh.FingerprintSHA256(srv.HostKey)
+
+		payload := map[string]any{
+			"name":               "conc-box",
+			"address":            "127.0.0.1",
+			"port":               srv.Addr.Port,
+			"username":           "alice",
+			"auth":               "key",
+			"install_password":   "alice-pass",
+			"generate_key_name":  "conc-box key",
+			"save_generated_key": true,
+			"operation_id":       "op-concurrent-001",
+			"verify_first_use":   true,
+			"accept_fingerprint": fp,
+		}
+
+		startCh := make(chan struct{})
+		resps := make([]resp, 2)
+		var wg sync.WaitGroup
+		for i := range 2 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-startCh
+				resps[idx] = alice.do("POST", "/api/hosts/install-key", payload)
+			}(i)
+		}
+		close(startCh)
+		wg.Wait()
+
+		okCount := 0
+		inFlightCount := 0
+		for _, r := range resps {
+			if r.Status == http.StatusOK && r.json()["ok"] == true {
+				okCount++
+			} else if r.Status == http.StatusConflict && r.code() == "operation_in_flight" {
+				inFlightCount++
+			} else {
+				t.Fatalf("unexpected concurrent install-key response: status=%d body=%s", r.Status, r.Body)
+			}
+		}
+		if okCount != 1 || inFlightCount != 1 {
+			t.Fatalf("expected 1 OK + 1 operation_in_flight (or cached), got ok=%d in_flight=%d", okCount, inFlightCount)
+		}
+		creds, err := h.store.ListCredentials(t.Context(), uid)
+		if err != nil {
+			t.Fatalf("ListCredentials: %v", err)
+		}
+		if len(creds) != 1 {
+			t.Fatalf("expected at most 1 Ed25519 credential in credentials table, got %d", len(creds))
 		}
 	})
 

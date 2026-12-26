@@ -78,12 +78,14 @@ function buildMapFromRaw(raw: RawInboxSeenState[] | undefined): Map<string, Inbo
       readCursor: r.read_cursor || '',
     }
     next.set(inboxStateLookupKey(rec.hostId, rec.server, rec.pane), rec)
-    // Also index pane fallback when unique or most recently updated so callers
-    // with an empty server alias still find persisted snooze/read_cursor.
-    const fbKey = inboxStatePaneFallbackKey(rec.hostId, rec.pane)
-    const prevFb = next.get(fbKey)
-    if (!prevFb || (rec.version ?? 0) >= (prevFb.version ?? 0)) {
-      next.set(fbKey, rec)
+    // Only populate the empty-server fallback slot for legacy records that
+    // actually have an empty server key; never leak custom-socket state across sockets.
+    if (!rec.server) {
+      const fbKey = inboxStatePaneFallbackKey(rec.hostId, rec.pane)
+      const prevFb = next.get(fbKey)
+      if (!prevFb || (rec.version ?? 0) >= (prevFb.version ?? 0)) {
+        next.set(fbKey, rec)
+      }
     }
   }
   return next
@@ -146,7 +148,9 @@ export async function snoozeInboxAgent(opts: {
     readCursor: existing?.readCursor ?? '',
   }
   next.set(key, updated)
-  next.set(inboxStatePaneFallbackKey(opts.hostId, opts.pane), updated)
+  if (!opts.server) {
+    next.set(inboxStatePaneFallbackKey(opts.hostId, opts.pane), updated)
+  }
   stateMap = next
   loaded = true
   emit()
@@ -180,7 +184,9 @@ export async function markInboxOutcomesRead(
         readCursor: it.read_cursor,
       }
       next.set(key, updated)
-      next.set(inboxStatePaneFallbackKey(it.host_id, it.pane), updated)
+      if (!it.server) {
+        next.set(inboxStatePaneFallbackKey(it.host_id, it.pane), updated)
+      }
     }
     stateMap = next
   }

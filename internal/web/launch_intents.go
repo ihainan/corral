@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
@@ -250,9 +251,11 @@ func (s *Server) apiGetLaunchIntent(w http.ResponseWriter, r *http.Request) {
 }
 
 type launchMetaAgent struct {
-	PaneID string `json:"pane_id"`
-	Agent  string `json:"agent"`
-	Cwd    string `json:"cwd"`
+	PaneID    string `json:"pane_id"`
+	Agent     string `json:"agent"`
+	Cwd       string `json:"cwd"`
+	CreatedAt int64  `json:"created_at"`
+	Since     int64  `json:"since"`
 }
 
 type launchMetaWorkspace struct {
@@ -261,15 +264,59 @@ type launchMetaWorkspace struct {
 
 type launchMetaSummary struct {
 	T          string                `json:"t"`
+	Session    string                `json:"session"`
 	Lost       bool                  `json:"lost"`
 	Workspaces []launchMetaWorkspace `json:"workspaces"`
 }
 
+func launchAgentStartUnixSec(ag launchMetaAgent) int64 {
+	ts := ag.CreatedAt
+	if ts <= 0 {
+		ts = ag.Since
+	}
+	if ts > 1_000_000_000_000 {
+		ts /= 1000
+	}
+	return ts
+}
+
+func launchMuxSessionMatches(persistence, wantMuxSession, infoMuxSession, metaSession string) bool {
+	if wantMuxSession == "" {
+		return true
+	}
+	if infoMuxSession == wantMuxSession || metaSession == wantMuxSession {
+		return true
+	}
+	if persistence == store.PersistHerdr {
+		wn := normalizeHerdrSessionName(wantMuxSession)
+		if (infoMuxSession != "" && normalizeHerdrSessionName(infoMuxSession) == wn) ||
+			(metaSession != "" && normalizeHerdrSessionName(metaSession) == wn) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchIntentInSessionInfos strictly reconciles a persisted launch intent
+// against live/observed sessions. It NEVER matches an arbitrary pre-existing
+// conversation merely by (cwd, agent_kind):
+//   - If intent.PaneID is recorded: matches ONLY when pane_id matches
+//     intent.PaneID (plus host_id and any recorded mux/agent constraints).
+//   - If intent.PaneID is empty: matches ONLY when (mux_kind, mux_session)
+//     matches AND the candidate agent's start timestamp is >= intent.CreatedAt - 2
+//     AND exactly one unambiguous candidate matches (multiple -> keep unknown).
 func matchIntentInSessionInfos(intent *store.AgentLaunchIntent, infos []term.Info) (sessionID, muxKind, muxSession, paneID string, matched bool) {
 	if intent == nil {
 		return "", "", "", "", false
 	}
+	type candidate struct {
+		sessionID  string
+		muxKind    string
+		muxSession string
+		paneID     string
+	}
 	wantCwd := normalizeLaunchDir(intent.Cwd, "")
+	var matches []candidate
 	for _, info := range infos {
 		if info.HostID != intent.HostID || info.Ephemeral {
 			continue
@@ -277,12 +324,8 @@ func matchIntentInSessionInfos(intent *store.AgentLaunchIntent, infos []term.Inf
 		if info.State != term.StateRunning && info.State != term.StateReconnecting {
 			continue
 		}
-		if intent.SessionID != "" && info.ID != intent.SessionID {
-			// If session_id was recorded as an attached session, still allow observed
-			// match on the same host when mux_session + pane_id match.
-			if intent.MuxSession == "" || info.MuxSession != intent.MuxSession {
-				continue
-			}
+		if intent.MuxKind != "" && info.Persistence != "" && info.Persistence != intent.MuxKind {
+			continue
 		}
 		if len(info.Meta) == 0 {
 			continue
@@ -291,8 +334,19 @@ func matchIntentInSessionInfos(intent *store.AgentLaunchIntent, infos []term.Inf
 		if err := json.Unmarshal(info.Meta, &meta); err != nil || meta.Lost {
 			continue
 		}
+		if intent.MuxSession != "" && !launchMuxSessionMatches(info.Persistence, intent.MuxSession, info.MuxSession, meta.Session) {
+			continue
+		}
+		if intent.SessionID != "" && info.ID != intent.SessionID {
+			if intent.MuxSession == "" || !launchMuxSessionMatches(info.Persistence, intent.MuxSession, info.MuxSession, meta.Session) {
+				continue
+			}
+		}
 		for _, ws := range meta.Workspaces {
 			for _, ag := range ws.Agents {
+				if ag.PaneID == "" {
+					continue
+				}
 				if intent.PaneID != "" {
 					if ag.PaneID != intent.PaneID {
 						continue
@@ -300,26 +354,50 @@ func matchIntentInSessionInfos(intent *store.AgentLaunchIntent, infos []term.Inf
 					if intent.AgentKind != "" && ag.Agent != "" && !strings.EqualFold(ag.Agent, intent.AgentKind) {
 						continue
 					}
-					return info.ID, info.Persistence, info.MuxSession, ag.PaneID, true
+					matches = append(matches, candidate{
+						sessionID:  info.ID,
+						muxKind:    info.Persistence,
+						muxSession: info.MuxSession,
+						paneID:     ag.PaneID,
+					})
+					continue
+				}
+				// Without a recorded pane_id, require explicit (mux_kind, mux_session)
+				// identity AND a candidate start timestamp >= intent.CreatedAt - 2.
+				if intent.MuxKind == "" || intent.MuxSession == "" {
+					continue
+				}
+				if info.Persistence != intent.MuxKind || !launchMuxSessionMatches(info.Persistence, intent.MuxSession, info.MuxSession, meta.Session) {
+					continue
 				}
 				if intent.AgentKind != "" && !strings.EqualFold(ag.Agent, intent.AgentKind) {
 					continue
 				}
-				if intent.MuxSession != "" && info.MuxSession != "" && info.MuxSession != intent.MuxSession {
+				if wantCwd != "" && (ag.Cwd == "" || normalizeLaunchDir(ag.Cwd, "") != wantCwd) {
 					continue
 				}
-				if wantCwd != "" && ag.Cwd != "" && normalizeLaunchDir(ag.Cwd, "") != wantCwd {
+				startSec := launchAgentStartUnixSec(ag)
+				if startSec <= 0 || intent.CreatedAt <= 0 || startSec < intent.CreatedAt-2 {
 					continue
 				}
-				return info.ID, info.Persistence, info.MuxSession, ag.PaneID, true
+				matches = append(matches, candidate{
+					sessionID:  info.ID,
+					muxKind:    info.Persistence,
+					muxSession: info.MuxSession,
+					paneID:     ag.PaneID,
+				})
 			}
 		}
 	}
-	return "", "", "", "", false
+	if len(matches) != 1 {
+		return "", "", "", "", false
+	}
+	m := matches[0]
+	return m.sessionID, m.muxKind, m.muxSession, m.paneID, true
 }
 
-func (s *Server) convoHasConfirmedUserTurn(sessionID, paneID string) bool {
-	if sessionID == "" {
+func (s *Server) convoHasConfirmedUserTurn(sessionID, paneID, intentID, wantSHA256 string) bool {
+	if sessionID == "" || intentID == "" || wantSHA256 == "" {
 		return false
 	}
 	key := sessionID + "\x00" + paneID
@@ -335,8 +413,24 @@ func (s *Server) convoHasConfirmedUserTurn(sessionID, paneID string) bool {
 		return false
 	}
 	for _, e := range st.parser.Since(0) {
-		if e.Role == "user" && !e.Gone && len(e.Parts) > 0 {
-			return true
+		if e.Role != convo.RoleUser || e.Gone || len(e.Parts) == 0 {
+			continue
+		}
+		var texts []string
+		for _, p := range e.Parts {
+			if p.Kind != convo.KindText || strings.TrimSpace(p.Text) == "" {
+				continue
+			}
+			if launchPromptDigest(intentID, p.Text) == wantSHA256 {
+				return true
+			}
+			texts = append(texts, p.Text)
+		}
+		if len(texts) > 1 {
+			if launchPromptDigest(intentID, strings.Join(texts, "\n")) == wantSHA256 ||
+				launchPromptDigest(intentID, strings.Join(texts, "")) == wantSHA256 {
+				return true
+			}
 		}
 	}
 	return false
@@ -401,8 +495,8 @@ func (s *Server) reconcileLaunchIntent(ctx context.Context, ownerID int64, inten
 		effPane = paneID
 	}
 	effCliSucceeded := intent.CliStep == store.LaunchStepSucceeded || (patch.CliStep != nil && *patch.CliStep == store.LaunchStepSucceeded)
-	if effCliSucceeded && intent.HasFirstTurn && (intent.PromptStep == store.LaunchStepUnknown || intent.PromptStep == store.LaunchStepInFlight) {
-		if s.convoHasConfirmedUserTurn(effSid, effPane) {
+	if effCliSucceeded && intent.HasFirstTurn && intent.PromptSHA256 != "" && (intent.PromptStep == store.LaunchStepUnknown || intent.PromptStep == store.LaunchStepInFlight) {
+		if s.convoHasConfirmedUserTurn(effSid, effPane, intent.IntentID, intent.PromptSHA256) {
 			v := store.LaunchStepSucceeded
 			patch.PromptStep = &v
 			changed = true
@@ -418,31 +512,48 @@ func (s *Server) reconcileLaunchIntent(ctx context.Context, ownerID int64, inten
 	return updated
 }
 
-// recordNewAgentIntentBegin writes the write-ahead in_flight intent row before
-// any remote mux/CLI step runs. Prompt plaintext is NEVER persisted.
-func (s *Server) recordNewAgentIntentBegin(ctx context.Context, ownerID int64, sess *term.Session, intentID, kind, dir, prompt string) {
+// claimNewAgentIntent atomically claims (ownerID, intentID) in SQLite BEFORE
+// any remote mux/CLI write runs. Prompt plaintext is NEVER persisted.
+func (s *Server) claimNewAgentIntent(ctx context.Context, ownerID int64, sess *term.Session, intentID, kind, dir, prompt string) (store.LaunchIntentClaimOutcome, *store.AgentLaunchIntent, error) {
 	if intentID == "" || sess == nil || !launchIntentIDRE.MatchString(intentID) {
-		return
+		return store.LaunchClaimProceed, nil, nil
 	}
 	hasFirst := strings.TrimSpace(prompt) != ""
-	promptStep := store.LaunchStepNotApplicable
-	if hasFirst {
-		promptStep = store.LaunchStepPending
+	muxSess := sess.CurrentMuxSession()
+	if muxSess == "" && sess.CurrentPersistence() == store.PersistHerdr {
+		muxSess = "default"
 	}
-	_ = s.store.UpsertLaunchIntent(ctx, &store.AgentLaunchIntent{
+	return s.store.ClaimOrInspectLaunchIntent(ctx, &store.AgentLaunchIntent{
 		IntentID:     intentID,
 		OwnerID:      ownerID,
 		HostID:       sess.HostID,
 		AgentKind:    kind,
 		Cwd:          dir,
 		MuxKind:      sess.CurrentPersistence(),
-		MuxSession:   sess.CurrentTmuxSession(),
+		MuxSession:   muxSess,
 		SessionID:    sess.ID,
-		MuxStep:      store.LaunchStepInFlight,
-		CliStep:      store.LaunchStepInFlight,
-		PromptStep:   promptStep,
 		HasFirstTurn: hasFirst,
 		PromptSHA256: launchPromptDigest(intentID, prompt),
+	})
+}
+
+// revertClaimedNewAgentIntent resets a freshly claimed intent back to
+// proven_not_run when execution is aborted locally before any remote write
+// (e.g., in-memory session busy or recent_uncertain duplicate guard).
+func (s *Server) revertClaimedNewAgentIntent(ctx context.Context, ownerID int64, intentID, errCode string, hasFirstTurn bool) {
+	if intentID == "" || s.store == nil || !launchIntentIDRE.MatchString(intentID) {
+		return
+	}
+	notRun := store.LaunchStepProvenNotRun
+	promptStep := store.LaunchStepNotApplicable
+	if hasFirstTurn {
+		promptStep = store.LaunchStepProvenNotRun
+	}
+	_, _ = s.store.UpdateLaunchIntent(ctx, ownerID, intentID, store.LaunchIntentPatch{
+		MuxStep:    &notRun,
+		CliStep:    &notRun,
+		PromptStep: &promptStep,
+		ErrorCode:  &errCode,
 	})
 }
 
@@ -463,7 +574,7 @@ func (s *Server) recordNewAgentIntentFinish(ctx context.Context, ownerID int64, 
 	}
 	errCode := ""
 	paneID := ""
-	muxSess := sess.CurrentTmuxSession()
+	muxSess := sess.CurrentMuxSession()
 
 	if parsed != nil {
 		if p, ok := parsed["pane"].(string); ok && p != "" {
@@ -484,8 +595,12 @@ func (s *Server) recordNewAgentIntentFinish(ctx context.Context, ownerID int64, 
 	definiteFail := run != nil && run.definiteFail
 	unconfirmed := run != nil && run.unconfirmed
 	stage := ""
+	var promptRes promptDeliveryResult
+	promptRecorded := false
 	if run != nil {
 		stage = run.stage
+		promptRes = run.promptResult
+		promptRecorded = run.promptRecorded
 		if paneID == "" && run.pane != "" {
 			paneID = run.pane
 		}
@@ -496,13 +611,29 @@ func (s *Server) recordNewAgentIntentFinish(ctx context.Context, ownerID int64, 
 		muxStep = store.LaunchStepSucceeded
 		cliStep = store.LaunchStepSucceeded
 		if hasFirstTurn {
-			if ps, ok := parsed["prompt_sent"].(bool); ok {
-				if ps {
+			switch {
+			case promptRecorded:
+				switch promptRes {
+				case promptSucceeded:
 					promptStep = store.LaunchStepSucceeded
-				} else {
+				case promptNotRun:
 					promptStep = store.LaunchStepProvenNotRun
+				default:
+					promptStep = store.LaunchStepUnknown
 				}
-			} else {
+			case parsed != nil:
+				if pu, ok := parsed["prompt_unknown"].(bool); ok && pu {
+					promptStep = store.LaunchStepUnknown
+				} else if ps, ok := parsed["prompt_sent"].(bool); ok {
+					if ps {
+						promptStep = store.LaunchStepSucceeded
+					} else {
+						promptStep = store.LaunchStepProvenNotRun
+					}
+				} else {
+					promptStep = store.LaunchStepUnknown
+				}
+			default:
 				promptStep = store.LaunchStepUnknown
 			}
 		}

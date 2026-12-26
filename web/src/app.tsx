@@ -152,6 +152,7 @@ export function App() {
   const bootRetryRef = useRef<(() => void) | null>(null)
   const path = usePath()
   const tabs = useTabsMode()
+  const prefs = usePrefs()
   const bootUser = useRef('') // (who the start-up answer was for: not asked again for them)
 
   useEffect(() => {
@@ -361,7 +362,6 @@ export function App() {
   if (!boot) return <Booting />
 
   const activeUserId = me && !me.must_change_password && !me.mfa_required ? me.id : undefined
-  const prefs = usePrefs()
 
   return (
     <SessionCtx.Provider value={{ boot, patchBoot, me, setMe, patchMe }}>

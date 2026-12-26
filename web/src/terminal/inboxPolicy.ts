@@ -129,6 +129,47 @@ export interface InboxProjection {
   nextSnoozeWakeMs: number | null
 }
 
+export interface InboxServerKeySessionLike {
+  id: string
+  persistence?: 'none' | 'tmux' | 'herdr'
+  mux_session?: string
+  tmux_session_id?: string
+  tmux_socket?: string
+  inbox_server_key?: string
+  identity_tuple?: {
+    mux_kind?: string
+    socket_path?: string
+    server_id?: string
+    session_id?: string
+    session_name?: string
+  }
+}
+
+// Collision-free canonical server key for Focus Inbox persisted state.
+// Prefers backend-provided `inbox_server_key`; otherwise includes socket path
+// and immutable session id so distinct custom tmux sockets sharing session name
+// "main" NEVER collide under the UI display label "tmux:main".
+export function canonicalInboxServerKey(session: InboxServerKeySessionLike | null | undefined): string {
+  if (!session) return ''
+  if (session.inbox_server_key && session.inbox_server_key.trim()) {
+    return session.inbox_server_key.trim()
+  }
+  const persistence = session.persistence || session.identity_tuple?.mux_kind || ''
+  if (persistence === 'herdr' || persistence === 'tmux') {
+    const sock = (session.identity_tuple?.socket_path || session.tmux_socket || '').trim()
+    const sessIdent = (
+      session.identity_tuple?.session_id ||
+      session.tmux_session_id ||
+      session.identity_tuple?.session_name ||
+      session.mux_session ||
+      session.id ||
+      ''
+    ).trim()
+    return `${persistence}:${sock}:${sessIdent}`
+  }
+  return session.id || ''
+}
+
 export function inboxStateLookupKey(hostId: number, server: string, pane: string): string {
   return `${hostId}\0${server}\0${pane}`
 }
@@ -144,7 +185,11 @@ export function lookupInboxPersistedState(
   pane: string,
 ): InboxPersistedState | undefined {
   if (!map || !pane) return undefined
-  return map.get(inboxStateLookupKey(hostId, server, pane)) ?? map.get(inboxStatePaneFallbackKey(hostId, pane))
+  const normServer = (server ?? '').trim()
+  if (normServer) {
+    return map.get(inboxStateLookupKey(hostId, normServer, pane))
+  }
+  return map.get(inboxStatePaneFallbackKey(hostId, pane))
 }
 
 export function effectiveInboxStatus(item: Pick<InboxAgentInput, 'status' | 'liveStatus'>): InboxAgentInput['status'] {

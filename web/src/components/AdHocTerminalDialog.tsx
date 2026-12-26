@@ -35,7 +35,9 @@ export function AdHocTerminalDialog({ onClose }: { onClose: () => void }) {
   const [busy, setBusy] = useState(false)
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [hostKeyPrompt, setHostKeyPrompt] = useState<{
+    mode: 'first' | 'changed'
     fingerprint: string
+    expected?: string
     payload: Record<string, unknown>
   } | null>(null)
 
@@ -95,7 +97,7 @@ export function AdHocTerminalDialog({ onClose }: { onClose: () => void }) {
         { timeoutMs: 30000 },
       )
       if ('hostkey' in res && res.hostkey?.fingerprint) {
-        setHostKeyPrompt({ fingerprint: res.hostkey.fingerprint, payload })
+        setHostKeyPrompt({ mode: 'first', fingerprint: res.hostkey.fingerprint, payload })
         return
       }
       if ('id' in res && res.id) {
@@ -104,9 +106,23 @@ export function AdHocTerminalDialog({ onClose }: { onClose: () => void }) {
         navigate('/t/' + res.id)
       }
     } catch (err) {
-      if (err instanceof ApiError && err.code === 'host_key_unknown' && typeof err.extra.fingerprint === 'string') {
-        setHostKeyPrompt({ fingerprint: err.extra.fingerprint, payload })
-        return
+      if (err instanceof ApiError && (err.code === 'host_key_unknown' || err.code === 'host_key_changed')) {
+        const fp =
+          typeof err.extra?.got === 'string'
+            ? err.extra.got
+            : typeof err.extra?.fingerprint === 'string'
+              ? err.extra.fingerprint
+              : ''
+        const expected = typeof err.extra?.expected === 'string' ? err.extra.expected : undefined
+        if (fp) {
+          setHostKeyPrompt({
+            mode: err.code === 'host_key_changed' ? 'changed' : 'first',
+            fingerprint: fp,
+            expected,
+            payload,
+          })
+          return
+        }
       }
       setErrors({ '': errorText(err) })
     } finally {
@@ -223,9 +239,10 @@ export function AdHocTerminalDialog({ onClose }: { onClose: () => void }) {
       </Dialog>
       {hostKeyPrompt && (
         <HostKeyDialog
-          mode="first"
+          mode={hostKeyPrompt.mode}
           hostName={String(hostKeyPrompt.payload.address ?? '')}
           got={hostKeyPrompt.fingerprint}
+          expected={hostKeyPrompt.expected}
           confirmLabel={t('host.adhocConnect')}
           busy={busy}
           onCancel={() => setHostKeyPrompt(null)}

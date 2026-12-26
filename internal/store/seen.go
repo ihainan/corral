@@ -265,14 +265,14 @@ func (s *Store) ClearAgentSnooze(ctx context.Context, ownerID, hostID int64, ser
 				`UPDATE agent_seen
 				 SET snoozed_until = 0,
 				     version = CASE WHEN ? > version THEN ? ELSE version + 1 END
-				 WHERE owner_id = ? AND host_id = ? AND (server = ? OR server = '') AND pane = ? AND snoozed_until > 0`,
+				 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ? AND snoozed_until > 0`,
 				version, version, ownerID, hostID, server, pane,
 			)
 		} else {
 			res, err = s.db.ExecContext(ctx,
 				`UPDATE agent_seen
 				 SET snoozed_until = 0
-				 WHERE owner_id = ? AND host_id = ? AND (server = ? OR server = '') AND pane = ? AND snoozed_until > 0`,
+				 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ? AND snoozed_until > 0`,
 				ownerID, hostID, server, pane,
 			)
 		}

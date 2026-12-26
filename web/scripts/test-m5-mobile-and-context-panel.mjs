@@ -94,14 +94,51 @@ const diffPol = await loadTs('../src/terminal/threeScopeDiffPolicy.ts')
   // Reducer transitions & paneWsMsg classification
   let s = lease.initialPaneLease(true)
   assert.equal(s.lease, 'connecting')
+  assert.equal(s.lastEffectiveLease, null)
   s = lease.applyPaneLeaseEvent(s, { type: 'lease', state: 'control', hasController: true })
+  assert.equal(s.lastEffectiveLease, 'control')
   assert.equal(lease.canTransmitPaneAction(s, 'input'), true)
   s = lease.applyPaneLeaseEvent(s, { type: 'replay_start' })
   assert.equal(lease.canTransmitPaneAction(s, 'auto_reply'), false)
   s = lease.applyPaneLeaseEvent(s, { type: 'replay_end' })
   assert.equal(lease.canTransmitPaneAction(s, 'auto_reply'), true)
   s = lease.applyPaneLeaseEvent(s, { type: 'lease', state: 'replaced', hasController: true })
+  assert.equal(s.lastEffectiveLease, 'replaced')
   assert.equal(lease.canTransmitPaneAction(s, 'input'), false)
+
+  // P2-04: replaced -> closed -> reconnect MUST preserve passive ?readonly=1 state
+  // until user explicitly triggers explicit_reclaim_arm!
+  s = lease.applyPaneLeaseEvent(s, { type: 'closed' })
+  assert.equal(s.lease, 'closed')
+  assert.equal(s.lastEffectiveLease, 'replaced', 'closed event must preserve lastEffectiveLease=replaced')
+  assert.equal(
+    lease.shouldRequestReadonlyOnConnect({ initialReadonly: false, priorSnapshot: s }),
+    true,
+    'reconnecting after replaced->closed must pass ?readonly=1',
+  )
+  s = lease.applyPaneLeaseEvent(s, { type: 'connecting' })
+  assert.equal(s.lease, 'connecting')
+  assert.equal(s.lastEffectiveLease, 'replaced', 'connecting event must preserve lastEffectiveLease=replaced')
+  assert.equal(
+    lease.shouldRequestReadonlyOnConnect({ initialReadonly: false, priorSnapshot: s }),
+    true,
+    'during reconnect handshake after replaced->closed, shouldRequestReadonlyOnConnect stays true',
+  )
+  // Explicit user reclaim clears lastEffectiveLease so takeover connect is permitted.
+  s = lease.applyPaneLeaseEvent(s, { type: 'explicit_reclaim_arm' })
+  assert.equal(s.lastEffectiveLease, null)
+  assert.equal(
+    lease.shouldRequestReadonlyOnConnect({ initialReadonly: false, priorSnapshot: s }),
+    false,
+    'after explicit_reclaim_arm, reconnect may reclaim control',
+  )
+
+  // readonly -> closed -> reconnect also preserves passive ?readonly=1 state
+  let sRo = lease.initialPaneLease(true)
+  sRo = lease.applyPaneLeaseEvent(sRo, { type: 'lease', state: 'readonly', hasController: false })
+  sRo = lease.applyPaneLeaseEvent(sRo, { type: 'closed' })
+  assert.equal(sRo.lastEffectiveLease, 'readonly')
+  assert.equal(lease.shouldRequestReadonlyOnConnect({ initialReadonly: false, priorSnapshot: sRo }), true)
 
   assert.deepEqual(
     paneWsMsg.classifyPaneWsMessage(JSON.stringify({ t: 'lease', state: 'readonly', has_controller: true }), 0),
@@ -233,6 +270,19 @@ const diffPol = await loadTs('../src/terminal/threeScopeDiffPolicy.ts')
   assert.match(convoSrc, /HostPortForwardChip/)
   assert.match(convoSrc, /wb\.quotaRemainingFiveHour/)
   assert.match(convoSrc, /wb-quota-pop/)
+
+  const paneTermSrc = readSrc('../src/terminal/PaneTerminal.tsx')
+  assert.match(paneTermSrc, /priorSnapshot:\s*leaseRef\.current/, 'PaneTerminal must pass priorSnapshot to shouldRequestReadonlyOnConnect')
+  assert.match(paneTermSrc, /type:\s*'explicit_reclaim_arm'/, 'PaneTerminal must arm explicit_reclaim_arm on explicit takeover while closed')
+
+  const mobileTermSrc = readSrc('../src/pages/MobileTerminalsPage.tsx')
+  assert.ok(mobileTermSrc.includes("'/api/sessions'"))
+  assert.ok(mobileTermSrc.includes("'/api/discovered-shells'"))
+  assert.ok(mobileTermSrc.includes('`/api/hosts/${sh.host_id}`'))
+
+  const adhocSrc = readSrc('../src/components/AdHocTerminalDialog.tsx')
+  assert.ok(adhocSrc.includes("'/api/adhoc/sessions'"))
+  assert.match(adhocSrc, /err\.extra\?\.got/)
 }
 
 console.log('m5 mobile & context panel tests: ok')

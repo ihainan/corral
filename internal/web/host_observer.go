@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -35,7 +36,6 @@ const (
 	observerIntervalNoViewer    = 60 * time.Second
 	observerMetaCacheTTL        = 2 * time.Minute
 	observerHerdrSnapTimeout    = 8 * time.Second
-	observerUserResyncInterval  = 30 * time.Second
 	observerMaxDiscoveredShells = 128
 )
 
@@ -149,29 +149,29 @@ type hostObserverKey struct {
 type hostObserver struct {
 	mgr     *hostObserverManager
 	key     hostObserverKey
+	gen     uint64
 	cancel  context.CancelFunc
 	wakeCh  chan struct{}
 	stopped chan struct{}
 
-	scanMu sync.Mutex // serializes ScanOnce for this host
+	scanMu sync.Mutex // serializes scanOnce for this host
 
 	mu               sync.Mutex
 	host             *store.Host
 	hostCfg          string
-	ownedClient      *ssh.Client // SSH client dialed by observer itself (nil when borrowing)
-	client           *ssh.Client // active SSH client (either ownedClient or borrowed)
-	borrowedClient   bool
+	ownClient        *ssh.Client // dedicated background SSH client owned exclusively by this observer
 	hostKeyFrozen    bool
 	failCount        int
 	backoffUntil     time.Time
+	explicitWake     bool
 	sessions         map[string]*term.Session // obs_* ID -> *term.Session
 	shells           []DiscoveredShell
 	tmuxTrackers     map[string]*tmuxSessionTracker // identity key -> tracker
 	herdrSnaps       map[string]*herdr.Snapshot     // obs_* ID -> latest snapshot
 	herdrSnapAt      map[string]time.Time
 	herdrTimes       map[string]*agentTimes
+	herdrLineage     map[string]*lineageTracker
 	cachedHerdrList  []herdr.SessionInfo
-	cachedHerdrAt    time.Time
 	prevAgentStatus  map[string]string // obsID+"\x00"+pane -> last status (for completion -> git landed trigger)
 	lastEmittedHash  map[string]string // exposed obs_* ID -> canonical Info SHA-256
 	lastEmittedShell int
@@ -190,18 +190,19 @@ type hostObserverManager struct {
 
 	mu        sync.Mutex
 	closed    bool
+	nextGen   uint64
 	hosts     map[hostObserverKey]*hostObserver
 	bySessID  map[string]*term.Session // obs_* ID -> *term.Session
 	sessOwner map[string]int64         // obs_* ID -> ownerID
 	userSync  map[int64]time.Time
 
 	// Test hooks (nil in production).
-	nowFn           func() time.Time
-	dialFn          func(ctx context.Context, ownerID, hostID int64, h *store.Host) (*ssh.Client, error)
-	probeFn         func(ctx context.Context, client *ssh.Client, configuredTmuxSocket string) ([]byte, error)
-	herdrSnapFn     func(ctx context.Context, client *ssh.Client, socketPath string) (*herdr.Snapshot, error)
-	gitLandedFn     func(ctx context.Context, client *ssh.Client, dirs []string, now time.Time) (map[string]*GitLandedInfo, error)
-	hasActiveLoginF func(ctx context.Context, ownerID int64) bool
+	nowFn             func() time.Time
+	dialFn            func(ctx context.Context, ownerID, hostID int64, h *store.Host) (*ssh.Client, error)
+	probeFn           func(ctx context.Context, client *ssh.Client, configuredTmuxSocket string) ([]byte, error)
+	herdrSnapFn       func(ctx context.Context, client *ssh.Client, socketPath string) (*herdr.Snapshot, error)
+	gitLandedFn       func(ctx context.Context, client *ssh.Client, dirs []string, now time.Time) (map[string]*GitLandedInfo, error)
+	hasActiveViewerFn func(ownerID int64) bool
 }
 
 func newHostObserverManager(s *Server) *hostObserverManager {
@@ -261,30 +262,68 @@ func (m *hostObserverManager) Close() {
 }
 
 func (m *hostObserverManager) hasViewerForUser(ownerID int64) bool {
-	if m == nil || m.s == nil || m.s.events == nil {
+	if m == nil {
+		return false
+	}
+	if m.hasActiveViewerFn != nil {
+		return m.hasActiveViewerFn(ownerID)
+	}
+	if m.s == nil || m.s.events == nil {
 		return false
 	}
 	return m.s.events.HasConnectedUser(ownerID)
 }
 
-func (m *hostObserverManager) hasActiveLogin(ctx context.Context, ownerID int64) bool {
-	if m == nil {
+func (m *hostObserverManager) isCurrentObserverLocked(o *hostObserver) bool {
+	if m == nil || o == nil || m.closed {
 		return false
 	}
-	if m.hasActiveLoginF != nil {
-		return m.hasActiveLoginF(ctx, ownerID)
-	}
-	if m.hasViewerForUser(ownerID) {
-		return true
-	}
-	if m.s == nil || m.s.store == nil {
+	cur := m.hosts[o.key]
+	return cur == o && cur.gen == o.gen
+}
+
+func (m *hostObserverManager) isCurrentObserver(o *hostObserver) bool {
+	if m == nil || o == nil {
 		return false
 	}
-	// If the user has running sessions or active viewer, keep observing.
-	if len(m.s.terms.List(ownerID)) > 0 {
-		return true
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.isCurrentObserverLocked(o)
+}
+
+// EnsureUserObservedExplicit reconciles eligible hosts for ownerID and wakes
+// matching observers for an explicit one-shot discovery scan (used by
+// GET /api/discovered-shells and GET /api/hosts/{id}/discovered-sessions even
+// when no /api/events/ws browser viewer is currently attached).
+func (m *hostObserverManager) EnsureUserObservedExplicit(ownerID, hostID int64) {
+	if m == nil || m.s == nil || m.s.store == nil || ownerID <= 0 {
+		return
 	}
-	return false
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		ctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
+		defer cancel()
+		m.SyncUserHosts(ctx, ownerID)
+		m.mu.Lock()
+		var list []*hostObserver
+		for k, ob := range m.hosts {
+			if k.ownerID == ownerID && (hostID == 0 || k.hostID == hostID) {
+				list = append(list, ob)
+			}
+		}
+		m.mu.Unlock()
+		for _, ob := range list {
+			ob.wakeExplicit()
+		}
+	}()
 }
 
 // EnsureUserObserved reconciles all eligible auto-discover hosts for ownerID
@@ -374,9 +413,11 @@ func (m *hostObserverManager) SyncUserHosts(ctx context.Context, ownerID int64) 
 			continue
 		}
 		octx, ocancel := context.WithCancel(m.ctx)
+		m.nextGen++
 		ob := &hostObserver{
 			mgr:             m,
 			key:             k,
+			gen:             m.nextGen,
 			cancel:          ocancel,
 			wakeCh:          make(chan struct{}, 1),
 			stopped:         make(chan struct{}),
@@ -387,6 +428,7 @@ func (m *hostObserverManager) SyncUserHosts(ctx context.Context, ownerID int64) 
 			herdrSnaps:      map[string]*herdr.Snapshot{},
 			herdrSnapAt:     map[string]time.Time{},
 			herdrTimes:      map[string]*agentTimes{},
+			herdrLineage:    map[string]*lineageTracker{},
 			prevAgentStatus: map[string]string{},
 			lastEmittedHash: map[string]string{},
 		}
@@ -720,7 +762,7 @@ func (m *hostObserverManager) ObserveHostOnce(ctx context.Context, ownerID, host
 	ob.failCount = 0
 	ob.backoffUntil = time.Time{}
 	ob.mu.Unlock()
-	ob.ScanOnce(ctx)
+	ob.scanOnce(ctx, true)
 	return nil
 }
 
@@ -733,13 +775,32 @@ func (o *hostObserver) wake() {
 	}
 }
 
+func (o *hostObserver) wakeExplicit() {
+	o.mu.Lock()
+	o.explicitWake = true
+	o.mu.Unlock()
+	o.wake()
+}
+
+func (o *hostObserver) hasExplicitWake() bool {
+	o.mu.Lock()
+	v := o.explicitWake
+	o.mu.Unlock()
+	return v
+}
+
+func (o *hostObserver) consumeExplicitWake() bool {
+	o.mu.Lock()
+	v := o.explicitWake
+	o.explicitWake = false
+	o.mu.Unlock()
+	return v
+}
+
 func (o *hostObserver) closeOwnedClient() {
 	o.mu.Lock()
-	c := o.ownedClient
-	o.ownedClient = nil
-	if !o.borrowedClient {
-		o.client = nil
-	}
+	c := o.ownClient
+	o.ownClient = nil
 	o.mu.Unlock()
 	if c != nil {
 		_ = c.Close()
@@ -749,21 +810,35 @@ func (o *hostObserver) closeOwnedClient() {
 func (o *hostObserver) resetConnectionAndBackoff() {
 	o.closeOwnedClient()
 	o.mu.Lock()
-	o.client = nil
-	o.borrowedClient = false
 	o.hostKeyFrozen = false
 	o.failCount = 0
 	o.backoffUntil = time.Time{}
 	o.cachedHerdrList = nil
-	o.cachedHerdrAt = time.Time{}
 	o.mu.Unlock()
 }
 
 func (o *hostObserver) ObserveLoop(ctx context.Context) {
-	// Immediate initial scan when started.
-	o.ScanOnce(ctx)
+	defer o.closeOwnedClient()
+	if o.mgr.hasViewerForUser(o.key.ownerID) || o.hasExplicitWake() {
+		o.scanOnce(ctx, o.consumeExplicitWake())
+	}
 	for {
-		delay := o.nextWaitDuration(ctx)
+		if !o.mgr.hasViewerForUser(o.key.ownerID) && !o.hasExplicitWake() {
+			// Pause background automatic scans when no browser client is connected
+			// to /api/events/ws; WakeUserViewers or explicit discovery endpoints
+			// wake the loop immediately.
+			select {
+			case <-ctx.Done():
+				return
+			case <-o.wakeCh:
+				explicit := o.consumeExplicitWake()
+				if explicit || o.mgr.hasViewerForUser(o.key.ownerID) {
+					o.scanOnce(ctx, explicit)
+				}
+			}
+			continue
+		}
+		delay := o.nextWaitDuration()
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -771,14 +846,19 @@ func (o *hostObserver) ObserveLoop(ctx context.Context) {
 			return
 		case <-o.wakeCh:
 			timer.Stop()
-			o.ScanOnce(ctx)
+			explicit := o.consumeExplicitWake()
+			if explicit || o.mgr.hasViewerForUser(o.key.ownerID) {
+				o.scanOnce(ctx, explicit)
+			}
 		case <-timer.C:
-			o.ScanOnce(ctx)
+			if o.mgr.hasViewerForUser(o.key.ownerID) {
+				o.scanOnce(ctx, false)
+			}
 		}
 	}
 }
 
-func (o *hostObserver) nextWaitDuration(ctx context.Context) time.Duration {
+func (o *hostObserver) nextWaitDuration() time.Duration {
 	now := o.mgr.now()
 	o.mu.Lock()
 	frozen := o.hostKeyFrozen
@@ -793,11 +873,6 @@ func (o *hostObserver) nextWaitDuration(ctx context.Context) time.Duration {
 		return backoffUntil.Sub(now)
 	}
 	hasViewer := o.mgr.hasViewerForUser(o.key.ownerID)
-	if !hasViewer && !o.mgr.hasActiveLogin(ctx, o.key.ownerID) {
-		// Pause polling when the user has neither connected viewers nor active sessions;
-		// WakeUserViewers / EnsureUserObserved wakes the loop immediately.
-		return 5 * time.Minute
-	}
 	return observerPollInterval(hasViewer, hasActive)
 }
 
@@ -807,38 +882,16 @@ func (o *hostObserver) acquireClient(ctx context.Context, h *store.Host) (*ssh.C
 		o.mu.Unlock()
 		return nil, errors.New("host key changed; observer frozen")
 	}
-	cur := o.client
-	borrowed := o.borrowedClient
-	cfg := o.hostCfg
+	cur := o.ownClient
 	o.mu.Unlock()
 
-	// Prefer reusing an existing running terminal's SSH transport when settings match.
-	if o.mgr.s != nil && o.mgr.s.terms != nil && o.mgr.dialFn == nil {
-		for _, rs := range o.mgr.s.terms.Running(o.key.ownerID, o.key.hostID) {
-			if baseHostConfig(rs.HostConfig) == cfg && rs.Client() != nil {
-				if cur != rs.Client() {
-					o.closeOwnedClient()
-					o.mu.Lock()
-					o.client = rs.Client()
-					o.borrowedClient = true
-					o.mu.Unlock()
-				}
-				return rs.Client(), nil
-			}
-		}
-	}
-	if cur != nil && !borrowed {
+	if cur != nil {
 		return cur, nil
 	}
-	// Borrowed session went away; clear pointer and dial dedicated low-priority observer client.
-	if borrowed {
-		o.mu.Lock()
-		o.client = nil
-		o.borrowedClient = false
-		o.mu.Unlock()
-	}
 
-	// Acquire bounded low-priority dial semaphore (separate from interactive s.opening).
+	// Always dial a dedicated background *ssh.Client owned exclusively by this
+	// observer; NEVER borrow an interactive *term.Session's client (which would
+	// consume sshx.SessionInUse slots on user terminal connections).
 	select {
 	case o.mgr.dialSem <- struct{}{}:
 		defer func() { <-o.mgr.dialSem }()
@@ -883,15 +936,25 @@ func (o *hostObserver) acquireClient(ctx context.Context, h *store.Host) (*ssh.C
 		return nil, err
 	}
 
+	// Stale-generation fence: if this observer was invalidated or cancelled
+	// while dialing, immediately close the newly dialed client without storing it.
+	o.mgr.mu.Lock()
+	stale := !o.mgr.isCurrentObserverLocked(o) || ctx.Err() != nil
+	if stale {
+		o.mgr.mu.Unlock()
+		if client != nil {
+			_ = client.Close()
+		}
+		return nil, context.Canceled
+	}
 	o.mu.Lock()
-	oldOwned := o.ownedClient
-	o.ownedClient = client
-	o.client = client
-	o.borrowedClient = false
+	oldOwned := o.ownClient
+	o.ownClient = client
 	for _, sess := range o.sessions {
 		sess.SetClient(client)
 	}
 	o.mu.Unlock()
+	o.mgr.mu.Unlock()
 	if oldOwned != nil && oldOwned != client {
 		_ = oldOwned.Close()
 	}
@@ -902,8 +965,6 @@ func (o *hostObserver) recordFailure() {
 	now := o.mgr.now()
 	o.closeOwnedClient()
 	o.mu.Lock()
-	o.client = nil
-	o.borrowedClient = false
 	o.failCount++
 	o.backoffUntil = now.Add(observerBackoffDelay(o.failCount))
 	o.mu.Unlock()
@@ -923,10 +984,54 @@ func hostObserveExec(ctx context.Context, client *ssh.Client, configuredTmuxSock
 	return res.Out, err
 }
 
-func (o *hostObserver) ScanOnce(ctx context.Context) {
+func mergeHerdrSessionsFromProcs(cached []herdr.SessionInfo, procs []convoProc) []herdr.SessionInfo {
+	bySock := make(map[string]herdr.SessionInfo, len(cached))
+	out := make([]herdr.SessionInfo, 0, len(cached))
+	for _, hi := range cached {
+		if hi.SocketPath == "" {
+			continue
+		}
+		if _, dup := bySock[hi.SocketPath]; dup {
+			continue
+		}
+		bySock[hi.SocketPath] = hi
+		out = append(out, hi)
+	}
+	for _, p := range procs {
+		if p.herdrSocket == "" {
+			continue
+		}
+		if _, exists := bySock[p.herdrSocket]; exists {
+			continue
+		}
+		base := strings.TrimSuffix(path.Base(p.herdrSocket), ".sock")
+		dir := path.Dir(p.herdrSocket)
+		dirBase := path.Base(dir)
+		name := base
+		if name == "" || name == "herdr" || name == "socket" {
+			name = dirBase
+		}
+		isDefault := name == "" || name == "default"
+		if isDefault {
+			name = "default"
+		}
+		hi := herdr.SessionInfo{
+			Name:       name,
+			Default:    isDefault,
+			Running:    true,
+			SocketPath: p.herdrSocket,
+			SessionDir: dir,
+		}
+		bySock[p.herdrSocket] = hi
+		out = append(out, hi)
+	}
+	return out
+}
+
+func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 	o.scanMu.Lock()
 	defer o.scanMu.Unlock()
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || !o.mgr.isCurrentObserver(o) {
 		return
 	}
 	o.mu.Lock()
@@ -938,39 +1043,45 @@ func (o *hostObserver) ScanOnce(ctx context.Context) {
 		return
 	}
 	now := o.mgr.now()
-	if !backoffUntil.IsZero() && now.Before(backoffUntil) {
+	if !explicit && !backoffUntil.IsZero() && now.Before(backoffUntil) {
 		return
 	}
-	if !o.mgr.hasViewerForUser(o.key.ownerID) && !o.mgr.hasActiveLogin(ctx, o.key.ownerID) {
-		return
-	}
-
-	client, err := o.acquireClient(ctx, h)
-	if err != nil {
-		o.recordFailure()
+	if !explicit && !o.mgr.hasViewerForUser(o.key.ownerID) {
 		return
 	}
 
-	// Zero-periodic-exec corrald fast path when corrald is healthy and herdr list is fresh.
+	// Zero-periodic-exec corrald fast path: when corrald is healthy and running
+	// on hostID with agent.locate capability, skip periodic SSH exec
+	// hostObserveProbeCommand unless corrald locate is unavailable/degraded.
 	var located convoLocated
 	var herdrList []herdr.SessionInfo
 	usedCorrald := false
 	if o.mgr.probeFn == nil && o.mgr.s != nil {
 		if cc, ok := o.mgr.s.CorraldClient(o.key.ownerID, o.key.hostID, "agent.locate"); ok && cc != nil {
-			o.mu.Lock()
-			cachedHerdr := append([]herdr.SessionInfo(nil), o.cachedHerdrList...)
-			herdrFresh := !o.cachedHerdrAt.IsZero() && now.Sub(o.cachedHerdrAt) < observerMetaCacheTTL
-			o.mu.Unlock()
-			if herdrFresh {
-				lctx, lcancel := context.WithTimeout(ctx, observerScanTimeout)
-				raw, lerr := cc.Locate(lctx, proto.AgentLocateParams{Mode: "tmux_all", TmuxSocket: h.TmuxSocket})
-				lcancel()
-				if lerr == nil && len(raw) > 0 {
-					located = parseConvoLocate(string(raw))
-					herdrList = cachedHerdr
-					usedCorrald = true
-				}
+			lctx, lcancel := context.WithTimeout(ctx, observerScanTimeout)
+			raw, lerr := cc.Locate(lctx, proto.AgentLocateParams{Mode: "tmux_all", TmuxSocket: h.TmuxSocket})
+			lcancel()
+			if lerr == nil && len(raw) > 0 {
+				located = parseConvoLocate(string(raw))
+				o.mu.Lock()
+				cachedHerdr := append([]herdr.SessionInfo(nil), o.cachedHerdrList...)
+				o.mu.Unlock()
+				herdrList = mergeHerdrSessionsFromProcs(cachedHerdr, located.procs)
+				usedCorrald = true
 			}
+		}
+	}
+
+	var client *ssh.Client
+	var err error
+	needSSHClient := !usedCorrald || len(herdrList) > 0 || o.mgr.dialFn != nil
+	if needSSHClient {
+		client, err = o.acquireClient(ctx, h)
+		if err != nil {
+			if ctx.Err() == nil && o.mgr.isCurrentObserver(o) {
+				o.recordFailure()
+			}
+			return
 		}
 	}
 
@@ -984,7 +1095,7 @@ func (o *hostObserver) ScanOnce(ctx context.Context) {
 		}
 		scancel()
 		if err != nil {
-			if errors.Is(err, sshx.ErrBusy) {
+			if errors.Is(err, sshx.ErrBusy) || ctx.Err() != nil || !o.mgr.isCurrentObserver(o) {
 				return
 			}
 			o.recordFailure()
@@ -1003,10 +1114,12 @@ func (o *hostObserver) ScanOnce(ctx context.Context) {
 		}
 		o.mu.Lock()
 		o.cachedHerdrList = append([]herdr.SessionInfo(nil), herdrList...)
-		o.cachedHerdrAt = now
 		o.mu.Unlock()
 	}
 
+	if ctx.Err() != nil || !o.mgr.isCurrentObserver(o) {
+		return
+	}
 	o.recordSuccess()
 
 	// Process herdr instances sequentially (respecting MaxWatchPerConn = 2) +
@@ -1019,10 +1132,11 @@ func (o *hostObserver) ScanOnce(ctx context.Context) {
 
 	// 1. Herdr instances.
 	type herdrBuild struct {
-		sess   *term.Session
-		sum    herdrSummary
-		snap   *herdr.Snapshot
-		socket string
+		sess    *term.Session
+		sum     herdrSummary
+		snap    *herdr.Snapshot
+		socket  string
+		lineage *lineageTracker
 	}
 	var herdrBuilds []herdrBuild
 	for _, hi := range herdrList {
@@ -1135,12 +1249,52 @@ func (o *hostObserver) ScanOnce(ctx context.Context) {
 			IdentityTuple:   idTuple,
 			Client:          client,
 		})
+
+		// Apply herdr parent-child lineage decoration (snapshot metadata tokens,
+		// persisted agent_lineage rows, and /proc CORRAL_PARENT_* env linkage)
+		// BEFORE PublishMeta and autoWakeSnoozedIfHardAsk so observed sessions
+		// match interactive herdr.Watcher lineage identically.
+		var lt *lineageTracker
+		if o.mgr.s != nil && o.mgr.s.store != nil {
+			srvKey := herdrServerKey(h, hi.SocketPath)
+			o.mu.Lock()
+			if o.herdrLineage == nil {
+				o.herdrLineage = map[string]*lineageTracker{}
+			}
+			lt = o.herdrLineage[obsID]
+			if lt == nil || lt.server != srvKey || lt.sess != sess {
+				lt = o.mgr.s.newLineageTracker(sess, srvKey, hi.SocketPath, muxSession)
+				o.herdrLineage[obsID] = lt
+			}
+			o.mu.Unlock()
+			lt.OnSnapshot(ctx, snap)
+			for _, p := range located.procs {
+				if !herdrPane.MatchString(p.herdrPane) {
+					continue
+				}
+				if p.herdrSocket != "" && p.herdrSocket != hi.SocketPath {
+					continue
+				}
+				if p.corralParentPane != "" && herdrPaneID.MatchString(p.corralParentPane) && p.corralParentPane != p.herdrPane {
+					childInfo, _ := lt.liveOf(p.herdrPane)
+					lt.RecordCorralSpawn(ctx, p.herdrPane, childInfo.TerminalID, p.corralParentPane, p.corralParentTerm, p.corralParentSession, "proc-env:"+p.corralParentPane+":"+p.herdrPane)
+				} else if p.corralParentSession != "" {
+					lt.RecordEnvLink(ctx, p.herdrPane, p.corralParentSession)
+				}
+				if p.log != "" && !isZeroSessionUUID(p.sid) {
+					lt.notePaneLog(p.herdrPane, p.agent, p.sid, p.log)
+				}
+			}
+			lt.decorate(&sum)
+		}
+
 		nextSessions[sess.ID] = sess
 		herdrBuilds = append(herdrBuilds, herdrBuild{
-			sess:   sess,
-			sum:    sum,
-			snap:   snap,
-			socket: hi.SocketPath,
+			sess:    sess,
+			sum:     sum,
+			snap:    snap,
+			socket:  hi.SocketPath,
+			lineage: lt,
 		})
 	}
 
@@ -1260,40 +1414,58 @@ func (o *hostObserver) ScanOnce(ctx context.Context) {
 	// 3. Throttled (20s) local-only Git landed probe across distinct agent cwds.
 	gitByCwd := o.refreshGitLanded(ctx, client, distinctCwds, forceGitCwds, now)
 
-	// 4. Attach git_landed metadata, publish Meta, and register herdrSocks.
+	// 4. Prepare serialized Meta before acquiring the commit lock.
+	herdrMeta := make([][]byte, len(herdrBuilds))
 	for i := range herdrBuilds {
 		b := &herdrBuilds[i]
 		b.sum.GitLandedByCwd = attachGitLandedToWorkspaces(b.sum.Workspaces, gitByCwd)
 		if raw, merr := json.Marshal(b.sum); merr == nil {
-			b.sess.PublishMeta(raw)
-		}
-		o.registerObservedHerdrSocks(b.sess, h, b.socket, b.snap, now)
-		if o.mgr.s != nil {
-			o.mgr.s.autoWakeSnoozedIfHardAsk(o.key.ownerID, h.ID, b.sess.Info().SourceLabel, b.sum.Workspaces)
+			herdrMeta[i] = raw
 		}
 	}
+	tmuxMeta := make([][]byte, len(tmuxBuilds))
 	for i := range tmuxBuilds {
 		b := &tmuxBuilds[i]
 		b.sum.GitLandedByCwd = attachGitLandedToWorkspaces(b.sum.Workspaces, gitByCwd)
 		if raw, merr := json.Marshal(b.sum); merr == nil {
-			b.sess.PublishMeta(raw)
-		}
-		if o.mgr.s != nil {
-			o.mgr.s.autoWakeSnoozedIfHardAsk(o.key.ownerID, h.ID, b.sess.Info().SourceLabel, b.sum.Workspaces)
+			tmuxMeta[i] = raw
 		}
 	}
 
-	// 5. Swap active observed sessions and shells, clean up removed ones, and emit delta.
-	var removedIDs []string
+	// 5. Stale-generation fenced atomic swap of active observed sessions & shells.
+	// Lock order strictly follows m.mu -> o.mu.
+	type removedSess struct {
+		id   string
+		sess *term.Session
+	}
+	var removed []removedSess
+
+	o.mgr.mu.Lock()
+	if !o.mgr.isCurrentObserverLocked(o) || ctx.Err() != nil {
+		o.mgr.mu.Unlock()
+		// Discard stale scan results without resurrecting any obs_* sessions.
+		o.mu.Lock()
+		existing := make(map[string]*term.Session, len(o.sessions))
+		for id, s := range o.sessions {
+			existing[id] = s
+		}
+		o.mu.Unlock()
+		for id, sess := range nextSessions {
+			if existing[id] != sess {
+				sess.Close("observer stale scan discarded")
+			}
+		}
+		return
+	}
 	o.mu.Lock()
 	for id, old := range o.sessions {
 		if _, keep := nextSessions[id]; !keep {
-			removedIDs = append(removedIDs, id)
+			removed = append(removed, removedSess{id: id, sess: old})
 			delete(o.herdrSnaps, id)
 			delete(o.herdrSnapAt, id)
 			delete(o.herdrTimes, id)
+			delete(o.herdrLineage, id)
 			delete(o.tmuxTrackers, id)
-			old.Close("observed session ended")
 		}
 	}
 	o.sessions = nextSessions
@@ -1301,10 +1473,11 @@ func (o *hostObserver) ScanOnce(ctx context.Context) {
 	o.hasActiveAgent = hasActive
 	o.mu.Unlock()
 
-	o.mgr.mu.Lock()
-	for _, id := range removedIDs {
-		delete(o.mgr.bySessID, id)
-		delete(o.mgr.sessOwner, id)
+	for _, rm := range removed {
+		if o.mgr.bySessID[rm.id] == rm.sess {
+			delete(o.mgr.bySessID, rm.id)
+			delete(o.mgr.sessOwner, rm.id)
+		}
 	}
 	for id, sess := range nextSessions {
 		o.mgr.bySessID[id] = sess
@@ -1312,13 +1485,39 @@ func (o *hostObserver) ScanOnce(ctx context.Context) {
 	}
 	o.mgr.mu.Unlock()
 
-	if o.mgr.s != nil {
-		for _, id := range removedIDs {
-			o.mgr.s.herdrSocks.set(id, "")
+	// 6. Publish Meta, register herdrSocks, clean up removed sessions, and wake snoozed hard-asks.
+	for i := range herdrBuilds {
+		b := &herdrBuilds[i]
+		if len(herdrMeta[i]) > 0 {
+			b.sess.PublishMeta(herdrMeta[i])
+		}
+		if o.mgr.isCurrentObserver(o) {
+			o.registerObservedHerdrSocks(b.sess, h, b.socket, b.snap, b.lineage, now)
+			if o.mgr.s != nil {
+				o.mgr.s.autoWakeSnoozedIfHardAsk(o.key.ownerID, h.ID, b.sess.Info().InboxServerKey, b.sum.Workspaces)
+			}
+		}
+	}
+	for i := range tmuxBuilds {
+		b := &tmuxBuilds[i]
+		if len(tmuxMeta[i]) > 0 {
+			b.sess.PublishMeta(tmuxMeta[i])
+		}
+		if o.mgr.isCurrentObserver(o) && o.mgr.s != nil {
+			o.mgr.s.autoWakeSnoozedIfHardAsk(o.key.ownerID, h.ID, b.sess.Info().InboxServerKey, b.sum.Workspaces)
 		}
 	}
 
-	o.reconcileAndBroadcast()
+	for _, rm := range removed {
+		rm.sess.Close("observed session ended")
+		if o.mgr.s != nil {
+			o.mgr.s.herdrSocks.set(rm.id, "")
+		}
+	}
+
+	if o.mgr.isCurrentObserver(o) {
+		o.reconcileAndBroadcast()
+	}
 }
 
 func (o *hostObserver) getOrCreateObserved(spec term.ObservedSessionSpec) *term.Session {
@@ -1401,6 +1600,15 @@ func (o *hostObserver) refreshGitLanded(ctx context.Context, client *ssh.Client,
 				out[dir] = cloneGitLanded(info)
 			}
 		}
+		// Never serve stale cached "landed" state forever when a due probe fails
+		// or omits a cwd: overwrite/expire it conservatively to "unknown".
+		for _, dir := range due {
+			if err != nil || probed[dir] == nil {
+				unk := &GitLandedInfo{State: GitLandedUnknown, CheckedAt: now.Unix()}
+				o.mgr.gitLanded.put(o.key.ownerID, o.key.hostID, dir, unk, now)
+				out[dir] = cloneGitLanded(unk)
+			}
+		}
 	}
 	return out
 }
@@ -1432,7 +1640,7 @@ func attachGitLandedToWorkspaces(workspaces []herdrWorkspace, gitByCwd map[strin
 	return used
 }
 
-func (o *hostObserver) registerObservedHerdrSocks(sess *term.Session, h *store.Host, socket string, snap *herdr.Snapshot, now time.Time) {
+func (o *hostObserver) registerObservedHerdrSocks(sess *term.Session, h *store.Host, socket string, snap *herdr.Snapshot, lt *lineageTracker, now time.Time) {
 	if o.mgr.s == nil || sess == nil || socket == "" || snap == nil {
 		return
 	}
@@ -1450,6 +1658,9 @@ func (o *hostObserver) registerObservedHerdrSocks(sess *term.Session, h *store.H
 	}, func() {
 		o.wake()
 	})
+	if lt != nil {
+		o.mgr.s.herdrSocks.setLineage(sess.ID, lt)
+	}
 	o.mgr.s.herdrSocks.setSids(sess.ID, snap)
 	o.mgr.s.herdrSocks.setView(sess.ID, snap)
 }
@@ -1621,11 +1832,11 @@ func (o *hostObserver) reconcileAndBroadcast() {
 	}
 }
 
-func (o *hostObserver) clearAllObservedLocked() []string {
+func (o *hostObserver) clearAllObservedLocked() map[string]*term.Session {
 	o.mu.Lock()
-	ids := make([]string, 0, len(o.sessions))
+	removed := make(map[string]*term.Session, len(o.sessions))
 	for id, sess := range o.sessions {
-		ids = append(ids, id)
+		removed[id] = sess
 		sess.Close("observer stopped")
 	}
 	o.sessions = map[string]*term.Session{}
@@ -1633,21 +1844,24 @@ func (o *hostObserver) clearAllObservedLocked() []string {
 	o.herdrSnaps = map[string]*herdr.Snapshot{}
 	o.herdrSnapAt = map[string]time.Time{}
 	o.herdrTimes = map[string]*agentTimes{}
+	o.herdrLineage = map[string]*lineageTracker{}
 	o.tmuxTrackers = map[string]*tmuxSessionTracker{}
 	o.mu.Unlock()
-	return ids
+	return removed
 }
 
 func (o *hostObserver) removeAllAndBroadcast() {
-	ids := o.clearAllObservedLocked()
+	removed := o.clearAllObservedLocked()
 	o.mgr.mu.Lock()
-	for _, id := range ids {
-		delete(o.mgr.bySessID, id)
-		delete(o.mgr.sessOwner, id)
+	for id, sess := range removed {
+		if o.mgr.bySessID[id] == sess {
+			delete(o.mgr.bySessID, id)
+			delete(o.mgr.sessOwner, id)
+		}
 	}
 	o.mgr.mu.Unlock()
 	if o.mgr.s != nil {
-		for _, id := range ids {
+		for id := range removed {
 			o.mgr.s.herdrSocks.set(id, "")
 		}
 	}
@@ -1699,7 +1913,7 @@ func (s *Server) listMergedSessions(ownerID int64) []term.Info {
 func (s *Server) apiListDiscoveredShells(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	if s.observer != nil {
-		s.observer.EnsureUserObserved(u.ID)
+		s.observer.EnsureUserObservedExplicit(u.ID, 0)
 	}
 	shells := []DiscoveredShell{}
 	if s.observer != nil {
@@ -1718,7 +1932,7 @@ func (s *Server) apiHostDiscoveredSessions(w http.ResponseWriter, r *http.Reques
 	}
 	u := currentUser(r)
 	if s.observer != nil {
-		s.observer.EnsureUserObserved(u.ID)
+		s.observer.EnsureUserObservedExplicit(u.ID, h.ID)
 	}
 	var agentSessions []term.Info
 	if s.observer != nil {

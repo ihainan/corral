@@ -273,6 +273,7 @@ export interface SessionInfo {
   ephemeral?: boolean // standalone /t ad-hoc SSH terminal (not backed by a saved host)
   observed?: boolean // lightweight HostObserver session (zero PTY, zero ring buffer)
   source_label?: string // human-readable multiplexer instance label (e.g. "herdr:default", "tmux:main")
+  inbox_server_key?: string // collision-free canonical server key for Focus Inbox persistence
   identity_tuple?: ObservedIdentity // verified remote identity tuple for on-demand PTY attach
   display_name?: string // optional Corral display name (e.g. herdr alias or plain shell name)
   tmux_prefix?: string // detected tmux prefix key (e.g. "C-a", "M-a"); defaults to "C-b"

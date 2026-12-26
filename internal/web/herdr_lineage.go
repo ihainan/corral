@@ -1298,7 +1298,7 @@ func (t *lineageTracker) probeCandidateParents(ctx context.Context, newPanes []s
 	}
 	t.probeMu.Unlock()
 
-	if len(cands) == 0 {
+	if len(cands) == 0 || t.sess == nil || t.sess.Client() == nil {
 		return
 	}
 

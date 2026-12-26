@@ -6,6 +6,7 @@ import (
 )
 
 const (
+	InstallKeyStateInFlight        = "in_flight"
 	InstallKeyStateKeySaved        = "key_saved"
 	InstallKeyStateRemoteInstalled = "remote_installed"
 	InstallKeyStateVerified        = "verified"
@@ -50,6 +51,83 @@ func (s *Store) GetInstallKeyOp(ctx context.Context, ownerID int64, operationID 
 		op.CredentialID = &v
 	}
 	return op, nil
+}
+
+// ClaimInstallKeyOp atomically claims (ownerID, opID) for execution inside a
+// SQLite transaction before any Ed25519 key generation or SSH dial.
+//
+//   - If no row exists, inserts state='in_flight' and returns (true, nil, nil).
+//   - If a row exists with a mismatched request_hash, returns (false, existing, nil).
+//   - If a row exists with state='in_flight', 'verified', or 'bound', returns
+//     (false, existing, nil) so concurrent requests cannot race or duplicate keys.
+//   - If a row exists with a retryable state ('failed', 'key_saved', 'remote_installed')
+//     and matching request_hash, atomically transitions it to 'in_flight' and returns
+//     (true, existing, nil) so the caller can reuse existing.CredentialID.
+func (s *Store) ClaimInstallKeyOp(ctx context.Context, ownerID int64, opID string, hostID int64, target, reqHash string) (bool, *HostInstallKeyOp, error) {
+	now := s.unix()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, nil, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO host_install_key_ops (operation_id, owner_id, host_id, target, request_hash, state, credential_id, public_key_fp, result_json, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, NULL, '', '', ?, ?)
+		 ON CONFLICT(owner_id, operation_id) DO NOTHING`,
+		opID, ownerID, hostID, target, reqHash, InstallKeyStateInFlight, now, now,
+	)
+	if err != nil {
+		return false, nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 1 {
+		if err := tx.Commit(); err != nil {
+			return false, nil, err
+		}
+		return true, nil, nil
+	}
+
+	existing := &HostInstallKeyOp{}
+	var credID sql.NullInt64
+	err = tx.QueryRowContext(ctx,
+		`SELECT operation_id, owner_id, host_id, target, request_hash, state, credential_id, public_key_fp, result_json, created_at, updated_at
+		 FROM host_install_key_ops
+		 WHERE owner_id = ? AND operation_id = ?`,
+		ownerID, opID,
+	).Scan(
+		&existing.OperationID, &existing.OwnerID, &existing.HostID, &existing.Target, &existing.RequestHash,
+		&existing.State, &credID, &existing.PublicKeyFP, &existing.ResultJSON, &existing.CreatedAt, &existing.UpdatedAt,
+	)
+	if err != nil {
+		return false, nil, notFound(err)
+	}
+	if credID.Valid {
+		v := credID.Int64
+		existing.CredentialID = &v
+	}
+
+	if existing.RequestHash != reqHash {
+		return false, existing, nil
+	}
+	switch existing.State {
+	case InstallKeyStateInFlight, InstallKeyStateBound, InstallKeyStateVerified:
+		return false, existing, nil
+	case InstallKeyStateFailed, InstallKeyStateKeySaved, InstallKeyStateRemoteInstalled:
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE host_install_key_ops
+			 SET host_id = ?, target = ?, state = ?, updated_at = ?
+			 WHERE owner_id = ? AND operation_id = ?`,
+			hostID, target, InstallKeyStateInFlight, now, ownerID, opID,
+		); err != nil {
+			return false, nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return false, nil, err
+		}
+		return true, existing, nil
+	default:
+		return false, existing, nil
+	}
 }
 
 func (s *Store) UpsertInstallKeyOp(ctx context.Context, op *HostInstallKeyOp) error {

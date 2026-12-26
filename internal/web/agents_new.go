@@ -168,11 +168,13 @@ type newAgentRun struct {
 	rewindAtImages    int
 	rewindHasAtImages bool
 	rewindClear       bool
-	codexAfterState   int           // 0=not started, 1=running, 2=done (guarded by newAgents.mu)
-	codexAfterCh      chan struct{} // closed when codexAfterState becomes 2
-	rewound           bool          // guarded by newAgents.mu once run.done closes
-	rewoundCleared    bool          // guarded by newAgents.mu once run.done closes
-	named             bool          // guarded by newAgents.mu once run.done closes
+	codexAfterState   int                  // 0=not started, 1=running, 2=done (guarded by newAgents.mu)
+	codexAfterCh      chan struct{}        // closed when codexAfterState becomes 2
+	rewound           bool                 // guarded by newAgents.mu once run.done closes
+	rewoundCleared    bool                 // guarded by newAgents.mu once run.done closes
+	named             bool                 // guarded by newAgents.mu once run.done closes
+	promptRecorded    bool                 // guarded by newAgents.mu
+	promptResult      promptDeliveryResult // guarded by newAgents.mu
 }
 
 type uncertainLaunch struct {
@@ -399,6 +401,34 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	if b.Kind == "devin" && b.Resume == "" && prompt != "" {
 		devinPrompt = prompt
 	}
+	// True write-ahead claim in SQLite BEFORE reserving or executing any remote
+	// launch so retries across gateway restarts never spawn duplicate agents.
+	if b.IntentID != "" {
+		outcome, existingIntent, cerr := s.claimNewAgentIntent(r.Context(), u.ID, sess, b.IntentID, b.Kind, normDir, devinPrompt)
+		if cerr != nil {
+			writeError(w, http.StatusInternalServerError, "store_error", "failed to persist launch intent")
+			return
+		}
+		switch outcome {
+		case store.LaunchClaimConflict:
+			writeErrorExtra(w, http.StatusConflict, "intent_conflict", "launch intent_id was already used with different target parameters", map[string]any{
+				"intent": makeLaunchIntentView(existingIntent),
+			})
+			return
+		case store.LaunchClaimAlreadySucceeded:
+			writeErrorExtra(w, http.StatusConflict, "launch_already_succeeded", "agent launch intent already succeeded", map[string]any{
+				"session_id": existingIntent.SessionID,
+				"pane_id":    existingIntent.PaneID,
+				"intent":     makeLaunchIntentView(existingIntent),
+			})
+			return
+		case store.LaunchClaimUncertain:
+			writeErrorExtra(w, http.StatusConflict, "launch_intent_uncertain", "agent launch intent is in flight or has an uncertain outcome", map[string]any{
+				"intent": makeLaunchIntentView(existingIntent),
+			})
+			return
+		}
+	}
 	run, first, busy, dup := s.newAgents.takeWithOpts(key, who, newAgentTakeOpts{
 		sessionID:         sess.ID,
 		userID:            u.ID,
@@ -419,9 +449,15 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	})
 	switch {
 	case busy:
+		if b.IntentID != "" {
+			s.revertClaimedNewAgentIntent(r.Context(), u.ID, b.IntentID, "busy", devinPrompt != "")
+		}
 		writeError(w, http.StatusTooManyRequests, "busy", "another agent is being started in this session")
 		return
 	case dup != nil:
+		if b.IntentID != "" {
+			s.revertClaimedNewAgentIntent(r.Context(), u.ID, b.IntentID, "recent_uncertain", devinPrompt != "")
+		}
 		extra := map[string]any{"key": dup.key}
 		if dup.pane != "" {
 			extra["pane"] = dup.pane
@@ -442,11 +478,8 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	// made closed again where it failed, whoever is still waiting.)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), newAgentWait+30*time.Second)
 	defer cancel()
-	if b.IntentID != "" {
-		s.recordNewAgentIntentBegin(ctx, u.ID, sess, b.IntentID, b.Kind, normDir, devinPrompt)
-	}
 	rec := &recorder{header: http.Header{}}
-	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, forkSrc: forkSrc, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, atImages: atImages, hasAtImages: hasAtImages, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, effort: effort, mode: mode, sandbox: b.Sandbox, key: b.Key, inSession: b.InSession && socket == "", targetTmuxSession: targetTmuxSession}, run)
+	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, forkSrc: forkSrc, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, atImages: atImages, hasAtImages: hasAtImages, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, effort: effort, mode: mode, sandbox: b.Sandbox, key: b.Key, intentID: b.IntentID, inSession: b.InSession && socket == "", targetTmuxSession: targetTmuxSession}, run)
 	if b.IntentID != "" {
 		s.recordNewAgentIntentFinish(ctx, u.ID, sess, b.IntentID, run, rec.status, rec.body.Bytes(), devinPrompt != "")
 	}
@@ -496,6 +529,7 @@ type agentStart struct {
 	mode                 string // (optional validated startup --mode for agy)
 	sandbox              bool   // (optional startup --sandbox for agy)
 	key                  string // (idempotency key, reused as spawn evidence_key)
+	intentID             string // (optional persistent write-ahead launch_intent id)
 	noExitRecord         bool   // (when CORRAL_EXITED_AGENTS=off, launch with bare exec without exit-code capture)
 	exitTok              string // (pre-generated launch token when CORRAL_EXITED_AGENTS=on)
 	claudeVersion        string // host's Claude Code version (empty: unknown -> keep inline ask hook)
@@ -1119,11 +1153,11 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 					s.newAgents.setCodexAfterResult(run, rwDone, clDone, nmDone)
 				}
 				if kind == "devin" && how.resume == "" && how.prompt != "" {
-					sent := paneID != "" && tmuxSID != "" && s.devinSendInitialPrompt(ctx, sess, "tmux", sessionName, tmuxSID, tmuxSock, paneID, "", how.prompt)
-					out2["prompt_sent"] = sent
-					if !sent {
-						out2["prompt"] = how.prompt
+					pRes := promptNotRun
+					if paneID != "" && tmuxSID != "" {
+						pRes = s.devinSendInitialPrompt(ctx, sess, "tmux", sessionName, tmuxSID, tmuxSock, paneID, "", how.prompt, how.intentID)
 					}
+					s.recordPromptDeliveryOutcome(run, out2, pRes, how.prompt)
 				}
 				if how.worktree {
 					wtPath, wtBranch := tmuxMadeWorktree(string(out))
@@ -1217,11 +1251,11 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		}
 		if kind == "devin" && how.resume == "" && how.prompt != "" {
 			tp, ok := tmuxMadePane(sess, string(out))
-			sent := ok && tmuxSID != "" && s.devinSendInitialPrompt(ctx, sess, "tmux", sessionName, tmuxSID, tmuxSock, tp.pane, "", how.prompt)
-			out2["prompt_sent"] = sent
-			if !sent {
-				out2["prompt"] = how.prompt
+			pRes := promptNotRun
+			if ok && tmuxSID != "" {
+				pRes = s.devinSendInitialPrompt(ctx, sess, "tmux", sessionName, tmuxSID, tmuxSock, tp.pane, "", how.prompt, how.intentID)
 			}
+			s.recordPromptDeliveryOutcome(run, out2, pRes, how.prompt)
 		}
 		if how.worktree {
 			wtPath, wtBranch := tmuxMadeWorktree(string(out))
@@ -1469,11 +1503,8 @@ startedOK:
 		s.newAgents.setCodexAfterResult(run, rwDone, clDone, nmDone)
 	}
 	if kind == "devin" && how.resume == "" && how.prompt != "" {
-		sent := s.devinSendInitialPrompt(ctx, sess, "herdr", "", "", "", pane, socket, how.prompt)
-		out["prompt_sent"] = sent
-		if !sent {
-			out["prompt"] = how.prompt
-		}
+		pRes := s.devinSendInitialPrompt(ctx, sess, "herdr", "", "", "", pane, socket, how.prompt, how.intentID)
+		s.recordPromptDeliveryOutcome(run, out, pRes, how.prompt)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -1697,51 +1728,87 @@ func parseDevinPaneProc(out []byte) (pid, start int64, sid string, ok bool) {
 	return p, st, f[2], true
 }
 
+type promptDeliveryResult int
+
+const (
+	promptNotRun promptDeliveryResult = iota
+	promptSucceeded
+	promptUnknown
+)
+
 type devinInitialPromptIO struct {
-	findProc func(ctx context.Context) (pid, start int64, sid string, ok bool)
-	screen   func(ctx context.Context) (string, error)
-	send     func(ctx context.Context, pid, start int64, sid, boxDigest, prompt string) error
+	findProc     func(ctx context.Context) (pid, start int64, sid string, ok bool)
+	screen       func(ctx context.Context) (string, error)
+	onBeforeSend func() error
+	send         func(ctx context.Context, pid, start int64, sid, boxDigest, prompt string) error
+}
+
+func (s *Server) recordPromptDeliveryOutcome(run *newAgentRun, out map[string]any, res promptDeliveryResult, prompt string) {
+	if run != nil {
+		s.newAgents.mu.Lock()
+		run.promptRecorded = true
+		run.promptResult = res
+		s.newAgents.mu.Unlock()
+	}
+	switch res {
+	case promptSucceeded:
+		out["prompt_sent"] = true
+	case promptUnknown:
+		out["prompt_sent"] = false
+		out["prompt_unknown"] = true
+	default:
+		out["prompt_sent"] = false
+		out["prompt"] = prompt
+	}
 }
 
 // deliverDevinInitialPrompt waits for a newly started Devin pane to reach an
 // idle input box and delivers prompt via the gated pane-paste path (never on
-// CLI argv). Retries only on pre-send refusals (nothing typed yet).
-func deliverDevinInitialPrompt(ctx context.Context, prompt string, io devinInitialPromptIO, wait, step time.Duration) bool {
+// CLI argv). Distinguishes 3 exact states:
+//   - promptNotRun: pre-send validation/refusal/timeout before bytes were sent
+//   - promptSucceeded: confirmed delivery
+//   - promptUnknown: transport error / mid-send timeout after send started (lock_resend=true)
+func deliverDevinInitialPrompt(ctx context.Context, prompt string, io devinInitialPromptIO, wait, step time.Duration) promptDeliveryResult {
 	if prompt == "" {
-		return true
+		return promptSucceeded
 	}
 	deadline := time.Now().Add(wait)
 	for {
 		if ctx.Err() != nil {
-			return false
+			return promptNotRun
 		}
 		pid, start, sid, ok := io.findProc(ctx)
 		if ok {
 			if raw, err := io.screen(ctx); err == nil && devinIdleInput(raw) == nil {
 				plain := panelSGR.ReplaceAllString(raw, "")
 				if boxDigest, boxed := convo.DevinBoxDigest([]byte(plain)); boxed {
+					if io.onBeforeSend != nil {
+						if berr := io.onBeforeSend(); berr != nil {
+							return promptNotRun
+						}
+					}
 					serr := io.send(ctx, pid, start, sid, boxDigest, prompt)
 					if serr == nil {
-						return true
+						return promptSucceeded
 					}
 					if !devinPreSendRefused(serr) {
-						return false
+						return promptUnknown
 					}
 				}
 			}
 		}
 		if time.Now().After(deadline) {
-			return false
+			return promptNotRun
 		}
 		if !sleepWithCtx(ctx, step) {
-			return false
+			return promptNotRun
 		}
 	}
 }
 
 // devinSendInitialPrompt delivers the optional initial prompt to a newly
 // started Devin pane via gated bracketed paste over stdin (never via CLI args).
-func (s *Server) devinSendInitialPrompt(ctx context.Context, sess *term.Session, mode, tmuxName, tmuxSID, tmuxSock, pane, socket, prompt string) bool {
+func (s *Server) devinSendInitialPrompt(ctx context.Context, sess *term.Session, mode, tmuxName, tmuxSID, tmuxSock, pane, socket, prompt, intentID string) promptDeliveryResult {
 	tgt := sanitizeTmuxTarget(tmuxTargetID{SessionID: tmuxSID, SocketPath: tmuxSock})
 	io := devinInitialPromptIO{
 		findProc: func(pctx context.Context) (int64, int64, string, bool) {
@@ -1757,6 +1824,29 @@ func (s *Server) devinSendInitialPrompt(ctx context.Context, sess *term.Session,
 				return "", err
 			}
 			return string(res.Out), nil
+		},
+		onBeforeSend: func() error {
+			if intentID == "" || s.store == nil || !launchIntentIDRE.MatchString(intentID) {
+				return nil
+			}
+			muxOK := store.LaunchStepSucceeded
+			cliOK := store.LaunchStepSucceeded
+			inFlight := store.LaunchStepInFlight
+			patch := store.LaunchIntentPatch{
+				MuxStep:    &muxOK,
+				CliStep:    &cliOK,
+				PromptStep: &inFlight,
+			}
+			if pane != "" {
+				p := pane
+				patch.PaneID = &p
+			}
+			if tmuxName != "" {
+				m := tmuxName
+				patch.MuxSession = &m
+			}
+			_, err := s.store.UpdateLaunchIntent(ctx, sess.OwnerID, intentID, patch)
+			return err
 		},
 		send: func(pctx context.Context, pid, start int64, sid, boxDigest, text string) error {
 			_, err := s.runGated(pctx, sess, gatedReq{

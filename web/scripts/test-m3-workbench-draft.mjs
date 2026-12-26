@@ -77,6 +77,18 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
   assert.equal(draftPolicy.isLaunchableAgentKind('devin'), true)
   assert.equal(draftPolicy.isLaunchableAgentKind('pi'), false, 'pi is excluded from new launch')
 
+  // Honest permission mode capability alignment (P2-02):
+  // Only agy accepts launch-time --mode on backend; claude/codex/opencode/devin
+  // start in tool default and switch post-launch.
+  const agyCaps = draftPolicy.getCliDraftCapabilities('agy')
+  assert.deepEqual([...agyCaps.permissionModes], ['default', 'accept-edits', 'plan', 'auto'])
+  assert.equal(agyCaps.permissionDisplay, 'selectable')
+  for (const postOnly of ['claude', 'codex', 'opencode', 'devin']) {
+    const caps = draftPolicy.getCliDraftCapabilities(postOnly)
+    assert.deepEqual([...caps.permissionModes], ['default'], `${postOnly} launch permissionModes must be ['default']`)
+    assert.equal(caps.permissionDisplay, 'post_launch_only')
+  }
+
   // Devin supports --model, tool-default effort, direct_send first message
   const devinCaps = draftPolicy.getCliDraftCapabilities('devin')
   assert.equal(devinCaps.supportsModel, true)
@@ -96,14 +108,14 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
   assert.equal(draftPolicy.isHighRiskPermissionMode('plan'), false)
 
   // Mandatory High-Risk Auto-Approve Reset Guard on every context change:
-  const baseCtx = { hostId: 1, dir: '/home/dev/app', worktree: false, kind: 'claude', permissionMode: 'auto' }
+  const baseCtx = { hostId: 1, dir: '/home/dev/app', worktree: false, kind: 'agy', permissionMode: 'auto' }
 
   // (a) Host change resets auto-approve -> default
   const rHost = draftPolicy.resetHighRiskPermissionOnContextChange(baseCtx, {
     hostId: 2,
     dir: '/home/dev/app',
     worktree: false,
-    kind: 'claude',
+    kind: 'agy',
   })
   assert.equal(rHost.permissionMode, 'default')
   assert.equal(rHost.didResetHighRisk, true)
@@ -114,7 +126,7 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
     hostId: 1,
     dir: '/home/dev/other',
     worktree: false,
-    kind: 'claude',
+    kind: 'agy',
   })
   assert.equal(rDir.permissionMode, 'default')
   assert.equal(rDir.didResetHighRisk, true)
@@ -125,7 +137,7 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
     hostId: 1,
     dir: '/home/dev/app',
     worktree: true,
-    kind: 'claude',
+    kind: 'agy',
   })
   assert.equal(rWt.permissionMode, 'default')
   assert.equal(rWt.didResetHighRisk, true)
@@ -142,15 +154,18 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
   assert.equal(rKind.didResetHighRisk, true)
   assert.deepEqual(rKind.changedDimensions, ['kind'])
 
-  // (e) Fresh "+" draft NEVER inherits high-risk auto-approve
-  const fresh = draftPolicy.createFreshDraftState({ kind: 'claude', permissionMode: 'auto' })
+  // (e) Fresh "+" draft NEVER inherits high-risk auto-approve or pending launch intent
+  const fresh = draftPolicy.createFreshDraftState({ kind: 'agy', permissionMode: 'auto', activeIntentId: 'li_old' })
   assert.equal(fresh.permissionMode, 'default')
   assert.equal(fresh.worktree, false)
+  assert.equal(fresh.activeIntentId, undefined)
+  assert.equal(fresh.pendingReqKey, undefined)
+  assert.equal(fresh.launchRecovery, null)
 
-  // (f) Non-high-risk mode preserved when supported by target tool
+  // (f) Non-high-risk mode preserved when supported by target tool (agy)
   const rSafe = draftPolicy.resetHighRiskPermissionOnContextChange(
-    { hostId: 1, dir: '/home/dev/app', worktree: false, kind: 'claude', permissionMode: 'plan' },
-    { hostId: 2, dir: '/home/dev/app', worktree: false, kind: 'claude' },
+    { hostId: 1, dir: '/home/dev/app', worktree: false, kind: 'agy', permissionMode: 'plan' },
+    { hostId: 2, dir: '/home/dev/app', worktree: false, kind: 'agy' },
   )
   assert.equal(rSafe.permissionMode, 'plan')
   assert.equal(rSafe.didResetHighRisk, false)
@@ -295,11 +310,90 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
     'settings.defaultHome',
     'newAgent.startWithDraft',
     'newAgent.startAndSend',
+    'newAgent.permissionPostLaunch',
     'newAgent.intentReconcilingPrompt',
     'workbench.coldStart.divertedShells',
   ]) {
     assert.ok(i18nSrc.includes(`'${k}':`), `missing i18n key ${k}`)
   }
+
+  // AST hook-order check on App() and all components in app.tsx (prevents React error #310):
+  // Zero React hooks (use[A-Z]*) may appear after any conditional early return.
+  const appSf = ts.createSourceFile('app.tsx', appSrc, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  function isHookCall(node) {
+    if (!ts.isCallExpression(node)) return false
+    const expr = node.expression
+    const name = ts.isIdentifier(expr) ? expr.text : ts.isPropertyAccessExpression(expr) ? expr.name.text : ''
+    return /^use[A-Z]/.test(name)
+  }
+  let checkedAppFn = false
+  function checkComponentBody(fnName, body) {
+    if (!body || !ts.isBlock(body)) return
+    let seenEarlyReturn = false
+    for (const stmt of body.statements) {
+      if (ts.isReturnStatement(stmt)) {
+        seenEarlyReturn = true
+        continue
+      }
+      if (ts.isIfStatement(stmt)) {
+        let branchReturns = false
+        const scanIf = (n) => {
+          if (ts.isFunctionLike(n)) return
+          if (ts.isReturnStatement(n)) branchReturns = true
+          if (isHookCall(n)) {
+            assert.fail(`Hook ${n.getText(appSf)} called conditionally inside if-statement in ${fnName}`)
+          }
+          ts.forEachChild(n, scanIf)
+        }
+        scanIf(stmt)
+        if (branchReturns) seenEarlyReturn = true
+        continue
+      }
+      const scanStmt = (n) => {
+        if (ts.isFunctionLike(n)) return
+        if (isHookCall(n) && seenEarlyReturn) {
+          assert.fail(`Hook ${n.getText(appSf)} called after early return in ${fnName} (React error #310)`)
+        }
+        ts.forEachChild(n, scanStmt)
+      }
+      scanStmt(stmt)
+    }
+  }
+  const walkApp = (node) => {
+    if (ts.isFunctionDeclaration(node) && node.name && /^[A-Z]/.test(node.name.text)) {
+      if (node.name.text === 'App') checkedAppFn = true
+      checkComponentBody(node.name.text, node.body)
+    }
+    ts.forEachChild(node, walkApp)
+  }
+  walkApp(appSf)
+  assert.equal(checkedAppFn, true, 'App() component must be verified for React hook order')
+
+  // ColdStartHostCard & AdHocTerminalDialog API endpoint + host_key_unknown extra.got contracts:
+  const coldStartSrc = readSrc('../src/components/ColdStartHostCard.tsx')
+  assert.ok(coldStartSrc.includes("'/api/hosts/test'"), 'ColdStartHostCard must call POST /api/hosts/test')
+  assert.equal(coldStartSrc.includes("'/api/hosts/check'"), false, 'ColdStartHostCard must not call non-existent /api/hosts/check')
+  assert.ok(coldStartSrc.includes("'/api/adhoc/sessions'"), 'ColdStartHostCard must call POST /api/adhoc/sessions')
+  assert.equal(coldStartSrc.includes("'/api/sessions/adhoc'"), false, 'ColdStartHostCard must not call non-existent /api/sessions/adhoc')
+  assert.match(coldStartSrc, /err\.extra\?\.got/, 'ColdStartHostCard must extract host key fingerprint from err.extra.got')
+
+  const adhocSrc = readSrc('../src/components/AdHocTerminalDialog.tsx')
+  assert.ok(adhocSrc.includes("'/api/adhoc/sessions'"), 'AdHocTerminalDialog must call POST /api/adhoc/sessions')
+  assert.match(adhocSrc, /err\.extra\?\.got/, 'AdHocTerminalDialog must extract host key fingerprint from err.extra.got')
+
+  // newAgent.tsx write-ahead launch_intent ordering (P1-02) & remount reconciliation (P2-01) & honest permission copy (P2-02):
+  const newAgentSrc = readSrc('../src/terminal/newAgent.tsx')
+  const postIntentIdx = newAgentSrc.indexOf("'/api/launch-intents'")
+  const createMuxIdx = newAgentSrc.indexOf('await createMuxSession(')
+  assert.ok(postIntentIdx > 0 && createMuxIdx > 0, 'newAgent.tsx must call both POST /api/launch-intents and createMuxSession')
+  assert.ok(
+    postIntentIdx < createMuxIdx,
+    'POST /api/launch-intents MUST be awaited BEFORE createMuxSession() so remote host is not mutated before write-ahead registration',
+  )
+  assert.match(newAgentSrc, /await api<LaunchIntentStatusResponse>\(\s*'POST',\s*'\/api\/launch-intents'/, 'POST /api/launch-intents must be awaited, not fire-and-forget')
+  assert.match(newAgentSrc, /activeIntentId:\s*activeIntentId \|\| undefined/, 'draft snapshot must persist activeIntentId across tab switches')
+  assert.match(newAgentSrc, /initialDraft\?\.activeIntentId/, 'newAgent.tsx must reconcile persisted activeIntentId on remount')
+  assert.match(newAgentSrc, /newAgent\.permissionPostLaunch/, 'newAgent.tsx must display honest post-launch permission notice for non-agy tools')
 }
 
 console.log('test-m3-workbench-draft: all assertions passed')

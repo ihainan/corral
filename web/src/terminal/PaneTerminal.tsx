@@ -96,15 +96,12 @@ export function PaneTerminal({
   const [blankTrim, setBlankTrim] = useState<{ topPx: number; clipHeight?: number }>({ topPx: 0 })
 
   const leaseRef = useRef<PaneLeaseSnapshot>(leaseState)
-  const priorLeaseBeforeConnectRef = useRef<PaneLeaseSnapshot['lease']>('connecting')
   const explicitTakeoverNextRef = useRef(false)
 
   const dispatchLease = useCallback((ev: PaneLeaseEvent) => {
-    setLeaseState((prev) => {
-      const next = applyPaneLeaseEvent(prev, ev)
-      leaseRef.current = next
-      return next
-    })
+    const next = applyPaneLeaseEvent(leaseRef.current, ev)
+    leaseRef.current = next
+    setLeaseState(next)
   }, [])
 
   const onSettledRef = useRef(onSettled)
@@ -183,6 +180,7 @@ export function PaneTerminal({
   const requestTakeover = useCallback(() => {
     const ws = wsRef.current
     if (!ws || ws.readyState !== WebSocket.OPEN) {
+      dispatchLease({ type: 'explicit_reclaim_arm' })
       explicitTakeoverNextRef.current = true
       termRef.current?.reset()
       setConnSeq((n) => n + 1)
@@ -194,7 +192,7 @@ export function PaneTerminal({
     lastSentSizeRef.current = { cols, rows }
     ws.send(JSON.stringify({ t: 'takeover', cols, rows }))
     term?.focus()
-  }, [])
+  }, [dispatchLease])
 
   const requestRelease = useCallback(() => {
     const ws = wsRef.current
@@ -203,7 +201,6 @@ export function PaneTerminal({
   }, [])
 
   const requestReconnect = useCallback(() => {
-    priorLeaseBeforeConnectRef.current = leaseRef.current.lease
     termRef.current?.reset()
     setConnSeq((n) => n + 1)
   }, [])
@@ -217,6 +214,9 @@ export function PaneTerminal({
 
   // Mount xterm.js once per (sid, pane) instance.
   useEffect(() => {
+    const freshLease = initialPaneLease(activeRef.current && visibleRef.current)
+    leaseRef.current = freshLease
+    setLeaseState(freshLease)
     const el = hostRef.current
     if (!el) return
     const main = !!liveRef.current?.main
@@ -319,7 +319,7 @@ export function PaneTerminal({
         keyGate.reset()
         return
       }
-      if (!isAuto && keyGate.consume()) onInputRef.current?.()
+      if (keyGate.consume()) onInputRef.current?.()
       sendBytesRef.current(data)
     })
     // Embedded pane terminals never allow remote OSC 52 clipboard reads or writes,
@@ -520,7 +520,7 @@ export function PaneTerminal({
     explicitTakeoverNextRef.current = false
     const readonlyConnect = !wantTakeoverNow && shouldRequestReadonlyOnConnect({
       initialReadonly,
-      priorLease: priorLeaseBeforeConnectRef.current,
+      priorSnapshot: leaseRef.current,
     })
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
     const url =
@@ -620,7 +620,6 @@ export function PaneTerminal({
       if (typeof ev.data === 'string') {
         const evKind = classifyPaneWsMessage(ev.data, receivedBytes)
         if (evKind.kind === 'lease') {
-          priorLeaseBeforeConnectRef.current = evKind.state
           dispatchLease({ type: 'lease', state: evKind.state, hasController: evKind.hasController })
           if (evKind.state === 'control') {
             setTimeout(() => alive && syncFit(true), 0)

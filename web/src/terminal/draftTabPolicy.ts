@@ -28,6 +28,7 @@ export interface CliDraftCapabilities {
   effortDisplay: 'selectable' | 'tool_default'
   supportsWorktree: boolean
   permissionModes: readonly DraftPermissionMode[]
+  permissionDisplay: 'selectable' | 'post_launch_only'
   defaultPermissionMode: DraftPermissionMode
   firstMessageDelivery: FirstMessageDeliveryMode
 }
@@ -39,7 +40,8 @@ const CLI_CAPABILITIES: Record<DraftAgentKind, CliDraftCapabilities> = {
     supportsEffort: true,
     effortDisplay: 'selectable',
     supportsWorktree: true,
-    permissionModes: ['default', 'accept-edits', 'plan', 'auto'],
+    permissionModes: ['default'],
+    permissionDisplay: 'post_launch_only',
     defaultPermissionMode: 'default',
     firstMessageDelivery: 'composer_draft',
   },
@@ -49,7 +51,8 @@ const CLI_CAPABILITIES: Record<DraftAgentKind, CliDraftCapabilities> = {
     supportsEffort: true,
     effortDisplay: 'selectable',
     supportsWorktree: true,
-    permissionModes: ['default', 'auto'],
+    permissionModes: ['default'],
+    permissionDisplay: 'post_launch_only',
     defaultPermissionMode: 'default',
     firstMessageDelivery: 'composer_draft',
   },
@@ -60,6 +63,7 @@ const CLI_CAPABILITIES: Record<DraftAgentKind, CliDraftCapabilities> = {
     effortDisplay: 'selectable',
     supportsWorktree: true,
     permissionModes: ['default', 'accept-edits', 'plan', 'auto'],
+    permissionDisplay: 'selectable',
     defaultPermissionMode: 'default',
     firstMessageDelivery: 'composer_draft',
   },
@@ -70,6 +74,7 @@ const CLI_CAPABILITIES: Record<DraftAgentKind, CliDraftCapabilities> = {
     effortDisplay: 'tool_default',
     supportsWorktree: false,
     permissionModes: ['default'],
+    permissionDisplay: 'post_launch_only',
     defaultPermissionMode: 'default',
     firstMessageDelivery: 'composer_draft',
   },
@@ -80,6 +85,7 @@ const CLI_CAPABILITIES: Record<DraftAgentKind, CliDraftCapabilities> = {
     effortDisplay: 'tool_default',
     supportsWorktree: false,
     permissionModes: ['default'],
+    permissionDisplay: 'post_launch_only',
     defaultPermissionMode: 'default',
     firstMessageDelivery: 'direct_send',
   },
@@ -178,6 +184,9 @@ export interface DraftTabSnapshot {
   label: string
   first: string
   historyHostScope: 'current' | 'all'
+  activeIntentId?: string
+  pendingReqKey?: string
+  launchRecovery?: LaunchIntentRecoveryUi | null
 }
 
 // Creates a fresh draft tab snapshot (e.g., when clicking "+" after a launch).
@@ -201,6 +210,9 @@ export function createFreshDraftState(seed?: Partial<DraftTabSnapshot>): DraftTa
     label: seed?.label ?? '',
     first: seed?.first ?? '',
     historyHostScope: seed?.historyHostScope === 'all' ? 'all' : 'current',
+    activeIntentId: undefined,
+    pendingReqKey: undefined,
+    launchRecovery: null,
   }
 }
 

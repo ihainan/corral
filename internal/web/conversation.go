@@ -716,7 +716,11 @@ codex_resume_of() {
 ` + convoEndpointSh + claudeConfigDirSh + `
 # A process's record: what it is, where its log is, and where it runs.
 rec() { # pid start fg procstart sid log agent [via]
-  env=$(tr '\0\n' '\n\001' <"/proc/$1/environ" 2>/dev/null | grep -E '^(HERDR_PANE_ID|HERDR_SOCKET_PATH|TMUX|TMUX_PANE)=' | head -c 4096)
+  if [ "$mode" = host_observe ]; then
+    env=$(tr '\0\n' '\n\001' <"/proc/$1/environ" 2>/dev/null | grep -E '^(HERDR_PANE_ID|HERDR_SOCKET_PATH|TMUX|TMUX_PANE|CORRAL_PARENT_PANE|CORRAL_PARENT_TERM|CORRAL_PARENT_SESSION)=' | head -c 4096)
+  else
+    env=$(tr '\0\n' '\n\001' <"/proc/$1/environ" 2>/dev/null | grep -E '^(HERDR_PANE_ID|HERDR_SOCKET_PATH|TMUX|TMUX_PANE)=' | head -c 4096)
+  fi
   link_of "/proc/$1/fd/0" 200; tty=$l
   # (Read with the shell's own read: a process started for each step of
   # each of them, as many as there are, is most of what this takes.)
@@ -1375,17 +1379,20 @@ type convoProc struct {
 	// holds (opencode serve --service, found by the port it talks to):
 	// what herdr says of its session may be another pane's (the service
 	// tells herdr, as the pane that began it), not taken.
-	ocService     bool
-	piAmbiguous   bool  // (pi) multiple pi processes share the same session directory
-	piMtime       int64 // (pi) latest session file mtime in unix ms (for comparison with started)
-	herdrPane     string
-	herdrSocket   string
-	tmuxSocket    string // (TMUX is "<socket>,<server pid>,<session index>")
-	tmuxServerPID string
-	tmuxPane      string
-	tty           string     // what its input is ("/dev/pts/3"; a pipe, or "", when it has no terminal)
-	cwd           string     // where it runs
-	anc           []convoAnc // its parent, the parent's parent… (to 40, not init)
+	ocService           bool
+	piAmbiguous         bool  // (pi) multiple pi processes share the same session directory
+	piMtime             int64 // (pi) latest session file mtime in unix ms (for comparison with started)
+	herdrPane           string
+	herdrSocket         string
+	corralParentPane    string
+	corralParentTerm    string
+	corralParentSession string
+	tmuxSocket          string // (TMUX is "<socket>,<server pid>,<session index>")
+	tmuxServerPID       string
+	tmuxPane            string
+	tty                 string     // what its input is ("/dev/pts/3"; a pipe, or "", when it has no terminal)
+	cwd                 string     // where it runs
+	anc                 []convoAnc // its parent, the parent's parent… (to 40, not init)
 	// ep: the host its requests go to, where that is not the model's own
 	// maker (so "" for api.anthropic.com, and for a Codex at OpenAI's own);
 	// auth: how it signs in, one of convoAuths. Read on the host, which
@@ -1802,6 +1809,18 @@ func parseConvoLocate(out string) (l convoLocated) {
 				p.herdrPane = v
 			case "HERDR_SOCKET_PATH":
 				p.herdrSocket = v
+			case "CORRAL_PARENT_PANE":
+				if len(v) <= 64 {
+					p.corralParentPane = v
+				}
+			case "CORRAL_PARENT_TERM":
+				if len(v) <= 128 {
+					p.corralParentTerm = v
+				}
+			case "CORRAL_PARENT_SESSION":
+				if len(v) <= 128 {
+					p.corralParentSession = v
+				}
 			case "TMUX":
 				parts := strings.Split(v, ",")
 				if len(parts) == 3 {

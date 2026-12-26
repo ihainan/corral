@@ -3,10 +3,12 @@
 // pure-Node unit tests can transpile and verify every state x action cell.
 
 export type PaneLeaseState = 'control' | 'readonly' | 'replaced' | 'connecting' | 'closed'
+export type EffectivePaneLeaseState = 'control' | 'readonly' | 'replaced'
 export type PaneActionKind = 'input' | 'auto_reply' | 'resize'
 
 export interface PaneLeaseSnapshot {
   lease: PaneLeaseState
+  lastEffectiveLease: EffectivePaneLeaseState | null
   hasActiveController: boolean
   historyReplaying: boolean
   tabActive: boolean
@@ -14,15 +16,17 @@ export interface PaneLeaseSnapshot {
 
 export type PaneLeaseEvent =
   | { type: 'connecting' }
-  | { type: 'lease'; state: 'control' | 'readonly' | 'replaced'; hasController: boolean }
+  | { type: 'lease'; state: EffectivePaneLeaseState; hasController: boolean }
   | { type: 'replay_start' }
   | { type: 'replay_end' }
   | { type: 'closed' }
   | { type: 'tab_active'; active: boolean }
+  | { type: 'explicit_reclaim_arm' }
 
 export function initialPaneLease(tabActive = true): PaneLeaseSnapshot {
   return {
     lease: 'connecting',
+    lastEffectiveLease: null,
     hasActiveController: false,
     historyReplaying: false,
     tabActive,
@@ -41,6 +45,7 @@ export function applyPaneLeaseEvent(prev: PaneLeaseSnapshot, ev: PaneLeaseEvent)
       return {
         ...prev,
         lease: ev.state,
+        lastEffectiveLease: ev.state,
         hasActiveController: ev.hasController,
       }
     case 'replay_start':
@@ -64,6 +69,11 @@ export function applyPaneLeaseEvent(prev: PaneLeaseSnapshot, ev: PaneLeaseEvent)
         ...prev,
         tabActive: ev.active,
       }
+    case 'explicit_reclaim_arm':
+      return {
+        ...prev,
+        lastEffectiveLease: null,
+      }
   }
 }
 
@@ -81,8 +91,14 @@ export function shouldAutoReclaimOnReconnect(lease: PaneLeaseState): boolean {
   return lease === 'control'
 }
 
-export function shouldRequestReadonlyOnConnect(opts: { initialReadonly?: boolean; priorLease?: PaneLeaseState }): boolean {
+export function shouldRequestReadonlyOnConnect(opts: {
+  initialReadonly?: boolean
+  priorSnapshot?: Pick<PaneLeaseSnapshot, 'lease' | 'lastEffectiveLease'>
+  priorLease?: PaneLeaseState
+}): boolean {
   if (opts.initialReadonly) return true
+  const eff = opts.priorSnapshot?.lastEffectiveLease
+  if (eff === 'replaced' || eff === 'readonly') return true
   if (opts.priorLease === 'replaced' || opts.priorLease === 'readonly') return true
   return false
 }

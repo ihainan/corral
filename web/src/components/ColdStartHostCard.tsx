@@ -47,8 +47,9 @@ export function ColdStartHostCard({
       }
     | {
         kind: 'adhoc'
-        mode: 'first'
+        mode: 'first' | 'changed'
         fingerprint: string
+        expected?: string
         payload: Record<string, unknown>
       }
     | null
@@ -214,7 +215,7 @@ export function ColdStartHostCard({
     try {
       const c = await api<HostCheck>(
         'POST',
-        '/api/hosts/check',
+        '/api/hosts/test',
         { ...body, ...(acceptFingerprint ? { accept_fingerprint: acceptFingerprint } : {}) },
         { timeoutMs: 30000 },
       )
@@ -307,7 +308,7 @@ export function ColdStartHostCard({
     try {
       const res = await api<SessionInfo | { hostkey: { fingerprint: string } }>(
         'POST',
-        '/api/sessions/adhoc',
+        '/api/adhoc/sessions',
         { ...payload, ...(acceptFingerprint ? { accept_fingerprint: acceptFingerprint } : {}) },
         { timeoutMs: 30000 },
       )
@@ -320,9 +321,24 @@ export function ColdStartHostCard({
         navigate('/t/' + res.id)
       }
     } catch (err) {
-      if (err instanceof ApiError && err.code === 'host_key_unknown' && typeof err.extra.fingerprint === 'string') {
-        setHostKeyPrompt({ kind: 'adhoc', mode: 'first', fingerprint: err.extra.fingerprint, payload })
-        return
+      if (err instanceof ApiError && (err.code === 'host_key_unknown' || err.code === 'host_key_changed')) {
+        const fp =
+          typeof err.extra?.got === 'string'
+            ? err.extra.got
+            : typeof err.extra?.fingerprint === 'string'
+              ? err.extra.fingerprint
+              : ''
+        const expected = typeof err.extra?.expected === 'string' ? err.extra.expected : undefined
+        if (fp) {
+          setHostKeyPrompt({
+            kind: 'adhoc',
+            mode: err.code === 'host_key_changed' ? 'changed' : 'first',
+            fingerprint: fp,
+            expected,
+            payload,
+          })
+          return
+        }
       }
       setErrors({ '': errorText(err) })
     } finally {
@@ -544,7 +560,7 @@ export function ColdStartHostCard({
           mode={hostKeyPrompt.mode}
           hostName={`${username.trim()}@${address.trim()}`}
           got={hostKeyPrompt.fingerprint}
-          expected={hostKeyPrompt.kind !== 'adhoc' ? hostKeyPrompt.expected : undefined}
+          expected={hostKeyPrompt.expected}
           corraldEnabled={hostKeyPrompt.kind !== 'adhoc' ? hostKeyPrompt.corraldEnabled : undefined}
           keepCorrald={keepCorrald}
           onKeepCorraldChange={setKeepCorrald}

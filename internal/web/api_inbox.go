@@ -66,37 +66,109 @@ type inboxMetaEnvelope struct {
 	Workspaces []herdrWorkspace `json:"workspaces"`
 }
 
-func sessionMatchesInboxServer(info term.Info, env inboxMetaEnvelope, wantServer string) bool {
-	want := strings.TrimSpace(wantServer)
-	if want == "" {
+func isCanonicalOrSocketInboxServerKey(want string) bool {
+	if strings.HasPrefix(want, "/") {
 		return true
 	}
-	if info.ID == want || info.SourceLabel == want || info.MuxSession == want {
+	if strings.HasPrefix(want, "herdr:/") {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(want, "tmux:"); ok && strings.Contains(rest, ":") {
+		return true
+	}
+	return false
+}
+
+func canonicalInboxServerForInfo(info term.Info, env inboxMetaEnvelope) string {
+	if info.InboxServerKey != "" {
+		return info.InboxServerKey
+	}
+	var tmuxSock string
+	if info.TmuxSocket != nil {
+		tmuxSock = *info.TmuxSocket
+	}
+	sock := env.SocketPath
+	if sock == "" && info.IdentityTuple != nil {
+		sock = info.IdentityTuple.SocketPath
+	}
+	sid := env.SessionID
+	if sid == "" {
+		sid = info.TmuxSessionID
+	}
+	if sid == "" && info.IdentityTuple != nil {
+		sid = info.IdentityTuple.SessionID
+	}
+	muxSess := info.MuxSession
+	if muxSess == "" {
+		muxSess = env.Session
+	}
+	pers := info.Persistence
+	if pers == "" {
+		pers = env.T
+	}
+	return term.CanonicalMuxServerKey(pers, sock, muxSess, sid, tmuxSock)
+}
+
+func sessionMatchesInboxServer(info term.Info, env inboxMetaEnvelope, wantServer string, unambiguousSingle bool) bool {
+	want := strings.TrimSpace(wantServer)
+	if want == "" {
+		// Never wildcard-match across multiple multiplexer instances on a host.
+		return unambiguousSingle
+	}
+	if info.ID == want {
+		return true
+	}
+	if canon := canonicalInboxServerForInfo(info, env); canon != "" && canon == want {
+		return true
+	}
+	if metaCanon := term.CanonicalMuxServerKey(env.T, env.SocketPath, env.Session, env.SessionID, ""); metaCanon != "" && metaCanon == want {
+		return true
+	}
+	// If the caller supplied a canonical key or explicit socket path, NEVER
+	// fall back to ambiguous session-name/source_label aliases or match across
+	// a different socket path.
+	if isCanonicalOrSocketInboxServerKey(want) {
+		if strings.HasPrefix(want, "/") {
+			if env.SocketPath != "" && env.SocketPath == want && unambiguousSingle {
+				return true
+			}
+			if info.IdentityTuple != nil && info.IdentityTuple.SocketPath == want && unambiguousSingle {
+				return true
+			}
+		}
+		return false
+	}
+	// Legacy non-canonical aliases (e.g. "herdr:default", "tmux:main") are
+	// accepted ONLY when the host has a single unambiguous mux instance.
+	if !unambiguousSingle {
+		return false
+	}
+	if info.SourceLabel == want || info.MuxSession == want {
 		return true
 	}
 	if env.Session != "" && (env.Session == want || info.Persistence+":"+env.Session == want) {
 		return true
 	}
-	if env.SocketPath != "" && env.SocketPath == want {
-		return true
-	}
 	if info.IdentityTuple != nil {
 		id := info.IdentityTuple
-		if id.SocketPath == want || id.ServerID == want || id.SessionID == want || id.SessionName == want {
+		if id.ServerID == want || id.SessionID == want || id.SessionName == want {
 			return true
 		}
 	}
 	return false
 }
 
-// inspectLiveAgentInboxStatus checks both live attached sessions and
-// HostObserver sessions owned by ownerID to determine whether (hostID, server,
-// pane) OR any of its child Workers is currently in a hard-ask state.
-func (s *Server) inspectLiveAgentInboxStatus(ownerID, hostID int64, server, pane string) (isHardAsk bool, blockedByChild bool, matchedSessionID string, matchedStatus string) {
-	if s == nil || ownerID <= 0 || hostID <= 0 || pane == "" {
-		return false, false, "", ""
+type hostMuxMetaEntry struct {
+	info term.Info
+	env  inboxMetaEnvelope
+}
+
+func (s *Server) liveHostMuxEntries(ownerID, hostID int64) []hostMuxMetaEntry {
+	if s == nil || ownerID <= 0 || hostID <= 0 {
+		return nil
 	}
 	all := s.listMergedSessions(ownerID)
+	out := make([]hostMuxMetaEntry, 0, len(all))
 	for _, info := range all {
 		if info.HostID != hostID || len(info.Meta) == 0 {
 			continue
@@ -108,7 +180,40 @@ func (s *Server) inspectLiveAgentInboxStatus(ownerID, hostID int64, server, pane
 		if env.Lost || (env.T != "herdr" && env.T != "tmux") {
 			continue
 		}
-		if !sessionMatchesInboxServer(info, env, server) {
+		out = append(out, hostMuxMetaEntry{info: info, env: env})
+	}
+	return out
+}
+
+func (s *Server) countHostMuxSessions(ownerID, hostID int64) int {
+	if s == nil || ownerID <= 0 || hostID <= 0 {
+		return 0
+	}
+	count := 0
+	for _, info := range s.listMergedSessions(ownerID) {
+		if info.HostID != hostID || info.Ephemeral {
+			continue
+		}
+		if info.Persistence == store.PersistHerdr || info.Persistence == store.PersistTmux {
+			count++
+		}
+	}
+	return count
+}
+
+// inspectLiveAgentInboxStatus checks both live attached sessions and
+// HostObserver sessions owned by ownerID to determine whether (hostID, server,
+// pane) exists, its live status, and whether it OR any of its child Workers is
+// currently in a hard-ask state.
+func (s *Server) inspectLiveAgentInboxStatus(ownerID, hostID int64, server, pane string) (foundTarget bool, isHardAsk bool, blockedByChild bool, matchedSessionID string, matchedStatus string) {
+	if s == nil || ownerID <= 0 || hostID <= 0 || pane == "" {
+		return false, false, false, "", ""
+	}
+	entries := s.liveHostMuxEntries(ownerID, hostID)
+	unambiguousSingle := len(entries) == 1
+	for _, entry := range entries {
+		info, env := entry.info, entry.env
+		if !sessionMatchesInboxServer(info, env, server, unambiguousSingle) {
 			continue
 		}
 
@@ -125,12 +230,18 @@ func (s *Server) inspectLiveAgentInboxStatus(ownerID, hostID int64, server, pane
 			}
 		}
 
-		target, foundTarget := agentsByPane[pane]
-		if foundTarget {
+		target, ok := agentsByPane[pane]
+		if ok {
+			foundTarget = true
 			matchedSessionID = info.ID
 			matchedStatus = target.Status
-			if isInboxHardAskAgent(target) {
-				return true, false, info.ID, target.Status
+			if target.Exited {
+				if isInboxHardAskAgent(target) {
+					return true, true, false, info.ID, target.Status
+				}
+				matchedStatus = "exited"
+			} else if isInboxHardAskAgent(target) {
+				return true, true, false, info.ID, target.Status
 			}
 		}
 
@@ -140,24 +251,24 @@ func (s *Server) inspectLiveAgentInboxStatus(ownerID, hostID int64, server, pane
 				continue
 			}
 			// Direct parent_session match if target was found with a session ID.
-			if foundTarget && target.Session != "" && ag.ParentSession != "" && ag.ParentSession == target.Session && ag.PaneID != pane {
-				return true, true, info.ID, ag.Status
+			if ok && target.Session != "" && ag.ParentSession != "" && ag.ParentSession == target.Session && ag.PaneID != pane {
+				return true, true, true, info.ID, ag.Status
 			}
 			// Walk parent_pane chain (guard against cycles with depth cap).
 			curParent := ag.ParentPane
 			for depth := 0; depth < 8 && curParent != ""; depth++ {
 				if curParent == pane {
-					return true, true, info.ID, ag.Status
+					return foundTarget, true, true, info.ID, ag.Status
 				}
-				parentAg, ok := agentsByPane[curParent]
-				if !ok {
+				parentAg, exists := agentsByPane[curParent]
+				if !exists {
 					break
 				}
 				curParent = parentAg.ParentPane
 			}
 		}
 	}
-	return false, false, matchedSessionID, matchedStatus
+	return foundTarget, false, false, matchedSessionID, matchedStatus
 }
 
 // GET /api/inbox/state
@@ -209,13 +320,17 @@ func (s *Server) apiInboxSnooze(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if durationMs > 0 {
-		hardAsk, byChild, _, _ := s.inspectLiveAgentInboxStatus(u.ID, b.HostID, b.Server, b.Pane)
+		foundTarget, hardAsk, byChild, _, matchedStatus := s.inspectLiveAgentInboxStatus(u.ID, b.HostID, b.Server, b.Pane)
 		if hardAsk {
 			msg := "cannot snooze an agent awaiting approval or input"
 			if byChild {
 				msg = "cannot snooze a parent agent while a child worker is blocked or awaiting approval"
 			}
 			writeError(w, http.StatusConflict, "cannot_snooze_blocked", msg)
+			return
+		}
+		if !foundTarget || matchedStatus != herdr.StatusWorking {
+			writeError(w, http.StatusConflict, "target_not_running", "cannot snooze an agent that is not currently running")
 			return
 		}
 	}
@@ -270,6 +385,7 @@ func (s *Server) apiInboxMarkOutcomesRead(w http.ResponseWriter, r *http.Request
 	allowed := make([]store.OutcomeReadItem, 0, len(b.Items))
 	allowedReq := make([]inboxOutcomeReadReqItem, 0, len(b.Items))
 	skippedBlocked := make([]string, 0)
+	skippedRunning := make([]string, 0)
 	affectedHosts := make(map[int64]struct{})
 
 	for i, it := range b.Items {
@@ -291,9 +407,16 @@ func (s *Server) apiInboxMarkOutcomesRead(w http.ResponseWriter, r *http.Request
 		if !owned {
 			continue
 		}
-		// Never allow batch outcome mark-read to clear a hard-ask pane.
-		if hardAsk, _, _, _ := s.inspectLiveAgentInboxStatus(u.ID, it.HostID, it.Server, it.Pane); hardAsk {
+		// Never allow batch outcome mark-read to clear a hard-ask pane or an
+		// actively working turn (prevents queued requests from archiving a newly
+		// restarted turn).
+		foundTarget, hardAsk, _, _, matchedStatus := s.inspectLiveAgentInboxStatus(u.ID, it.HostID, it.Server, it.Pane)
+		if hardAsk {
 			skippedBlocked = append(skippedBlocked, it.Pane)
+			continue
+		}
+		if foundTarget && matchedStatus == herdr.StatusWorking {
+			skippedRunning = append(skippedRunning, it.Pane)
 			continue
 		}
 		ver := it.Version
@@ -346,6 +469,7 @@ func (s *Server) apiInboxMarkOutcomesRead(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{
 		"marked":          marked,
 		"skipped_blocked": skippedBlocked,
+		"skipped_running": skippedRunning,
 		"states":          states,
 		"now":             nowMs,
 	})
@@ -364,13 +488,14 @@ func (s *Server) syncMarkedOutcomesToLiveWatchers(ctx context.Context, ownerID i
 			}
 		}
 		if targetSess == nil {
+			unambiguousSingle := s.countHostMuxSessions(ownerID, it.HostID) <= 1
 			for _, info := range liveSessions {
 				if info.HostID != it.HostID {
 					continue
 				}
 				var env inboxMetaEnvelope
 				_ = json.Unmarshal(info.Meta, &env)
-				if !sessionMatchesInboxServer(info, env, it.Server) {
+				if !sessionMatchesInboxServer(info, env, it.Server, unambiguousSingle) {
 					continue
 				}
 				if sess, err := s.terms.Get(ownerID, info.ID); err == nil {
@@ -456,11 +581,16 @@ func (s *Server) autoWakeSnoozedIfHardAsk(ownerID, hostID int64, server string, 
 	}
 
 	ver := store.NextSeenVersion(0, now)
+	singleInstance := s.countHostMuxSessions(ownerID, hostID) <= 1
 	for pane := range wakePanes {
-		cleared, err := s.store.ClearAgentSnooze(ctx, ownerID, hostID, server, pane, ver)
-		if err == nil && !cleared && server != "" {
-			// Fallback: if snooze was stored under a client source_label alias
-			// rather than the internal server key, clear across the pane's host.
+		var cleared bool
+		var err error
+		if server != "" {
+			cleared, err = s.store.ClearAgentSnooze(ctx, ownerID, hostID, server, pane, ver)
+		}
+		if err == nil && !cleared && singleInstance {
+			// Single-instance backward-compat fallback ONLY when this host has
+			// at most one mux instance; never wildcard across multi-socket hosts.
 			cleared, err = s.store.ClearAgentSnooze(ctx, ownerID, hostID, "", pane, ver)
 		}
 		if err == nil && cleared && s.events != nil {
@@ -471,7 +601,7 @@ func (s *Server) autoWakeSnoozedIfHardAsk(ownerID, hostID int64, server string, 
 
 // autoWakeSnoozedFromRawMeta parses a published herdr/tmux summary JSON blob
 // and triggers autoWakeSnoozedIfHardAsk if any agent is in a hard-ask state.
-func (s *Server) autoWakeSnoozedFromRawMeta(ownerID, hostID int64, raw []byte) {
+func (s *Server) autoWakeSnoozedFromRawMeta(ownerID, hostID int64, serverKey string, raw []byte) {
 	if s == nil || len(raw) == 0 || ownerID <= 0 || hostID <= 0 {
 		return
 	}
@@ -479,11 +609,9 @@ func (s *Server) autoWakeSnoozedFromRawMeta(ownerID, hostID int64, raw []byte) {
 	if err := json.Unmarshal(raw, &env); err != nil || env.Lost || len(env.Workspaces) == 0 {
 		return
 	}
-	server := ""
-	if env.T == "tmux" && env.Session != "" {
-		server = "tmux:" + env.Session
-	} else if env.T == "herdr" && env.Session != "" {
-		server = "herdr:" + env.Session
+	server := strings.TrimSpace(serverKey)
+	if server == "" {
+		server = term.CanonicalMuxServerKey(env.T, env.SocketPath, env.Session, env.SessionID, "")
 	}
 	s.autoWakeSnoozedIfHardAsk(ownerID, hostID, server, env.Workspaces)
 }

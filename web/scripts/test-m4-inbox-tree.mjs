@@ -538,6 +538,74 @@ function makeInput(overrides = {}) {
 }
 
 // ============================================================================
+// 8b. P1-08: Collision-free canonical inbox server key across custom tmux sockets
+// ============================================================================
+{
+  const sockASess = {
+    id: 'obs_1_tmux_a',
+    persistence: 'tmux',
+    mux_session: 'main',
+    tmux_session_id: '$1',
+    tmux_socket: '/tmp/tmux-a.sock',
+    source_label: 'tmux:main',
+    identity_tuple: { mux_kind: 'tmux', socket_path: '/tmp/tmux-a.sock', session_id: '$1', session_name: 'main' },
+  }
+  const sockBSess = {
+    id: 'obs_1_tmux_b',
+    persistence: 'tmux',
+    mux_session: 'main',
+    tmux_session_id: '$1',
+    tmux_socket: '/tmp/tmux-b.sock',
+    source_label: 'tmux:main',
+    identity_tuple: { mux_kind: 'tmux', socket_path: '/tmp/tmux-b.sock', session_id: '$1', session_name: 'main' },
+  }
+  const keyA = inbox.canonicalInboxServerKey(sockASess)
+  const keyB = inbox.canonicalInboxServerKey(sockBSess)
+  assert.notEqual(keyA, keyB, 'two custom tmux sockets sharing session name main MUST produce distinct canonical keys')
+  assert.notEqual(keyA, 'tmux:main', 'canonical key must never collapse to display label tmux:main')
+  assert.equal(keyA, 'tmux:/tmp/tmux-a.sock:$1')
+  assert.equal(keyB, 'tmux:/tmp/tmux-b.sock:$1')
+
+  // Backend-supplied inbox_server_key is preferred verbatim.
+  assert.equal(
+    inbox.canonicalInboxServerKey({ ...sockASess, inbox_server_key: 'tmux:srv-custom-1:$1' }),
+    'tmux:srv-custom-1:$1',
+  )
+
+  // Snoozing/marking pane %1 on socket A MUST NOT cross-contaminate pane %1 on socket B,
+  // even if a legacy empty-server fallback entry exists in the persisted map.
+  const persistedMulti = new Map([
+    [
+      inbox.inboxStateLookupKey(1, keyA, '%1'),
+      { hostId: 1, server: keyA, pane: '%1', snoozedUntil: NOW + 3_600_000, readCursor: 'ag-a:term#1' },
+    ],
+    [
+      inbox.inboxStatePaneFallbackKey(1, '%1'),
+      { hostId: 1, server: '', pane: '%1', snoozedUntil: NOW + 3_600_000, readCursor: 'ag-legacy:term#1' },
+    ],
+  ])
+  assert.ok(inbox.lookupInboxPersistedState(persistedMulti, 1, keyA, '%1'), 'exact socket A lookup succeeds')
+  assert.equal(
+    inbox.lookupInboxPersistedState(persistedMulti, 1, keyB, '%1'),
+    undefined,
+    'non-empty server key B must NEVER fall back to cross-socket empty-server entry for pane %1',
+  )
+
+  // End-to-end projection: socket A pane %1 snoozed, socket B pane %1 remains runningActive!
+  const projMulti = inbox.buildInboxProjection(
+    [
+      makeInput({ key: 'a:%1', hostId: 1, server: keyA, sourceLabel: 'tmux:main', pane: '%1', status: 'working' }),
+      makeInput({ key: 'b:%1', hostId: 1, server: keyB, sourceLabel: 'tmux:main', pane: '%1', status: 'working' }),
+    ],
+    persistedMulti,
+    NOW,
+  )
+  assert.deepEqual(projMulti.runningSnoozed.map((c) => c.key), ['a:%1'])
+  assert.deepEqual(projMulti.runningActive.map((c) => c.key), ['b:%1'])
+  assert.equal(projMulti.runningActive[0].sourceLabel, 'tmux:main', 'UI display label stays readable tmux:main')
+}
+
+// ============================================================================
 // 9. Static wiring checks on FocusInboxView, HostProjectTree, AgentsChat
 // ============================================================================
 {
@@ -555,6 +623,7 @@ function makeInput(overrides = {}) {
   assert.match(agentsChatSrc, /resolveWorkbenchStatusBarSummary\(/, 'AgentsChat must synchronize bottom statusbar via resolveWorkbenchStatusBarSummary')
   assert.match(agentsChatSrc, /applyInboxSettleGrace\(/, 'AgentsChat must apply 2000ms settle grace')
   assert.match(agentsChatSrc, /resolveInboxActiveSelection\(/, 'AgentsChat must wire auto-advance selection')
+  assert.match(agentsChatSrc, /canonicalInboxServerKey\(/, 'AgentsChat must use collision-free canonicalInboxServerKey')
 }
 
 console.log('m4-inbox-tree: all assertions passed')

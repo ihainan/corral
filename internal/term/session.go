@@ -306,6 +306,10 @@ type Info struct {
 	Observed bool `json:"observed,omitempty"`
 	// SourceLabel is a human-readable multiplexer instance label (e.g. "herdr:default", "tmux:main").
 	SourceLabel string `json:"source_label,omitempty"`
+	// InboxServerKey is the deterministic, collision-free multiplexer identity
+	// ("herdr:<socket_path_or_session>" or "tmux:<socket_path>:<session_id_or_name>")
+	// used by Focus Inbox snooze/wake/read-state matching across multi-socket hosts.
+	InboxServerKey string `json:"inbox_server_key,omitempty"`
 	// IdentityTuple carries the verified remote multiplexer identity for on-demand PTY attach.
 	IdentityTuple *ObservedIdentity `json:"identity_tuple,omitempty"`
 	// Optional Corral display name (used when the remote multiplexer does not
@@ -743,6 +747,63 @@ func (s *Session) UploadSlot() (release func(), ok bool) {
 	}
 }
 
+// CanonicalMuxServerKey derives a deterministic, collision-free server
+// identity for a multiplexer session so multiple custom tmux/herdr sockets
+// on the same host with identical session names or pane IDs never collide:
+//   - herdr: "herdr:<socket_path>" (falling back to "herdr:<session_name_or_default>")
+//   - tmux:  "tmux:<socket_path>:<session_id_or_name>"
+func CanonicalMuxServerKey(persistence, socketPath, muxSession, tmuxSessionID, tmuxSocket string) string {
+	switch persistence {
+	case "herdr":
+		if socketPath != "" {
+			return "herdr:" + socketPath
+		}
+		name := muxSession
+		if name == "" {
+			name = "default"
+		}
+		return "herdr:" + name
+	case "tmux":
+		sock := socketPath
+		if sock == "" {
+			sock = tmuxSocket
+		}
+		sid := tmuxSessionID
+		if sid == "" {
+			sid = muxSession
+		}
+		if sock == "" && sid == "" {
+			return ""
+		}
+		return "tmux:" + sock + ":" + sid
+	default:
+		return ""
+	}
+}
+
+func (s *Session) inboxServerKeyLocked() string {
+	switch s.Persistence {
+	case "herdr":
+		sock := s.HerdrSocketPath
+		if sock == "" && s.IdentityTuple != nil {
+			sock = s.IdentityTuple.SocketPath
+		}
+		return CanonicalMuxServerKey("herdr", sock, s.HerdrSession, "", "")
+	case "tmux":
+		sock := s.TmuxSocketPath
+		if sock == "" && s.IdentityTuple != nil {
+			sock = s.IdentityTuple.SocketPath
+		}
+		sid := s.TmuxSessionID
+		if sid == "" && s.IdentityTuple != nil {
+			sid = s.IdentityTuple.SessionID
+		}
+		return CanonicalMuxServerKey("tmux", sock, s.TmuxSession, sid, s.TmuxSocket)
+	default:
+		return ""
+	}
+}
+
 func (s *Session) Info() Info {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -757,7 +818,7 @@ func (s *Session) Info() Info {
 	info := Info{ID: s.ID, HostID: s.HostID, HostName: s.HostName, State: s.state, CreatedAt: s.Created.Unix(),
 		Viewers: own, Watching: watching, Cols: s.cols, Rows: s.rows, Title: s.title, Recording: s.rec != nil && s.rec.Active(),
 		Persistence: s.Persistence, MuxSession: s.muxSession(), NoMux: s.NoMux, Ephemeral: s.Ephemeral,
-		Observed: s.Observed, SourceLabel: s.SourceLabel, DisplayName: s.DisplayName,
+		Observed: s.Observed, SourceLabel: s.SourceLabel, InboxServerKey: s.inboxServerKeyLocked(), DisplayName: s.DisplayName,
 		TmuxPrefix: s.TmuxPrefix, Meta: append(json.RawMessage(nil), s.meta...), PreviewRev: s.prevRev,
 		ReconnectAttempt: s.reconnectAttempt, NextRetryAt: s.nextRetryAt, Reason: s.reason, ReasonCode: s.reasonCode}
 	if s.IdentityTuple != nil {

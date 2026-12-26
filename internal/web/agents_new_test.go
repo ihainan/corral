@@ -2660,7 +2660,7 @@ func TestDevinInitialPromptNotInCmdline(t *testing.T) {
 	// 1. Waits through non-idle startup, retries once on pre-send exit 3, then delivers via gated paste.
 	var procCalls, sendCalls int
 	var gotPrompt, gotDigest, gotSID string
-	okSent := deliverDevinInitialPrompt(context.Background(), secret, devinInitialPromptIO{
+	resSent := deliverDevinInitialPrompt(context.Background(), secret, devinInitialPromptIO{
 		findProc: func(context.Context) (int64, int64, string, bool) {
 			procCalls++
 			if procCalls == 1 {
@@ -2683,13 +2683,13 @@ func TestDevinInitialPromptNotInCmdline(t *testing.T) {
 			return nil
 		},
 	}, 2*time.Second, 5*time.Millisecond)
-	if !okSent || sendCalls != 2 || gotPrompt != secret || gotDigest != wantDigest || gotSID != "cuddly-dime" {
-		t.Fatalf("deliverDevinInitialPrompt: ok=%v sendCalls=%d prompt=%q digest=%q sid=%q", okSent, sendCalls, gotPrompt, gotDigest, gotSID)
+	if resSent != promptSucceeded || sendCalls != 2 || gotPrompt != secret || gotDigest != wantDigest || gotSID != "cuddly-dime" {
+		t.Fatalf("deliverDevinInitialPrompt: res=%v sendCalls=%d prompt=%q digest=%q sid=%q", resSent, sendCalls, gotPrompt, gotDigest, gotSID)
 	}
 
-	// 2. Non-idle (approval/picker) screen never pastes and returns false on timeout.
+	// 2. Non-idle (approval/picker) screen never pastes and returns promptNotRun on timeout.
 	sendCalls = 0
-	okSent = deliverDevinInitialPrompt(context.Background(), secret, devinInitialPromptIO{
+	resSent = deliverDevinInitialPrompt(context.Background(), secret, devinInitialPromptIO{
 		findProc: func(context.Context) (int64, int64, string, bool) {
 			return 42, 9001, convoNoSession, true
 		},
@@ -2701,13 +2701,13 @@ func TestDevinInitialPromptNotInCmdline(t *testing.T) {
 			return nil
 		},
 	}, 30*time.Millisecond, 5*time.Millisecond)
-	if okSent || sendCalls != 0 {
-		t.Fatalf("non-idle screen must not send: ok=%v sendCalls=%d", okSent, sendCalls)
+	if resSent != promptNotRun || sendCalls != 0 {
+		t.Fatalf("non-idle screen must not send: res=%v sendCalls=%d", resSent, sendCalls)
 	}
 
-	// 3. Uncertain / post-send error stops immediately without retrying.
+	// 3. Uncertain / post-send error stops immediately without retrying and returns promptUnknown.
 	sendCalls = 0
-	okSent = deliverDevinInitialPrompt(context.Background(), secret, devinInitialPromptIO{
+	resSent = deliverDevinInitialPrompt(context.Background(), secret, devinInitialPromptIO{
 		findProc: func(context.Context) (int64, int64, string, bool) {
 			return 42, 9001, convoNoSession, true
 		},
@@ -2719,8 +2719,8 @@ func TestDevinInitialPromptNotInCmdline(t *testing.T) {
 			return errors.New("connection dropped after paste")
 		},
 	}, 200*time.Millisecond, 5*time.Millisecond)
-	if okSent || sendCalls != 1 {
-		t.Fatalf("uncertain error must not retry: ok=%v sendCalls=%d", okSent, sendCalls)
+	if resSent != promptUnknown || sendCalls != 1 {
+		t.Fatalf("uncertain error must not retry and return promptUnknown: res=%v sendCalls=%d", resSent, sendCalls)
 	}
 }
 

@@ -136,6 +136,194 @@ func (s *Store) CreateLaunchIntent(ctx context.Context, intent *AgentLaunchInten
 	return saved, affected > 0, nil
 }
 
+// LaunchIntentClaimOutcome reports the atomic claim decision for an
+// agent launch intent across concurrent callers and gateway restarts.
+type LaunchIntentClaimOutcome string
+
+const (
+	LaunchClaimProceed          LaunchIntentClaimOutcome = "proceed"
+	LaunchClaimConflict         LaunchIntentClaimOutcome = "conflict"
+	LaunchClaimAlreadySucceeded LaunchIntentClaimOutcome = "already_succeeded"
+	LaunchClaimUncertain        LaunchIntentClaimOutcome = "uncertain"
+)
+
+// ClaimOrInspectLaunchIntent atomically claims (owner_id, intent_id) for
+// execution inside a SQLite transaction before any remote mux/CLI write.
+//
+//   - If absent: inserts the row with mux_step='in_flight', cli_step='in_flight'
+//     and returns (LaunchClaimProceed, saved, nil).
+//   - If present with mismatched (host_id, agent_kind, cwd): returns
+//     (LaunchClaimConflict, existing, nil).
+//   - If present and cli_step=='succeeded' (and prompt is not in_flight/unknown/pending):
+//     returns (LaunchClaimAlreadySucceeded, existing, nil) so restarts never
+//     spawn a second agent.
+//   - If any step is 'in_flight' or 'unknown' (or cli_step=='succeeded' with
+//     prompt still pending): returns (LaunchClaimUncertain, existing, nil)
+//     instead of overwriting back to 'in_flight'.
+//   - If prior steps are cleanly 'pending' or 'proven_not_run': atomically
+//     transitions mux_step/cli_step to 'in_flight' and returns
+//     (LaunchClaimProceed, updated, nil).
+func (s *Store) ClaimOrInspectLaunchIntent(ctx context.Context, intent *AgentLaunchIntent) (LaunchIntentClaimOutcome, *AgentLaunchIntent, error) {
+	now := s.unix()
+	promptStep := LaunchStepNotApplicable
+	hasFirst := 0
+	if intent.HasFirstTurn {
+		hasFirst = 1
+		promptStep = LaunchStepPending
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	defer tx.Rollback()
+
+	existing := &AgentLaunchIntent{}
+	var existingHasFirst int
+	err = tx.QueryRowContext(ctx,
+		`SELECT intent_id, owner_id, host_id, agent_kind, cwd, mux_kind, mux_session, pane_id, session_id,
+		        mux_step, cli_step, prompt_step, has_first_turn, prompt_sha256, error_code, created_at, updated_at
+		 FROM agent_launch_intents
+		 WHERE owner_id = ? AND intent_id = ?`,
+		intent.OwnerID, intent.IntentID,
+	).Scan(
+		&existing.IntentID, &existing.OwnerID, &existing.HostID, &existing.AgentKind, &existing.Cwd,
+		&existing.MuxKind, &existing.MuxSession, &existing.PaneID, &existing.SessionID,
+		&existing.MuxStep, &existing.CliStep, &existing.PromptStep, &existingHasFirst, &existing.PromptSHA256,
+		&existing.ErrorCode, &existing.CreatedAt, &existing.UpdatedAt,
+	)
+	if err != nil {
+		if err = notFound(err); err != ErrNotFound {
+			return "", nil, err
+		}
+		createdAt := intent.CreatedAt
+		if createdAt == 0 {
+			createdAt = now
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO agent_launch_intents (
+			    intent_id, owner_id, host_id, agent_kind, cwd, mux_kind, mux_session, pane_id, session_id,
+			    mux_step, cli_step, prompt_step, has_first_turn, prompt_sha256, error_code, created_at, updated_at
+			 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`,
+			intent.IntentID, intent.OwnerID, intent.HostID, intent.AgentKind, intent.Cwd,
+			intent.MuxKind, intent.MuxSession, intent.PaneID, intent.SessionID,
+			LaunchStepInFlight, LaunchStepInFlight, promptStep, hasFirst, intent.PromptSHA256,
+			createdAt, now,
+		); err != nil {
+			return "", nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", nil, err
+		}
+		saved := *intent
+		saved.MuxStep = LaunchStepInFlight
+		saved.CliStep = LaunchStepInFlight
+		saved.PromptStep = promptStep
+		saved.ErrorCode = ""
+		saved.CreatedAt = createdAt
+		saved.UpdatedAt = now
+		return LaunchClaimProceed, &saved, nil
+	}
+
+	existing.HasFirstTurn = existingHasFirst != 0
+
+	// Identity check: host_id, agent_kind, and non-empty cwd must match.
+	if existing.HostID != intent.HostID || existing.AgentKind != intent.AgentKind ||
+		(existing.Cwd != "" && intent.Cwd != "" && existing.Cwd != intent.Cwd) {
+		return LaunchClaimConflict, existing, nil
+	}
+
+	// Already succeeded CLI: never spawn a second agent.
+	if existing.CliStep == LaunchStepSucceeded {
+		if !existing.HasFirstTurn ||
+			existing.PromptStep == LaunchStepSucceeded ||
+			existing.PromptStep == LaunchStepNotApplicable ||
+			existing.PromptStep == LaunchStepProvenNotRun {
+			return LaunchClaimAlreadySucceeded, existing, nil
+		}
+		return LaunchClaimUncertain, existing, nil
+	}
+
+	// Any step in_flight or unknown: refuse re-execution with uncertain lock.
+	if existing.MuxStep == LaunchStepInFlight || existing.MuxStep == LaunchStepUnknown ||
+		existing.CliStep == LaunchStepInFlight || existing.CliStep == LaunchStepUnknown ||
+		(existing.HasFirstTurn && (existing.PromptStep == LaunchStepInFlight || existing.PromptStep == LaunchStepUnknown)) {
+		return LaunchClaimUncertain, existing, nil
+	}
+
+	// Only proceed when prior steps are cleanly pending or proven_not_run.
+	muxRetryable := existing.MuxStep == LaunchStepPending || existing.MuxStep == LaunchStepProvenNotRun || existing.MuxStep == LaunchStepSucceeded
+	cliRetryable := existing.CliStep == LaunchStepPending || existing.CliStep == LaunchStepProvenNotRun
+	if !muxRetryable || !cliRetryable {
+		return LaunchClaimUncertain, existing, nil
+	}
+
+	nextMux := LaunchStepInFlight
+	if existing.MuxStep == LaunchStepSucceeded {
+		nextMux = LaunchStepSucceeded
+	}
+	nextPrompt := promptStep
+	nextHasFirst := hasFirst
+	nextSHA := intent.PromptSHA256
+	if existing.HasFirstTurn && !intent.HasFirstTurn {
+		nextHasFirst = 1
+		nextPrompt = LaunchStepPending
+	}
+	if nextSHA == "" {
+		nextSHA = existing.PromptSHA256
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE agent_launch_intents SET
+		   cwd = CASE WHEN ? <> '' THEN ? ELSE cwd END,
+		   mux_kind = CASE WHEN ? <> '' THEN ? ELSE mux_kind END,
+		   mux_session = CASE WHEN ? <> '' THEN ? ELSE mux_session END,
+		   session_id = CASE WHEN ? <> '' THEN ? ELSE session_id END,
+		   mux_step = ?,
+		   cli_step = ?,
+		   prompt_step = ?,
+		   has_first_turn = ?,
+		   prompt_sha256 = CASE WHEN ? <> '' THEN ? ELSE prompt_sha256 END,
+		   error_code = '',
+		   updated_at = ?
+		 WHERE owner_id = ? AND intent_id = ?`,
+		intent.Cwd, intent.Cwd,
+		intent.MuxKind, intent.MuxKind,
+		intent.MuxSession, intent.MuxSession,
+		intent.SessionID, intent.SessionID,
+		nextMux, LaunchStepInFlight, nextPrompt, nextHasFirst,
+		nextSHA, nextSHA,
+		now,
+		intent.OwnerID, intent.IntentID,
+	); err != nil {
+		return "", nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", nil, err
+	}
+	updated := *existing
+	if intent.Cwd != "" {
+		updated.Cwd = intent.Cwd
+	}
+	if intent.MuxKind != "" {
+		updated.MuxKind = intent.MuxKind
+	}
+	if intent.MuxSession != "" {
+		updated.MuxSession = intent.MuxSession
+	}
+	if intent.SessionID != "" {
+		updated.SessionID = intent.SessionID
+	}
+	updated.MuxStep = nextMux
+	updated.CliStep = LaunchStepInFlight
+	updated.PromptStep = nextPrompt
+	updated.HasFirstTurn = nextHasFirst != 0
+	updated.PromptSHA256 = nextSHA
+	updated.ErrorCode = ""
+	updated.UpdatedAt = now
+	return LaunchClaimProceed, &updated, nil
+}
+
 // UpsertLaunchIntent writes or updates a launch intent row for (owner_id, intent_id).
 func (s *Store) UpsertLaunchIntent(ctx context.Context, intent *AgentLaunchIntent) error {
 	now := s.unix()

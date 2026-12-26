@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -157,7 +158,6 @@ func TestHostObserverMultiMuxPureShellDiversionDedupAndWSDelta(t *testing.T) {
 	var dialedHosts sync.Map
 	nowVal := time.Unix(1700000100, 0)
 	h.srv.observer.nowFn = func() time.Time { return nowVal }
-	h.srv.observer.hasActiveLoginF = func(context.Context, int64) bool { return true }
 	h.srv.observer.dialFn = func(_ context.Context, _ int64, hid int64, _ *store.Host) (*ssh.Client, error) {
 		dialedHosts.Store(hid, true)
 		return nil, nil
@@ -657,14 +657,27 @@ func TestGitLandedClassifierAndBatchProbe(t *testing.T) {
 	runGit(noRemoteDir, "add", "c.txt")
 	runGit(noRemoteDir, "commit", "-m", "local only")
 
-	dirs := []string{landedDir, aheadDir, dirtyDir, noRemoteDir}
+	// Feature branch pushed to its own remote tracking branch (origin/feat/unmerged)
+	// while ahead of origin/main by 1 commit -> MUST classify as "ahead" (ahead=1 against main),
+	// NEVER "landed"!
+	unmergedFeatDir := filepath.Join(base, "feat-unmerged")
+	runGit(base, "clone", origin, unmergedFeatDir)
+	runGit(unmergedFeatDir, "checkout", "-b", "feat/unmerged")
+	if err := os.WriteFile(filepath.Join(unmergedFeatDir, "feat.txt"), []byte("unmerged feature\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(unmergedFeatDir, "add", "feat.txt")
+	runGit(unmergedFeatDir, "commit", "-m", "feature commit not merged to main")
+	runGit(unmergedFeatDir, "push", "-u", "origin", "feat/unmerged")
+
+	dirs := []string{landedDir, aheadDir, dirtyDir, noRemoteDir, unmergedFeatDir}
 	cmd := gitLandedBatchCommand(dirs)
 	out, err := exec.Command("sh", "-c", cmd).Output()
 	if err != nil {
 		t.Fatalf("run gitLandedBatchCommand: %v", err)
 	}
 	parsed, ok := parseGitLandedBatch(out, len(dirs), now)
-	if !ok || len(parsed) != 4 {
+	if !ok || len(parsed) != 5 {
 		t.Fatalf("parseGitLandedBatch ok=%v len=%d out=%q", ok, len(parsed), string(out))
 	}
 	if parsed[0].State != GitLandedLanded || parsed[0].BaseBranch != "main" {
@@ -678,5 +691,294 @@ func TestGitLandedClassifierAndBatchProbe(t *testing.T) {
 	}
 	if parsed[3].State != GitLandedUnknown {
 		t.Fatalf("noRemoteDir = %+v, want conservative unknown", parsed[3])
+	}
+	if parsed[4].State != GitLandedAhead || parsed[4].Ahead != 1 || parsed[4].BaseBranch != "main" || parsed[4].Branch != "feat/unmerged" {
+		t.Fatalf("unmergedFeatDir pushed to origin/feat/unmerged MUST be ahead=1 against main, NEVER landed: got %+v", parsed[4])
+	}
+}
+
+func TestHostObserverInvalidateMidScanPreventsResurrectionAndClosesClient(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	ctx := t.Context()
+
+	home := t.TempDir()
+	srv := h.sshServer(home)
+	srvFP := ssh.FingerprintSHA256(srv.HostKey)
+
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "race-box", "address": "127.0.0.1", "port": srv.Addr.Port, "username": "alice",
+		"auth": "password", "password": "alice-pass", "auto_discover_agents": true,
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create host")
+	hostID := int64(rHost.json()["id"].(float64))
+	if err := h.store.PinHostKey(ctx, uid, hostID, &store.HostKey{
+		KeyType: srv.HostKey.Type(), KeyData: srv.HostKey.Marshal(), Fingerprint: srvFP,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	probeEntered := make(chan struct{})
+	probeRelease := make(chan struct{})
+	var dialedClientMu sync.Mutex
+	var dialedClient *ssh.Client
+	var probeOnce sync.Once
+
+	h.srv.observer.hasActiveViewerFn = func(int64) bool { return true }
+	h.srv.observer.dialFn = func(dctx context.Context, _ int64, _ int64, _ *store.Host) (*ssh.Client, error) {
+		res, err := sshx.Dial(dctx, h.srv.guard, sshx.Target{
+			Address: "127.0.0.1", Port: srv.Addr.Port, User: "alice", Password: "alice-pass",
+			Pinned: &sshx.Pinned{KeyType: srv.HostKey.Type(), KeyData: srv.HostKey.Marshal(), Fingerprint: srvFP},
+		})
+		if err != nil {
+			return nil, err
+		}
+		dialedClientMu.Lock()
+		dialedClient = res.Client
+		dialedClientMu.Unlock()
+		return res.Client, nil
+	}
+	herdrJSON := `{"sessions":[{"name":"default","default":true,"running":true,"socket_path":"/run/herdr/race.sock","session_dir":"/run/herdr/race"}]}`
+	h.srv.observer.probeFn = func(_ context.Context, _ *ssh.Client, _ string) ([]byte, error) {
+		probeOnce.Do(func() { close(probeEntered) })
+		<-probeRelease
+		return []byte("obsherdr=" + herdrJSON + "\x00hostnow=1700000100\x00"), nil
+	}
+	h.srv.observer.herdrSnapFn = func(_ context.Context, _ *ssh.Client, _ string) (*herdr.Snapshot, error) {
+		return &herdr.Snapshot{
+			Version:    "0.9.5",
+			ServerID:   "srv-race",
+			Workspaces: []herdr.Workspace{{ID: "w1", Label: "race", Number: 1}},
+			Panes:      []herdr.Pane{{ID: "p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusWorking, Cwd: "/repo"}},
+			Agents:     []herdr.Pane{{ID: "p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusWorking, Cwd: "/repo"}},
+		}, nil
+	}
+
+	// Start observer via SyncUserHosts; pause mid-scan at probeEntered.
+	h.srv.observer.SyncUserHosts(ctx, uid)
+	select {
+	case <-probeEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for observer to enter probe")
+	}
+
+	// Invalidate host while scan is mid-flight, then release probe barrier.
+	h.srv.observer.InvalidateHost(uid, hostID)
+	close(probeRelease)
+
+	// Wait briefly for in-flight scan goroutine to finish unwinding.
+	time.Sleep(150 * time.Millisecond)
+
+	// Assert ZERO resurrected obs_* sessions in manager.
+	if got := h.srv.observer.ListObservedInfos(uid); len(got) != 0 {
+		t.Fatalf("expected 0 resurrected obs_* sessions after InvalidateHost, got %+v", got)
+	}
+	h.srv.observer.mu.Lock()
+	leftover := len(h.srv.observer.bySessID)
+	h.srv.observer.mu.Unlock()
+	if leftover != 0 {
+		t.Fatalf("expected empty bySessID after InvalidateHost, got %d", leftover)
+	}
+
+	// Assert ownClient was closed (SendRequest on a closed ssh.Client returns an error immediately).
+	dialedClientMu.Lock()
+	cl := dialedClient
+	dialedClientMu.Unlock()
+	if cl == nil {
+		t.Fatal("expected observer to have dialed an SSH client")
+	}
+	if _, _, err := cl.SendRequest("keepalive@corral.test", true, nil); err == nil {
+		t.Fatal("expected observer ownClient to be closed after InvalidateHost")
+	}
+}
+
+func TestHostObserverHerdrLineageDecorationAndChildBlockedAutoWake(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	ctx := t.Context()
+
+	kr := alice.do("POST", "/api/credentials", map[string]any{"name": "lin-k", "mode": "generate"})
+	mustStatus(t, kr, http.StatusCreated, "create key")
+	credID := int64(kr.json()["id"].(float64))
+
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "lin-box", "address": "127.0.0.1", "port": 2222, "username": "alice",
+		"auth": "key", "credential_id": credID, "auto_discover_agents": true,
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create host")
+	hostID := int64(rHost.json()["id"].(float64))
+	if err := h.store.PinHostKey(ctx, uid, hostID, &store.HostKey{
+		KeyType: "ssh-ed25519", KeyData: []byte("k"), Fingerprint: "SHA256:lin1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const sockPath = "/run/herdr/lineage.sock"
+	herdrJSON := `{"sessions":[{"name":"default","default":true,"running":true,"socket_path":"` + sockPath + `","session_dir":"/run/herdr/default"}]}`
+	var childBlocked atomic.Bool
+
+	h.srv.observer.dialFn = func(_ context.Context, _ int64, _ int64, _ *store.Host) (*ssh.Client, error) {
+		return nil, nil
+	}
+	h.srv.observer.probeFn = func(_ context.Context, _ *ssh.Client, _ string) ([]byte, error) {
+		return []byte("obsherdr=" + herdrJSON + "\x00hostnow=1700000100\x00"), nil
+	}
+	// Real herdr.Snapshot with a parent pane (w1:p1) and child worker pane (w1:p2)
+	// carrying ONLY herdr metadata tokens (no manually injected ParentPane JSON!).
+	h.srv.observer.herdrSnapFn = func(_ context.Context, _ *ssh.Client, _ string) (*herdr.Snapshot, error) {
+		childStatus := herdr.StatusWorking
+		if childBlocked.Load() {
+			childStatus = herdr.StatusBlocked
+		}
+		parentPane := herdr.Pane{
+			ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusWorking,
+			Cwd: "/repo", TerminalID: "term-parent",
+			AgentSession: &herdr.AgentSessionInfo{Value: "11111111-1111-1111-1111-111111111111"},
+		}
+		childPane := herdr.Pane{
+			ID: "w1:p2", WorkspaceID: "w1", Agent: "claude", AgentStatus: childStatus,
+			Cwd: "/repo", TerminalID: "term-child",
+			AgentSession: &herdr.AgentSessionInfo{Value: "22222222-2222-2222-2222-222222222222"},
+			Tokens: map[string]string{
+				"corral_parent_pane":    "w1:p1",
+				"corral_parent_term":    "term-parent",
+				"corral_parent_session": "11111111-1111-1111-1111-111111111111",
+			},
+		}
+		return &herdr.Snapshot{
+			Version:    "0.9.5",
+			ServerID:   "srv-lin",
+			Workspaces: []herdr.Workspace{{ID: "w1", Label: "work", Number: 1, AgentStatus: childStatus}},
+			Panes:      []herdr.Pane{parentPane, childPane},
+			Agents:     []herdr.Pane{parentPane, childPane},
+		}, nil
+	}
+
+	// Scan 1: both parent and child are working.
+	if err := h.srv.observer.ObserveHostOnce(ctx, uid, hostID); err != nil {
+		t.Fatalf("ObserveHostOnce #1: %v", err)
+	}
+	obsList := h.srv.observer.ListObservedInfos(uid)
+	if len(obsList) != 1 {
+		t.Fatalf("expected 1 observed herdr session, got %d", len(obsList))
+	}
+	var sum herdrSummary
+	if err := json.Unmarshal(obsList[0].Meta, &sum); err != nil {
+		t.Fatalf("unmarshal obs meta: %v", err)
+	}
+	foundChildLineage := false
+	for _, ws := range sum.Workspaces {
+		for _, ag := range ws.Agents {
+			if ag.PaneID == "w1:p2" && ag.ParentPane == "w1:p1" && ag.ParentSession == "11111111-1111-1111-1111-111111111111" {
+				foundChildLineage = true
+			}
+		}
+	}
+	if !foundChildLineage {
+		t.Fatalf("HostObserver failed to populate parent_pane/parent_session on observed herdr snapshot: %s", obsList[0].Meta)
+	}
+
+	serverKey := obsList[0].InboxServerKey
+	if serverKey != "herdr:"+sockPath {
+		t.Fatalf("expected canonical inbox_server_key %q, got %q", "herdr:"+sockPath, serverKey)
+	}
+
+	// Snooze the running parent pane w1:p1 while child is working.
+	snz := alice.do("POST", "/api/inbox/snooze", map[string]any{
+		"host_id": hostID, "server": serverKey, "pane": "w1:p1", "session": "11111111-1111-1111-1111-111111111111", "duration_ms": 3600000,
+	})
+	mustStatus(t, snz, http.StatusOK, "snooze running parent")
+
+	// Scan 2: child worker w1:p2 transitions to StatusBlocked.
+	childBlocked.Store(true)
+	if err := h.srv.observer.ObserveHostOnce(ctx, uid, hostID); err != nil {
+		t.Fatalf("ObserveHostOnce #2: %v", err)
+	}
+
+	// Verify inspectLiveAgentInboxStatus detects parent w1:p1 is child-blocked!
+	found, hardAsk, byChild, _, _ := h.srv.inspectLiveAgentInboxStatus(uid, hostID, serverKey, "w1:p1")
+	if !found || !hardAsk || !byChild {
+		t.Fatalf("expected parent w1:p1 to be detected as child-blocked, got found=%v hardAsk=%v byChild=%v", found, hardAsk, byChild)
+	}
+
+	// Verify autoWakeSnoozed cleared parent w1:p1's snooze automatically!
+	states, err := h.store.ListUserInboxSeenStates(ctx, uid, time.Now().UnixMilli())
+	if err != nil {
+		t.Fatalf("ListUserInboxSeenStates: %v", err)
+	}
+	for _, st := range states {
+		if st.Pane == "w1:p1" && st.SnoozedUntil != 0 {
+			t.Fatalf("expected parent w1:p1 snooze auto-woken when child blocked, got %+v", st)
+		}
+	}
+}
+
+func TestHostObserverGitLandedFailureClearsStaleLanded(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	ctx := t.Context()
+
+	kr := alice.do("POST", "/api/credentials", map[string]any{"name": "git-k", "mode": "generate"})
+	mustStatus(t, kr, http.StatusCreated, "create key")
+	credID := int64(kr.json()["id"].(float64))
+
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "git-box", "address": "127.0.0.1", "port": 2222, "username": "alice",
+		"auth": "key", "credential_id": credID, "auto_discover_agents": true,
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create host")
+	hostID := int64(rHost.json()["id"].(float64))
+	if err := h.store.PinHostKey(ctx, uid, hostID, &store.HostKey{
+		KeyType: "ssh-ed25519", KeyData: []byte("k"), Fingerprint: "SHA256:git1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	nowVal := time.Unix(1700000100, 0)
+	h.srv.observer.nowFn = func() time.Time { return nowVal }
+	h.srv.observer.dialFn = func(context.Context, int64, int64, *store.Host) (*ssh.Client, error) { return nil, nil }
+	h.srv.observer.probeFn = func(context.Context, *ssh.Client, string) ([]byte, error) {
+		return []byte(`obsherdr={"sessions":[{"name":"default","default":true,"running":true,"socket_path":"/run/herdr/g.sock","session_dir":"/run/herdr/g"}]}` + "\x00hostnow=1700000100\x00"), nil
+	}
+	h.srv.observer.herdrSnapFn = func(context.Context, *ssh.Client, string) (*herdr.Snapshot, error) {
+		return &herdr.Snapshot{
+			Version:    "0.9.5",
+			ServerID:   "srv-g",
+			Workspaces: []herdr.Workspace{{ID: "w1", Label: "g", Number: 1}},
+			Panes:      []herdr.Pane{{ID: "p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusIdle, Cwd: "/repo/app"}},
+			Agents:     []herdr.Pane{{ID: "p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusIdle, Cwd: "/repo/app"}},
+		}, nil
+	}
+
+	failProbe := false
+	h.srv.observer.gitLandedFn = func(_ context.Context, _ *ssh.Client, dirs []string, now time.Time) (map[string]*GitLandedInfo, error) {
+		if failProbe {
+			return nil, context.DeadlineExceeded
+		}
+		return map[string]*GitLandedInfo{
+			"/repo/app": {State: GitLandedLanded, Branch: "main", BaseBranch: "main", Ahead: 0, CheckedAt: now.Unix()},
+		}, nil
+	}
+
+	// First scan caches "landed".
+	if err := h.srv.observer.ObserveHostOnce(ctx, uid, hostID); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(h.srv.observer.ListObservedInfos(uid)[0].Meta), `"state":"landed"`) {
+		t.Fatalf("expected landed on first scan, got %s", h.srv.observer.ListObservedInfos(uid)[0].Meta)
+	}
+
+	// Advance past 20s throttle and fail the fresh gitLanded probe -> MUST overwrite stale "landed" with "unknown"!
+	nowVal = nowVal.Add(25 * time.Second)
+	failProbe = true
+	if err := h.srv.observer.ObserveHostOnce(ctx, uid, hostID); err != nil {
+		t.Fatal(err)
+	}
+	meta2 := string(h.srv.observer.ListObservedInfos(uid)[0].Meta)
+	if strings.Contains(meta2, `"state":"landed"`) || !strings.Contains(meta2, `"state":"unknown"`) {
+		t.Fatalf("expected stale landed overwritten to unknown on fresh probe failure, got %s", meta2)
 	}
 }

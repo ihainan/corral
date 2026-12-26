@@ -95,6 +95,7 @@ import {
   resolveLaunchIntentRecoveryUi,
   type DraftPermissionMode,
   type DraftTabSnapshot,
+  type LaunchIntentRecoveryUi,
   type LaunchIntentStatusResponse,
 } from './draftTabPolicy'
 
@@ -1267,8 +1268,15 @@ export function NewAgentDialog({
   const [first, setFirst] = useState<string>(() => initialDraft?.first ?? '')
   const [moreOpen, setMoreOpen] = useState(false)
   const [historyHostScope, setHistoryHostScope] = useState<'current' | 'all'>(() => initialDraft?.historyHostScope ?? 'current')
-  const [intentLockMsg, setIntentLockMsg] = useState('')
-  const [intentLockResend, setIntentLockResend] = useState(false)
+  const [activeIntentId, setActiveIntentId] = useState<string>(() => initialDraft?.activeIntentId ?? '')
+  const [pendingReqKey, setPendingReqKey] = useState<string>(() => initialDraft?.pendingReqKey ?? '')
+  const [launchRecovery, setLaunchRecovery] = useState<LaunchIntentRecoveryUi | null>(() => initialDraft?.launchRecovery ?? null)
+  const [intentLockMsg, setIntentLockMsg] = useState<string>(() =>
+    initialDraft?.launchRecovery?.showReconcilingBanner && initialDraft.launchRecovery.bannerKey
+      ? t(initialDraft.launchRecovery.bannerKey)
+      : '',
+  )
+  const [intentLockResend, setIntentLockResend] = useState<boolean>(() => Boolean(initialDraft?.launchRecovery?.lockResend))
 
   // Mandatory High-Risk Auto-Approve Reset Guard:
   // Any change to Host, Directory, Worktree, or Agent CLI tool automatically
@@ -1298,7 +1306,8 @@ export function NewAgentDialog({
   }, [activeHostId, dir, worktree, kind, permissionMode])
 
   // Keep draft snapshot synced upward in tab mode so switching away to copy
-  // logs and switching back preserves every field with zero remote overhead.
+  // logs and switching back preserves every field and any pending launch intent
+  // with zero remote overhead.
   useEffect(() => {
     if (mode !== 'tab' || !onDraftChange) return
     onDraftChange({
@@ -1317,6 +1326,9 @@ export function NewAgentDialog({
       label,
       first,
       historyHostScope,
+      activeIntentId: activeIntentId || undefined,
+      pendingReqKey: pendingReqKey || undefined,
+      launchRecovery,
     })
   }, [
     mode,
@@ -1336,7 +1348,55 @@ export function NewAgentDialog({
     label,
     first,
     historyHostScope,
+    activeIntentId,
+    pendingReqKey,
+    launchRecovery,
   ])
+
+  // On remount of a draft tab that has an unresolved pending launch intent,
+  // reconcile its status via GET /api/launch-intents/{id} to restore lock_resend
+  // and reconciliation banners accurately across draft tab switches.
+  useEffect(() => {
+    const intentIdToCheck = initialDraft?.activeIntentId?.trim()
+    if (!intentIdToCheck) return
+    let alive = true
+    const startAuthGen = authGen()
+    void api<LaunchIntentStatusResponse>('GET', `/api/launch-intents/${encodeURIComponent(intentIdToCheck)}`, undefined, {
+      timeoutMs: 8000,
+    })
+      .then((intentSnap) => {
+        if (!alive || !mountedRef.current || authGen() !== startAuthGen) return
+        const recUi = resolveLaunchIntentRecoveryUi(intentSnap)
+        if (intentSnap.status === 'succeeded') {
+          setActiveIntentId('')
+          setPendingReqKey('')
+          setLaunchRecovery(null)
+          setIntentLockMsg('')
+          setIntentLockResend(false)
+          return
+        }
+        setLaunchRecovery(recUi)
+        if (recUi.showReconcilingBanner && recUi.bannerKey) {
+          setIntentLockMsg(t(recUi.bannerKey))
+          setIntentLockResend(recUi.lockResend)
+        } else {
+          setIntentLockMsg('')
+          setIntentLockResend(false)
+          if (intentSnap.status === 'failed_retryable' && recUi.canAutoRetry) {
+            setActiveIntentId('')
+            setPendingReqKey('')
+            setLaunchRecovery(null)
+          }
+        }
+      })
+      .catch(() => {
+        // Keep existing persisted launchRecovery UI on transient network error.
+      })
+    return () => {
+      alive = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // Historical conversations browser state (paginated, filterable, full-text body search, preview).
   const [searchQ, setSearchQ] = useState(() => (parent ? '' : initialResumeQuery ?? ''))
@@ -2405,6 +2465,11 @@ export function NewAgentDialog({
     }
     setUncertainRec(null)
     setDupConfirmRec(null)
+    setActiveIntentId('')
+    setPendingReqKey('')
+    setLaunchRecovery(null)
+    setIntentLockMsg('')
+    setIntentLockResend(false)
     if (r.worktree_path) {
       recordCreatedWorktree(targetSess.host_id, r.worktree_path, useDir, r.worktree_branch)
     }
@@ -2736,6 +2801,77 @@ export function NewAgentDialog({
     setError('')
     setNewSessionNameErr('')
 
+    const intentHostId = snap.sess?.host_id ?? snap.selectedNewHost?.id ?? snap.hostId
+    const intentMuxKind: '' | 'herdr' | 'tmux' = snap.sess
+      ? snap.sess.persistence === 'herdr' || snap.sess.persistence === 'tmux'
+        ? snap.sess.persistence
+        : ''
+      : snap.createKind === 'herdr_new'
+        ? 'herdr'
+        : snap.createKind === 'tmux_new'
+          ? 'tmux'
+          : ''
+    const intentMuxSession = snap.sess ? snap.sess.mux_session ?? '' : snap.createKind ? snap.newSessionName.trim() : ''
+    const preBodySig = {
+      dir: snap.useDir,
+      kind: snap.useKind,
+      label: snap.useLabel,
+      resume: snap.useResume,
+      fork: snap.useFork,
+      worktree: snap.useWorktree,
+      worktree_branch: snap.useWorktreeBranch,
+      model: snap.useModel,
+      effort: snap.useEffort,
+      mode: snap.useMode,
+      sandbox: snap.useSandbox,
+      prompt: snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim() ? snap.useFirst.trim() : '',
+      create_kind: snap.createKind ?? '',
+      new_session_name: snap.createKind ? snap.newSessionName.trim() : '',
+    }
+    const targetSigId = snap.sess?.id ?? `${snap.createKind ?? 'none'}:${intentHostId}:${intentMuxSession}`
+    const reqKey = keyOf(newAgentRequestSig(preBodySig, targetSigId))
+    const intentId = 'li_' + reqKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 56)
+    const hasDevinFirstTurn = Boolean(snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim())
+    setIntentLockMsg('')
+    setIntentLockResend(false)
+    setLaunchRecovery(null)
+
+    if (intentHostId > 0) {
+      setActiveIntentId(intentId)
+      setPendingReqKey(reqKey)
+      // Write-ahead zero-secret launch_intent MUST complete BEFORE calling
+      // createMuxSession() or any remote host mutation. Never sends prompt plaintext.
+      try {
+        await api<LaunchIntentStatusResponse>(
+          'POST',
+          '/api/launch-intents',
+          {
+            intent_id: intentId,
+            host_id: intentHostId,
+            agent_kind: snap.useKind,
+            cwd: snap.useDir,
+            mux_kind: intentMuxKind,
+            mux_session: intentMuxSession,
+            session_id: snap.sess?.id ?? '',
+            has_first_turn: hasDevinFirstTurn,
+          },
+          { timeoutMs: 8000 },
+        )
+        if (isStale()) return
+      } catch (err) {
+        if (isStale()) return
+        if (!(err instanceof ApiError && err.status === 409 && err.code !== 'read_only_agent')) {
+          setActiveIntentId('')
+          setPendingReqKey('')
+          setLaunchRecovery(null)
+          setError(errorText(err))
+          setBusy(false)
+          submittingRef.current = false
+          return
+        }
+      }
+    }
+
     let targetSess: SessionInfo | undefined = snap.sess
     let launchedInNewTmux = false
     if (!targetSess && snap.createKind && snap.selectedNewHost) {
@@ -2751,6 +2887,9 @@ export function NewAgentDialog({
         const expectedPersistence = snap.createKind === 'herdr_new' ? 'herdr' : 'tmux'
         if (created.persistence !== expectedPersistence) {
           void api('DELETE', '/api/sessions/' + created.id).catch(() => {})
+          setActiveIntentId('')
+          setPendingReqKey('')
+          setLaunchRecovery(null)
           setError(
             t(expectedPersistence === 'herdr' ? 'newAgent.createHerdrFallback' : 'newAgent.createTmuxFallback', {
               name: snap.selectedNewHost.name,
@@ -2768,6 +2907,11 @@ export function NewAgentDialog({
         onSessionCreated?.(created)
       } catch (err) {
         if (isStale()) return
+        if (err instanceof ApiError && !isUncertainNewAgentError(err.code)) {
+          setActiveIntentId('')
+          setPendingReqKey('')
+          setLaunchRecovery(null)
+        }
         if (err instanceof ApiError) {
           if (err.code === 'session_name_taken' || err.code === 'invalid_session_name') {
             setNewSessionNameErr(err.human)
@@ -2792,6 +2936,9 @@ export function NewAgentDialog({
     }
 
     if (!targetSess) {
+      setActiveIntentId('')
+      setPendingReqKey('')
+      setLaunchRecovery(null)
       setBusy(false)
       submittingRef.current = false
       return
@@ -2816,27 +2963,6 @@ export function NewAgentDialog({
       ...(useInSession ? { in_session: true } : {}),
       ...(confirmDuplicate ? { confirm_duplicate: true } : {}),
     }
-    const reqKey = keyOf(newAgentRequestSig(body, targetSess.id))
-    const intentId = 'li_' + reqKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 56)
-    const hasDevinFirstTurn = Boolean(snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim())
-    setIntentLockMsg('')
-    setIntentLockResend(false)
-    // Write-ahead zero-secret launch_intent (NEVER sends prompt plaintext).
-    void api<LaunchIntentStatusResponse>(
-      'POST',
-      '/api/launch-intents',
-      {
-        intent_id: intentId,
-        host_id: targetSess.host_id,
-        agent_kind: snap.useKind,
-        cwd: snap.useDir,
-        mux_kind: targetSess.persistence === 'herdr' || targetSess.persistence === 'tmux' ? targetSess.persistence : '',
-        mux_session: targetSess.mux_session ?? '',
-        session_id: targetSess.id,
-        has_first_turn: hasDevinFirstTurn,
-      },
-      { timeoutMs: 5000 },
-    ).catch(() => {})
     try {
       const r = await api<{
         pane?: string
@@ -2892,6 +3018,9 @@ export function NewAgentDialog({
         keyFor.sig = ''
       }
       if (!uncertain && err instanceof ApiError) {
+        setActiveIntentId('')
+        setPendingReqKey('')
+        setLaunchRecovery(null)
         applyDefiniteError(err, snap.useDir)
         setBusy(false)
         submittingRef.current = false
@@ -2949,6 +3078,9 @@ export function NewAgentDialog({
         keyFor.sig = ''
         setUncertainRec(null)
         setDupConfirmRec(null)
+        setActiveIntentId('')
+        setPendingReqKey('')
+        setLaunchRecovery(null)
         setError(t('newAgent.paneGone'))
         setBusy(false)
         submittingRef.current = false
@@ -2958,6 +3090,9 @@ export function NewAgentDialog({
         if (!shouldPreserveNewAgentKey({ code: reconciled.error, extra: reconciled.extra })) {
           keyFor.sig = ''
         }
+        setActiveIntentId('')
+        setPendingReqKey('')
+        setLaunchRecovery(null)
         applyDefiniteError({ code: reconciled.error, message: reconciled.message, extra: reconciled.extra ?? {} }, snap.useDir)
         setBusy(false)
         submittingRef.current = false
@@ -2973,6 +3108,7 @@ export function NewAgentDialog({
         })
         if (!isStale()) {
           const recUi = resolveLaunchIntentRecoveryUi(intentSnap)
+          setLaunchRecovery(recUi)
           if (recUi.showReconcilingBanner && recUi.bannerKey) {
             setIntentLockMsg(t(recUi.bannerKey))
             setIntentLockResend(recUi.lockResend)
@@ -4032,26 +4168,35 @@ export function NewAgentDialog({
       </div>
     ) : null
   const permissionModeField =
-    tab === 'new' && mode === 'tab' && kind !== 'agy' && cliDraftCaps.permissionModes.length > 1 ? (
-      <div className="field new-agent-perm-field">
-        <span id="new-agent-perm-mode-label">{t('newAgent.permissionMode')}</span>
-        <ListboxSelect
-          id="new-agent-perm-mode-select"
-          label={t('newAgent.permissionMode')}
-          labelledBy="new-agent-perm-mode-label"
-          value={permissionMode}
-          disabled={busy}
-          options={cliDraftCaps.permissionModes.map((pm) => ({
-            value: pm,
-            text: t(`newAgent.permission.${pm}` as 'newAgent.permission.default'),
-          }))}
-          onChange={(v) => {
-            cancelPendingStart()
-            setPermissionMode(v as DraftPermissionMode)
-            setPermissionResetNotice(false)
-          }}
-        />
-      </div>
+    tab === 'new' && mode === 'tab' && kind !== 'agy' ? (
+      cliDraftCaps.permissionModes.length > 1 ? (
+        <div className="field new-agent-perm-field">
+          <span id="new-agent-perm-mode-label">{t('newAgent.permissionMode')}</span>
+          <ListboxSelect
+            id="new-agent-perm-mode-select"
+            label={t('newAgent.permissionMode')}
+            labelledBy="new-agent-perm-mode-label"
+            value={permissionMode}
+            disabled={busy}
+            options={cliDraftCaps.permissionModes.map((pm) => ({
+              value: pm,
+              text: t(`newAgent.permission.${pm}` as 'newAgent.permission.default'),
+            }))}
+            onChange={(v) => {
+              cancelPendingStart()
+              setPermissionMode(v as DraftPermissionMode)
+              setPermissionResetNotice(false)
+            }}
+          />
+        </div>
+      ) : (
+        <div className="field new-agent-perm-field">
+          <span id="new-agent-perm-mode-label">{t('newAgent.permissionMode')}</span>
+          <div className="new-agent-effort-static" aria-label={t('newAgent.permissionPostLaunch')}>
+            {t('newAgent.permissionPostLaunch')}
+          </div>
+        </div>
+      )
     ) : null
   const permissionResetBanner = permissionResetNotice ? (
     <p className="hint new-agent-perm-reset" role="status">

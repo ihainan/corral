@@ -3219,7 +3219,7 @@ func (ws *tmuxWatchedSession) publishMeta(seq uint64, b []byte, events *eventHub
 	ws.pubMu.Unlock()
 	if events != nil {
 		if events.s != nil {
-			events.s.autoWakeSnoozedFromRawMeta(ws.sess.OwnerID, ws.sess.HostID, b)
+			events.s.autoWakeSnoozedFromRawMeta(ws.sess.OwnerID, ws.sess.HostID, ws.sess.Info().InboxServerKey, b)
 		}
 		events.NotifyAgentsChanged(ws.sess.OwnerID, ws.sess.HostID)
 	}

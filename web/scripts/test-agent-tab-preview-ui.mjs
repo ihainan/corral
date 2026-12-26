@@ -917,6 +917,13 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
       ts.transpileModule(copyShortcutSrc, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText,
     ).toString('base64')}`
   )
+  const paneLeaseMod = await import(
+    `data:text/javascript;base64,${Buffer.from(
+      ts.transpileModule(readSrc('../src/terminal/paneLeasePolicy.ts'), {
+        compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+      }).outputText,
+    ).toString('base64')}`
+  )
   assert.equal('isUserTerminalInput' in paneWsMod, false, 'paneWsMsg.ts must not classify PTY bytes')
   assert.equal('isTerminalInputKey' in termKeepMod, false, 'termViewKeep.ts must not maintain a key blacklist')
 
@@ -1023,6 +1030,17 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     isActiveTerminalStatus: () => true,
     setLeaveGuardTerminal: () => {},
     classifyPaneWsMessage: paneWsMod.classifyPaneWsMessage,
+    applyPaneLeaseEvent: paneLeaseMod.applyPaneLeaseEvent,
+    canTransmitPaneAction: paneLeaseMod.canTransmitPaneAction,
+    describePaneLeaseBanner: paneLeaseMod.describePaneLeaseBanner,
+    initialPaneLease: (tabActive = true) => ({
+      ...paneLeaseMod.initialPaneLease(tabActive),
+      lease: 'control',
+      lastEffectiveLease: 'control',
+      hasActiveController: true,
+    }),
+    isTerminalAutoReplyPayload: paneLeaseMod.isTerminalAutoReplyPayload,
+    shouldRequestReadonlyOnConnect: paneLeaseMod.shouldRequestReadonlyOnConnect,
     terminalCtrlEnterBytes: sendNowMod.terminalCtrlEnterBytes,
     remeasureTerminalOnFontLoad: () => () => {},
     createTerminalKeyGate: termKeepMod.createTerminalKeyGate,

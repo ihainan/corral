@@ -141,20 +141,14 @@ for raw in "$@"; do
       dirty=0
     fi
     base=""
-    up=$(q rev-parse --verify --symbolic-full-name '@{upstream}' 2>/dev/null) || up=""
-    case "$up" in
-      refs/remotes/*) base="$up" ;;
+    oh=$(q symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null) || oh=""
+    case "$oh" in
+      refs/remotes/*)
+        if q rev-parse --verify --quiet "$oh^{commit}" >/dev/null 2>&1; then
+          base="$oh"
+        fi
+        ;;
     esac
-    if [ -z "$base" ]; then
-      oh=$(q symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null) || oh=""
-      case "$oh" in
-        refs/remotes/*)
-          if q rev-parse --verify --quiet "$oh^{commit}" >/dev/null 2>&1; then
-            base="$oh"
-          fi
-          ;;
-      esac
-    fi
     if [ -z "$base" ]; then
       for cand in refs/remotes/origin/main refs/remotes/origin/master; do
         if q rev-parse --verify --quiet "$cand^{commit}" >/dev/null 2>&1; then
@@ -162,6 +156,15 @@ for raw in "$@"; do
           break
         fi
       done
+    fi
+    # Only honor @{upstream} if it equals the resolved remote default branch;
+    # a feature branch tracking origin/feat-x must still be compared against
+    # the default branch so unmerged branches are never misclassified as landed.
+    if [ -n "$base" ]; then
+      up=$(q rev-parse --verify --symbolic-full-name '@{upstream}' 2>/dev/null) || up=""
+      if [ "$up" = "$base" ]; then
+        base="$up"
+      fi
     fi
     ahead=-1
     anc=0

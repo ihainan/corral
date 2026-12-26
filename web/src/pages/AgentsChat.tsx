@@ -17,6 +17,7 @@ import {
   DEFAULT_SNOOZE_MS,
   applyInboxSettleGrace,
   buildInboxProjection,
+  canonicalInboxServerKey,
   lookupInboxPersistedState,
   resolveInboxActiveSelection,
   resolveWorkbenchStatusBarSummary,
@@ -1123,7 +1124,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       : undefined
   }
   const syncPickToTab = (tab: AgentTab | null) => {
-    if (!tab || isDraftTabKey(tab.key)) {
+    if (!tab || (typeof tab.key === 'string' && tab.key.startsWith('draft:'))) {
       setPick(null)
       pickKey.current = null
       if (activeRef.current) runInternalNav(() => navigate(primaryNavHref('agents', getPrefs().defaultHome), true, history.state))
@@ -3291,11 +3292,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }, [sidebarRows])
 
   const inboxServerOf = useCallback((e: Entry): string => {
-    if (e.s.source_label && e.s.source_label.trim()) return e.s.source_label.trim()
-    if (e.s.persistence === 'herdr' || e.s.persistence === 'tmux') {
-      return `${e.s.persistence}:${e.s.mux_session || 'default'}`
-    }
-    return e.s.id
+    return canonicalInboxServerKey(e.s)
   }, [])
 
   const gitLandedOf = useCallback((e: Entry) => {
@@ -3312,7 +3309,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const e = entryByKey.get(row.key)
       const server = e ? inboxServerOf(e) : ''
       const pane = e?.pane ?? e?.row?.a.pane_id ?? ''
-      const sourceLabel = e ? observedSourceLabel(e.s) || server : ''
+      const sourceLabel = e ? observedSourceLabel(e.s) : ''
       return {
         key: row.key,
         hostId: row.hostId ?? e?.s.host_id ?? 0,
@@ -3394,7 +3391,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         where: row.where,
         program: row.program,
         mux: row.mux,
-        sourceLabel: e ? observedSourceLabel(e.s) || server : '',
+        sourceLabel: e ? observedSourceLabel(e.s) : '',
         status: row.status,
         liveStatus: row.liveStatus,
         lost: row.lost,

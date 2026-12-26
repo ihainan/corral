@@ -260,3 +260,183 @@ func TestInboxMarkOutcomesReadPreservesAsksAndBroadcastsWS(t *testing.T) {
 		t.Fatalf("p-ask-1 hard ask must never be touched by mark-outcomes-read, got %+v", byPane["p-ask-1"])
 	}
 }
+
+func seedObservedTmuxSession(h *harness, uid, hostID int64, hostName, socketPath, serverPID, sessionID, sessionName string, sum tmuxSummary) *term.Session {
+	idTuple := term.ObservedIdentity{
+		HostID:      hostID,
+		MuxKind:     store.PersistTmux,
+		SocketPath:  socketPath,
+		ServerID:    serverPID,
+		SessionID:   sessionID,
+		SessionName: sessionName,
+	}
+	obs := term.NewObservedSession(term.ObservedSessionSpec{
+		OwnerID:        uid,
+		HostID:         hostID,
+		HostName:       hostName,
+		Persistence:    store.PersistTmux,
+		MuxSession:     sessionName,
+		TmuxSessionID:  sessionID,
+		TmuxServerPID:  serverPID,
+		TmuxSocketPath: socketPath,
+		TmuxSocket:     socketPath,
+		SourceLabel:    "tmux:" + sessionName,
+		IdentityTuple:  idTuple,
+	})
+	raw, _ := json.Marshal(sum)
+	obs.PublishMeta(raw)
+
+	h.srv.observer.mu.Lock()
+	h.srv.observer.bySessID[obs.ID] = obs
+	h.srv.observer.sessOwner[obs.ID] = uid
+	h.srv.observer.mu.Unlock()
+	return obs
+}
+
+func TestInboxMultiSocketTmuxIsolationAndPositiveLiveStateChecks(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+
+	kr := alice.do("POST", "/api/credentials", map[string]any{"name": "inbox-ms", "mode": "generate"})
+	mustStatus(t, kr, http.StatusCreated, "create key")
+	credID := int64(kr.json()["id"].(float64))
+
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "multi-sock-box", "address": "127.0.0.1", "port": 2222, "username": "alice", "auth": "key", "credential_id": credID,
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create host")
+	hostID := int64(rHost.json()["id"].(float64))
+
+	// Two custom tmux sockets on the SAME hostID both having session $0 ("main") and pane %1!
+	const sockA = "/tmp/tmux-1000/sockA"
+	const sockB = "/tmp/tmux-1000/sockB"
+	obsA := seedObservedTmuxSession(h, uid, hostID, "multi-sock-box", sockA, "1001", "$0", "main", tmuxSummary{
+		T: "tmux", Session: "main", SessionID: "$0", ServerPID: "1001", SocketPath: sockA,
+		Workspaces: []herdrWorkspace{{
+			ID: "@1", Label: "workA", Number: 0,
+			Agents: []herdrAgent{
+				{PaneID: "%1", Agent: "claude", Status: herdr.StatusWorking, Session: "sess-A1"},
+				{PaneID: "%2", Agent: "claude", Status: herdr.StatusDone, Session: "sess-A2", Mark: "mA2"},
+			},
+		}},
+	})
+	obsB := seedObservedTmuxSession(h, uid, hostID, "multi-sock-box", sockB, "2002", "$0", "main", tmuxSummary{
+		T: "tmux", Session: "main", SessionID: "$0", ServerPID: "2002", SocketPath: sockB,
+		Workspaces: []herdrWorkspace{{
+			ID: "@1", Label: "workB", Number: 0,
+			Agents: []herdrAgent{
+				{PaneID: "%1", Agent: "claude", Status: herdr.StatusWorking, Session: "sess-B1"},
+				{PaneID: "%2", Agent: "claude", Status: herdr.StatusDone, Session: "sess-B2", Mark: "mB2"},
+			},
+		}},
+	})
+
+	keyA := obsA.Info().InboxServerKey
+	keyB := obsB.Info().InboxServerKey
+	if keyA != "tmux:"+sockA+":$0" || keyB != "tmux:"+sockB+":$0" || keyA == keyB {
+		t.Fatalf("expected distinct canonical keys, got keyA=%q keyB=%q", keyA, keyB)
+	}
+
+	// 1. Snooze pane %1 on BOTH socketA and socketB using canonical InboxServerKey.
+	mustStatus(t, alice.do("POST", "/api/inbox/snooze", map[string]any{
+		"host_id": hostID, "server": keyA, "pane": "%1", "session": "sess-A1", "duration_ms": 3600000,
+	}), http.StatusOK, "snooze socketA %1")
+	mustStatus(t, alice.do("POST", "/api/inbox/snooze", map[string]any{
+		"host_id": hostID, "server": keyB, "pane": "%1", "session": "sess-B1", "duration_ms": 3600000,
+	}), http.StatusOK, "snooze socketB %1")
+
+	// 2. Ambiguous blank server or legacy "tmux:main" MUST NOT match either socket on a multi-socket host!
+	rBlank := alice.do("POST", "/api/inbox/snooze", map[string]any{
+		"host_id": hostID, "server": "", "pane": "%1", "duration_ms": 3600000,
+	})
+	mustStatus(t, rBlank, http.StatusConflict, "blank server on multi-socket host rejected")
+	if rBlank.code() != "target_not_running" {
+		t.Fatalf("expected target_not_running for blank server on multi-socket host, got %s", rBlank.Body)
+	}
+
+	// 3. Positive live-state check: snoozing an idle/done pane (%2) or non-existent pane (%99) returns 409 target_not_running!
+	rDone := alice.do("POST", "/api/inbox/snooze", map[string]any{
+		"host_id": hostID, "server": keyA, "pane": "%2", "duration_ms": 3600000,
+	})
+	mustStatus(t, rDone, http.StatusConflict, "snooze done pane rejected")
+	if rDone.code() != "target_not_running" {
+		t.Fatalf("expected target_not_running for done pane, got %s", rDone.Body)
+	}
+	rMissing := alice.do("POST", "/api/inbox/snooze", map[string]any{
+		"host_id": hostID, "server": keyA, "pane": "%99", "duration_ms": 3600000,
+	})
+	mustStatus(t, rMissing, http.StatusConflict, "snooze missing pane rejected")
+	if rMissing.code() != "target_not_running" {
+		t.Fatalf("expected target_not_running for missing pane, got %s", rMissing.Body)
+	}
+	// Unsnoozing (duration_ms == 0) is ALWAYS allowed even for a missing/done pane.
+	mustStatus(t, alice.do("POST", "/api/inbox/snooze", map[string]any{
+		"host_id": hostID, "server": keyA, "pane": "%99", "duration_ms": 0,
+	}), http.StatusOK, "unsnooze always allowed")
+
+	// 4. Auto-wake on socketA (%1 enters StatusBlocked) MUST wake socketA ONLY and NEVER touch socketB!
+	blockedA := tmuxSummary{
+		T: "tmux", Session: "main", SessionID: "$0", ServerPID: "1001", SocketPath: sockA,
+		Workspaces: []herdrWorkspace{{
+			ID: "@1", Label: "workA", Number: 0,
+			Agents: []herdrAgent{
+				{PaneID: "%1", Agent: "claude", Status: herdr.StatusBlocked, Session: "sess-A1"},
+				{PaneID: "%2", Agent: "claude", Status: herdr.StatusDone, Session: "sess-A2", Mark: "mA2"},
+			},
+		}},
+	}
+	rawA, _ := json.Marshal(blockedA)
+	obsA.PublishMeta(rawA)
+	h.srv.autoWakeSnoozedIfHardAsk(uid, hostID, keyA, blockedA.Workspaces)
+
+	states, err := h.store.ListUserInboxSeenStates(t.Context(), uid, time.Now().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snoozeByServer := map[string]int64{}
+	for _, st := range states {
+		if st.Pane == "%1" {
+			snoozeByServer[st.Server] = st.SnoozedUntil
+		}
+	}
+	if snoozeByServer[keyA] != 0 {
+		t.Fatalf("expected socketA %%1 snooze auto-woken, got %d", snoozeByServer[keyA])
+	}
+	if snoozeByServer[keyB] <= time.Now().UnixMilli() {
+		t.Fatalf("socketB %%1 snooze MUST NOT be touched when socketA %%1 woke, got %d", snoozeByServer[keyB])
+	}
+
+	// 5. Mark-outcomes-read on socketA %2 (done) and socketB %1 (working):
+	//    - socketA %2 is archived ONLY under keyA (never touches socketB %2)
+	//    - socketB %1 is SKIPPED because it is currently actively 'working'!
+	mr := alice.do("POST", "/api/inbox/mark-outcomes-read", map[string]any{
+		"items": []map[string]any{
+			{"host_id": hostID, "server": keyA, "pane": "%2", "session": "sess-A2", "mark": "mA2", "read_cursor": "sess-A2:mA2"},
+			{"host_id": hostID, "server": keyB, "pane": "%1", "session": "sess-B1", "mark": "mB1", "read_cursor": "sess-B1:mB1"},
+		},
+	})
+	mustStatus(t, mr, http.StatusOK, "mark-outcomes-read multi-socket + working guard")
+	var mrBody struct {
+		Marked         int                    `json:"marked"`
+		SkippedRunning []string               `json:"skipped_running"`
+		States         []store.InboxSeenState `json:"states"`
+	}
+	if err := json.Unmarshal([]byte(mr.Body), &mrBody); err != nil {
+		t.Fatal(err)
+	}
+	if mrBody.Marked != 1 {
+		t.Fatalf("expected marked=1 (only socketA %%2), got %d (%s)", mrBody.Marked, mr.Body)
+	}
+	if len(mrBody.SkippedRunning) != 1 || mrBody.SkippedRunning[0] != "%1" {
+		t.Fatalf("expected skipped_running=[%%1], got %+v (%s)", mrBody.SkippedRunning, mr.Body)
+	}
+	for _, st := range mrBody.States {
+		if st.Server == keyB && st.Pane == "%2" && st.ReadCursor != "" {
+			t.Fatalf("socketB %%2 must NOT be marked read when socketA %%2 was marked read: %+v", st)
+		}
+		if st.Server == keyB && st.Pane == "%1" && st.ReadCursor != "" {
+			t.Fatalf("actively working socketB %%1 must NOT be archived by mark-outcomes-read: %+v", st)
+		}
+	}
+}
