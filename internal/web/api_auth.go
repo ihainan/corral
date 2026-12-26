@@ -383,6 +383,8 @@ var settingRules = map[string]func(json.RawMessage) bool{
 	"pinnedAgents":        pinnedAgents,
 	"sidebarGroup":        oneOf("status", "project", "session"),
 	"sidebarSort":         oneOf("recent", "smart", "name"),
+	"sidebarView":         oneOf("inbox", "tree"),
+	"defaultHome":         oneOf("agents", "hosts"),
 	"pinFixedOrder":       isBool,
 	"sidebarNestChildren": isBool,
 	"webhook":             webhookURL,

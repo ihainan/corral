@@ -574,6 +574,8 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /api/sessions/{id}/agents", SignedIn, s.apiNewAgent)
 	s.handle("POST /api/sessions/{id}/agents/check", SignedIn, s.apiCheckNewAgent)
 	s.handle("POST /api/sessions/{id}/agents/preflight", SignedIn, s.apiPreflightNewAgent)
+	s.handle("POST /api/launch-intents", SignedIn, s.apiCreateLaunchIntent)
+	s.handle("GET /api/launch-intents/{id}", SignedIn, s.apiGetLaunchIntent)
 	s.handle("GET /api/sessions/{id}/agent-launch-info", SignedIn, s.apiAgentLaunchInfo)
 	s.handle("GET /api/sessions/{id}/agent-models", SignedIn, s.apiAgentModels)
 	s.handle("GET /api/sessions/{id}/agent-sessions", SignedIn, s.apiAgentSessions)

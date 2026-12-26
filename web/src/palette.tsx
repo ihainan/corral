@@ -66,7 +66,8 @@ import { openSettingsModal } from './pages/settingsModal'
 import { OPEN_PICKER, readFront, readTabs, readWorkspace } from './pages/agentTabs'
 import { flattenWorkspaceTabs } from './terminal/agentTabPolicy'
 import { toggleConvoSidebar } from './terminal/Conversation'
-import { setPrefs, usePrefs } from './prefs'
+import { getPrefs, setPrefs, usePrefs } from './prefs'
+import { isAgentsWorkbenchPath, primaryNavHref } from './routePolicy'
 import { useWorkbench } from './workbench'
 import {
   CHANGES_PANEL_KEY,
@@ -366,7 +367,8 @@ function Palette({
 
   const currentItemKey = currentAgentKey ? 'a ' + currentAgentKey : null
   const currentRow = useMemo(() => (currentAgentKey ? rows.find((r) => r.key === currentAgentKey) ?? null : null), [rows, currentAgentKey])
-  const inAgentConvo = path === '/agents' && (!!currentAgentKey || (wide700 && !!activeTab))
+  const isAgentsPage = isAgentsWorkbenchPath(path, prefs.defaultHome)
+  const inAgentConvo = isAgentsPage && (!!currentAgentKey || (wide700 && !!activeTab))
   const context = useMemo(() => resolvePaletteContext({ path, inAgentConvo }), [path, inAgentConvo])
   const contextLabelKey = CONTEXT_LABEL_KEYS[context]
   const termMatch = useMemo(() => match('/t/:id', path), [path])
@@ -482,10 +484,10 @@ function Palette({
         const tm = !host ? match('/t/:id', path) : null
         const termSess = tm ? (sessions?.find((x) => x.id === tm.id) ?? knownSession(tm.id)) : null
         const ask = host ? { hostId: host.id, hostName: host.name } : tm ? buildTerminalNewAgentAsk(termSess, tm.id) : undefined
-        if (path === '/agents') {
+        if (isAgentsPage) {
           askNewAgent(ask)
         } else {
-          navigate('/agents', false, null, false, () => askNewAgent(ask))
+          navigate(primaryNavHref('agents', prefs.defaultHome), false, null, false, () => askNewAgent(ask))
         }
       }
 
@@ -504,7 +506,7 @@ function Palette({
         if (currentRow) {
           return location.origin + buildAgentAddress({ s: currentRow.s.id, pane: currentRow.a.pane_id, session: currentRow.s })
         }
-        if (activeTab && path === '/agents' && (!currentAgentKey || activeTab.key === currentAgentKey)) {
+        if (activeTab && isAgentsPage && (!currentAgentKey || activeTab.key === currentAgentKey)) {
           const tabSess = (sessions ?? []).find((x) => x.id === activeTab.s)
           return location.origin + buildAgentAddress({ s: activeTab.s, pane: activeTab.pane, session: tabSess })
         }
@@ -517,7 +519,7 @@ function Palette({
           const pane = currentRow.a.pane_id
           return `/t/${encodeURIComponent(currentRow.s.id)}${pane ? '?pane=' + encodeURIComponent(pane) : ''}`
         }
-        if (activeTab && path === '/agents' && (!currentAgentKey || activeTab.key === currentAgentKey)) {
+        if (activeTab && isAgentsPage && (!currentAgentKey || activeTab.key === currentAgentKey)) {
           return `/t/${encodeURIComponent(activeTab.s)}${activeTab.pane ? '?pane=' + encodeURIComponent(activeTab.pane) : ''}`
         }
         return ''
@@ -867,7 +869,7 @@ function Palette({
         run: () => openNewAgent(),
       })
 
-      if (path === '/agents') {
+      if (isAgentsPage) {
         pushCmd({
           key: 'c quick-switch',
           icon: <ArrowRight size={15} strokeWidth={1.75} aria-hidden="true" />,
@@ -880,7 +882,7 @@ function Palette({
         })
       }
 
-      if (path === '/agents' && wide900) {
+      if (isAgentsPage && wide900) {
         pushCmd({
           key: 'c sidebar',
           icon: <PanelLeft size={15} strokeWidth={1.75} aria-hidden="true" />,
@@ -1028,7 +1030,7 @@ function Palette({
         shortcut: railShortcut.agents,
         keywords: 'agents conversations 智能体 对话',
         contextBoost: 2,
-        run: () => navigate('/agents'),
+        run: () => navigate(primaryNavHref('agents', getPrefs().defaultHome)),
       })
       if (wide700) {
         pushCmd({
@@ -1050,7 +1052,7 @@ function Palette({
         shortcut: railShortcut.hosts,
         keywords: 'hosts servers 主机',
         contextBoost: 2,
-        run: () => navigate('/'),
+        run: () => navigate('/hosts'),
       })
       pushCmd({
         key: 'c keys',

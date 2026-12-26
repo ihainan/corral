@@ -214,9 +214,9 @@ export function HostDiagnosticsPage(props: ComponentProps<HostDiagnosticsModule[
   return m ? <m.HostDiagnosticsPage {...props} /> : failed ? <LoadFailed /> : <p className="loading">{t('common.loading')}</p>
 }
 
-export function HostsPage() {
+export function HostsPage(props: ComponentProps<HostsModule['HostsPage']>) {
   const { mod: m, failed } = useModule(hostsLoader.get(), hostsLoader.load)
-  return m ? <m.HostsPage /> : failed ? <LoadFailed /> : <p className="loading">{t('common.loading')}</p>
+  return m ? <m.HostsPage {...props} /> : failed ? <LoadFailed /> : <p className="loading">{t('common.loading')}</p>
 }
 
 export function RequireTwoStepPage() {

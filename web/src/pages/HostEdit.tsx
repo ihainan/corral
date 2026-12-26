@@ -7,6 +7,8 @@ import { estimateSize, useConnect } from '../connect'
 import { useSession } from '../app'
 import { formatList, hasKey, relTime, t } from '../i18n'
 import { navigate, onNavigate } from '../router'
+import { getPrefs } from '../prefs'
+import { resolveHostEditReturnPath } from '../routePolicy'
 import { BackButton, CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { checkText, clearFieldErrors, formatKeyOptionLabel, hasUnsavedHostConnectionChanges, hasUnsavedHostFormChanges, hostFormErrors, parseHostAddressInput, probeStatusText, addressSplitToastKey, type HostCheck, type SavedHostConnSnapshot } from './pageText'
@@ -515,7 +517,7 @@ export function HostEditPage({ id }: { id?: number }) {
       setPassword('')
       setGeneratedKeyIds([])
       setInstalledKeyTargets({})
-      navigate('/')
+      navigate(resolveHostEditReturnPath(typeof location !== 'undefined' ? location.search : '', getPrefs().defaultHome, { saved: true }))
     } catch (err) {
       showRefusal(err)
       setBusy(false)
@@ -573,7 +575,7 @@ export function HostEditPage({ id }: { id?: number }) {
       setPassword('')
       if (editing && r.switched) {
         toast(t('host.savedAutoKeyToast'))
-        navigate('/')
+        navigate(resolveHostEditReturnPath(typeof location !== 'undefined' ? location.search : '', getPrefs().defaultHome, { saved: true }))
         return
       }
       const createdCredId = r.created_credential_id ?? r.credential?.id ?? null
@@ -921,7 +923,7 @@ export function HostEditPage({ id }: { id?: number }) {
       setLeavePrompt(true)
       return
     }
-    navigate('/')
+    navigate(resolveHostEditReturnPath(typeof location !== 'undefined' ? location.search : '', getPrefs().defaultHome, { saved: false }))
   }
   const deleteUnusedAndLeave = async () => {
     if (leavingBusy) return
@@ -956,7 +958,7 @@ export function HostEditPage({ id }: { id?: number }) {
     setGeneratedKeyIds([])
     setInstalledKeyTargets({})
     setLeavePrompt(false)
-    navigate('/')
+    navigate(resolveHostEditReturnPath(typeof location !== 'undefined' ? location.search : '', getPrefs().defaultHome, { saved: false }))
   }
   if (!loaded) {
     return (
@@ -1657,7 +1659,7 @@ export function HostEditPage({ id }: { id?: number }) {
               disabled={leavingBusy}
               onClick={() => {
                 setLeavePrompt(false)
-                navigate('/')
+                navigate(resolveHostEditReturnPath(typeof location !== 'undefined' ? location.search : '', getPrefs().defaultHome, { saved: false }))
               }}
             >
               {t('host.unusedKeyKeep')}

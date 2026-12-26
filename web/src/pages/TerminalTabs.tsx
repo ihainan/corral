@@ -1078,7 +1078,7 @@ function TerminalsHome({
       <header className="term-bar">
         {/* (The way back to the hosts is the rail's, on the workbench.) */}
         {!wb && (
-          <button type="button" className="icon-btn" onClick={() => navigate('/')} aria-label={t('term.backToHosts')} title={t('term.backToHosts')}>
+          <button type="button" className="icon-btn" onClick={() => navigate('/hosts')} aria-label={t('term.backToHosts')} title={t('term.backToHosts')}>
             <ChevronLeft size={20} />
           </button>
         )}
@@ -1109,7 +1109,7 @@ function TerminalsHome({
                 {t('tabs.new')}
               </button>
             )}
-            <button type="button" className="btn btn-ghost" onClick={() => navigate('/')}>
+            <button type="button" className="btn btn-ghost" onClick={() => navigate('/hosts')}>
               <Server size={16} aria-hidden="true" />
               {t('agents.toHosts')}
             </button>

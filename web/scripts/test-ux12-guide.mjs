@@ -619,7 +619,7 @@ const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url
   const settingsSrc = readSrc('../src/pages/Settings.tsx')
   assert.match(settingsSrc, /data-setting-item="onboardingGuide"/)
   assert.match(settingsSrc, /onboardingDismissed:\s*false/)
-  assert.match(settingsSrc, /navigate\('\/\?guide=1'\)/)
+  assert.match(settingsSrc, /navigate\('\/hosts\?guide=1'\)/)
 
   const settingsNavSrc = readSrc('../src/pages/settingsNav.ts')
   assert.match(settingsNavSrc, /id:\s*'onboardingGuide'/)

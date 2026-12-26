@@ -1,0 +1,336 @@
+// Pure policy for Blank "新对话 ×" Draft Tabs, CLI capability matrix,
+// mandatory high-risk auto-approve reset guard, running-history dedup,
+// honest first-message launch button copy, and launch_intent recovery UX (M3).
+// Zero runtime imports so pure-Node transpileModule tests can import it directly.
+
+export type DraftAgentKind = 'claude' | 'codex' | 'devin' | 'opencode' | 'agy'
+export type DraftPermissionMode = 'default' | 'accept-edits' | 'plan' | 'auto'
+export type FirstMessageDeliveryMode = 'composer_draft' | 'direct_send'
+
+export const DRAFT_TAB_KEY_PREFIX = 'draft:'
+
+export function makeDraftTabKey(id: string): string {
+  return DRAFT_TAB_KEY_PREFIX + id
+}
+
+export function isDraftTabKey(key: string | null | undefined): boolean {
+  return typeof key === 'string' && key.startsWith(DRAFT_TAB_KEY_PREFIX)
+}
+
+export function isLaunchableAgentKind(kind: string): kind is DraftAgentKind {
+  return kind === 'claude' || kind === 'codex' || kind === 'devin' || kind === 'opencode' || kind === 'agy'
+}
+
+export interface CliDraftCapabilities {
+  kind: DraftAgentKind
+  supportsModel: boolean
+  supportsEffort: boolean
+  effortDisplay: 'selectable' | 'tool_default'
+  supportsWorktree: boolean
+  permissionModes: readonly DraftPermissionMode[]
+  defaultPermissionMode: DraftPermissionMode
+  firstMessageDelivery: FirstMessageDeliveryMode
+}
+
+const CLI_CAPABILITIES: Record<DraftAgentKind, CliDraftCapabilities> = {
+  claude: {
+    kind: 'claude',
+    supportsModel: true,
+    supportsEffort: true,
+    effortDisplay: 'selectable',
+    supportsWorktree: true,
+    permissionModes: ['default', 'accept-edits', 'plan', 'auto'],
+    defaultPermissionMode: 'default',
+    firstMessageDelivery: 'composer_draft',
+  },
+  codex: {
+    kind: 'codex',
+    supportsModel: true,
+    supportsEffort: true,
+    effortDisplay: 'selectable',
+    supportsWorktree: true,
+    permissionModes: ['default', 'auto'],
+    defaultPermissionMode: 'default',
+    firstMessageDelivery: 'composer_draft',
+  },
+  agy: {
+    kind: 'agy',
+    supportsModel: true,
+    supportsEffort: true,
+    effortDisplay: 'selectable',
+    supportsWorktree: true,
+    permissionModes: ['default', 'accept-edits', 'plan', 'auto'],
+    defaultPermissionMode: 'default',
+    firstMessageDelivery: 'composer_draft',
+  },
+  opencode: {
+    kind: 'opencode',
+    supportsModel: true,
+    supportsEffort: false,
+    effortDisplay: 'tool_default',
+    supportsWorktree: false,
+    permissionModes: ['default'],
+    defaultPermissionMode: 'default',
+    firstMessageDelivery: 'composer_draft',
+  },
+  devin: {
+    kind: 'devin',
+    supportsModel: true,
+    supportsEffort: false,
+    effortDisplay: 'tool_default',
+    supportsWorktree: false,
+    permissionModes: ['default'],
+    defaultPermissionMode: 'default',
+    firstMessageDelivery: 'direct_send',
+  },
+}
+
+export function getCliDraftCapabilities(kind: DraftAgentKind): CliDraftCapabilities {
+  return CLI_CAPABILITIES[kind] ?? CLI_CAPABILITIES.claude
+}
+
+const HIGH_RISK_PERMISSION_MODES = new Set([
+  'auto',
+  'yolo',
+  'bypasspermissions',
+  'full-auto',
+  'dangerous',
+  'dangerously-skip-permissions',
+])
+
+export function isHighRiskPermissionMode(mode: string | null | undefined): boolean {
+  if (!mode) return false
+  return HIGH_RISK_PERMISSION_MODES.has(mode.trim().toLowerCase())
+}
+
+function normDraftDir(dir: string | null | undefined): string {
+  const s = (dir ?? '').trim().replace(/\/+$/, '')
+  return s || ''
+}
+
+export interface DraftPermissionContext {
+  hostId?: number | null
+  dir?: string | null
+  worktree?: boolean
+  kind: DraftAgentKind
+  permissionMode: DraftPermissionMode | string
+}
+
+export interface DraftPermissionResetResult {
+  permissionMode: DraftPermissionMode
+  didResetHighRisk: boolean
+  changedDimensions: ('host' | 'dir' | 'worktree' | 'kind' | 'fresh')[]
+}
+
+// Mandatory High-Risk Auto-Approve Reset Guard:
+// Whenever Host, Directory, Worktree, or Agent CLI tool changes inside a draft
+// tab — or when creating a fresh "+" draft tab — any high-risk auto-approve /
+// bypass permission selection MUST automatically reset to the tool's safe
+// default permission mode.
+export function resetHighRiskPermissionOnContextChange(
+  prev: DraftPermissionContext,
+  next: Omit<DraftPermissionContext, 'permissionMode'> & { permissionMode?: DraftPermissionMode | string; freshDraft?: boolean },
+): DraftPermissionResetResult {
+  const nextCaps = getCliDraftCapabilities(next.kind)
+  const currentMode = next.permissionMode ?? prev.permissionMode
+  const changedDimensions: ('host' | 'dir' | 'worktree' | 'kind' | 'fresh')[] = []
+  if (next.freshDraft) changedDimensions.push('fresh')
+  if ((prev.hostId ?? 0) !== (next.hostId ?? 0)) changedDimensions.push('host')
+  if (normDraftDir(prev.dir) !== normDraftDir(next.dir)) changedDimensions.push('dir')
+  if (Boolean(prev.worktree) !== Boolean(next.worktree)) changedDimensions.push('worktree')
+  if (prev.kind !== next.kind) changedDimensions.push('kind')
+
+  const isHighRisk = isHighRiskPermissionMode(currentMode)
+  if (changedDimensions.length > 0 && isHighRisk) {
+    return {
+      permissionMode: nextCaps.defaultPermissionMode,
+      didResetHighRisk: true,
+      changedDimensions,
+    }
+  }
+  if (!nextCaps.permissionModes.includes(currentMode as DraftPermissionMode)) {
+    return {
+      permissionMode: nextCaps.defaultPermissionMode,
+      didResetHighRisk: isHighRisk,
+      changedDimensions,
+    }
+  }
+  return {
+    permissionMode: currentMode as DraftPermissionMode,
+    didResetHighRisk: false,
+    changedDimensions,
+  }
+}
+
+export interface DraftTabSnapshot {
+  tabMode: 'new' | 'resume'
+  hostId?: number
+  sessionId?: string
+  dir: string
+  kind: DraftAgentKind
+  modelChoice: string
+  customModel: string
+  effortChoice: string
+  permissionMode: DraftPermissionMode
+  worktree: boolean
+  worktreeBranch: string
+  agySandbox: boolean
+  label: string
+  first: string
+  historyHostScope: 'current' | 'all'
+}
+
+// Creates a fresh draft tab snapshot (e.g., when clicking "+" after a launch).
+// Always starts in safe 'default' permission mode and never carries over a
+// high-risk auto-approve mode from a previous launch or draft.
+export function createFreshDraftState(seed?: Partial<DraftTabSnapshot>): DraftTabSnapshot {
+  const kind: DraftAgentKind = seed?.kind && isLaunchableAgentKind(seed.kind) ? seed.kind : 'claude'
+  return {
+    tabMode: seed?.tabMode === 'resume' ? 'resume' : 'new',
+    hostId: seed?.hostId,
+    sessionId: seed?.sessionId,
+    dir: seed?.dir ?? '',
+    kind,
+    modelChoice: seed?.modelChoice ?? '',
+    customModel: seed?.customModel ?? '',
+    effortChoice: seed?.effortChoice ?? '',
+    permissionMode: getCliDraftCapabilities(kind).defaultPermissionMode,
+    worktree: false,
+    worktreeBranch: '',
+    agySandbox: false,
+    label: seed?.label ?? '',
+    first: seed?.first ?? '',
+    historyHostScope: seed?.historyHostScope === 'all' ? 'all' : 'current',
+  }
+}
+
+export type LaunchButtonCopyKey =
+  | 'newAgent.start'
+  | 'newAgent.startWithDraft'
+  | 'newAgent.startAndSend'
+  | 'newAgent.resume'
+  | 'newAgent.openRunning'
+  | 'newAgent.history.copyStart'
+
+// Honest first-message launch button copy:
+// - Distinguishes composer-staged draft ("启动并带入草稿") from Devin gated
+//   direct delivery ("启动并发送"), and running history direct switch.
+export function resolveLaunchButtonCopyKey(opts: {
+  kind: DraftAgentKind
+  hasFirstMessage: boolean
+  tabMode: 'new' | 'resume'
+  isFork?: boolean
+  isRunningHistory?: boolean
+}): LaunchButtonCopyKey {
+  if (opts.tabMode === 'resume') {
+    if (opts.isRunningHistory && !opts.isFork) return 'newAgent.openRunning'
+    if (opts.isFork) return 'newAgent.history.copyStart'
+    return 'newAgent.resume'
+  }
+  if (!opts.hasFirstMessage) return 'newAgent.start'
+  const caps = getCliDraftCapabilities(opts.kind)
+  return caps.firstMessageDelivery === 'direct_send' ? 'newAgent.startAndSend' : 'newAgent.startWithDraft'
+}
+
+export interface HistoryDedupCandidate {
+  id: string
+  kind: string
+  dir: string
+  hostId?: number
+}
+
+export interface RunningHistoryMatchLike<S = unknown> {
+  match: 'exact' | 'possible'
+  s: S
+  pane: string
+}
+
+export type HistorySelectAction<S = unknown> =
+  | { action: 'switch_live'; session: S; pane: string }
+  | { action: 'confirm_possible'; session: S; pane: string }
+  | { action: 'resume_bound'; hostId?: number; dir: string }
+
+// Clicking a historical conversation that is already running switches directly
+// to that live pane instead of spawning a duplicate agent; otherwise binds
+// strictly to the history record's own host and directory environment.
+export function resolveHistorySelectAction<S>(
+  item: HistoryDedupCandidate,
+  runningMatch: RunningHistoryMatchLike<S> | undefined,
+  opts?: { wantFork?: boolean; confirmedPossible?: boolean },
+): HistorySelectAction<S> {
+  const wantFork = !!opts?.wantFork
+  if (!wantFork && runningMatch) {
+    if (runningMatch.match === 'exact') {
+      return { action: 'switch_live', session: runningMatch.s, pane: runningMatch.pane }
+    }
+    if (runningMatch.match === 'possible' && !opts?.confirmedPossible) {
+      return { action: 'confirm_possible', session: runningMatch.s, pane: runningMatch.pane }
+    }
+  }
+  return { action: 'resume_bound', hostId: item.hostId, dir: item.dir }
+}
+
+export function filterHistoryByHostAndDir<T extends { hostId?: number; dir: string }>(
+  items: readonly T[],
+  opts: { hostScope: 'current' | 'all'; currentHostId?: number; dirFilter?: string },
+): T[] {
+  const wantDir = normDraftDir(opts.dirFilter)
+  return items.filter((item) => {
+    if (opts.hostScope === 'current' && opts.currentHostId && item.hostId !== undefined && item.hostId !== opts.currentHostId) {
+      return false
+    }
+    if (wantDir && normDraftDir(item.dir) !== wantDir) {
+      return false
+    }
+    return true
+  })
+}
+
+export interface LaunchIntentStatusResponse {
+  intent_id: string
+  mux_step: string
+  cli_step: string
+  prompt_step: string
+  has_first_turn: boolean
+  status: string
+  can_auto_retry: boolean
+  reconciling_prompt: boolean
+  lock_resend: boolean
+  session_id?: string
+  pane_id?: string
+}
+
+export interface LaunchIntentRecoveryUi {
+  lockResend: boolean
+  canAutoRetry: boolean
+  showReconcilingBanner: boolean
+  bannerKey: 'newAgent.intentReconcilingPrompt' | 'newAgent.intentChecking' | null
+}
+
+export function resolveLaunchIntentRecoveryUi(resp: LaunchIntentStatusResponse | null | undefined): LaunchIntentRecoveryUi {
+  if (!resp) {
+    return { lockResend: false, canAutoRetry: false, showReconcilingBanner: false, bannerKey: null }
+  }
+  if (resp.reconciling_prompt && resp.lock_resend) {
+    return {
+      lockResend: true,
+      canAutoRetry: false,
+      showReconcilingBanner: true,
+      bannerKey: 'newAgent.intentReconcilingPrompt',
+    }
+  }
+  if (resp.lock_resend) {
+    return {
+      lockResend: true,
+      canAutoRetry: false,
+      showReconcilingBanner: true,
+      bannerKey: 'newAgent.intentChecking',
+    }
+  }
+  return {
+    lockResend: false,
+    canAutoRetry: !!resp.can_auto_retry,
+    showReconcilingBanner: false,
+    bannerKey: null,
+  }
+}

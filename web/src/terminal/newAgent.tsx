@@ -88,6 +88,15 @@ import {
 import { pickInstallHerdrTarget } from './accessHint'
 import { normalizeSendText } from './sendText'
 import { resolveInitialAgentSession } from '../paletteLogic'
+import {
+  getCliDraftCapabilities,
+  resetHighRiskPermissionOnContextChange,
+  resolveLaunchButtonCopyKey,
+  resolveLaunchIntentRecoveryUi,
+  type DraftPermissionMode,
+  type DraftTabSnapshot,
+  type LaunchIntentStatusResponse,
+} from './draftTabPolicy'
 
 // A new agent from the conversation page: from a herdr session, a workspace
 // of its own in a folder, the agent started there; from a tmux session, a
@@ -324,6 +333,9 @@ function renderHighlighted(text: string, query: string) {
 }
 
 export function NewAgentDialog({
+  mode = 'dialog',
+  initialDraft,
+  onDraftChange,
   sessions,
   sessionsLoaded = true,
   initialHosts,
@@ -347,6 +359,9 @@ export function NewAgentDialog({
   onInstallHerdr,
   onClose,
 }: {
+  mode?: 'dialog' | 'tab'
+  initialDraft?: DraftTabSnapshot
+  onDraftChange?: (snap: DraftTabSnapshot) => void
   sessions: SessionInfo[]
   sessionsLoaded?: boolean
   initialHosts?: Host[]
@@ -780,7 +795,7 @@ export function NewAgentDialog({
     [dirHostRef, parent?.dir],
   )
 
-  const [tab, setTab] = useState<TabMode>(() => (parent ? 'new' : initialTab ?? 'new'))
+  const [tab, setTab] = useState<TabMode>(() => (parent ? 'new' : initialDraft?.tabMode ?? initialTab ?? 'new'))
   const currentSessObj = currentSessionId ? herdrs.find((s) => s.id === currentSessionId) : undefined
   const initialDirMatchesHost = !initialHostId || activeHostId === initialHostId || activeHostId === 0
   const canUseCurrentDir =
@@ -792,11 +807,12 @@ export function NewAgentDialog({
     (!initialHostId || currentSessObj.host_id === initialHostId)
   const [defaultDir, setDefaultDir] = useState(
     () =>
+      initialDraft?.dir?.trim() ||
       (initialDirMatchesHost ? initialDir?.trim() : '') ||
       (canUseCurrentDir ? currentDir!.trim() : '') ||
       computeHostDefaultDir(dirHostRef, local, parent?.dir),
   )
-  const [dir, setDir] = useState(() => defaultDir)
+  const [dir, setDir] = useState(() => initialDraft?.dir || defaultDir)
   const [dirFocused, setDirFocused] = useState(false)
   const lastDirHostId = useRef<number | null>(
     activeHostId > 0 ? activeHostId : initialHostId && initialHostId > 0 ? initialHostId : null,
@@ -922,9 +938,9 @@ export function NewAgentDialog({
       }
     }
   }, [activeHostId, visibleKinds, unknownKinds, kind, effectiveHostAgents, waitingPreflight, preflightPending])
-  const [modelChoice, setModelChoice] = useState<string>('')
-  const [customModel, setCustomModel] = useState<string>('')
-  const [effortChoice, setEffortChoice] = useState<string>('')
+  const [modelChoice, setModelChoice] = useState<string>(() => initialDraft?.modelChoice ?? '')
+  const [customModel, setCustomModel] = useState<string>(() => initialDraft?.customModel ?? '')
+  const [effortChoice, setEffortChoice] = useState<string>(() => initialDraft?.effortChoice ?? '')
   const [cachedModels, setCachedModels] = useState<CachedModelChoice[]>([])
   const [modelSource, setModelSource] = useState<ModelListSource>('none')
   const [canRefreshModels, setCanRefreshModels] = useState(false)
@@ -1237,13 +1253,90 @@ export function NewAgentDialog({
   // In a git worktree of its own: Herdr sessions support native worktree.create
   // for all 4 agent kinds (with optional custom branch), while tmux supports
   // Claude Code (-w) and Codex (--worktree).
-  const [worktree, setWorktree] = useState(false)
-  const [worktreeBranch, setWorktreeBranch] = useState('')
-  const [agyMode, setAgyMode] = useState<AgyStartupMode>('')
-  const [agySandbox, setAgySandbox] = useState(false)
-  const [label, setLabel] = useState('')
-  const [first, setFirst] = useState('')
+  const [worktree, setWorktree] = useState<boolean>(() => initialDraft?.worktree ?? false)
+  const [worktreeBranch, setWorktreeBranch] = useState<string>(() => initialDraft?.worktreeBranch ?? '')
+  const [permissionMode, setPermissionMode] = useState<DraftPermissionMode>(() => initialDraft?.permissionMode ?? 'default')
+  const [permissionResetNotice, setPermissionResetNotice] = useState(false)
+  const [agyMode, setAgyMode] = useState<AgyStartupMode>(() =>
+    initialDraft?.kind === 'agy' && initialDraft.permissionMode && initialDraft.permissionMode !== 'default'
+      ? (initialDraft.permissionMode as AgyStartupMode)
+      : '',
+  )
+  const [agySandbox, setAgySandbox] = useState<boolean>(() => initialDraft?.agySandbox ?? false)
+  const [label, setLabel] = useState<string>(() => initialDraft?.label ?? '')
+  const [first, setFirst] = useState<string>(() => initialDraft?.first ?? '')
   const [moreOpen, setMoreOpen] = useState(false)
+  const [historyHostScope, setHistoryHostScope] = useState<'current' | 'all'>(() => initialDraft?.historyHostScope ?? 'current')
+  const [intentLockMsg, setIntentLockMsg] = useState('')
+  const [intentLockResend, setIntentLockResend] = useState(false)
+
+  // Mandatory High-Risk Auto-Approve Reset Guard:
+  // Any change to Host, Directory, Worktree, or Agent CLI tool automatically
+  // resets high-risk auto-approve permission modes back to safe default.
+  const prevPermCtxRef = useRef({
+    hostId: activeHostId,
+    dir,
+    worktree,
+    kind,
+  })
+  useEffect(() => {
+    const prev = prevPermCtxRef.current
+    const res = resetHighRiskPermissionOnContextChange(
+      { ...prev, permissionMode },
+      { hostId: activeHostId, dir, worktree, kind },
+    )
+    prevPermCtxRef.current = { hostId: activeHostId, dir, worktree, kind }
+    if (res.permissionMode !== permissionMode) {
+      setPermissionMode(res.permissionMode)
+      if (kind === 'agy') {
+        setAgyMode(res.permissionMode === 'default' ? '' : (res.permissionMode as AgyStartupMode))
+      }
+      if (res.didResetHighRisk) {
+        setPermissionResetNotice(true)
+      }
+    }
+  }, [activeHostId, dir, worktree, kind, permissionMode])
+
+  // Keep draft snapshot synced upward in tab mode so switching away to copy
+  // logs and switching back preserves every field with zero remote overhead.
+  useEffect(() => {
+    if (mode !== 'tab' || !onDraftChange) return
+    onDraftChange({
+      tabMode: tab,
+      hostId: activeHostId > 0 ? activeHostId : undefined,
+      sessionId: sid || undefined,
+      dir,
+      kind,
+      modelChoice,
+      customModel,
+      effortChoice,
+      permissionMode,
+      worktree,
+      worktreeBranch,
+      agySandbox,
+      label,
+      first,
+      historyHostScope,
+    })
+  }, [
+    mode,
+    onDraftChange,
+    tab,
+    activeHostId,
+    sid,
+    dir,
+    kind,
+    modelChoice,
+    customModel,
+    effortChoice,
+    permissionMode,
+    worktree,
+    worktreeBranch,
+    agySandbox,
+    label,
+    first,
+    historyHostScope,
+  ])
 
   // Historical conversations browser state (paginated, filterable, full-text body search, preview).
   const [searchQ, setSearchQ] = useState(() => (parent ? '' : initialResumeQuery ?? ''))
@@ -2040,65 +2133,80 @@ export function NewAgentDialog({
     />
   ) : null
 
+  const wrapEarlyShell = (title: string, icon: React.ReactNode, body: React.ReactNode) =>
+    mode === 'tab' ? (
+      <div className="new-agent-draft-pane">
+        <div className="new-agent-draft-notice">{body}</div>
+      </div>
+    ) : (
+      <Dialog title={title} onClose={close} guard={hasUnsavedInput} onGuardedClose={close} icon={icon}>
+        {body}
+      </Dialog>
+    )
+
   if (requestedHostMissing && !sess && !canCreateForLockedHost) {
     const hostPending = hostLockCheck?.pendingState ?? 'none'
     const waitingForHost = hostPending === 'none' && !hostsLoaded
     return (
       <>
-        <Dialog title={t('newAgent.title')} onClose={close} guard={hasUnsavedInput} onGuardedClose={close} icon={<Bot size={18} />}>
-          <p className="lead">
-            {waitingForHost || hostPending === 'loading'
-              ? t('newAgent.loadingSessions')
-              : hostPending === 'reconnecting'
-                ? t('newAgent.herdrReconnecting')
-                : t('newAgent.hostNoSession', { name: initialHostName || lockedHost?.name || String(hostLock) })}
-          </p>
-          <div className="dialog-actions">
-            <button type="button" className="btn" onClick={close}>
-              {t('common.close')}
-            </button>
-            {!waitingForHost && hostPending === 'none' && lockedHost && lockedHost.capabilities?.herdr !== 'installed' && (
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  if (onInstallHerdr) onInstallHerdr(lockedHost)
-                  else setInlineInstallHost(lockedHost)
-                }}
-              >
-                <Download size={15} aria-hidden="true" />
-                {t('herdrInstall.btn')}
+        {wrapEarlyShell(
+          t('newAgent.title'),
+          <Bot size={18} />,
+          <>
+            <p className="lead">
+              {waitingForHost || hostPending === 'loading'
+                ? t('newAgent.loadingSessions')
+                : hostPending === 'reconnecting'
+                  ? t('newAgent.herdrReconnecting')
+                  : t('newAgent.hostNoSession', { name: initialHostName || lockedHost?.name || String(hostLock) })}
+            </p>
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={close}>
+                {t('common.close')}
               </button>
-            )}
-            {(herdrs.length > 0 || eligibleNewHosts.length > 0) && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => {
-                  cancelPendingStart()
-                  invalidateHistoryEpoch(true)
-                  setHostLock(undefined)
-                  setSid(herdrs[0]?.id ?? '')
-                  setNewSessionName('')
-                  setNewSessionNameErr('')
-                  setFork(false)
-                  setWorktree(false)
-                  setWorktreeBranch('')
-                  setPickedKey(null)
-                  setPickedHitLoc('')
-                  setProjectFilter('')
-                  setProjects([])
-                  setPool(null)
-                  setPoolError(null)
-                  setPoolWarnings([])
-                  setError('')
-                }}
-              >
-                {t('newAgent.chooseOtherHost')}
-              </button>
-            )}
-          </div>
-        </Dialog>
+              {!waitingForHost && hostPending === 'none' && lockedHost && lockedHost.capabilities?.herdr !== 'installed' && lockedHost.capabilities?.tmux !== 'installed' && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    if (onInstallHerdr) onInstallHerdr(lockedHost)
+                    else setInlineInstallHost(lockedHost)
+                  }}
+                >
+                  <Download size={15} aria-hidden="true" />
+                  {t('herdrInstall.btn')}
+                </button>
+              )}
+              {(herdrs.length > 0 || eligibleNewHosts.length > 0) && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => {
+                    cancelPendingStart()
+                    invalidateHistoryEpoch(true)
+                    setHostLock(undefined)
+                    setSid(herdrs[0]?.id ?? '')
+                    setNewSessionName('')
+                    setNewSessionNameErr('')
+                    setFork(false)
+                    setWorktree(false)
+                    setWorktreeBranch('')
+                    setPickedKey(null)
+                    setPickedHitLoc('')
+                    setProjectFilter('')
+                    setProjects([])
+                    setPool(null)
+                    setPoolError(null)
+                    setPoolWarnings([])
+                    setError('')
+                  }}
+                >
+                  {t('newAgent.chooseOtherHost')}
+                </button>
+              )}
+            </div>
+          </>,
+        )}
         {discardConfirmNode}
       </>
     )
@@ -2114,22 +2222,20 @@ export function NewAgentDialog({
     if (sessionPendingState !== 'none' || (!parent && !hostsLoaded)) {
       return (
         <>
-          <Dialog
-            title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')}
-            onClose={close}
-            guard={hasUnsavedInput}
-            onGuardedClose={close}
-            icon={parent ? <GitFork size={18} /> : <Bot size={18} />}
-          >
-            <p className="lead">
-              {t(!parent && !hostsLoaded ? 'newAgent.loadingSessions' : sessionPendingState === 'loading' ? 'newAgent.loadingSessions' : 'newAgent.herdrReconnecting')}
-            </p>
-            <div className="dialog-actions">
-              <button type="button" className="btn" onClick={close}>
-                {t('common.close')}
-              </button>
-            </div>
-          </Dialog>
+          {wrapEarlyShell(
+            t(parent ? 'newAgent.subagentTitle' : 'newAgent.title'),
+            parent ? <GitFork size={18} /> : <Bot size={18} />,
+            <>
+              <p className="lead">
+                {t(!parent && !hostsLoaded ? 'newAgent.loadingSessions' : sessionPendingState === 'loading' ? 'newAgent.loadingSessions' : 'newAgent.herdrReconnecting')}
+              </p>
+              <div className="dialog-actions">
+                <button type="button" className="btn" onClick={close}>
+                  {t('common.close')}
+                </button>
+              </div>
+            </>,
+          )}
           {discardConfirmNode}
         </>
       )
@@ -2149,61 +2255,61 @@ export function NewAgentDialog({
         />
       )
     }
-    const installableHosts = availHosts.filter((h) => h.capabilities?.herdr !== 'installed')
+    const installableHosts = availHosts.filter(
+      (h) => h.capabilities?.herdr !== 'installed' && h.capabilities?.tmux !== 'installed',
+    )
     const chosenHost = installableHosts.find((h) => h.id === installHostId) ?? installableHosts[0] ?? null
     return (
       <>
-        <Dialog
-          title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')}
-          onClose={close}
-          guard={hasUnsavedInput}
-          onGuardedClose={close}
-          icon={parent ? <GitFork size={18} /> : <Bot size={18} />}
-        >
-          <p className="lead">{t(parent ? 'newAgent.parentSessionGone' : 'newAgent.noHerdr')}</p>
-          {!parent && installableHosts.length > 0 && (
-            <div className="new-agent-herdr-box">
-              <p className="hint">{t('newAgent.installHerdrLead')}</p>
-              {installableHosts.length > 1 && (
-                <label className="field">
-                  <span>{t('herdrInstall.selectHost')}</span>
-                  <select
-                    className="select"
-                    value={chosenHost?.id ?? ''}
-                    onChange={(e) => setInstallHostId(Number(e.target.value))}
-                  >
-                    {installableHosts.map((h) => (
-                      <option key={h.id} value={h.id}>
-                        {h.name} ({h.username}@{h.address})
-                      </option>
-                    ))}
-                  </select>
-                </label>
+        {wrapEarlyShell(
+          t(parent ? 'newAgent.subagentTitle' : 'newAgent.title'),
+          parent ? <GitFork size={18} /> : <Bot size={18} />,
+          <>
+            <p className="lead">{t(parent ? 'newAgent.parentSessionGone' : 'newAgent.noHerdr')}</p>
+            {!parent && installableHosts.length > 0 && (
+              <div className="new-agent-herdr-box">
+                <p className="hint">{t('newAgent.installHerdrLead')}</p>
+                {installableHosts.length > 1 && (
+                  <label className="field">
+                    <span>{t('herdrInstall.selectHost')}</span>
+                    <select
+                      className="select"
+                      value={chosenHost?.id ?? ''}
+                      onChange={(e) => setInstallHostId(Number(e.target.value))}
+                    >
+                      {installableHosts.map((h) => (
+                        <option key={h.id} value={h.id}>
+                          {h.name} ({h.username}@{h.address})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+              </div>
+            )}
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={close}>
+                {t('common.close')}
+              </button>
+              {!parent && chosenHost && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => {
+                    if (onInstallHerdr) {
+                      onInstallHerdr(chosenHost)
+                    } else {
+                      setInlineInstallHost(chosenHost)
+                    }
+                  }}
+                >
+                  <Download size={15} aria-hidden="true" />
+                  {t('herdrInstall.btn')}
+                </button>
               )}
             </div>
-          )}
-          <div className="dialog-actions">
-            <button type="button" className="btn" onClick={close}>
-              {t('common.close')}
-            </button>
-            {!parent && chosenHost && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => {
-                  if (onInstallHerdr) {
-                    onInstallHerdr(chosenHost)
-                  } else {
-                    setInlineInstallHost(chosenHost)
-                  }
-                }}
-              >
-                <Download size={15} aria-hidden="true" />
-                {t('herdrInstall.btn')}
-              </button>
-            )}
-          </div>
-        </Dialog>
+          </>,
+        )}
         {discardConfirmNode}
       </>
     )
@@ -2711,6 +2817,26 @@ export function NewAgentDialog({
       ...(confirmDuplicate ? { confirm_duplicate: true } : {}),
     }
     const reqKey = keyOf(newAgentRequestSig(body, targetSess.id))
+    const intentId = 'li_' + reqKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 56)
+    const hasDevinFirstTurn = Boolean(snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim())
+    setIntentLockMsg('')
+    setIntentLockResend(false)
+    // Write-ahead zero-secret launch_intent (NEVER sends prompt plaintext).
+    void api<LaunchIntentStatusResponse>(
+      'POST',
+      '/api/launch-intents',
+      {
+        intent_id: intentId,
+        host_id: targetSess.host_id,
+        agent_kind: snap.useKind,
+        cwd: snap.useDir,
+        mux_kind: targetSess.persistence === 'herdr' || targetSess.persistence === 'tmux' ? targetSess.persistence : '',
+        mux_session: targetSess.mux_session ?? '',
+        session_id: targetSess.id,
+        has_first_turn: hasDevinFirstTurn,
+      },
+      { timeoutMs: 5000 },
+    ).catch(() => {})
     try {
       const r = await api<{
         pane?: string
@@ -2728,7 +2854,7 @@ export function NewAgentDialog({
         exit_code?: number
         instance_id?: string
         unconfirmed?: boolean
-      }>('POST', `/api/sessions/${targetSess.id}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
+      }>('POST', `/api/sessions/${targetSess.id}/agents`, { ...body, key: reqKey, intent_id: intentId }, { timeoutMs: 90000 })
       if (isStale()) return
       await finishLaunch(r, targetSess, snap.useDir, snap.useKind, snap.useResume, snap.useFork, {
         startAuthGen,
@@ -2841,6 +2967,21 @@ export function NewAgentDialog({
       // Preserve keyFor.sig / reqKey while the outcome is still uncertain so
       // clicking Start again sends the same idempotency key and replays the
       // server's original result instead of launching a duplicate.
+      try {
+        const intentSnap = await api<LaunchIntentStatusResponse>('GET', `/api/launch-intents/${encodeURIComponent(intentId)}`, undefined, {
+          timeoutMs: 8000,
+        })
+        if (!isStale()) {
+          const recUi = resolveLaunchIntentRecoveryUi(intentSnap)
+          if (recUi.showReconcilingBanner && recUi.bannerKey) {
+            setIntentLockMsg(t(recUi.bannerKey))
+            setIntentLockResend(recUi.lockResend)
+          }
+        }
+      } catch {
+        // fallback to existing uncertain UI below
+      }
+      if (isStale()) return
       setUncertainRec({
         sessionId: targetSess.id,
         dir: snap.useDir,
@@ -3664,10 +3805,11 @@ export function NewAgentDialog({
       void refreshModelList()
     }
   }
+  const cliDraftCaps = getCliDraftCapabilities(kind)
   const modelField = !noneInstalled ? (
     agentSupportsStartupModel(kind) ? (
       <div className="field new-agent-model">
-        <div className={'new-agent-model-row' + (effortState.visible ? ' has-effort' : '')}>
+        <div className={'new-agent-model-row' + (effortState.visible || cliDraftCaps.effortDisplay === 'tool_default' ? ' has-effort' : '')}>
           <div className="new-agent-model-col">
             <div className="new-agent-field-head">
               <span id="new-agent-model-label">{t('newAgent.model')}</span>
@@ -3702,7 +3844,7 @@ export function NewAgentDialog({
               onChange={selectModelValue}
             />
           </div>
-          {effortState.visible && (
+          {effortState.visible ? (
             <div className="new-agent-effort-col">
               <div className="new-agent-field-head">
                 <span id="new-agent-effort-label">{t('newAgent.effort')}</span>
@@ -3727,7 +3869,16 @@ export function NewAgentDialog({
                 }}
               />
             </div>
-          )}
+          ) : cliDraftCaps.effortDisplay === 'tool_default' ? (
+            <div className="new-agent-effort-col">
+              <div className="new-agent-field-head">
+                <span>{t('newAgent.effort')}</span>
+              </div>
+              <div className="new-agent-effort-static" aria-label={t('newAgent.effortToolDefault')}>
+                {t('newAgent.effortToolDefault')}
+              </div>
+            </div>
+          ) : null}
         </div>
         {modelChoice === CUSTOM_MODEL && (
           <>
@@ -3859,7 +4010,10 @@ export function NewAgentDialog({
             disabled={busy}
             onChange={(v) => {
               cancelPendingStart()
-              setAgyMode((v === 'accept-edits' || v === 'auto' || v === 'plan' ? v : '') as AgyStartupMode)
+              const nextMode = (v === 'accept-edits' || v === 'auto' || v === 'plan' ? v : '') as AgyStartupMode
+              setAgyMode(nextMode)
+              setPermissionMode((nextMode || 'default') as DraftPermissionMode)
+              setPermissionResetNotice(false)
             }}
           />
         </div>
@@ -3877,6 +4031,33 @@ export function NewAgentDialog({
         </label>
       </div>
     ) : null
+  const permissionModeField =
+    tab === 'new' && mode === 'tab' && kind !== 'agy' && cliDraftCaps.permissionModes.length > 1 ? (
+      <div className="field new-agent-perm-field">
+        <span id="new-agent-perm-mode-label">{t('newAgent.permissionMode')}</span>
+        <ListboxSelect
+          id="new-agent-perm-mode-select"
+          label={t('newAgent.permissionMode')}
+          labelledBy="new-agent-perm-mode-label"
+          value={permissionMode}
+          disabled={busy}
+          options={cliDraftCaps.permissionModes.map((pm) => ({
+            value: pm,
+            text: t(`newAgent.permission.${pm}` as 'newAgent.permission.default'),
+          }))}
+          onChange={(v) => {
+            cancelPendingStart()
+            setPermissionMode(v as DraftPermissionMode)
+            setPermissionResetNotice(false)
+          }}
+        />
+      </div>
+    ) : null
+  const permissionResetBanner = permissionResetNotice ? (
+    <p className="hint new-agent-perm-reset" role="status">
+      {t('newAgent.permissionAutoReset')}
+    </p>
+  ) : null
   const isDevinNew = kind === 'devin' && tab === 'new'
   const firstField = (
     <label className="field">
@@ -4358,21 +4539,15 @@ export function NewAgentDialog({
     )
   }
 
-  return (
-    <>
-      <Dialog
-        title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')}
-        onClose={handleDialogDismiss}
-        busy={busy}
-        hideTitle={isHistoryTab}
-        className={'new-agent-dialog' + (isHistoryTab ? ' is-history' : '')}
-        guard={hasUnsavedInput}
-        onGuardedClose={handleDialogDismiss}
-        initialFocus='.new-agent-kinds [role="radio"][aria-checked="true"]'
-        dialogProps={{ 'data-touch-nofocus': '' } as HTMLAttributes<HTMLDivElement>}
-        icon={parent ? <GitFork size={18} /> : tab === 'resume' ? <History size={18} /> : <Bot size={18} />}
-      >
-      <form ref={formRef} className={'new-agent' + (isHistoryTab ? ' is-history' : '')} data-hosts-loaded={hostsLoaded ? '1' : '0'} onSubmit={submit} onKeyDown={onFormKeyDown}>
+  const launchActionKey = resolveLaunchButtonCopyKey({
+    kind,
+    hasFirstMessage: first.trim().length > 0,
+    tabMode: tab,
+    isFork: fork && canFork,
+    isRunningHistory: pickedExactRunning,
+  })
+  const formNode = (
+      <form ref={formRef} className={'new-agent' + (isHistoryTab ? ' is-history' : '') + (mode === 'tab' ? ' is-draft-tab' : '')} data-hosts-loaded={hostsLoaded ? '1' : '0'} onSubmit={submit} onKeyDown={onFormKeyDown}>
         {parent && (
           <p className="new-agent-parent">
             <GitFork size={14} aria-hidden="true" />
@@ -4684,13 +4859,15 @@ export function NewAgentDialog({
         )}
 
         {tab === 'new' ? (
-          parent ? (
+          parent || mode === 'tab' ? (
             <>
               {dirField}
+              {worktreeField(mode === 'tab')}
               {kindField}
               {modelField}
+              {permissionModeField}
               {agyOptionsField}
-              {worktreeField(false)}
+              {permissionResetBanner}
               {labelField}
               {firstField}
             </>
@@ -4700,6 +4877,7 @@ export function NewAgentDialog({
               {kindField}
               {modelField}
               {agyOptionsField}
+              {permissionResetBanner}
               <div className="new-agent-more">
                 <div className="new-agent-more-head">
                   <button type="button" className="new-agent-more-toggle" aria-expanded={moreOpen} aria-controls="new-agent-more-panel" onClick={() => setMoreOpen((v) => !v)}>
@@ -4753,6 +4931,18 @@ export function NewAgentDialog({
                   )}
                 </div>
                 <div className="hist-dds">
+                  {hostScopedExisting.length > 1 && (
+                    <button
+                      type="button"
+                      className={'hist-dd' + (historyHostScope === 'all' ? ' is-on' : '')}
+                      aria-pressed={historyHostScope === 'all'}
+                      onClick={() => setHistoryHostScope((s) => (s === 'all' ? 'current' : 'all'))}
+                    >
+                      <span className="hist-dd-txt">
+                        {t(historyHostScope === 'all' ? 'newAgent.history.allHosts' : 'newAgent.history.currentHost')}
+                      </span>
+                    </button>
+                  )}
                   <Menu
                     label={t('newAgent.kind')}
                     heading={t('newAgent.kind')}
@@ -5083,6 +5273,11 @@ export function NewAgentDialog({
           </div>
         )}
 
+        {intentLockMsg && (
+          <div className="new-agent-uncertain-box" role="status">
+            <p>{intentLockMsg}</p>
+          </div>
+        )}
         {dupConfirmRec && (
           <div className="new-agent-uncertain-box" role="alert">
             <p ref={errRef}>{error || t('newAgent.dupWarn')}</p>
@@ -5253,14 +5448,16 @@ export function NewAgentDialog({
           )
         ) : (
           <div className="dialog-actions">
-            <button type="button" className="btn" onClick={close} disabled={busy}>
-              {t('common.cancel')}
-            </button>
+            {mode !== 'tab' && (
+              <button type="button" className="btn" onClick={close} disabled={busy}>
+                {t('common.cancel')}
+              </button>
+            )}
             <button
               type="submit"
               className="btn btn-primary"
               aria-busy={busy || waitingPreflight || undefined}
-              disabled={submitDisabled}
+              disabled={submitDisabled || intentLockResend}
             >
               {t(
                 checkingUncertain
@@ -5269,7 +5466,7 @@ export function NewAgentDialog({
                     ? 'newAgent.creatingSession'
                     : busy || waitingPreflight
                       ? 'newAgent.starting'
-                      : 'newAgent.start',
+                      : launchActionKey,
               )}
               {tab === 'new' && !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession && (
                 <kbd className="new-agent-start-kbd" aria-hidden="true">↵</kbd>
@@ -5278,7 +5475,30 @@ export function NewAgentDialog({
           </div>
         )}
       </form>
-    </Dialog>
+  )
+
+  return (
+    <>
+      {mode === 'tab' ? (
+        <div className={'new-agent-draft-pane' + (isHistoryTab ? ' is-history' : '')}>
+          {formNode}
+        </div>
+      ) : (
+        <Dialog
+          title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')}
+          onClose={handleDialogDismiss}
+          busy={busy}
+          hideTitle={isHistoryTab}
+          className={'new-agent-dialog' + (isHistoryTab ? ' is-history' : '')}
+          guard={hasUnsavedInput}
+          onGuardedClose={handleDialogDismiss}
+          initialFocus='.new-agent-kinds [role="radio"][aria-checked="true"]'
+          dialogProps={{ 'data-touch-nofocus': '' } as HTMLAttributes<HTMLDivElement>}
+          icon={parent ? <GitFork size={18} /> : tab === 'resume' ? <History size={18} /> : <Bot size={18} />}
+        >
+          {formNode}
+        </Dialog>
+      )}
       {dirPickerOpen && hostHelperSess && (
         <RemoteDirPickerDialog
           sessionId={hostHelperSess.id}
@@ -5306,4 +5526,8 @@ export function NewAgentDialog({
       {discardConfirmNode}
     </>
   )
+}
+
+export function NewAgentDraftPane(props: Omit<Parameters<typeof NewAgentDialog>[0], 'mode'>) {
+  return <NewAgentDialog {...props} mode="tab" />
 }

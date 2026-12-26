@@ -11,6 +11,7 @@ import {
   type AgentWorkspaceState,
   type SplitDirection,
 } from '../terminal/agentTabPolicy'
+import { isDraftTabKey } from '../terminal/draftTabPolicy'
 import { showFront, useTabDrag, useTabSlide } from '../terminal/tabDrag'
 import { copyText, isCoarse, MenuLayer, useToast, type MenuItem } from '../components/ui'
 import { openInNewTab } from '../components/AppLink'
@@ -99,7 +100,24 @@ export function readWorkspace(
 }
 
 export function writeWorkspace(user: number, state: AgentWorkspaceState<AgentTab>): boolean {
-  const next = JSON.stringify(serializeWorkspace(user, state))
+  // Draft tabs ("新对话 ×") are ephemeral local-only tabs and must never be
+  // persisted as stale remote agent tabs in localStorage.
+  const filteredGroups = state.groups
+    .map((g) => {
+      const keptTabs = g.tabs.filter((t) => !isDraftTabKey(t.key))
+      const front = keptTabs.some((t) => t.id === g.front) ? g.front : (keptTabs[0]?.id ?? null)
+      return { ...g, tabs: keptTabs, front }
+    })
+    .filter((g, idx) => idx === 0 || g.tabs.length > 0)
+  const focusedGroupId = filteredGroups.some((g) => g.id === state.focusedGroupId)
+    ? state.focusedGroupId
+    : (filteredGroups[0]?.id ?? state.focusedGroupId)
+  const persistState: AgentWorkspaceState<AgentTab> = {
+    ...state,
+    groups: filteredGroups,
+    focusedGroupId,
+  }
+  const next = JSON.stringify(serializeWorkspace(user, persistState))
   if (local.get(TABS_KEY) === next) return false
   local.set(TABS_KEY, next)
   return true

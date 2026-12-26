@@ -7,13 +7,14 @@ import { onPushHostAgentsDelta, onPushSessionState, setPushEventsActive } from '
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
 import { corralChangelogUrl } from './lib/docLinks'
-import { Bot, Film, KeyRound, LogOut, Server, Settings, SquareTerminal } from 'lucide-react'
+import { Bot, Film, LogOut, Server, Settings, SquareTerminal } from 'lucide-react'
 import { api, ApiError, authGen, bumpAuthGen, clearEarly, errorText, hasActiveUploads, onAuthChange, setMFARequiredHandler, setUnauthorizedHandler, syncGatewayVersion, VERSION_EVENT, type Bootstrap, type Me } from './api'
 import { BOOT_TIMEOUT_MS, createBootRetryRunner, type BootErrorState } from './bootRetry'
 import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
 import { activeReloadBlocker, allowLeave, hasTrackedDrafts, installLeaveGuard, reloadPage } from './leaveGuard'
 import { hasActiveDownloads } from './saveFile'
-import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer } from './prefs'
+import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer, usePrefs } from './prefs'
+import { isAgentsWorkbenchPath, isHostsListPath, primaryNavHref, resolveRootTarget, type DefaultHome } from './routePolicy'
 import { isRouterTraversalPending, isServerRoute, match, navigate, onNavigate, safeNextPath, useHash, usePath } from './router'
 import { BackButton, BrandMark, clearAllToasts, Confirm, onClearToasts, ToastProvider, useToast } from './components/ui'
 import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
@@ -33,7 +34,6 @@ import {
   HostEditPage,
   HostsPage,
   InvitePage,
-  KeysPage,
   LoginPage,
   NewPasswordPage,
   preloadHosts,
@@ -359,6 +359,7 @@ export function App() {
   if (!boot) return <Booting />
 
   const activeUserId = me && !me.must_change_password && !me.mfa_required ? me.id : undefined
+  const prefs = usePrefs()
 
   return (
     <SessionCtx.Provider value={{ boot, patchBoot, me, setMe, patchMe }}>
@@ -373,7 +374,7 @@ export function App() {
         {activeUserId && <SettingsModalHost />}
         {activeUserId && <PaletteHost />}
         {activeUserId && <NewAgentShortcutHost />}
-        {route(path, boot, me, tabs)}
+        {route(path, boot, me, tabs, prefs.defaultHome)}
       </ToastProvider>
     </SessionCtx.Provider>
   )
@@ -403,13 +404,15 @@ export function resolveRouteTitle(
   search: string,
   signedIn: boolean,
   tr: (k: Parameters<typeof t>[0]) => string = t,
+  defaultHome?: DefaultHome,
 ): { scope: string | null; title: string | null } {
   if (!signedIn) return { scope: null, title: null }
-  if (pathname === '/agents') return { scope: 'agents', title: tr('nav.agents') }
+  const home = defaultHome ?? getPrefs().defaultHome
+  if (isAgentsWorkbenchPath(pathname, home)) return { scope: 'agents', title: tr('nav.agents') }
   if (pathname === '/t' || match('/t/:id', pathname) || match('/w/:id', pathname)) {
     return { scope: 'terminal', title: tr('nav.terminals') }
   }
-  if (pathname === '/' || pathname === '/hosts' || match('/hosts/:id/edit', pathname) || match('/hosts/:id/diagnostics', pathname)) {
+  if (isHostsListPath(pathname, home) || match('/hosts/:id/edit', pathname) || match('/hosts/:id/diagnostics', pathname)) {
     return { scope: 'hosts', title: tr('nav.hosts') }
   }
   if (pathname === '/hosts/new') return { scope: 'hosts', title: tr('hosts.add') }
@@ -491,7 +494,7 @@ function NewAgentShortcutHost() {
   const toast = useToast()
 
   useEffect(() => {
-    if (path !== '/agents') clearNewAgentAsk()
+    if (!isAgentsWorkbenchPath(path, getPrefs().defaultHome)) clearNewAgentAsk()
   }, [path])
 
   useEffect(() => {
@@ -523,19 +526,20 @@ function NewAgentShortcutHost() {
         takenFromTerminal(e, decision.shortcutLabel, (m) => toast(m), (key) => t('keys.taken', { key }))
       }
       const curPath = pathRef.current
-      if (curPath === '/agents') {
+      const home = getPrefs().defaultHome
+      if (isAgentsWorkbenchPath(curPath, home)) {
         askNewAgent()
         return
       }
       const termMatch = match('/t/:id', curPath)
       const termAsk = termMatch ? buildTerminalNewAgentAsk(knownSession(termMatch.id), termMatch.id) : undefined
-      navigate('/agents', false, null, false, () => askNewAgent(termAsk))
+      navigate(primaryNavHref('agents', home), false, null, false, () => askNewAgent(termAsk))
     }
     const offAuth = onAuthChange(() => {
       clearNewAgentAsk()
     })
     const offNav = onNavigate(() => {
-      if (location.pathname !== '/agents') clearNewAgentAsk()
+      if (!isAgentsWorkbenchPath(location.pathname, getPrefs().defaultHome)) clearNewAgentAsk()
     })
     window.addEventListener('keydown', onKey, true)
     return () => {
@@ -565,7 +569,7 @@ function SettingsModalHost() {
   openRef.current = openTarget !== null
   const defaultCatForPath = (): SettingsCatId => {
     const curPath = location.pathname || pathRef.current
-    return curPath === '/agents'
+    return isAgentsWorkbenchPath(curPath, getPrefs().defaultHome)
       ? 'chat'
       : curPath.startsWith('/t/') || curPath === '/t'
         ? 'terminal'
@@ -606,7 +610,7 @@ function SettingsModalHost() {
           }))
         } else {
           const cat =
-            pathRef.current === '/agents'
+            isAgentsWorkbenchPath(pathRef.current, getPrefs().defaultHome)
               ? 'chat'
               : pathRef.current.startsWith('/t/') || pathRef.current === '/t'
                 ? 'terminal'
@@ -709,7 +713,7 @@ function Redirect({ to }: { to: string }) {
   return null
 }
 
-function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean): ReactNode {
+function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean, defaultHome: DefaultHome): ReactNode {
   if (path === '/setup') return boot.setup_needed ? <SetupPage /> : <Redirect to="/login" />
   // A password an administrator set: the user's own first, wherever they were going.
   if (me?.must_change_password) return <NewPasswordPage />
@@ -725,17 +729,21 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean): Rea
 
   if ((m = match('/t/:id', path))) return tabs ? <TerminalTabs current={m.id} /> : <TerminalPage key={m.id} id={m.id} />
   // (The terminals' page, a terminal's tab in front or none running; a phone has no such page: its hosts list has them.)
-  if (path === '/t') return tabs ? <TerminalTabs current={TERMINALS} /> : <Redirect to="/" />
+  if (path === '/t') return tabs ? <TerminalTabs current={TERMINALS} /> : <Redirect to="/hosts" />
   if ((m = match('/w/:id', path))) return <TerminalPage key={'w' + m.id} id={m.id} watch />
   if ((m = match('/recordings/:id', path))) return <RecordingPlayerPage key={m.id} id={m.id} />
   if (path === '/recordings') return <Shell active="recordings"><RecordingsPage /></Shell>
   // (With tabs, in the frame the terminals' page has too: they stay open behind it.)
   if (path === '/agents') return tabs ? <TerminalTabs current="agents" /> : <AgentsChat />
-  if (path === '/' || path === '/hosts') return <Shell active="hosts"><HostsPage /></Shell>
+  if (path === '/') {
+    if (resolveRootTarget(defaultHome) === 'hosts') return <Shell active="hosts"><HostsPage /></Shell>
+    return tabs ? <TerminalTabs current="agents" /> : <AgentsChat />
+  }
+  if (path === '/hosts') return <Shell active="hosts"><HostsPage /></Shell>
   if (path === '/hosts/new') return <Shell active="hosts"><HostEditPage /></Shell>
   if ((m = match('/hosts/:id/edit', path))) return <Shell active="hosts"><HostEditPage id={Number(m.id)} /></Shell>
   if ((m = match('/hosts/:id/diagnostics', path))) return <Shell active="hosts"><HostDiagnosticsPage id={Number(m.id)} /></Shell>
-  if (path === '/keys') return <Shell active="keys"><KeysPage /></Shell>
+  if (path === '/keys') return <Shell active="hosts"><HostsPage initialTab="keys" /></Shell>
   if (path === '/settings' || match('/settings/:cat', path) || match('/settings/:cat/:sub', path)) return <Shell active="settings"><SettingsPage /></Shell>
   if (path === '/subscriptions') return <Shell active="settings"><SubscriptionsPage /></Shell>
   if (me.role === 'admin') {
@@ -799,15 +807,16 @@ async function signOutOnce(setMe: (m: Me | null) => void, toast: (m: string, e?:
 function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
   const { me, setMe, boot } = useSession()
   const toast = useToast()
+  const prefs = usePrefs()
+  const agentsHref = primaryNavHref('agents', prefs.defaultHome)
   const main: { key: NavKey; href: string; label: string; icon: ReactNode }[] = [
-    { key: 'hosts', href: '/', label: t('nav.hosts'), icon: <Server size={17} strokeWidth={1.75} /> },
-    { key: 'agents', href: '/agents', label: t('nav.agents'), icon: <Bot size={17} strokeWidth={1.75} /> },
-    { key: 'keys', href: '/keys', label: t('nav.keys'), icon: <KeyRound size={17} strokeWidth={1.75} /> },
+    { key: 'agents', href: agentsHref, label: t('nav.agents'), icon: <Bot size={17} strokeWidth={1.75} /> },
+    { key: 'hosts', href: '/hosts', label: t('nav.hosts'), icon: <Server size={17} strokeWidth={1.75} /> },
     { key: 'settings', href: '/settings', label: t('nav.settings'), icon: <Settings size={17} strokeWidth={1.75} /> },
   ]
   // The terminals' page: where there are tabs (700 and up); a phone's terminals are its hosts list's.
   const tabsMode = useTabsMode()
-  const side: typeof main = tabsMode ? [...main.slice(0, 2), { key: 'terminals', href: '/t', label: t('nav.terminals'), icon: <SquareTerminal size={17} strokeWidth={1.75} /> }, ...main.slice(2)] : main
+  const side: typeof main = tabsMode ? [main[0], { key: 'terminals', href: '/t', label: t('nav.terminals'), icon: <SquareTerminal size={17} strokeWidth={1.75} /> }, ...main.slice(1)] : main
   // Recordings: only where sessions are recorded; on phones under Settings.
   const extra: typeof main = boot.recordings
     ? [{ key: 'recordings', href: '/recordings', label: t('nav.recordings'), icon: <Film size={17} strokeWidth={1.75} /> }]
@@ -817,7 +826,7 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
   // hosts list reads it itself: no second poll there (its forms do not).
   const path = usePath()
   const isAdminPath = path === '/admin' || path.startsWith('/admin/')
-  const waiting = useWaitingCount(path !== '/' && path !== '/hosts')
+  const waiting = useWaitingCount(!isHostsListPath(path, prefs.defaultHome))
   const badge = (key: NavKey, cls: string) =>
     key === 'agents' && waiting.n ? (
       <span className={cls + (waiting.stale ? ' is-stale' : '')} title={waiting.stale ? t('nav.waitingStale') : undefined} aria-hidden="true">
@@ -909,10 +918,10 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
 // <Shell> (such as the phone Agents list) keep the exact same bottom navigation.
 export function PhoneTabBar({ active }: { active: NavKey }) {
   const waiting = useWaitingCount(false)
+  const prefs = usePrefs()
   const items: { key: NavKey; href: string; label: string; icon: ReactNode }[] = [
-    { key: 'hosts', href: '/', label: t('nav.hosts'), icon: <Server size={17} strokeWidth={1.75} /> },
-    { key: 'agents', href: '/agents', label: t('nav.agents'), icon: <Bot size={17} strokeWidth={1.75} /> },
-    { key: 'keys', href: '/keys', label: t('nav.keys'), icon: <KeyRound size={17} strokeWidth={1.75} /> },
+    { key: 'agents', href: primaryNavHref('agents', prefs.defaultHome), label: t('nav.agents'), icon: <Bot size={17} strokeWidth={1.75} /> },
+    { key: 'hosts', href: '/hosts', label: t('nav.hosts'), icon: <Server size={17} strokeWidth={1.75} /> },
     { key: 'settings', href: '/settings', label: t('nav.settings'), icon: <Settings size={17} strokeWidth={1.75} /> },
   ]
   const path = usePath()

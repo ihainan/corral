@@ -21,7 +21,10 @@ import { getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { consumeAlertAnswerError, heldOpen, onAlertAnswerError, onHeldOpen, onOpenRequest, takeHeld } from '../notifyopen'
 import { offerAlerts } from '../push'
-import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePrefs } from '../prefs'
+import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePrefs, getPrefs } from '../prefs'
+import { isAgentsWorkbenchPath, primaryNavHref } from '../routePolicy'
+import { ColdStartHostCard } from '../components/ColdStartHostCard'
+import { createFreshDraftState, isDraftTabKey, makeDraftTabKey, type DraftTabSnapshot } from '../terminal/draftTabPolicy'
 import { local } from '../storage'
 import { CLOSE_MENUS, Confirm, copyText, Dialog, Menu, useToast, type MenuItem, type ToastAction } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
@@ -49,7 +52,7 @@ import { choiceText } from '../terminal/askText'
 import { ApprovalStatusIcon, ApprovalStatusRow, outcomeTextFor, StructuredPermissionStack, useActivePermissionOutcome } from '../terminal/structuredPermCard'
 import { activeHeldPermissionRequests, isFallbackOutcome, isSubagentPermissionRequest, latestConvoEntryMs, mergeSubagentPermRequests, sameStructuredSessionCtx, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
 import { SessionOpDialog, type SessionOp } from '../terminal/sessionOps'
-import { askNewAgent, NEW_AGENT, NewAgentDialog, takeNewAgentAsk, type NewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
+import { askNewAgent, NEW_AGENT, NewAgentDialog, NewAgentDraftPane, takeNewAgentAsk, type NewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
 import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDialog, type RenameTarget, RewindDialog, type RewindTarget } from '../terminal/agentOps'
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
@@ -82,7 +85,7 @@ import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTit
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { BEGUN_REFRESH_MAX_MS, isBegunRefreshActive, resolveComposerBlockState, type BegunRefreshState } from '../terminal/composerBlockState'
 import { pickLiveMuxSessionForRevive, resolveExitedRevivePlan } from '../terminal/reviveExited'
-import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled, isExitedAgentsLoading, isExitedAgentsSettled, noteCachedHosts, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readCachedHosts, readPersistedAgentTitle, readSessionsNow, readsLog, refreshExitedAgents, setScopedLocationTitle, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
+import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled, isExitedAgentsLoading, isExitedAgentsSettled, noteCachedHosts, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readCachedHosts, readPersistedAgentTitle, readSessionsNow, readsLog, refreshExitedAgents, setScopedLocationTitle, useDiscoveredShellCount, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { buildStatusFilterChips, isUnseenDoneRow, isWaitingForUserRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type PhoneStatusFilter, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { applyActivePaneLiveStatus, canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, reconcileHerdrBgWithEndedNative, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type ActivePaneLiveStatus, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesFromSessions, subscribeWorktreeCache } from '../terminal/worktreeCache'
@@ -195,7 +198,7 @@ import { PhoneTabBar } from '../app'
 import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
 import { isCorraldUnknownResult } from '../corraldLogic'
-import { AgentTabBar, askPickInTab, dispatchOpenPicker, isTabsKey, newGroupId, newTabId, OPEN_PICKER, readWorkspace, takePickInTabRequest, writeFront, writeWindowView, writeWorkspace, type AgentTab, type PickHow, type TabView } from './agentTabs'
+import { AgentTabBar, isTabsKey, newGroupId, newTabId, OPEN_PICKER, readWorkspace, takePickInTabRequest, writeFront, writeWindowView, writeWorkspace, type AgentTab, type PickHow, type TabView } from './agentTabs'
 import {
   AGENT_CLOSED_EVENT,
   activateTabInWorkspace,
@@ -243,7 +246,7 @@ import {
   type TabDropTarget,
 } from '../terminal/agentTabPolicy'
 import { findArrivingEntry, resolveCodexForkToasts, resolveProvisionalEntry, shouldAutoFocusArriving, type ArrivingAgentState, type NewAgentStartMeta } from '../terminal/newAgentPolicy'
-import { resolveAgentsEmptyPlan } from '../terminal/onboardingLogic'
+import { classifyWorkbenchColdStart, resolveAgentsEmptyPlan } from '../terminal/onboardingLogic'
 import { openPalette } from '../palette'
 import { noteRecentAgent, PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { SPLIT_TOGGLE_KEY, splitToggleKey, TAB_NEXT_KEY, TAB_PREV_KEY, tabStepKey, takenFromTerminal, terminalHasKeys } from '../terminal/pageKeys'
@@ -494,7 +497,7 @@ const sessionStablePickFields = (s: SessionInfo | undefined): Partial<Pick> => {
 const hasUrlAgentTarget = (q: URLSearchParams): boolean => !!(q.get('s')?.trim() || parseStableSessionIdentity(q))
 
 function readPendingAlertClick(): CorraldAlertRequest | null {
-  if (typeof location === 'undefined' || location.pathname !== '/agents') return null
+  if (typeof location === 'undefined' || !isAgentsWorkbenchPath(location.pathname, getPrefs().defaultHome)) return null
   const q = new URLSearchParams(location.search)
   if (hasUrlAgentTarget(q)) return null
   const tag = q.get('alert_tag')?.trim() ?? ''
@@ -941,7 +944,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   useEffect(() => {
     if (!stack || screen !== 'chat' || fromList()) return
     const at = location.pathname + location.search
-    history.replaceState(null, '', '/agents')
+    history.replaceState(null, '', primaryNavHref('agents', getPrefs().defaultHome))
     history.pushState(FROM_LIST, '', at)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -1104,10 +1107,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       : undefined
   }
   const syncPickToTab = (tab: AgentTab | null) => {
-    if (!tab) {
+    if (!tab || isDraftTabKey(tab.key)) {
       setPick(null)
       pickKey.current = null
-      if (activeRef.current) runInternalNav(() => navigate('/agents', true, history.state))
+      if (activeRef.current) runInternalNav(() => navigate(primaryNavHref('agents', getPrefs().defaultHome), true, history.state))
       return
     }
     const tp = tabPick(tab)
@@ -1195,6 +1198,28 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // is gone to (or opened in split view when spawned under the active parent on desktop),
   // its first message waiting in its composer.
   const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent | NewAgentAsk>(false)
+  const draftMapRef = useRef(new Map<string, { snap: DraftTabSnapshot; ask?: NewAgentAsk }>())
+  const discoveredShellCount = useDiscoveredShellCount()
+  const openDraftTab = (groupId?: string, ask?: NewAgentAsk) => {
+    if (stack) {
+      setNewAgent(ask ?? true)
+      return
+    }
+    const id = newTabId()
+    const key = makeDraftTabKey(id)
+    const freshSnap = createFreshDraftState({
+      tabMode: ask?.initialTab,
+      hostId: ask?.hostId,
+      sessionId: ask?.sessionId,
+      dir: ask?.dir,
+      kind: ask?.kind,
+    })
+    draftMapRef.current.set(key, { snap: freshSnap, ask })
+    const res = openAgentInWorkspace(workspaceRef.current, { key, s: '' }, 'pinned', newTabId, groupId)
+    if (res.changed) putWorkspace(res.state)
+    const tab = findTabInWorkspace(res.state, res.tabId)?.tab ?? null
+    if (tab) syncPickToTab(tab)
+  }
   const [broadcastOpen, setBroadcastOpen] = useState(false)
   const liveAgentsRef = useRef(new Map<string, LiveAgentHandle>())
   const broadcastSentN = useRef(0)
@@ -1227,7 +1252,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const reopenPlainHost = async () => {
     if (reopening || reopenConnect.busyHost !== null || !sessions) return
     const hostIds = pickPlainSessionHostIds(sessions)
-    if (hostIds.length === 0) return navigate('/')
+    if (hostIds.length === 0) return navigate('/hosts')
     if (hostIds.length > 1) {
       setHostPickerMode('reopen')
       return
@@ -1269,6 +1294,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   useEffect(() => {
     const handleNewAsk = (ask: ReturnType<typeof takeNewAgentAsk>) => {
+      if (!stack) {
+        openDraftTab(undefined, ask ?? undefined)
+        return
+      }
       if (ask && (ask.hostId || ask.sessionId || ask.terminalSessionId || ask.dir || ask.kind)) {
         setNewAgent(ask)
       } else {
@@ -1413,6 +1442,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const closeTabsNow = (ids: ReadonlySet<string>) => {
     const ws = workspaceRef.current
     const closedKeys = new Set(flattenWorkspaceTabs(ws).filter((x) => ids.has(x.id)).map((x) => x.key))
+    for (const k of closedKeys) {
+      if (isDraftTabKey(k)) draftMapRef.current.delete(k)
+    }
     setArriving((prev) => {
       if (prev.size === 0) return prev
       let changed = false
@@ -1729,16 +1761,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     },
     [],
   )
-  const newTab = (groupId?: string, anchor?: HTMLElement | null) => {
-    if (!cur && !frontTab) {
-      const sideInput = rootRef.current?.querySelector<HTMLElement>('.convo-side .list-search input, .convo-side .convo-list-row')
-      if (sideInput && sideInput.getClientRects().length > 0) {
-        sideInput.focus()
-        return
-      }
-    }
-    askPickInTab(groupId)
-    dispatchOpenPicker({ groupId, anchorEl: anchor ?? null })
+  const newTab = (groupId?: string, _anchor?: HTMLElement | null) => {
+    openDraftTab(groupId)
   }
   const openSplit = (e: Entry, dir?: SplitDirection): void => {
     if (!canSplit) return choose(e, 'tab')
@@ -2209,7 +2233,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   useEffect(() => {
     const follow = () => {
       if (internalNav.current) return
-      if (location.pathname !== '/agents') return
+      if (!isAgentsWorkbenchPath(location.pathname, getPrefs().defaultHome)) return
       const q = new URLSearchParams(location.search)
       const hasTarget = hasUrlAgentTarget(q)
       if (!hasTarget && q.get('alert_tag')?.trim()) return
@@ -2243,9 +2267,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     // of the list's goes down the ladder instead (back comes to the list).
     const b = onOpenRequest(() => {
       const q = new URLSearchParams(location.search)
-      if (stack && screenRef.current === 'list' && location.pathname === '/agents' && hasUrlAgentTarget(q)) {
+      if (stack && screenRef.current === 'list' && isAgentsWorkbenchPath(location.pathname, getPrefs().defaultHome) && hasUrlAgentTarget(q)) {
         const at = location.pathname + location.search
-        history.replaceState(history.state, '', '/agents')
+        history.replaceState(history.state, '', primaryNavHref('agents', getPrefs().defaultHome))
         return navigate(at, false, FROM_LIST)
       }
       follow()
@@ -2260,7 +2284,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   useEffect(() => {
     const syncAlertClick = () => {
       if (internalNav.current) return
-      if (location.pathname !== '/agents') return
+      if (!isAgentsWorkbenchPath(location.pathname, getPrefs().defaultHome)) return
       const q = new URLSearchParams(location.search)
       const hasTarget = hasUrlAgentTarget(q)
       const alertTag = q.get('alert_tag')?.trim() ?? ''
@@ -2554,6 +2578,17 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     })
   }, [])
   const buildTabView = (x: AgentTab): TabView => {
+    if (isDraftTabKey(x.key)) {
+      return {
+        tab: x,
+        title: t('newAgent.draftTabTitle'),
+        program: undefined,
+        status: '',
+        mark: '',
+        ended: false,
+        address: primaryNavHref('agents', getPrefs().defaultHome),
+      }
+    }
     const e = entries.find((en) => en.key === x.key)
     const r = e?.row
     const arrivingForTab = !e ? [...arriving.values()].find((a) => a.key === x.key) : undefined
@@ -3248,7 +3283,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     alertWaitStartedRef.current = null
     setPendingAlertClick(null)
     const clearAlertParams = (fallbackEntry?: Entry) => {
-      if (location.pathname !== '/agents') return
+      if (!isAgentsWorkbenchPath(location.pathname, getPrefs().defaultHome)) return
       const u = new URL(location.href)
       if (
         !u.searchParams.has('alert_tag') &&
@@ -3572,6 +3607,62 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const isFocused = g.id === focusedGroup.id
     const ownsSidebar = g.id === sidebarOwnerGroupId
     const gView = gFrontTab ? tabViewById.get(gFrontTab.id) : undefined
+    if (!stack && gFrontTab && isDraftTabKey(gFrontTab.key)) {
+      let draftEntry = draftMapRef.current.get(gFrontTab.key)
+      if (!draftEntry) {
+        draftEntry = { snap: createFreshDraftState() }
+        draftMapRef.current.set(gFrontTab.key, draftEntry)
+      }
+      const ask = draftEntry.ask
+      const tabIdToClose = gFrontTab.id
+      const tabKey = gFrontTab.key
+      return (
+        <NewAgentDraftPane
+          key={tabKey}
+          initialDraft={draftEntry.snap}
+          onDraftChange={(nextSnap) => {
+            const curRec = draftMapRef.current.get(tabKey)
+            if (curRec) curRec.snap = nextSnap
+            else draftMapRef.current.set(tabKey, { snap: nextSnap })
+          }}
+          sessions={sessions ?? []}
+          sessionsLoaded={sessions !== null}
+          initialHosts={emptyHosts.length > 0 ? emptyHosts : readCachedHosts()}
+          onHostsLoaded={noteCachedHosts}
+          currentSessionId={focusedEntry?.s.id ?? cur?.s.id}
+          currentDir={ask?.skipCurrentDir ? undefined : currentConvoDir}
+          initialHostId={ask?.hostId}
+          initialHostName={ask?.hostName}
+          initialSessionId={ask?.sessionId}
+          terminalSessionId={ask?.terminalSessionId}
+          initialDir={ask?.dir}
+          initialKind={ask?.kind}
+          initialTab={ask?.initialTab}
+          initialResumeQuery={ask?.initialResumeQuery}
+          lockHost={ask?.lockHost}
+          onDone={(s, pane, first, p, meta) => {
+            closeTabs(new Set([tabIdToClose]))
+            started(s, pane, first, p, meta)
+          }}
+          onOpen={(s, pane) => {
+            closeTabs(new Set([tabIdToClose]))
+            choose({ s, pane, key: agentKey(s, pane) }, 'tab')
+          }}
+          onSessionCreated={() => {
+            void readSessionsNow()
+          }}
+          onViewList={() => {
+            closeTabs(new Set([tabIdToClose]))
+            void readSessionsNow()
+            showConvoSidebar()
+          }}
+          onInstallHerdr={(host) => {
+            setInstallHerdrHost(host)
+          }}
+          onClose={() => closeTabs(new Set([tabIdToClose]))}
+        />
+      )
+    }
     if (stack && screen === 'list' && sessions !== null && displayEntries.length) {
       return (
         <PhoneList
@@ -3764,6 +3855,29 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const wbSessions = sessions !== null ? filterWorkbenchSessions(sessions) : null
       const emptyKind = wbSessions !== null ? classifyAgentsEmptyState(wbSessions) : 'none'
       const canNew = wbSessions !== null && canCreateAgentInSessions(wbSessions)
+      const coldStart =
+        sessions !== null && missingKind === 'empty_sessions' && isFocused
+          ? classifyWorkbenchColdStart({
+              hosts: emptyHostsLoaded ? emptyHosts : null,
+              gatewayHerdrAvailable,
+            })
+          : null
+      if (coldStart && (coldStart.kind === 'no_hosts' || coldStart.kind === 'needs_host_repair')) {
+        return (
+          <div className="agents-chat-empty is-cold-start">
+            <ColdStartHostCard
+              mode={coldStart.kind}
+              unreadyHosts={coldStart.kind === 'needs_host_repair' ? emptyHosts : undefined}
+              onConnected={(created) => {
+                setEmptyHosts((prev) => (prev.some((h) => h.id === created.id) ? prev : [...prev, created]))
+                setEmptyHostsLoaded(true)
+                noteCachedHosts([...emptyHosts, created])
+                void readSessionsNow()
+              }}
+            />
+          </div>
+        )
+      }
       const emptyPlan =
         wbSessions !== null
           ? resolveAgentsEmptyPlan({
@@ -3792,15 +3906,19 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const showAddFirstHost = emptyPlan?.step === 'add_host'
       const showOpenTmux = emptyPlan?.step === 'open_tmux' && !!emptyPlan.hostId
       const showOpenReadiness = emptyPlan?.step === 'open_readiness' && !!emptyPlan.hostId
+      const readyForDraft = coldStart?.kind === 'ready_for_draft'
       const showInstallHerdr =
         !canNew &&
+        !readyForDraft &&
         !showAddFirstHost &&
         !showOpenTmux &&
         !showOpenReadiness &&
-        (emptyKind === 'plain_only' || herdrReadyHosts.length === 0) &&
+        coldStart?.kind === 'needs_mux_install' &&
+        coldStart.canInstallHerdr &&
         !!installHerdrTarget
       const hasPrimaryCta =
         canNew ||
+        readyForDraft ||
         showAddFirstHost ||
         showOpenTmux ||
         showOpenReadiness ||
@@ -3810,6 +3928,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       return (
         <div className="agents-chat-empty">
           <p>{emptyMessageText}</p>
+          {discoveredShellCount > 0 && sessions !== null && missingKind === 'empty_sessions' && (
+            <p className="agents-diag-hint">
+              <span>{t('workbench.coldStart.divertedShells', { n: discoveredShellCount })}</span>
+              <AppLink className="agents-diag-link" href="/t">
+                {t('workbench.coldStart.openTerminals')}
+              </AppLink>
+            </p>
+          )}
           {emptyDiagHint && (
             <p className="agents-diag-hint">
               <span>
@@ -3830,13 +3956,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           {sessions !== null && missingKind === 'empty_sessions' && isFocused && (
             <div className="agents-chat-empty-acts">
               {showAddFirstHost && (
-                <button type="button" className="btn btn-primary" onClick={() => navigate('/hosts/new')}>
+                <button type="button" className="btn btn-primary" onClick={() => navigate('/hosts/new?from=workbench')}>
                   {t('hosts.addFirst')}
                 </button>
               )}
-              {canNew && (
-                <button type="button" className="btn btn-primary" onClick={() => askNewAgent()}>
-                  {t('newAgent.title')}
+              {(canNew || readyForDraft) && (
+                <button type="button" className="btn btn-primary" onClick={() => openDraftTab(g.id)}>
+                  {t('workbench.coldStart.newConvo')}
                 </button>
               )}
               {emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts) && (
@@ -3844,7 +3970,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                   {t('agents.reopenMux')}
                 </button>
               )}
-              {!canNew && emptyKind === 'none' && herdrReadyHosts.length > 0 && (
+              {!canNew && !readyForDraft && emptyKind === 'none' && herdrReadyHosts.length > 0 && (
                 <button
                   type="button"
                   className="btn btn-primary"
@@ -3854,7 +3980,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                   {t('agents.openHerdr')}
                 </button>
               )}
-              {showOpenTmux && (
+              {!readyForDraft && showOpenTmux && (
                 <button
                   type="button"
                   className="btn btn-primary"
@@ -3885,7 +4011,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               <button
                 type="button"
                 className={hasPrimaryCta ? 'btn btn-ghost' : 'btn btn-primary'}
-                onClick={() => navigate('/')}
+                onClick={() => navigate('/hosts')}
               >
                 {t('agents.toHosts')}
               </button>
@@ -4170,7 +4296,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         onFocusCapture={(e) => handleGroupFocusEvent(g.id, e)}
       >
         {!wbOn && idx === 0 && (
-          <button type="button" className="icon-btn" onClick={() => navigate('/')} aria-label={t('term.backToHosts')} title={t('term.backToHosts')}>
+          <button type="button" className="icon-btn" onClick={() => navigate('/hosts')} aria-label={t('term.backToHosts')} title={t('term.backToHosts')}>
             <ChevronLeft size={20} />
           </button>
         )}

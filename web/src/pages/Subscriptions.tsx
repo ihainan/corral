@@ -1059,7 +1059,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
   const onOpenHost = async (hostId: number) => {
     if (openingHostId !== null || busyHost !== null) return
     if (hostId <= 0) {
-      navigate('/')
+      navigate('/hosts')
       return
     }
     setOpeningHostId(hostId)
@@ -1067,7 +1067,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
       const h = await api<Host>('GET', '/api/hosts/' + hostId)
       connect(h)
     } catch {
-      navigate('/')
+      navigate('/hosts')
     } finally {
       setOpeningHostId(null)
     }

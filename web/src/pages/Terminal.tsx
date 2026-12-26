@@ -2936,7 +2936,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   // meanwhile, review cfcc12c — does not go on once its host is read.)
   const reconnectGen = useRef(0)
   const reconnect = async () => {
-    if (!hostIdForReconnect) return navigate('/')
+    if (!hostIdForReconnect) return navigate('/hosts')
     const n = ++reconnectGen.current
     setConnecting(true)
     try {
@@ -3237,7 +3237,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           setNewOpen(true)
         },
       },
-      { label: t('term.backToHosts'), icon: <Server size={16} />, onSelect: () => navigate('/') },
+      { label: t('term.backToHosts'), icon: <Server size={16} />, onSelect: () => navigate('/hosts') },
     ]
   }
   const [newOpen, setNewOpen] = useState(false)
@@ -4261,7 +4261,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
             {autoIn !== null || autoWaiting ? (
               <button className="btn btn-ghost" onClick={stopAuto}>{t('common.cancel')}</button>
             ) : (
-              <button className="btn btn-ghost" onClick={() => navigate('/')}>{t('common.back')}</button>
+              <button className="btn btn-ghost" onClick={() => navigate('/hosts')}>{t('common.back')}</button>
             )}
             {hostIdForReconnect > 0 && (
               <button className="btn btn-primary" onClick={() => { stopAuto(); void reconnect() }}>

@@ -264,6 +264,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		Mode             string `json:"mode"`            // (optional startup --mode for agy: accept-edits|auto|plan)
 		Sandbox          bool   `json:"sandbox"`         // (optional startup --sandbox for agy)
 		Key              string `json:"key"`
+		IntentID         string `json:"intent_id"`
 		ConfirmDuplicate bool   `json:"confirm_duplicate"` // (user confirmed starting another agent despite a recent uncertain launch)
 		InSession        bool   `json:"in_session"`        // (tmux: start the agent in a new window of this tmux session instead of creating another tmux session)
 	}
@@ -311,6 +312,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	if err != nil || !promptOK || (!agentKinds[b.Kind] && !isTerminal) ||
 		(isTerminal && (b.Resume != "" || b.Fork || b.Worktree || b.ParentPane != "" || b.Placement != "" || model != "" || effort != "" || mode != "" || b.Sandbox || b.Prompt != "")) ||
 		!newAgentKey.MatchString(b.Key) ||
+		(b.IntentID != "" && !launchIntentIDRE.MatchString(b.IntentID)) ||
 		(b.ParentPane != "" && !herdrPaneID.MatchString(b.ParentPane)) ||
 		(b.Placement != "" && b.Placement != "workspace" && b.Placement != "split") ||
 		(b.Placement == "split" && b.ParentPane == "") ||
@@ -440,8 +442,14 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	// made closed again where it failed, whoever is still waiting.)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), newAgentWait+30*time.Second)
 	defer cancel()
+	if b.IntentID != "" {
+		s.recordNewAgentIntentBegin(ctx, u.ID, sess, b.IntentID, b.Kind, normDir, devinPrompt)
+	}
 	rec := &recorder{header: http.Header{}}
 	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, forkSrc: forkSrc, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, atImages: atImages, hasAtImages: hasAtImages, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, effort: effort, mode: mode, sandbox: b.Sandbox, key: b.Key, inSession: b.InSession && socket == "", targetTmuxSession: targetTmuxSession}, run)
+	if b.IntentID != "" {
+		s.recordNewAgentIntentFinish(ctx, u.ID, sess, b.IntentID, run, rec.status, rec.body.Bytes(), devinPrompt != "")
+	}
 	clientLost := r.Context().Err() != nil
 	s.newAgents.finishRun(key, who, run, rec.status, rec.body.Bytes(), clientLost)
 	for k, v := range rec.header {

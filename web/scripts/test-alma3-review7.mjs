@@ -161,6 +161,7 @@ const patchedNewAgent = readSrc('../src/terminal/newAgent.tsx')
   .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const { pickInstallHerdrTarget } = globalThis.__r7AccessHint;\n')
   .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
   .replace(/^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m, 'const { resolveInitialAgentSession } = globalThis.__r7PaletteLogic;\n')
+  .replace(/^import \{[^}]*\} from '\.\/draftTabPolicy'\r?\n/m, `import { getCliDraftCapabilities, resetHighRiskPermissionOnContextChange, resolveLaunchButtonCopyKey, resolveLaunchIntentRecoveryUi } from '${transpileDataUrl(readSrc('../src/terminal/draftTabPolicy.ts'))}';\n`)
 
 const newAgentMod = await import(transpileDataUrl(patchedNewAgent, true))
 

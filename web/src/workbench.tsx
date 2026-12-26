@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bot, Command, Film, Gauge, KeyRound, LogOut, Server, Settings, SquareSlash, SquareTerminal } from 'lucide-react'
+import { Bot, Command, Film, Gauge, LogOut, Server, Settings, SquareSlash, SquareTerminal } from 'lucide-react'
 import { openPalette, PALETTE_ARIA_KEY, PALETTE_IS_MAC, PALETTE_KEY } from './palette'
 import { signOut, useSession } from './app'
 import { joinClause, t } from './i18n'
@@ -12,7 +12,8 @@ import { dedupeRowSubtitle } from './terminal/tmuxRow'
 import { AgentIcon } from './terminal/agentIcons'
 import { MenuLayer, useToast, type MenuItem } from './components/ui'
 import { Avatar } from './components/Avatar'
-import { getPrefs } from './prefs'
+import { getPrefs, usePrefs } from './prefs'
+import { primaryNavHref } from './routePolicy'
 import { modalShown } from './shown'
 import { onMac, railKeyName, RAIL_KEYS, takenFromTerminal } from './terminal/pageKeys'
 import { decideRailKey, RAIL_HOLD_MS, railHoldTransition } from './terminal/railKeys'
@@ -82,6 +83,7 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
   const { me, setMe, boot } = useSession()
   const toast = useToast()
   const path = usePath()
+  const prefs = usePrefs()
   // (Read where the page is: the Shell polls for its pages, the agents page and
   // the tabs read the sessions themselves — the rail only shows the count.)
   const waiting = useWaitingCount(false)
@@ -187,11 +189,10 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
     }
   }, [shown, toast])
   const items: { key: RailKey; href: string; label: string; icon: ReactNode }[] = [
-    { key: 'agents', href: '/agents', label: t('nav.agents'), icon: <Bot size={19} strokeWidth={1.75} /> },
+    { key: 'agents', href: primaryNavHref('agents', prefs.defaultHome), label: t('nav.agents'), icon: <Bot size={19} strokeWidth={1.75} /> },
     // (The terminals' page, apart from the agents' since 11-24: the terminal last in front there.)
     { key: 'terminals', href: '/t', label: t('nav.terminals'), icon: <SquareTerminal size={19} strokeWidth={1.75} /> },
-    { key: 'hosts', href: '/', label: t('nav.hosts'), icon: <Server size={19} strokeWidth={1.75} /> },
-    { key: 'keys', href: '/keys', label: t('nav.keys'), icon: <KeyRound size={19} strokeWidth={1.75} /> },
+    { key: 'hosts', href: '/hosts', label: t('nav.hosts'), icon: <Server size={19} strokeWidth={1.75} /> },
     ...(boot.recordings ? [{ key: 'recordings' as const, href: '/recordings', label: t('nav.recordings'), icon: <Film size={19} strokeWidth={1.75} /> }] : []),
   ]
   const n = waiting.n ?? 0

@@ -2439,6 +2439,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
   const ttId = useId()
   const fsId = useId()
   const clipId = useId()
+  const defaultHomeId = useId()
 
   const stepFont = (d: number) => setPrefs({ fontSize: Math.min(FONT_MAX, Math.max(FONT_MIN, prefs.fontSize + d)) })
 
@@ -2600,7 +2601,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                   onClick={() => {
                     setPrefs({ onboardingDismissed: false })
                     onClose?.()
-                    navigate('/?guide=1')
+                    navigate('/hosts?guide=1')
                   }}
                 >
                   <span className="setting-row-ic" aria-hidden="true"><BookOpen {...ROW_ICON} /></span>
@@ -2679,6 +2680,14 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                   onChange={(v) => {
                     if (v !== lang) onRequestLang(v)
                   }}
+                />
+              </Setting>
+              <Setting label={t('settings.defaultHome')} hint={t('settings.defaultHomeHint')} icon={<Bot {...ROW_ICON} />} id={defaultHomeId} itemId="defaultHome" wide>
+                <Seg
+                  labelledBy={defaultHomeId}
+                  value={prefs.defaultHome}
+                  options={[['agents', t('settings.defaultHomeAgents')], ['hosts', t('settings.defaultHomeHosts')]]}
+                  onChange={(v) => setPrefs({ defaultHome: v })}
                 />
               </Setting>
             </div>

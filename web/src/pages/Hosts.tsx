@@ -93,7 +93,7 @@ type RowMenuState = {
   sheet: boolean
 }
 
-export function HostsPage() {
+export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}) {
   const prefs = usePrefs()
   const prefsSynced = usePrefsConfirmed()
   const [hosts, setHosts] = useState<Host[] | null>(null)
@@ -111,19 +111,31 @@ export function HostsPage() {
     () => typeof location !== 'undefined' && new URLSearchParams(location.search).get('guide') === '1',
   )
   const [onboardingInstallHost, setOnboardingInstallHost] = useState<Host | null>(null)
-  const [sectionTab, setSectionTab] = useState<'hosts' | 'keys'>(() =>
-    typeof location !== 'undefined' && new URLSearchParams(location.search).get('tab') === 'keys' ? 'keys' : 'hosts',
-  )
+  const [sectionTab, setSectionTab] = useState<'hosts' | 'keys'>(() => {
+    if (initialTab === 'keys') return 'keys'
+    if (typeof location !== 'undefined' && (location.pathname === '/keys' || new URLSearchParams(location.search).get('tab') === 'keys')) {
+      return 'keys'
+    }
+    return 'hosts'
+  })
   useEffect(() => {
     const syncTab = () => {
-      const next = new URLSearchParams(location.search).get('tab') === 'keys' ? 'keys' : 'hosts'
+      const next =
+        location.pathname === '/keys' || new URLSearchParams(location.search).get('tab') === 'keys' ? 'keys' : 'hosts'
       setSectionTab(next)
     }
     return onNavigate(syncTab)
   }, [])
+  useEffect(() => {
+    if (initialTab === 'keys') setSectionTab('keys')
+  }, [initialTab])
   const switchSectionTab = (next: 'hosts' | 'keys') => {
     setSectionTab(next)
     if (typeof window !== 'undefined') {
+      if (location.pathname === '/keys' && next === 'hosts') {
+        navigate('/hosts')
+        return
+      }
       const u = new URL(location.href)
       if (next === 'keys') u.searchParams.set('tab', 'keys')
       else u.searchParams.delete('tab')
