@@ -728,6 +728,15 @@ html.has-corrald-banner .term-bar { padding-top: 0; }
   padding: 8px max(8px, env(safe-area-inset-right, 0px)) 8px max(8px, env(safe-area-inset-left, 0px));
   background: var(--term-chrome); border-top: 1px solid var(--term-line);
 }
+.composer.is-exited-empty {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  min-height: 0;
+}
+.composer.is-exited-empty > .composer-box {
+  display: none;
+}
 .composer-box { background: var(--term-key); border-radius: var(--r-lg); display: flex; flex-direction: column; }
 /* (Framed by a hairline a step stronger than the page's, lifted a little: the
    one place to type. Taking the focus, its frame darkens — not a blue frame
@@ -5411,7 +5420,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   .new-agent-model-trigger,
   .new-agent-effort-trigger { height: 44px; }
   .new-agent-field-head { min-height: 28px; }
-  .new-agent-label-link::after { content: ''; position: absolute; inset: -12px -6px; }
+  .new-agent-label-link::after { content: ''; position: absolute; inset: -14px -6px; }
   .new-agent-model-refresh::after { content: ''; position: absolute; inset: -12px; }
   .new-agent-start-kbd { display: none; }
   .dir-picker-list, .wt-picker-list { max-height: min(50vh, 380px); }
@@ -9037,6 +9046,11 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   border-color: var(--accent);
   background: var(--term-bg);
 }
+.new-agent-draft-ctx .new-agent-dir-box.is-invalid,
+.new-agent-draft-ctx .new-agent-dir-box.is-invalid:hover,
+.new-agent-draft-ctx .new-agent-dir-box.is-invalid:focus-within {
+  border-color: var(--danger);
+}
 .new-agent-draft-ctx-wt .check {
   min-height: var(--h-input);
   font-size: var(--fs-note);
@@ -9056,7 +9070,7 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 /* Compact inline capsule switcher for agent brands inside Draft Tab */
 .new-agent.is-draft-tab .new-agent-kinds {
   display: inline-flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   align-self: flex-start;
   width: auto;
@@ -9071,7 +9085,7 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   background: var(--term-chrome);
 }
 .new-agent.is-draft-tab .new-agent-kinds button {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   flex-direction: row;
   width: auto;
   min-width: 0;
@@ -9108,16 +9122,53 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   width: 16px;
   height: 16px;
 }
-@media (max-width: 600px) {
-  .new-agent.is-draft-tab .new-agent-kinds button {
-    padding: 0 8px;
-  }
-}
 @media (pointer: coarse) {
   .new-agent.is-draft-tab .new-agent-kinds button {
     min-height: 44px;
     height: auto;
     padding: 6px 12px;
+  }
+}
+@container new-agent (max-width: 600px) {
+  .new-agent.is-draft-tab .new-agent-kinds {
+    gap: 2px;
+  }
+  .new-agent.is-draft-tab .new-agent-kinds button {
+    padding-inline: 6px;
+    gap: 4px;
+  }
+}
+@container new-agent (max-width: 459.98px) {
+  .new-agent.is-draft-tab .new-agent-kinds {
+    display: grid;
+    width: 100%;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+  }
+  .new-agent.is-draft-tab .new-agent-kinds[data-count='5'] {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .new-agent.is-draft-tab .new-agent-kinds[data-count='5'] button {
+    grid-column: span 2;
+  }
+  .new-agent.is-draft-tab .new-agent-kinds[data-count='5'] button:nth-child(n + 4) {
+    grid-column: span 3;
+  }
+  .new-agent.is-draft-tab .new-agent-kinds[data-count='4'],
+  .new-agent.is-draft-tab .new-agent-kinds[data-count='2'] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .new-agent.is-draft-tab .new-agent-kinds[data-count='1'] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .new-agent.is-draft-tab .new-agent-kinds button {
+    width: 100%;
+    justify-content: center;
+    padding-inline: 6px;
+    gap: 4px;
+  }
+  .new-agent.is-draft-tab .new-agent-model-origin {
+    display: none;
   }
 }
 /* Primary task input canvas (sole visual hero inside Draft Tab) */
@@ -9138,6 +9189,11 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 .new-agent-draft-composer:focus-within {
   border-color: var(--accent);
   box-shadow: var(--focus), 0 2px 8px rgba(15, 18, 24, 0.04);
+}
+.term-root.dark .new-agent-draft-composer:focus-within,
+.term-vars.dark .new-agent-draft-composer:focus-within {
+  border-color: var(--accent);
+  box-shadow: var(--focus), 0 2px 10px rgba(0, 0, 0, 0.24);
 }
 .new-agent-draft-input {
   width: 100%;
@@ -9185,6 +9241,19 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
     flex: 1 0 100%;
   }
 }
+@container new-agent (max-width: 560px) {
+  .new-agent-draft-toolbar {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+  }
+  .new-agent-draft-triggers {
+    flex: 1 0 100%;
+  }
+  .new-agent-perm-inline {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
 @media (max-height: 520px) {
   .new-agent-draft-body {
     padding: 8px 16px 8px;
@@ -9225,8 +9294,7 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   max-width: 100%;
   gap: 4px;
 }
-.new-agent.is-draft-tab .new-agent-model-row,
-.new-agent.is-draft-tab .new-agent-model-row.has-effort {
+.new-agent.is-draft-tab .new-agent-model-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -9234,6 +9302,9 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   width: auto;
   max-width: 100%;
   min-width: 0;
+}
+.new-agent.is-draft-tab .new-agent-model-row.has-effort {
+  flex-wrap: nowrap;
 }
 .new-agent.is-draft-tab .new-agent-model-val,
 .new-agent.is-draft-tab .new-agent-effort-val {
@@ -9340,6 +9411,8 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   }
 }
 .new-agent-perm-inline {
+  min-width: 0;
+  max-width: 100%;
   font-size: var(--fs-note);
   line-height: var(--lh-note);
   color: var(--term-fg-3);
@@ -9380,6 +9453,13 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   align-items: center;
   gap: 6px;
   margin-left: auto;
+}
+.new-agent-draft-actions.dialog-actions {
+  position: sticky;
+  bottom: 0;
+  margin-top: 0;
+  padding: 0;
+  border: 0;
 }
 /* Iconic circular up-arrow Launch Button (30px desktop, 32px + 44px ::after hit area on touch) */
 .new-agent-launch-circle {
@@ -9440,7 +9520,9 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   .new-agent-launch-circle::after {
     content: '';
     position: absolute;
-    inset: -6px;
+    inset: -7px;
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 /* History tab inside draft pane: full-bleed split without duplicate modal chrome */

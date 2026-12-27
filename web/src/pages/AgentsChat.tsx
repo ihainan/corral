@@ -9161,122 +9161,6 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     if (!onReviveEntry) return
     void onReviveEntry(cur, { boundAgent: convo.bind?.agent, boundSession: convo.bind?.session })
   }, [onReviveEntry, cur, convo.bind?.agent, convo.bind?.session])
-  const composer = pi ? (
-    <div className="composer is-readonly">
-      <div className="composer-readonly" role="note">
-        <span className="composer-readonly-text">{t('convo.piReadOnly')}</span>
-        <button type="button" className="btn btn-ghost composer-readonly-btn" onClick={openTerminal}>
-          {t('convo.openTerminal')}
-        </button>
-      </div>
-    </div>
-  ) : (
-    <ComposerBox
-      controllerRef={composerRef}
-      sid={sid}
-      hostId={cur.s.host_id}
-      curKey={cur.key}
-      curPane={cur.pane}
-      boundPane={convo.bind?.pane}
-      tabId={tabId}
-      baseKey={baseKey}
-      draftKey={draftKey}
-      bindKey={bindKey}
-      userId={me?.id}
-      completionAgent={row?.a.agent ?? convo.bind?.agent ?? (agy ? 'agy' : codex ? 'codex' : 'claude')}
-      completionPane={herdr ? cur.pane : convo.bind?.pane}
-      cwd={row?.a.cwd}
-      active={active}
-      kActive={kActive}
-      herdr={herdr}
-      pi={pi}
-      codex={codex}
-      agy={agy}
-      notClaude={notClaude}
-      working={working}
-      agentStatus={agent?.status}
-      waits={waits}
-      answered={answered}
-      askHides={askHides}
-      panelOpen={panelOpen}
-      composerDisabled={composerDisabled}
-      composerBlock={composerBlock}
-      blocked={blocked}
-      blockedBannerActions={blockedBannerActions}
-      shutting={shutting}
-      standaloneExited={!!cur.s.standalone_exited}
-      onReviveExited={curRevivePlan && onReviveEntry ? handleReviveCur : undefined}
-      revivingExited={curReviving}
-      canPress={canPress}
-      sending={sending}
-      sentAt={sentAt}
-      interruptDisabled={interruptDisabled}
-      stopNote={stopNote}
-      steers={steers}
-      to={to}
-      suggestion={suggestion}
-      hasQueuedMine={!!convo.queued?.some((q) => !q.note)}
-      canHostHistory={canHostHistory}
-      hostHistoryOpen={hostHistory}
-      isTouch={isTouch}
-      composerEnter={composerEnter}
-      enterKey={enterKey}
-      modEnter={modEnter}
-      sendKey={sendKey}
-      sendNowKey={sendNowKey}
-      sessionHistory={sessionHistory}
-      claudeCard={claudeCard}
-      hideClaudeCard={hideClaudeCard}
-      convoBindAgent={convo.bind?.agent}
-      pressBody={pressBody}
-      showDraftCard={showDraftCard}
-      showSurveyCard={showSurveyCard}
-      showTrustCard={showTrustCard}
-      activeBlocker={activeBlocker}
-      draftActionBusy={draftActionBusy}
-      draftCardError={draftCardError}
-      showInlineLive={showInlineLive}
-      showBlockerTerminal={showBlockerTerminal}
-      onInteract={onInteract}
-      onToast={toast}
-      onSend={sendFromComposer}
-      onPress={press}
-      onOpenTerminal={openTerminal}
-      onCloseDialog={closeDialog}
-      onSetBlockerMode={(targetMode) => setBlocker((cur) => (cur && cur.bind === bindKey ? { ...cur, mode: targetMode } : cur))}
-      onOpenLive={() => setLiveOf(bindKey)}
-      onCloseInlineLive={() => setLiveOf(null)}
-      onDismissBlocker={dismissBlocker}
-      onPanelSettled={() => {
-        convo.refresh()
-        readSessionsNow()
-      }}
-      onLiveSettled={() => {
-        convo.refresh()
-        readSessionsNow()
-        checkBlockerNow.current?.()
-      }}
-      onBlockerScreenObs={(b) =>
-        applyBlockerObs({
-          waits: liveUiNow.current.waits,
-          panelOpen: liveUiNow.current.panelOpen,
-          agentStatus: agentStatusNow.current,
-          logAdvanced: !!activeBlockerNow.current && endSeqNow.current > activeBlockerNow.current.openedEndSeq,
-          screenChecked: true,
-          screenBlocker: b ?? { code: '' },
-        })
-      }
-      onActOnDraft={actOnDraft}
-      onClearDraftAndSend={clearDraftAndSend}
-      onDismissAgySurvey={dismissAgySurvey}
-      onSubmitAgyTrust={submitAgyTrust}
-      onHostHistoryOpenChange={setHostHistory}
-      onOpenAttachment={(a) => (a.image ? (setViewSet(null), setViewing(a.path)) : setFilesAt(a.path))}
-      onUploadingChange={onUploadingChange}
-      onHasActiveUploadChange={setHasActiveUpload}
-      onHasHistoryOnlyDraftChange={setHasHistoryOnlyDraft}
-    />
-  )
 
   // Closing one: its herdr pane, asked first (what runs there ends; its
   // conversation stays on the host, to be taken up again in a terminal).
@@ -10361,6 +10245,123 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     !hasVisibleDraft &&
     !hasActiveUpload &&
     !askNode
+  const composer = pi ? (
+    <div className="composer is-readonly">
+      <div className="composer-readonly" role="note">
+        <span className="composer-readonly-text">{t('convo.piReadOnly')}</span>
+        <button type="button" className="btn btn-ghost composer-readonly-btn" onClick={openTerminal}>
+          {t('convo.openTerminal')}
+        </button>
+      </div>
+    </div>
+  ) : (
+    <ComposerBox
+      controllerRef={composerRef}
+      sid={sid}
+      hostId={cur.s.host_id}
+      curKey={cur.key}
+      curPane={cur.pane}
+      boundPane={convo.bind?.pane}
+      tabId={tabId}
+      baseKey={baseKey}
+      draftKey={draftKey}
+      bindKey={bindKey}
+      userId={me?.id}
+      completionAgent={row?.a.agent ?? convo.bind?.agent ?? (agy ? 'agy' : codex ? 'codex' : 'claude')}
+      completionPane={herdr ? cur.pane : convo.bind?.pane}
+      cwd={row?.a.cwd}
+      active={active}
+      kActive={kActive}
+      herdr={herdr}
+      pi={pi}
+      codex={codex}
+      agy={agy}
+      notClaude={notClaude}
+      working={working}
+      agentStatus={agent?.status}
+      waits={waits}
+      answered={answered}
+      askHides={askHides}
+      exitedEmptyHides={hideDuplicateExitedComposer}
+      panelOpen={panelOpen}
+      composerDisabled={composerDisabled}
+      composerBlock={composerBlock}
+      blocked={blocked}
+      blockedBannerActions={blockedBannerActions}
+      shutting={shutting}
+      standaloneExited={!!cur.s.standalone_exited}
+      onReviveExited={curRevivePlan && onReviveEntry ? handleReviveCur : undefined}
+      revivingExited={curReviving}
+      canPress={canPress}
+      sending={sending}
+      sentAt={sentAt}
+      interruptDisabled={interruptDisabled}
+      stopNote={stopNote}
+      steers={steers}
+      to={to}
+      suggestion={suggestion}
+      hasQueuedMine={!!convo.queued?.some((q) => !q.note)}
+      canHostHistory={canHostHistory}
+      hostHistoryOpen={hostHistory}
+      isTouch={isTouch}
+      composerEnter={composerEnter}
+      enterKey={enterKey}
+      modEnter={modEnter}
+      sendKey={sendKey}
+      sendNowKey={sendNowKey}
+      sessionHistory={sessionHistory}
+      claudeCard={claudeCard}
+      hideClaudeCard={hideClaudeCard}
+      convoBindAgent={convo.bind?.agent}
+      pressBody={pressBody}
+      showDraftCard={showDraftCard}
+      showSurveyCard={showSurveyCard}
+      showTrustCard={showTrustCard}
+      activeBlocker={activeBlocker}
+      draftActionBusy={draftActionBusy}
+      draftCardError={draftCardError}
+      showInlineLive={showInlineLive}
+      showBlockerTerminal={showBlockerTerminal}
+      onInteract={onInteract}
+      onToast={toast}
+      onSend={sendFromComposer}
+      onPress={press}
+      onOpenTerminal={openTerminal}
+      onCloseDialog={closeDialog}
+      onSetBlockerMode={(targetMode) => setBlocker((cur) => (cur && cur.bind === bindKey ? { ...cur, mode: targetMode } : cur))}
+      onOpenLive={() => setLiveOf(bindKey)}
+      onCloseInlineLive={() => setLiveOf(null)}
+      onDismissBlocker={dismissBlocker}
+      onPanelSettled={() => {
+        convo.refresh()
+        readSessionsNow()
+      }}
+      onLiveSettled={() => {
+        convo.refresh()
+        readSessionsNow()
+        checkBlockerNow.current?.()
+      }}
+      onBlockerScreenObs={(b) =>
+        applyBlockerObs({
+          waits: liveUiNow.current.waits,
+          panelOpen: liveUiNow.current.panelOpen,
+          agentStatus: agentStatusNow.current,
+          logAdvanced: !!activeBlockerNow.current && endSeqNow.current > activeBlockerNow.current.openedEndSeq,
+          screenChecked: true,
+          screenBlocker: b ?? { code: '' },
+        })
+      }
+      onActOnDraft={actOnDraft}
+      onClearDraftAndSend={clearDraftAndSend}
+      onDismissAgySurvey={dismissAgySurvey}
+      onSubmitAgyTrust={submitAgyTrust}
+      onHostHistoryOpenChange={setHostHistory}
+      onOpenAttachment={(a) => (a.image ? (setViewSet(null), setViewing(a.path)) : setFilesAt(a.path))}
+      onUploadingChange={onUploadingChange}
+      onHasActiveUploadChange={setHasActiveUpload}
+      onHasHistoryOnlyDraftChange={setHasHistoryOnlyDraft}
+    />
+  )
   return (
     <div
       className="agents-chat-drop"
@@ -10470,7 +10471,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       viewOf={cur.s.persistence === 'herdr' ? cur.key : undefined}
       onLook={liveFor(convo.bind?.agent) && convo.bind ? () => setLiveOf(bindKey) : undefined}
       onCopied={stableCopied}
-      composer={hideDuplicateExitedComposer ? null : composer}
+      composer={composer}
       readOnly={pi}
       onRevive={curRevivePlan && onReviveEntry ? handleReviveCur : undefined}
       reviving={curReviving}
@@ -10777,6 +10778,7 @@ interface ComposerBoxProps {
   waits: boolean
   answered: boolean
   askHides: boolean
+  exitedEmptyHides?: boolean
   panelOpen: boolean
   composerDisabled: boolean
   composerBlock: ReturnType<typeof resolveComposerBlockState>
@@ -10872,6 +10874,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     waits,
     answered,
     askHides,
+    exitedEmptyHides,
     panelOpen,
     composerDisabled,
     composerBlock,
@@ -11464,9 +11467,22 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
         (askHides ? ' is-asked' : '') +
         (panelOpen ? ' is-paneled' : '') +
         (composerDisabled && !askHides ? ' is-disabled' : '') +
-        (composerDisabled && !askHides && !draft.trim() && !up ? ' is-empty-draft' : '')
+        (composerDisabled && !askHides && !draft.trim() && !up ? ' is-empty-draft' : '') +
+        (exitedEmptyHides && !panelOpen && !showInlineLive ? ' is-exited-empty' : '')
       }
     >
+      {hostHistoryOpen && canHostHistory && (
+        <HostHistoryDialog
+          sid={sid}
+          cwd={cwd}
+          agent={agy ? 'agy' : 'claude'}
+          onPick={(h) => {
+            onHostHistoryOpenChange(false)
+            putBack(h)
+          }}
+          onClose={() => onHostHistoryOpenChange(false)}
+        />
+      )}
       {claudeCard.card && !hideClaudeCard && (
         <CardNotice
           card={claudeCard.card}
@@ -11789,18 +11805,6 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
             <SquareSlash size={18} />
           </button>
           </span>
-          {hostHistoryOpen && canHostHistory && (
-            <HostHistoryDialog
-              sid={sid}
-              cwd={cwd}
-              agent={agy ? 'agy' : 'claude'}
-              onPick={(h) => {
-                onHostHistoryOpenChange(false)
-                putBack(h)
-              }}
-              onClose={() => onHostHistoryOpenChange(false)}
-            />
-          )}
           <input
             ref={fileRef}
             type="file"

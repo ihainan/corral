@@ -5254,7 +5254,7 @@ export function NewAgentDialog({
                       setFirst(normalizeSendText(e.target.value))
                     }}
                   />
-                  <div className="new-agent-draft-toolbar dialog-actions">
+                  <div className="new-agent-draft-toolbar">
                     <div className="new-agent-draft-triggers">
                       {modelField}
                       {kind === 'agy' ? (
@@ -5290,7 +5290,7 @@ export function NewAgentDialog({
                         <span>{t('newAgent.more')}</span>
                       </button>
                     </div>
-                    <div className="new-agent-draft-actions">
+                    <div className="new-agent-draft-actions dialog-actions">
                       {tab === 'new' && !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession && (
                         <kbd className="new-agent-start-kbd" aria-hidden="true">↵</kbd>
                       )}

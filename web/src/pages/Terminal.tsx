@@ -2070,13 +2070,13 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     const scheme = termScheme()
     term.options.theme = scheme.theme
     syncSchemeRef.current()
-    // Menus and dialogs opened over the terminal follow the app's own chrome theme
-    // rather than the terminal canvas palette — active tab only (11-14).
+    // Menus and dialogs opened over the terminal follow the terminal canvas theme
+    // while outer chrome (rail, tab bar, status bar) follows the app UI theme.
     if (activeRef.current) {
       const desktopBar = !isTouch && window.matchMedia('(pointer: fine)').matches
       const darkUi = isDark()
       setChromeColor(desktopBar ? (darkUi ? '#15181d' : '#f6f7f9') : (darkUi ? '#0f1115' : '#ffffff'))
-      document.documentElement.classList.toggle('term-dark', darkUi)
+      document.documentElement.classList.toggle('term-dark', scheme.dark)
     }
     // Through the follow check: while another viewer's size is shown the grid
     // stays at that size (only its scale changes).
@@ -2104,7 +2104,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     const desktopBar = !isTouch && window.matchMedia('(pointer: fine)').matches
     const darkUi = isDark()
     setChromeColor(desktopBar ? (darkUi ? '#15181d' : '#f6f7f9') : (darkUi ? '#0f1115' : '#ffffff'))
-    document.documentElement.classList.toggle('term-dark', darkUi)
+    document.documentElement.classList.toggle('term-dark', termScheme().dark)
     safeFitRef.current()
     // (Not under a dialog of this tab's, drawn again and focused just before.)
     if (!isTouch && !document.querySelector('[aria-modal="true"]')) termRef.current?.focus()
