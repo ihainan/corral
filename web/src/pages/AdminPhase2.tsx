@@ -37,6 +37,11 @@ import {
   whenText,
 } from './pageText'
 
+function formatUserAuditAction(action: string): string {
+  if (/^host[_.-]?observer\b/i.test(action.trim())) return t('admin.audit.hostObserver')
+  return auditAction(action)
+}
+
 // F. Delete user confirmation dialog (requires typing exact username).
 
 export function DeleteUserDialog({
@@ -1003,7 +1008,7 @@ export function UserDetailAside({
                   return (
                     <li key={e.id} className="admin-aside-audit-item">
                       <div className="admin-aside-audit-top">
-                        <span className="admin-aside-audit-act">{auditAction(e.action)}</span>
+                        <span className="admin-aside-audit-act">{formatUserAuditAction(e.action)}</span>
                         <span className="tnum desk-dim" title={formatDateTime(e.ts * 1000)}>
                           {whenText(e.ts)}
                         </span>
@@ -1322,7 +1327,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
                       return (
                         <tr key={e.id}>
                           <td className="tnum desk-dim" title={formatDateTime(e.ts * 1000)}>{shortDateTime(e.ts)}</td>
-                          <td title={e.action}>{auditAction(e.action)}</td>
+                          <td title={`${formatUserAuditAction(e.action)} (${e.action})`}>{formatUserAuditAction(e.action)}</td>
                           <td title={[e.target, ...auditDetail(e.detail, true)].filter(Boolean).join('\n')}>
                             {[target, det.join(' · ')].filter(Boolean).join(' · ') || '—'}
                           </td>
@@ -1339,7 +1344,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
                     return (
                       <li className="admin-card" key={e.id}>
                         <div className="admin-card-top">
-                          <span className="admin-card-title">{auditAction(e.action)}</span>
+                          <span className="admin-card-title">{formatUserAuditAction(e.action)}</span>
                           <span className="tnum desk-dim">{shortDateTime(e.ts)}</span>
                         </div>
                         <dl className="admin-card-meta">

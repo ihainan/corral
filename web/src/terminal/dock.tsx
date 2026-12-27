@@ -2,7 +2,7 @@
 // demand with 3 core workbench tabs (Changes 3-scope diff [turn|work|base],
 // Files with directory pinning, and Side-by-Side Terminal) plus Info overview.
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
-import { ChevronRight, Eye, FolderOpen, GitCompareArrows, Info, Maximize2, Minimize2, Pin, PinOff, SquareTerminal, X } from 'lucide-react'
+import { ChevronRight, Eye, FolderOpen, GitCompareArrows, Info, Maximize2, Minimize2, Pin, PinOff, RotateCw, SquareTerminal, X } from 'lucide-react'
 import { api } from '../api'
 import { t } from '../i18n'
 import { isDark, refreshChromeColor, usePrefs } from '../prefs'
@@ -396,58 +396,69 @@ function DockChanges({
   }, [of, scope, c])
 
   const shownBase = base ?? start?.base ?? c.read?.base
-  const loading = scope !== 'turn' && !c.read && !c.error
-  const subText =
+  const diffAdd = scope === 'turn' ? (turnEdits?.add ?? 0) : c.add
+  const diffDel = scope === 'turn' ? (turnEdits?.del ?? 0) : c.del
+  const hasDiffCounts = scope === 'turn' ? Boolean(turnEdits && turnEdits.files.length > 0) : Boolean(c.read?.repo && c.files.length > 0)
+  const turnSummaryTitle =
     scope === 'turn'
       ? turnEdits
         ? t('gch.scopeTurnSummary', { n: turnEdits.totalFiles })
         : t('gch.scopeTurnEmpty')
-      : loading
-        ? t('common.loading')
-        : c.sub ?? (c.root || '')
+      : c.sub ?? (c.root || '')
 
   return (
     <>
-      <div className="convo-tray-bar">
-        <span className="convo-tray-sub" title={c.root || undefined}>
-          {subText}
-        </span>
-        {scope !== 'turn' && (
-          <button type="button" className="link-btn" onClick={c.reload}>
-            {t('preview.reload')}
-          </button>
-        )}
-      </div>
-      <div className="convo-tray-scopes" role="tablist" aria-label={t('gch.title')}>
-        <button
-          type="button"
-          role="tab"
-          className={'convo-tray-scope-btn' + (scope === 'turn' ? ' is-on' : '')}
-          aria-selected={scope === 'turn'}
-          onClick={() => setScope('turn')}
-        >
-          {t('gch.scopeTurn')}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          className={'convo-tray-scope-btn' + (scope === 'work' ? ' is-on' : '')}
-          aria-selected={scope === 'work'}
-          onClick={() => setScope('work')}
-        >
-          {t('gch.scopeWork')}
-        </button>
-        {shownBase && (
+      <div className="convo-tray-scopes" title={turnSummaryTitle || undefined}>
+        <div className="convo-tray-scope-seg" role="tablist" aria-label={t('gch.title')}>
           <button
             type="button"
             role="tab"
-            className={'convo-tray-scope-btn' + (scope === 'base' ? ' is-on' : '')}
-            aria-selected={scope === 'base'}
-            onClick={() => setScope('base')}
+            className={'convo-tray-scope-btn' + (scope === 'turn' ? ' is-on' : '')}
+            aria-selected={scope === 'turn'}
+            onClick={() => setScope('turn')}
           >
-            {t('card.vsBase', { base: shownBase })}
+            {t('gch.scopeTurn')}
           </button>
-        )}
+          <button
+            type="button"
+            role="tab"
+            className={'convo-tray-scope-btn' + (scope === 'work' ? ' is-on' : '')}
+            aria-selected={scope === 'work'}
+            onClick={() => setScope('work')}
+          >
+            {t('gch.scopeWork')}
+          </button>
+          {shownBase && (
+            <button
+              type="button"
+              role="tab"
+              className={'convo-tray-scope-btn' + (scope === 'base' ? ' is-on' : '')}
+              aria-selected={scope === 'base'}
+              onClick={() => setScope('base')}
+            >
+              {t('card.vsBase', { base: shownBase })}
+            </button>
+          )}
+        </div>
+        <div className="convo-tray-scope-trail">
+          {hasDiffCounts && (
+            <span className="gch-counts convo-tray-scope-counts">
+              <span className="gch-add">+{diffAdd}</span>{' '}
+              <span className="gch-del">−{diffDel}</span>
+            </span>
+          )}
+          {scope !== 'turn' && (
+            <button
+              type="button"
+              className="icon-btn convo-tray-reload-btn"
+              onClick={c.reload}
+              aria-label={t('preview.reload')}
+              title={t('preview.reload')}
+            >
+              <RotateCw size={13} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          )}
+        </div>
       </div>
       {scope === 'turn' ? (
         <div className={'gch term-vars ' + (isDark() ? 'dark' : 'light') + ' is-docked'}>
@@ -455,13 +466,6 @@ function DockChanges({
             <p className="gch-note">{t('gch.scopeTurnEmpty')}</p>
           ) : (
             <>
-              <div className="gch-bar">
-                <span className="gch-what">{t('gch.scopeTurnSummary', { n: turnEdits.totalFiles })}</span>
-                <span className="gch-counts">
-                  <span className="gch-add">+{turnEdits.add}</span>{' '}
-                  <span className="gch-del">−{turnEdits.del}</span>
-                </span>
-              </div>
               {turnEdits.files.map((f) => {
                 const isOpen = turnOpen[f.path] ?? (turnEdits.files.length <= 5)
                 const slash = f.path.lastIndexOf('/')

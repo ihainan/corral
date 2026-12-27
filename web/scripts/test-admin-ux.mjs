@@ -209,7 +209,7 @@ const settingsNav = await import(settingsNavUrl)
 // 3. Responsive CSS & touch targets >= 44px & .seg width: auto fixes.
 {
   const css = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
-  assert.ok(css.includes('.seg { display: inline-flex; padding: 2px; gap: 2px; border-radius: var(--r); background: var(--bg-subtle); box-shadow: inset 0 0 0 1px var(--line); width: 100%; max-width: 100%; }'), 'global .seg default width: 100% preserved')
+  assert.ok(css.includes('.seg { display: inline-flex; padding: 2px; gap: 2px; border-radius: var(--r-sm); background: var(--bg-seg-track); border: 1px solid var(--line); width: 100%; max-width: 100%; }'), 'global .seg default width: 100% and recessed track preserved')
   assert.ok(css.includes('.admin-security-seg { flex: none; width: auto; align-self: center; }'), 'security policy .seg sets width: auto on desktop/tablet')
   assert.ok(css.includes('.admin-security-seg { align-self: stretch; display: flex; width: 100%; }'), 'security policy .seg stretches full width below 760px')
   assert.ok(css.includes('.admin-sys-seg { flex: none; width: auto; }'), 'system settings .seg sets width: auto on desktop/tablet')

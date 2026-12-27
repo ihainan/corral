@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { ShieldAlert, ShieldCheck } from 'lucide-react'
 import { t } from '../i18n'
-import { Dialog } from './ui'
+import { CopyButton, Dialog } from './ui'
 
 export interface HostKeyConfirmProps {
   mode: 'first' | 'changed'
@@ -44,15 +44,23 @@ export function HostKeyConfirmBody({
   return (
     <>
       <p className="lead">{t(isFirst ? 'hostkey.firstBody' : 'hostkey.body', { name: hostName })}</p>
-      <dl className="hostkey-compare">
+      <dl className="hostkey-compare hostkey-fp-list">
         {!isFirst && expected && (
-          <>
+          <div className="hostkey-fp-box">
             <dt>{t('hostkey.expected')}</dt>
-            <dd className="mono">{expected}</dd>
-          </>
+            <dd className="hostkey-fp-row">
+              <code className="mono hostkey-fp-val">{expected}</code>
+              <CopyButton text={expected} />
+            </dd>
+          </div>
         )}
-        <dt>{t(isFirst ? 'hostkey.firstFingerprint' : 'hostkey.got')}</dt>
-        <dd className="mono">{got}</dd>
+        <div className={'hostkey-fp-box' + (isFirst ? '' : ' is-changed')}>
+          <dt>{t(isFirst ? 'hostkey.firstFingerprint' : 'hostkey.got')}</dt>
+          <dd className="hostkey-fp-row">
+            <code className="mono hostkey-fp-val">{got}</code>
+            <CopyButton text={got} />
+          </dd>
+        </div>
       </dl>
       {needCorraldChoice && (
         <div className="hostkey-corrald-choice" role="radiogroup" aria-label={t('hostkey.corraldChoiceTitle')}>
@@ -89,7 +97,7 @@ export function HostKeyConfirmBody({
       )}
       {extra}
       <div className="dialog-actions">
-        <button type="button" className="btn" onClick={onCancel} disabled={busy}>
+        <button type="button" className="btn hostkey-cancel-btn" onClick={onCancel} disabled={busy}>
           {t('common.cancel')}
         </button>
         <button
@@ -114,6 +122,8 @@ export function HostKeyDialog(props: HostKeyConfirmProps) {
       busy={props.busy}
       icon={isFirst ? <ShieldCheck size={18} /> : <ShieldAlert size={18} />}
       tone={isFirst ? undefined : 'warn'}
+      className="hostkey-dialog"
+      initialFocus=".hostkey-cancel-btn"
     >
       <HostKeyConfirmBody {...props} submitType="button" />
     </Dialog>

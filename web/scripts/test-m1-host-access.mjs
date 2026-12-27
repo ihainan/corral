@@ -106,8 +106,8 @@ const {
   const editSrc = readFileSync(fileURLToPath(new URL('../src/pages/HostEdit.tsx', import.meta.url)), 'utf8')
   assert.doesNotMatch(editSrc, /\['key', 'password', 'ask'\]/)
   assert.match(editSrc, /host\.passwordMode\.autoKey/)
-  assert.match(editSrc, /host\.adhocBtn/)
-  assert.match(editSrc, /\/api\/adhoc\/sessions/)
+  assert.doesNotMatch(editSrc, /host\.adhocBtn/)
+  assert.doesNotMatch(editSrc, /\/api\/adhoc\/sessions/)
 }
 
 console.log('test-m1-host-access: ok')

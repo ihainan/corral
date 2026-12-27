@@ -29,6 +29,21 @@ import { hasKey, relTime, t, type I18nKey } from '../i18n'
 import { navigate } from '../router'
 import { AppLink } from '../components/AppLink'
 import { BackButton, copyText, LoadError, useToast } from '../components/ui'
+
+function useHostDiagDesk(): boolean {
+  const [desk, setDesk] = useState(
+    () => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(min-width: 900px)').matches,
+  )
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(min-width: 900px)')
+    const onChange = () => setDesk(mq.matches)
+    onChange()
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+  return desk
+}
 import { checkText, type HostCheck } from './pageText'
 import {
   diagBadgeTone,
@@ -485,6 +500,7 @@ function DiagFeatureRow({
 }
 
 export function HostDiagnosticsPage({ id }: { id: number }) {
+  const desk = useHostDiagDesk()
   const toast = useToast()
   const [host, setHost] = useState<Host | null>(null)
   const [failed, setFailed] = useState(false)
@@ -613,11 +629,21 @@ export function HostDiagnosticsPage({ id }: { id: number }) {
   }
 
   return (
-    <main className="page page-form host-diag-page">
-      <div className="page-head">
-        <BackButton href={`/hosts/${id}/edit`} />
-        <h1>{t('hostDiag.pageTitle')}</h1>
-      </div>
+    <main className={'page page-form host-diag-page' + (desk ? ' is-desk' : '')}>
+      {desk ? (
+        <header className="desk-bar host-form-bar">
+          <div className="page-head host-form-bar-head">
+            <BackButton href={`/hosts/${id}/edit`} />
+            <h1>{t('hostDiag.pageTitle')}</h1>
+          </div>
+        </header>
+      ) : (
+        <div className="page-head">
+          <BackButton href={`/hosts/${id}/edit`} />
+          <h1>{t('hostDiag.pageTitle')}</h1>
+        </div>
+      )}
+      <div className="host-diag-canvas">
       {failed && !host ? (
         <LoadError onRetry={load} />
       ) : !host ? (
@@ -639,6 +665,7 @@ export function HostDiagnosticsPage({ id }: { id: number }) {
           onCopyCommand={(cmd) => void handleCopyCommand(cmd)}
         />
       )}
+      </div>
     </main>
   )
 }

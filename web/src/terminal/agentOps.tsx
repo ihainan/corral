@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { CornerDownRight, GitBranch, RotateCcw, TextCursorInput, TriangleAlert } from 'lucide-react'
 import { api, ApiError, errorText, type SessionInfo } from '../api'
+import { randomUUID } from '../lib/uuid'
 import { t, type I18nKey } from '../i18n'
 import { Dialog } from '../components/ui'
 import { expectSession, readSessionsNow, renamedHerdr } from './agents'
@@ -83,7 +84,7 @@ export function ForkDialog({
   const keyOf = (sig: string) => {
     if (keyFor.sig !== sig) {
       keyFor.sig = sig
-      keyFor.key = crypto.randomUUID()
+      keyFor.key = randomUUID()
     }
     return keyFor.key
   }

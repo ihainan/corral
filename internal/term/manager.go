@@ -308,7 +308,7 @@ type StartOptions struct {
 	// NoMux records that this plain shell was opened because tmux/herdr is not
 	// installed on the host.
 	NoMux bool
-	// Ephemeral marks standalone /t ad-hoc SSH sessions not backed by a saved host.
+	// Ephemeral marks non-saved-host terminal sessions excluded from agent discovery (retained for struct/API compatibility).
 	Ephemeral bool
 	// HostConfig fingerprints the host settings the connection was made with,
 	// so a session is only reused while the host still describes it.

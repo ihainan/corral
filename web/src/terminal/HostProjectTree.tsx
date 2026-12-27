@@ -1,8 +1,8 @@
-import { ChevronDown, ChevronRight, Folder, GitBranch, MoreHorizontal, Pause, Play, Plus, Search, Server, X } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Folder, GitBranch, MoreHorizontal, Pause, Play, Plus, Search, Server, SlidersHorizontal, X } from 'lucide-react'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Menu, type MenuItem } from '../components/ui'
 import { t } from '../i18n'
-import { AgentIcon } from './agentIcons'
+import { AgentIcon, agentMark } from './agentIcons'
 import {
   VIRTUAL_TREE_THRESHOLD,
   buildHostProjectTree,
@@ -25,7 +25,7 @@ export interface HostProjectTreeProps {
   showNew?: boolean
 }
 
-const TREE_ROW_HEIGHT = 36
+const TREE_ROW_HEIGHT = 32
 
 function renderGitLabel(badge: GitLandedBadge): string {
   if (badge.kind === 'dirty') {
@@ -45,7 +45,7 @@ export const HostProjectTree = memo(function HostProjectTree({
   menuOf,
   onSnoozeKey,
   onUnsnoozeKey,
-  showNew = true,
+  showNew = false,
 }: HostProjectTreeProps) {
   const [filter, setFilter] = useState<HostTreeFilter>('all')
   const [collapsedHosts, setCollapsedHosts] = useState<Set<string>>(() => new Set())
@@ -139,30 +139,25 @@ export const HostProjectTree = memo(function HostProjectTree({
     [menuOf, onSnoozeKey, onUnsnoozeKey],
   )
 
+  const filterMenuItems = useCallback((): MenuItem[] => {
+    const entries: readonly [HostTreeFilter, string, number][] = [
+      ['all', t('tree.filter.all'), tree.counts.all],
+      ['needs', t('tree.filter.needs'), tree.counts.needs],
+      ['outcomes', t('tree.filter.outcomes'), tree.counts.outcomes],
+    ]
+    return entries.map(([id, label, count]) => ({
+      label: count > 0 ? `${label} (${count})` : label,
+      trail: filter === id ? <Check size={14} aria-hidden="true" /> : undefined,
+      onSelect: () => setFilter(id),
+    }))
+  }, [filter, tree.counts.all, tree.counts.needs, tree.counts.outcomes])
+
+  const activeFilterCount =
+    filter === 'needs' ? tree.counts.needs : filter === 'outcomes' ? tree.counts.outcomes : 0
+
   return (
     <div className="wb-tree" data-testid="host-project-tree" data-virtualized={win.virtualized ? '1' : '0'}>
       <div className="wb-tree-controls">
-        <div className="wb-tree-filters" role="tablist" aria-label={t('wb.view.tree')}>
-          {(
-            [
-              ['all', t('tree.filter.all'), tree.counts.all],
-              ['needs', t('tree.filter.needs'), tree.counts.needs],
-              ['outcomes', t('tree.filter.outcomes'), tree.counts.outcomes],
-            ] as const
-          ).map(([id, label, count]) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={filter === id}
-              className={'wb-tree-filter-pill' + (filter === id ? ' is-on' : '') + (id === 'needs' && count > 0 ? ' is-urgent' : '')}
-              onClick={() => setFilter(id)}
-            >
-              <span>{label}</span>
-              {count > 0 && <span className="wb-tree-filter-count">{count}</span>}
-            </button>
-          ))}
-        </div>
         <div className="wb-tree-search-row">
           <div className="wb-tree-search-wrap">
             <Search size={13} aria-hidden="true" className="wb-tree-search-ico" />
@@ -184,6 +179,28 @@ export const HostProjectTree = memo(function HostProjectTree({
               </button>
             )}
           </div>
+          <Menu
+            label={t('wb.filterLabel')}
+            heading={t('wb.filterLabel')}
+            items={filterMenuItems}
+            button={(open, toggle) => (
+              <button
+                type="button"
+                className={'wb-tree-filter-trigger' + (filter !== 'all' ? ' is-filtered' : '') + (open ? ' is-open' : '')}
+                aria-haspopup="menu"
+                aria-expanded={open}
+                aria-label={t('wb.filterLabel')}
+                title={t('wb.filterLabel')}
+                onClick={toggle}
+              >
+                <SlidersHorizontal size={12} aria-hidden="true" />
+                <span className="wb-tree-filter-trigger-label">{t('wb.filterLabel')}</span>
+                {filter !== 'all' && (
+                  <span className="wb-tree-filter-count">{activeFilterCount}</span>
+                )}
+              </button>
+            )}
+          />
           {showNew && (
             <button
               type="button"
@@ -192,7 +209,7 @@ export const HostProjectTree = memo(function HostProjectTree({
               aria-label={t('newAgent.title')}
               onClick={() => askNewAgent()}
             >
-              <Plus size={16} aria-hidden="true" />
+              <Plus size={15} aria-hidden="true" />
             </button>
           )}
         </div>
@@ -221,8 +238,8 @@ export const HostProjectTree = memo(function HostProjectTree({
                     className="wb-tree-row wb-tree-host"
                     onClick={() => toggleSet(setCollapsedHosts, node.id)}
                   >
-                    {node.collapsed ? <ChevronRight size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
-                    <Server size={13} aria-hidden="true" className="wb-tree-host-ico" />
+                    {node.collapsed ? <ChevronRight size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
+                    <Server size={12} aria-hidden="true" className="wb-tree-host-ico" />
                     <span className="wb-tree-label">{node.hostName}</span>
                     {node.needsCount > 0 && <span className="wb-tree-badge is-ask">{node.needsCount}</span>}
                     {node.outcomeCount > 0 && <span className="wb-tree-badge is-outcome">{node.outcomeCount}</span>}
@@ -241,7 +258,7 @@ export const HostProjectTree = memo(function HostProjectTree({
                     onClick={() => toggleSet(setCollapsedDirs, node.id)}
                   >
                     {node.collapsed ? <ChevronRight size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
-                    <Folder size={13} aria-hidden="true" className="wb-tree-dir-ico" />
+                    <Folder size={12} aria-hidden="true" className="wb-tree-dir-ico" />
                     <span className="wb-tree-label">{node.dirLabel}</span>
                     {node.needsCount > 0 && <span className="wb-tree-badge is-ask">{node.needsCount}</span>}
                   </button>
@@ -271,6 +288,7 @@ export const HostProjectTree = memo(function HostProjectTree({
                   : node.isRunning
                     ? 'is-running'
                     : 'is-idle'
+              const cliShort = agentMark(it.program)?.name || it.program || ''
               const rowMenu = buildRowMenu(node)
               return (
                 <div
@@ -311,13 +329,8 @@ export const HostProjectTree = memo(function HostProjectTree({
                     }}
                   >
                     <span className={'wb-tree-dot ' + statusDotCls} aria-hidden="true" />
-                    <AgentIcon program={it.program} size={14} bare />
-                    <span className="wb-tree-session-text">
-                      <span className="wb-tree-session-title">{it.title}</span>
-                      {it.where && it.where !== it.title && (
-                        <span className="wb-tree-session-sub">{it.where}</span>
-                      )}
-                    </span>
+                    <AgentIcon program={it.program} size={13} bare />
+                    <span className="wb-tree-session-title">{it.title}</span>
                     {node.foldedChildAskCount > 0 && (
                       <span className="wb-tree-child-badge is-ask">
                         {t('inbox.childAskCount', { n: node.foldedChildAskCount })}
@@ -333,6 +346,7 @@ export const HostProjectTree = memo(function HostProjectTree({
                         <GitBranch size={11} aria-hidden="true" />
                       </span>
                     )}
+                    {cliShort && <span className="wb-tree-session-cli">{cliShort}</span>}
                   </button>
                   {rowMenu.some(Boolean) && (
                     <span className="wb-tree-menu" onClick={(e) => e.stopPropagation()}>

@@ -1,30 +1,32 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Plus, RefreshCw, SquareTerminal } from 'lucide-react'
+import { ChevronRight, Plus, RefreshCw, Server, SquareTerminal } from 'lucide-react'
 import { api, errorText, type DiscoveredShell, type Host, type OpenChoice, type SessionInfo } from '../api'
 import { useConnect } from '../connect'
 import { t } from '../i18n'
 import { navigate } from '../router'
-import { useToast } from '../components/ui'
-import { openAdHocTerminalDialog } from '../components/AdHocTerminalDialog'
+import { Menu, useToast } from '../components/ui'
+import { AppLink } from '../components/AppLink'
 import { sessionWhich } from '../terminal/sessionName'
 
 export function MobileTerminalsPage() {
   const toast = useToast()
   const [sessions, setSessions] = useState<SessionInfo[] | null>(null)
   const [shells, setShells] = useState<DiscoveredShell[]>([])
+  const [hosts, setHosts] = useState<Host[]>([])
   const [loading, setLoading] = useState(true)
   const [attachingKey, setAttachingKey] = useState<string | null>(null)
 
-  const { connect, dialogs } = useConnect((s) => {
+  const { connect, busyHost, dialogs } = useConnect((s) => {
     navigate('/t/' + s.id)
   })
 
   const refresh = useCallback(async () => {
     setLoading(true)
     try {
-      const [sessList, shellRes] = await Promise.all([
+      const [sessList, shellRes, hostList] = await Promise.all([
         api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000 }).catch(() => [] as SessionInfo[]),
         api<{ shells: DiscoveredShell[] }>('GET', '/api/discovered-shells', undefined, { timeoutMs: 15000 }).catch(() => ({ shells: [] as DiscoveredShell[] })),
+        api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000 }).catch(() => [] as Host[]),
       ])
       setSessions(
         Array.isArray(sessList)
@@ -32,6 +34,7 @@ export function MobileTerminalsPage() {
           : [],
       )
       setShells(Array.isArray(shellRes?.shells) ? shellRes.shells : [])
+      setHosts(Array.isArray(hostList) ? hostList : [])
     } finally {
       setLoading(false)
     }
@@ -71,11 +74,11 @@ export function MobileTerminalsPage() {
 
   return (
     <main className="page mobile-terminals-page">
-      <header className="page-head">
-        <div className="page-head-main">
+      <header className="page-head mobile-term-head">
+        <div className="page-head-main mobile-term-head-main">
           <h1>{t('nav.terminals')}</h1>
         </div>
-        <div className="page-head-acts">
+        <div className="page-head-acts mobile-term-head-acts">
           <button
             type="button"
             className="icon-btn"
@@ -85,10 +88,47 @@ export function MobileTerminalsPage() {
           >
             <RefreshCw size={16} strokeWidth={1.75} aria-hidden="true" />
           </button>
-          <button type="button" className="btn btn-primary" onClick={openAdHocTerminalDialog}>
-            <Plus size={15} strokeWidth={2} aria-hidden="true" />
-            <span>{t('mobileTerm.adhocShort')}</span>
-          </button>
+          {hosts.length === 1 ? (
+            <button
+              type="button"
+              className="btn mobile-term-new-btn"
+              disabled={busyHost === hosts[0].id}
+              onClick={() => connect(hosts[0])}
+            >
+              <Plus size={15} strokeWidth={2} aria-hidden="true" />
+              <span>{t('hosts.newSession')}</span>
+            </button>
+          ) : hosts.length > 1 ? (
+            <Menu
+              label={t('hosts.newSession')}
+              heading={t('hosts.newSession')}
+              items={() =>
+                hosts.map((h) => ({
+                  label: h.name,
+                  hint: `${h.username}@${h.address}${h.port !== 22 ? ':' + h.port : ''}`,
+                  icon: <Server size={16} />,
+                  onSelect: () => connect(h),
+                }))
+              }
+              button={(open, toggle) => (
+                <button
+                  type="button"
+                  className="btn mobile-term-new-btn"
+                  aria-expanded={open}
+                  aria-haspopup="menu"
+                  onClick={toggle}
+                >
+                  <Plus size={15} strokeWidth={2} aria-hidden="true" />
+                  <span>{t('hosts.newSession')}</span>
+                </button>
+              )}
+            />
+          ) : (
+            <AppLink className="btn mobile-term-new-btn" href="/hosts/new">
+              <Plus size={15} strokeWidth={2} aria-hidden="true" />
+              <span>{t('hosts.add')}</span>
+            </AppLink>
+          )}
         </div>
       </header>
 
@@ -108,14 +148,22 @@ export function MobileTerminalsPage() {
                 className="mobile-term-row"
                 onClick={() => navigate('/t/' + s.id)}
               >
-                <SquareTerminal size={17} strokeWidth={1.75} aria-hidden="true" />
+                <span className="mobile-term-ic" aria-hidden="true">
+                  <SquareTerminal size={16} strokeWidth={1.75} />
+                </span>
                 <span className="mobile-term-row-main">
                   <span className="mobile-term-row-title">{s.display_name || s.host_name || s.id}</span>
                   <span className="mobile-term-row-sub">
                     {s.host_name ? `${s.host_name} · ${sessionWhich(s, activeList)}` : sessionWhich(s, activeList)}
                   </span>
                 </span>
-                <span className="mobile-term-badge">{s.persistence || 'ssh'}</span>
+                <span className="mobile-term-trail">
+                  <span className="mobile-term-badge">{s.persistence || 'ssh'}</span>
+                  <span className="mobile-term-cue" aria-hidden="true">
+                    {t('hosts.open')}
+                    <ChevronRight size={14} strokeWidth={1.75} />
+                  </span>
+                </span>
               </button>
             ))}
           </div>
@@ -140,7 +188,9 @@ export function MobileTerminalsPage() {
                   disabled={busy}
                   onClick={() => void attachShell(sh)}
                 >
-                  <SquareTerminal size={17} strokeWidth={1.75} aria-hidden="true" />
+                  <span className="mobile-term-ic" aria-hidden="true">
+                    <SquareTerminal size={16} strokeWidth={1.75} />
+                  </span>
                   <span className="mobile-term-row-main">
                     <span className="mobile-term-row-title">{sh.session_name || sh.mux_kind}</span>
                     <span className="mobile-term-row-sub">
@@ -148,7 +198,13 @@ export function MobileTerminalsPage() {
                       {sh.panes ? ` · ${t('mobileTerm.paneCount', { n: sh.panes })}` : ''}
                     </span>
                   </span>
-                  <span className="mobile-term-badge">{busy ? t('common.loading') : sh.mux_kind}</span>
+                  <span className="mobile-term-trail">
+                    <span className="mobile-term-badge">{sh.mux_kind}</span>
+                    <span className="mobile-term-cue" aria-hidden="true">
+                      {busy ? t('common.loading') : t('hosts.connect')}
+                      <ChevronRight size={14} strokeWidth={1.75} />
+                    </span>
+                  </span>
                 </button>
               )
             })}
@@ -156,12 +212,40 @@ export function MobileTerminalsPage() {
         )}
       </section>
 
-      <section className="mobile-term-sec">
-        <button type="button" className="btn mobile-term-adhoc-btn" onClick={openAdHocTerminalDialog}>
-          <SquareTerminal size={16} strokeWidth={1.75} aria-hidden="true" />
-          <span>{t('host.adhocTitle')}</span>
-        </button>
-      </section>
+      {hosts.length > 0 && (
+        <section className="mobile-term-sec" aria-label={t('hosts.title')}>
+          <h2 className="mobile-term-sec-head">{t('hosts.title')}</h2>
+          <div className="mobile-term-list" role="list">
+            {hosts.map((h) => (
+              <button
+                key={h.id}
+                type="button"
+                role="listitem"
+                className="mobile-term-row"
+                disabled={busyHost === h.id}
+                onClick={() => connect(h)}
+              >
+                <span className="mobile-term-ic" aria-hidden="true">
+                  <Server size={16} strokeWidth={1.75} />
+                </span>
+                <span className="mobile-term-row-main">
+                  <span className="mobile-term-row-title">{h.name}</span>
+                  <span className="mobile-term-row-sub mono">
+                    {h.username}@{h.address}
+                    {h.port !== 22 ? `:${h.port}` : ''}
+                  </span>
+                </span>
+                <span className="mobile-term-trail">
+                  <span className="mobile-term-cue" aria-hidden="true">
+                    {busyHost === h.id ? t('hosts.connecting') : t('hosts.connect')}
+                    <ChevronRight size={14} strokeWidth={1.75} />
+                  </span>
+                </span>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
 
       {dialogs}
     </main>

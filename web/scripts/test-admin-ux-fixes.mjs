@@ -259,7 +259,7 @@ const adminSysSrc = readFileSync(fileURLToPath(new URL('../src/pages/AdminSystem
 
   assert.ok(adminSrc.includes('role="tablist"') && adminSrc.includes("id: 'sessions'") && adminSrc.includes("id: 'invites'"), 'AdminUsersPage provides top-level tabs')
   assert.ok(adminSrc.includes('admin.users.showAll') && adminSrc.includes('sliceUsers('), 'AdminUsersPage paginates users with Show more / Show all')
-  assert.ok(adminSrc.includes('DISMISS_CORRALD_NOTICE_KEY') && adminSrc.includes('DISMISS_SECURITY_NOTICE_KEY'), 'migration notices can be dismissed')
+  assert.ok(adminSrc.includes('admin-policy-inline') && adminSrc.includes('/admin/settings#features') && adminSrc.includes('/admin/settings#security') && !adminSrc.includes('SecurityPolicyMovedLink'), 'redundant migration banners collapsed into compact inline status links')
 }
 
 // Item 102: Audit actions fully translated, unknown action fallback, English

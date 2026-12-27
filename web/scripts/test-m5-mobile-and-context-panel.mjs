@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
 
@@ -257,9 +257,10 @@ const diffPol = await loadTs('../src/terminal/threeScopeDiffPolicy.ts')
   assert.match(appSrc, /key: 'terminals', href: '\/t'/)
 
   const paletteSrc = readSrc('../src/palette.tsx')
-  for (const key of ['c wb-inbox', 'c wb-tree', 'c wb-draft-tab', 'c toggle-dock', 'c adhoc-term']) {
+  for (const key of ['c wb-inbox', 'c wb-tree', 'c wb-draft-tab', 'c toggle-dock']) {
     assert.ok(paletteSrc.includes(`'${key}'`), `palette.tsx must expose command ${key}`)
   }
+  assert.equal(paletteSrc.includes("'c adhoc-term'"), false, 'palette.tsx must not expose removed adhoc-term command')
 
   const dockSrc = readSrc('../src/terminal/dock.tsx')
   assert.match(dockSrc, /dock\.pinDir/)
@@ -291,15 +292,21 @@ const diffPol = await loadTs('../src/terminal/threeScopeDiffPolicy.ts')
     /!x\.observed\s*&&\s*!x\.id\.startsWith\('obs_'\)/,
     'TerminalTabs must exclude 0-PTY observed sessions from active /t terminal tabs',
   )
-  assert.match(
-    termTabsSrc,
-    /openAdHocTerminalDialog/,
-    'TerminalTabs 0-host empty state must offer inline AdHocTerminalDialog button',
+  assert.equal(
+    termTabsSrc.includes('openAdHocTerminalDialog'),
+    false,
+    'TerminalTabs must not reference removed AdHocTerminalDialog',
   )
-
-  const adhocSrc = readSrc('../src/components/AdHocTerminalDialog.tsx')
-  assert.ok(adhocSrc.includes("'/api/adhoc/sessions'"))
-  assert.match(adhocSrc, /err\.extra\?\.got/)
+  assert.equal(
+    mobileTermSrc.includes('openAdHocTerminalDialog'),
+    false,
+    'MobileTerminalsPage must not reference removed AdHocTerminalDialog',
+  )
+  assert.equal(
+    existsSync(fileURLToPath(new URL('../src/components/AdHocTerminalDialog.tsx', import.meta.url))),
+    false,
+    'AdHocTerminalDialog.tsx must be removed',
+  )
 }
 
 console.log('m5 mobile & context panel tests: ok')

@@ -201,17 +201,18 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
   const settingsActive = active === 'settings' || isAdminPath
   return (
     <nav className={'wb-rail' + (held ? ' is-keys' : '')} ref={navRef} aria-label={t('nav.main')}>
-      <button
-        type="button"
-        className="wb-rail-item"
-        onClick={openPalette}
-        aria-label={t('palette.title')}
-        title={`${t('palette.title')} (${PALETTE_KEY})`}
-        aria-keyshortcuts={PALETTE_ARIA_KEY}
-      >
-        {PALETTE_IS_MAC ? <Command size={19} strokeWidth={1.75} aria-hidden="true" /> : <SquareSlash size={19} strokeWidth={1.75} aria-hidden="true" />}
-      </button>
-      <span className="wb-rail-sep" aria-hidden="true" />
+      <div className="wb-rail-top">
+        <button
+          type="button"
+          className="wb-rail-item"
+          onClick={openPalette}
+          aria-label={t('palette.title')}
+          title={`${t('palette.title')} (${PALETTE_KEY})`}
+          aria-keyshortcuts={PALETTE_ARIA_KEY}
+        >
+          {PALETTE_IS_MAC ? <Command size={19} strokeWidth={1.75} aria-hidden="true" /> : <SquareSlash size={19} strokeWidth={1.75} aria-hidden="true" />}
+        </button>
+      </div>
       {items.map((i, at) => (
         <AppLink
           key={i.key}

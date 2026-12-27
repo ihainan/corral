@@ -1,4 +1,4 @@
-import { Check, CheckCheck, ChevronDown, ChevronRight, Clock, GitBranch, Inbox, Pause, Play, Sparkles } from 'lucide-react'
+import { Check, CheckCheck, ChevronDown, ChevronRight, GitBranch, Inbox, Pause, Play, Sparkles } from 'lucide-react'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { t } from '../i18n'
 import { AgentIcon } from './agentIcons'
@@ -72,7 +72,7 @@ export const FocusInboxView = memo(function FocusInboxView({
 
   // Snapshot vertical index AND rendered top offset across BOTH 'ask' and
   // 'outcome' rows so any non-voluntary displacement arms a 500ms ShiftGuard
-  // on every shifted card and its inline "办结收起" button.
+  // on every shifted card and its inline archive button.
   const trackedSnapshots = useMemo((): ShiftGuardRowSnapshot[] => {
     const out: ShiftGuardRowSnapshot[] = []
     let idx = 0
@@ -150,12 +150,12 @@ export const FocusInboxView = memo(function FocusInboxView({
             aria-expanded={shelfOpen}
             onClick={() => setShelfOpen((v) => !v)}
           >
-            {shelfOpen ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+            {shelfOpen ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
             <span className="wb-inbox-shelf-dot" aria-hidden="true" />
             <span className="wb-inbox-shelf-text">
               {snoozedTotal > 0
-                ? t('inbox.runningShelf', { n: runningTotal, m: snoozedTotal })
-                : t('inbox.runningShelfNoneSnoozed', { n: runningTotal })}
+                ? t(runningTotal === 1 ? 'inbox.runningShelfOne' : 'inbox.runningShelf', { n: runningTotal, m: snoozedTotal })
+                : t(runningTotal === 1 ? 'inbox.runningShelfNoneSnoozedOne' : 'inbox.runningShelfNoneSnoozed', { n: runningTotal })}
             </span>
           </button>
           {shelfOpen && (
@@ -163,8 +163,13 @@ export const FocusInboxView = memo(function FocusInboxView({
               {[...projection.runningActive, ...projection.runningSnoozed].map((card) => {
                 const busy = !!busyKeys?.has(card.key)
                 const dirShort = formatShortDir(card.cwd)
+                const isSelected = activeKey === card.key
                 return (
-                  <div key={card.key} className={'wb-inbox-shelf-row' + (card.isSnoozed ? ' is-snoozed' : '')} role="listitem">
+                  <div
+                    key={card.key}
+                    className={'wb-inbox-shelf-row' + (card.isSnoozed ? ' is-snoozed' : '') + (isSelected ? ' is-selected' : '')}
+                    role="listitem"
+                  >
                     <button
                       type="button"
                       className="wb-inbox-shelf-main"
@@ -174,42 +179,52 @@ export const FocusInboxView = memo(function FocusInboxView({
                       }}
                     >
                       <AgentIcon program={card.program} size={14} bare />
-                      <span className="wb-inbox-shelf-name">{card.title}</span>
-                      <span className="wb-inbox-shelf-meta">
-                        {card.hostName}
-                        {dirShort ? ` · ${dirShort}` : ''}
+                      <span className="wb-inbox-shelf-body">
+                        <span className="wb-inbox-shelf-name">{card.title}</span>
+                        <span className="wb-inbox-shelf-meta">
+                          {card.hostName}
+                          {dirShort ? ` · ${dirShort}` : ''}
+                        </span>
                       </span>
                     </button>
-                    {card.isSnoozed ? (
-                      <button
-                        type="button"
-                        className="wb-inbox-mini-btn"
-                        disabled={busy}
-                        title={t('inbox.snoozedUntil', { time: formatSnoozeTime(card.snoozedUntil) })}
-                        onClick={() => {
-                          voluntaryMutationRef.current = true
-                          onUnsnooze(card)
-                        }}
-                      >
-                        <Play size={12} aria-hidden="true" />
-                        <span>{t('inbox.unsnooze')}</span>
-                      </button>
-                    ) : (
-                      card.canSnooze && (
+                    <span className="wb-inbox-shelf-trail">
+                      {card.since ? (
+                        <span className="wb-inbox-trail-time">{formatSnoozeTime(card.since)}</span>
+                      ) : null}
+                      {card.isSnoozed ? (
                         <button
                           type="button"
                           className="wb-inbox-mini-btn"
                           disabled={busy}
+                          aria-label={t('inbox.unsnooze')}
+                          title={t('inbox.snoozedUntil', { time: formatSnoozeTime(card.snoozedUntil) })}
                           onClick={() => {
                             voluntaryMutationRef.current = true
-                            onSnooze(card)
+                            onUnsnooze(card)
                           }}
                         >
-                          <Pause size={12} aria-hidden="true" />
-                          <span>{t('inbox.snooze2h')}</span>
+                          <Play size={12} aria-hidden="true" />
+                          <span className="sr-only">{t('inbox.unsnooze')}</span>
                         </button>
-                      )
-                    )}
+                      ) : (
+                        card.canSnooze && (
+                          <button
+                            type="button"
+                            className="wb-inbox-mini-btn"
+                            disabled={busy}
+                            aria-label={t('inbox.snooze2h')}
+                            title={t('inbox.snooze2h')}
+                            onClick={() => {
+                              voluntaryMutationRef.current = true
+                              onSnooze(card)
+                            }}
+                          >
+                            <Pause size={12} aria-hidden="true" />
+                            <span className="sr-only">{t('inbox.snooze2h')}</span>
+                          </button>
+                        )
+                      )}
+                    </span>
                   </div>
                 )
               })}
@@ -221,7 +236,7 @@ export const FocusInboxView = memo(function FocusInboxView({
       <div className="wb-inbox-scroll">
         {isEmpty ? (
           <div className="wb-inbox-empty">
-            <Inbox size={24} strokeWidth={1.5} aria-hidden="true" className="wb-inbox-empty-ico" />
+            <Inbox size={22} strokeWidth={1.5} aria-hidden="true" className="wb-inbox-empty-ico" />
             <div className="wb-inbox-empty-title">{t('inbox.emptyTitle')}</div>
             <p className="wb-inbox-empty-body">{t('inbox.emptyBody')}</p>
           </div>
@@ -254,10 +269,14 @@ export const FocusInboxView = memo(function FocusInboxView({
                           onClick={() => handleCardClick(card)}
                         >
                           <span className="wb-inbox-card-top">
+                            <span className="wb-inbox-dot is-ask" aria-hidden="true" />
                             <span className="wb-inbox-card-ico">
-                              <AgentIcon program={card.program} size={15} bare />
+                              <AgentIcon program={card.program} size={14} bare />
                             </span>
                             <span className="wb-inbox-card-title">{card.title}</span>
+                            {card.since ? (
+                              <span className="wb-inbox-card-time">{formatSnoozeTime(card.since)}</span>
+                            ) : null}
                           </span>
                           <span className="wb-inbox-card-loc">
                             <span>{card.hostName}</span>
@@ -269,16 +288,10 @@ export const FocusInboxView = memo(function FocusInboxView({
                                 </span>
                               </>
                             )}
-                            {card.sourceLabel && (
-                              <>
-                                <span aria-hidden="true"> · </span>
-                                <span className="wb-inbox-card-src">{card.sourceLabel}</span>
-                              </>
-                            )}
                           </span>
                           {card.aggregatedChild && (
                             <span className="wb-inbox-child-pill">
-                              <Sparkles size={12} aria-hidden="true" />
+                              <Sparkles size={11} aria-hidden="true" />
                               <span>
                                 {card.aggregatedChild.count > 1
                                   ? t('inbox.childAskCount', { n: card.aggregatedChild.count })
@@ -295,22 +308,22 @@ export const FocusInboxView = memo(function FocusInboxView({
               </section>
             )}
 
-            <section className="wb-inbox-sec" aria-label={t('inbox.section.outcomes', { n: projection.outcomes.length })}>
-              <header className="wb-inbox-sec-head">
-                <span className="wb-inbox-sec-title">
-                  {t('inbox.section.outcomes', { n: projection.outcomes.length })}
-                </span>
-                <button
-                  type="button"
-                  className="wb-inbox-head-act"
-                  disabled={projection.outcomes.length === 0 || markingAllOutcomes}
-                  onClick={handleMarkAllClick}
-                >
-                  <CheckCheck size={13} aria-hidden="true" />
-                  <span>{t('inbox.markAllOutcomesRead')}</span>
-                </button>
-              </header>
-              {projection.outcomes.length > 0 && (
+            {projection.outcomes.length > 0 && (
+              <section className="wb-inbox-sec" aria-label={t('inbox.section.outcomes', { n: projection.outcomes.length })}>
+                <header className="wb-inbox-sec-head">
+                  <span className="wb-inbox-sec-title">
+                    {t('inbox.section.outcomes', { n: projection.outcomes.length })}
+                  </span>
+                  <button
+                    type="button"
+                    className="wb-inbox-head-act"
+                    disabled={markingAllOutcomes}
+                    onClick={handleMarkAllClick}
+                  >
+                    <CheckCheck size={12} aria-hidden="true" />
+                    <span>{t('inbox.markAllOutcomesRead')}</span>
+                  </button>
+                </header>
                 <div className="wb-inbox-cards" role="list">
                   {projection.outcomes.map((card) => {
                     const isSelected = activeKey === card.key
@@ -331,8 +344,9 @@ export const FocusInboxView = memo(function FocusInboxView({
                             onClick={() => handleCardClick(card)}
                           >
                             <span className="wb-inbox-card-top">
+                              <span className="wb-inbox-dot is-outcome" aria-hidden="true" />
                               <span className="wb-inbox-card-ico">
-                                <AgentIcon program={card.program} size={15} bare />
+                                <AgentIcon program={card.program} size={14} bare />
                               </span>
                               <span className="wb-inbox-card-title">{card.title}</span>
                             </span>
@@ -346,49 +360,46 @@ export const FocusInboxView = memo(function FocusInboxView({
                                   </span>
                                 </>
                               )}
-                              {card.sourceLabel && (
-                                <>
-                                  <span aria-hidden="true"> · </span>
-                                  <span className="wb-inbox-card-src">{card.sourceLabel}</span>
-                                </>
-                              )}
                             </span>
-                            <span className="wb-inbox-card-foot">
-                              {card.gitLandedBadge && (
-                                <span className={'wb-inbox-git-pill is-' + card.gitLandedBadge.tone}>
-                                  <GitBranch size={11} aria-hidden="true" />
-                                  <span>{renderGitLandedLabel(card.gitLandedBadge)}</span>
-                                </span>
-                              )}
-                              {card.turnStats && (card.turnStats.added || card.turnStats.removed) ? (
-                                <span className="wb-inbox-diff-pill">
-                                  +{card.turnStats.added ?? 0} / -{card.turnStats.removed ?? 0}
-                                </span>
-                              ) : null}
-                              {card.since ? (
-                                <span className="wb-inbox-time">
-                                  <Clock size={11} aria-hidden="true" />
-                                  <span>{formatSnoozeTime(card.since)}</span>
-                                </span>
-                              ) : null}
-                            </span>
+                            {(card.gitLandedBadge || (card.turnStats && (card.turnStats.added || card.turnStats.removed))) && (
+                              <span className="wb-inbox-card-foot">
+                                {card.gitLandedBadge && (
+                                  <span className={'wb-inbox-git-pill is-' + card.gitLandedBadge.tone}>
+                                    <GitBranch size={11} aria-hidden="true" />
+                                    <span>{renderGitLandedLabel(card.gitLandedBadge)}</span>
+                                  </span>
+                                )}
+                                {card.turnStats && (card.turnStats.added || card.turnStats.removed) ? (
+                                  <span className="wb-inbox-diff-pill">
+                                    +{card.turnStats.added ?? 0} / -{card.turnStats.removed ?? 0}
+                                  </span>
+                                ) : null}
+                              </span>
+                            )}
                           </button>
-                          <button
-                            type="button"
-                            className="wb-inbox-archive-btn"
-                            disabled={busy}
-                            onClick={(e) => handleArchiveClick(card, e)}
-                          >
-                            <Check size={12} aria-hidden="true" />
-                            <span>{t('inbox.markOutcomeDone')}</span>
-                          </button>
+                          <span className="wb-inbox-card-trail">
+                            {card.since ? (
+                              <span className="wb-inbox-trail-time">{formatSnoozeTime(card.since)}</span>
+                            ) : null}
+                            <button
+                              type="button"
+                              className="wb-inbox-archive-btn"
+                              disabled={busy}
+                              aria-label={t('inbox.markOutcomeDone')}
+                              title={t('inbox.markOutcomeDone')}
+                              onClick={(e) => handleArchiveClick(card, e)}
+                            >
+                              <Check size={13} aria-hidden="true" />
+                              <span className="sr-only">{t('inbox.markOutcomeDone')}</span>
+                            </button>
+                          </span>
                         </div>
                       </div>
                     )
                   })}
                 </div>
-              )}
-            </section>
+              </section>
+            )}
           </>
         )}
       </div>

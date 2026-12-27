@@ -289,15 +289,15 @@ onClearUserStorage(() => {
 })
 const termViewsList = () => (termViewsNow ??= keptNames(TERM_VIEWS_KEY))
 const withView = (l: string[], k: string, on: boolean) => [...l.filter((x) => x !== k), ...(on ? [k] : [])].slice(-TERM_VIEWS_MAX)
-const SIDE_W = 288
-const SIDE_W_MIN = 220
-const SIDE_W_MAX = 520
+const SIDE_W = 272
+const SIDE_W_MIN = 228
+const SIDE_W_MAX = 380
 const SPLIT_PCT_KEY = 'corral.convoSplitPct'
 const SPLIT_PCT_V_KEY = 'corral.convoSplitPctV'
 const SPLIT_MIN_W = 760
 const clampSplitPct = (v: number) => Math.max(25, Math.min(75, Math.round(v * 10) / 10))
 // (The thread's own width the dock leaves it, beside it; less, the dock goes over it.)
-const DOCK_THREAD = 480
+const DOCK_THREAD = 560
 // (The card's taps for the dock, numbered across the page's life: one taken is
 // known by its number in dock.tsx, which outlives this view — review, 11-15.)
 let dockTaps = 0
@@ -5075,9 +5075,13 @@ export function ConversationView({
           onInsert={(p) => dockSink?.insert(p)}
           acts={files ? { view: (p) => files.view(p), open: files.open } : undefined}
           review={review}
-          over={viewW < 1180 || viewW - (sideShown ? sideWidth : 0) - dockW < DOCK_THREAD}
-          expanded={dockBig ? viewW - (sideShown ? sideWidth : 0) : 0}
-          canExpand={viewW - (sideShown ? sideWidth : 0) > dockW + 80}
+          over={
+            splitShown ||
+            viewW < 1120 ||
+            (paneW > 0 ? paneW - dockW < DOCK_THREAD : viewW - (sideShown ? sideWidth : 0) - dockW < DOCK_THREAD)
+          }
+          expanded={dockBig ? (paneW > 0 ? paneW : viewW - (sideShown ? sideWidth : 0)) : 0}
+          canExpand={(paneW > 0 ? paneW : viewW - (sideShown ? sideWidth : 0)) > dockW + 80}
           onExpand={setDockBig}
           width={dockW}
           onWidth={setDockW}
@@ -11168,9 +11172,7 @@ export function AgentSidePane({
   const picking: boolean | 'search' = pickerState ? (pickerState.search ? 'search' : true) : false
   const openTaskIds = useVisibleOpenTaskIds()
 
-  const hasSavedSideW = !!Number(local.get(SIDE_W_KEY))
-  const effectiveDefaultW = isInboxView && !hasSavedSideW ? 344 : sideW
-  const sideWidth = sideWidthOf(effectiveDefaultW, viewW || SIDE_MIN)
+  const sideWidth = sideWidthOf(sideW, viewW || SIDE_MIN)
   const sideShown = wide && !folded
   const sideShownNow = useRef(sideShown)
   sideShownNow.current = sideShown

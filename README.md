@@ -47,7 +47,7 @@ Hosts need nothing but SSH. The agent workbench works on Linux hosts, with agent
 - **Readable conversations** — Each agent's log rendered as turns: formatted answers, categorized turn-end tool summaries with collapsible per-turn inline diffs and duration dividers, a live running status bar above the composer, quiet remaining-quota status popover, search, and Markdown export.
 - **Answers without the terminal** — Send prompts, approve commands, answer questions, queue or broadcast messages, stop a turn, and switch models or permission modes.
 - **Review beside the conversation** — Collapsible right context panel with **Changes** (this turn, working tree, and base-branch diffs with line comments sent back to the agent), **Files** (with directory pinning), and a side-by-side **Terminal** protected by a single-controller lease, plus git worktree badges, compact forwarded-port preview chips, tasks, context, and cost.
-- **A full terminal as well** — Persistent `herdr` and `tmux` sessions in tabs, standalone temporary SSH terminals (`/t`) that save nothing to your host list, an SFTP file browser, port forwarding, VS Code in the browser, and jump hosts.
+- **A full terminal as well** — Persistent `herdr` and `tmux` sessions in tabs, an SFTP file browser, port forwarding, VS Code in the browser, and jump hosts.
 - **Phones and tablets** — Single-hand approval flow with in-place **Chat | Terminal** switching, a dedicated mobile **Terminals** tab, touch key bar and gestures, voice dictation, and an installable app whose Web Push alerts open the waiting agent.
 - **Teams** — Accounts with OpenID Connect SSO and TOTP, per-user hosts and keys, administrator policies, session recording, and an audit log.
 - **Scripts** — Scoped personal access tokens, the `/api/v1` REST API, and the `corralctl` CLI.
@@ -94,7 +94,7 @@ docker run -d --name corral --stop-timeout 30 \
 docker logs corral   # prints the one-time setup link for the first administrator (valid until restart)
 ```
 
-Open the setup link and create the administrator account (if Corral restarts before setup finishes, copy the new link from the latest `docker logs corral` output). Then connect your first server directly from the workbench card using SSH key authentication (or a one-time password that installs a Corral SSH key automatically; policy-permitted saved passwords are also supported, and standalone temporary SSH terminals are available under `/t` without saving the host). Corral automatically discovers running `herdr` and `tmux` agent sessions on your hosts, or offers one-click `herdr` installation.
+Open the setup link and create the administrator account (if Corral restarts before setup finishes, copy the new link from the latest `docker logs corral` output). Then connect your first server directly from the workbench card using SSH key authentication (or a one-time password that installs a Corral SSH key automatically; policy-permitted saved passwords are also supported). Corral automatically discovers running `herdr` and `tmux` agent sessions on your hosts, or offers one-click `herdr` installation.
 
 > **Connecting to the machine running Corral:** Loopback addresses (`127.0.0.1`, `localhost`) are blocked by default, and inside a Docker container `127.0.0.1` refers to the container itself rather than your host. Use your machine's LAN or Tailscale IP address, or start the container with `--add-host=host.docker.internal:host-gateway` and add `host.docker.internal` as the host address.
 

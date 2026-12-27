@@ -1,17 +1,61 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { KeyRound, Plus, Server, SquareTerminal, Wrench } from 'lucide-react'
-import { api, ApiError, errorText, type Host, type KeyCred, type SessionInfo } from '../api'
-import { estimateSize } from '../connect'
+import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent } from 'react'
+import { Check, Copy, Eye, EyeOff, FileUp, KeyRound, Plus, Server, Upload, Wrench, X } from 'lucide-react'
+import { api, ApiError, errorText, type Host, type KeyCred } from '../api'
 import { t } from '../i18n'
 import { navigate } from '../router'
 import { useSession } from '../app'
-import { Field, useToast } from './ui'
+import { copyText, Field, useToast } from './ui'
 import { HostKeyDialog } from './HostKeyDialog'
 import { checkText, formatKeyOptionLabel, hostFormErrors, parseHostAddressInput, type HostCheck } from '../pages/pageText'
 import { makeInstallKeyOperationId, type PasswordFlowMode } from '../pages/m1HostAccessLogic'
 import { generatedKeyName } from '../terminal/accessHint'
 
 const PRESET_USERS = ['root', 'ubuntu', 'ec2-user', 'debian'] as const
+const KEY_FILE_MAX = 64 << 10
+
+type ColdAuthMethod = 'auto_key' | 'key' | 'save_password'
+
+function parseSmartSshInput(raw: string): { changed: boolean; address: string; username?: string; port?: string } {
+  const trimmed = raw.trim()
+  if (/^ssh\s+/i.test(trimmed)) {
+    const tokens = trimmed.replace(/^ssh\s+/i, '').trim().split(/\s+/)
+    let port: string | undefined
+    let user: string | undefined
+    let target = ''
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]
+      if (tok === '-p' && i + 1 < tokens.length && /^\d{1,5}$/.test(tokens[i + 1])) {
+        port = tokens[++i]
+      } else if (/^-p\d{1,5}$/.test(tok)) {
+        port = tok.slice(2)
+      } else if (tok === '-l' && i + 1 < tokens.length) {
+        user = tokens[++i]
+      } else if (tok.startsWith('-')) {
+        if (['-i', '-o', '-J', '-F', '-b', '-c', '-D', '-L', '-R', '-W'].includes(tok) && i + 1 < tokens.length) {
+          i++
+        }
+      } else if (!target) {
+        target = tok
+      }
+    }
+    if (target) {
+      const inner = parseHostAddressInput(target)
+      return {
+        changed: true,
+        address: inner.address.replace(/^\[|\]$/g, ''),
+        username: inner.username || user,
+        port: inner.port || port,
+      }
+    }
+  }
+  const parsed = parseHostAddressInput(trimmed)
+  return {
+    changed: parsed.changed,
+    address: parsed.address,
+    username: parsed.username,
+    port: parsed.port,
+  }
+}
 
 export function ColdStartHostCard({
   mode,
@@ -28,34 +72,61 @@ export function ColdStartHostCard({
   const [address, setAddress] = useState('')
   const [port, setPort] = useState('22')
   const [username, setUsername] = useState('')
-  const [auth, setAuth] = useState<'key' | 'password'>('password')
-  const [passwordMode, setPasswordMode] = useState<PasswordFlowMode>('auto_key')
+  const [method, setMethod] = useState<ColdAuthMethod>('auto_key')
   const [password, setPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
   const [credentialId, setCredentialId] = useState<number | null>(null)
   const [keys, setKeys] = useState<KeyCred[]>([])
+  const [keysLoaded, setKeysLoaded] = useState(false)
+
+  // Inline local private key import & Ed25519 generation state
+  const [importOpen, setImportOpen] = useState(false)
+  const [importName, setImportName] = useState('')
+  const [importFileName, setImportFileName] = useState('')
+  const [importPem, setImportPem] = useState('')
+  const [importPassphrase, setImportPassphrase] = useState('')
+  const [showImportPass, setShowImportPass] = useState(false)
+  const [importErr, setImportErr] = useState('')
+  const [importOver, setImportOver] = useState(false)
+  const [generatingKey, setGeneratingKey] = useState(false)
+  const [generatedKey, setGeneratedKey] = useState<KeyCred | null>(null)
+  const [copiedPubKey, setCopiedPubKey] = useState(false)
+
   const [busy, setBusy] = useState(false)
-  const [adhocBusy, setAdhocBusy] = useState(false)
   const [errors, setErrors] = useState<Record<string, string>>({})
-  const [hostKeyPrompt, setHostKeyPrompt] = useState<
-    | {
-        kind: 'auto_key' | 'check_save'
-        mode: 'first' | 'changed'
-        fingerprint: string
-        expected?: string
-        corraldEnabled?: boolean
-        body: Record<string, unknown>
-      }
-    | {
-        kind: 'adhoc'
-        mode: 'first' | 'changed'
-        fingerprint: string
-        expected?: string
-        payload: Record<string, unknown>
-      }
-    | null
-  >(null)
+  const [hostKeyPrompt, setHostKeyPrompt] = useState<{
+    kind: 'auto_key' | 'check_save'
+    mode: 'first' | 'changed'
+    fingerprint: string
+    expected?: string
+    corraldEnabled?: boolean
+    body: Record<string, unknown>
+  } | null>(null)
   const [keepCorrald, setKeepCorrald] = useState<boolean | null>(null)
+
   const autoKeyOpRef = useRef<{ opId: string; password: string } | null>(null)
+  const keyFileInputRef = useRef<HTMLInputElement>(null)
+  const keyReadSeqRef = useRef(0)
+
+  const auth: 'key' | 'password' = method === 'key' ? 'key' : 'password'
+  const passwordMode: PasswordFlowMode = method === 'save_password' && !forbidSavedPassword ? 'save_password' : 'auto_key'
+
+  useEffect(() => {
+    if (forbidSavedPassword && method === 'save_password') {
+      setMethod('auto_key')
+    }
+  }, [forbidSavedPassword, method])
+
+  // Wipe ephemeral secret material on unmount.
+  useEffect(() => {
+    return () => {
+      keyReadSeqRef.current++
+      autoKeyOpRef.current = null
+      setImportPem('')
+      setImportPassphrase('')
+      setPassword('')
+    }
+  }, [])
 
   useEffect(() => {
     if (mode !== 'no_hosts') return
@@ -69,6 +140,9 @@ export function ColdStartHostCard({
         }
       })
       .catch(() => {})
+      .finally(() => {
+        if (alive) setKeysLoaded(true)
+      })
     return () => {
       alive = false
     }
@@ -76,7 +150,7 @@ export function ColdStartHostCard({
 
   if (mode === 'needs_host_repair' && unreadyHosts && unreadyHosts.length > 0) {
     return (
-      <section className="cold-start-card" aria-label={t('workbench.coldStart.repairTitle')}>
+      <section className="cold-start-card is-repair" aria-label={t('workbench.coldStart.repairTitle')}>
         <div className="cold-start-head">
           <Wrench size={18} aria-hidden="true" />
           <h2>{t('workbench.coldStart.repairTitle')}</h2>
@@ -113,20 +187,113 @@ export function ColdStartHostCard({
     )
   }
 
-  const parsedFields = () => {
-    const parsed = parseHostAddressInput(address)
-    const a = parsed ? parsed.address : address.trim()
-    const p = (parsed?.port ?? port.trim()) || '22'
-    const u = parsed?.username ?? username.trim()
-    if (parsed) {
+  const applySmartParse = (raw: string) => {
+    const parsed = parseSmartSshInput(raw)
+    const a = parsed.changed ? parsed.address : raw.trim()
+    const p = (parsed.port ?? port.trim()) || '22'
+    const u = parsed.username ?? username.trim()
+    if (parsed.changed) {
       setAddress(a)
-      setPort(p)
-      setUsername(u)
+      if (parsed.port) setPort(p)
+      if (parsed.username) setUsername(u)
+      setErrors((prev) => ({ ...prev, address: '', port: '', username: '', '': '' }))
     }
     return { address: a, port: p, username: u }
   }
 
-  const buildBody = (a: { address: string; port: string; username: string }, override?: { auth?: 'key' | 'password'; credential_id?: number | null; password?: string }) => ({
+  const handleAddressPaste = (e: ClipboardEvent<HTMLInputElement>) => {
+    const text = e.clipboardData?.getData('text') ?? ''
+    if (!text) return
+    const parsed = parseSmartSshInput(text)
+    if (parsed.changed) {
+      e.preventDefault()
+      setAddress(parsed.address)
+      if (parsed.port) setPort(parsed.port)
+      if (parsed.username) setUsername(parsed.username)
+      setErrors((prev) => ({ ...prev, address: '', port: '', username: '', '': '' }))
+    }
+  }
+
+  const readPrivateKeyFile = (file: File | undefined) => {
+    if (!file) return
+    const seq = ++keyReadSeqRef.current
+    setImportErr('')
+    if (/\.pub$/i.test(file.name)) {
+      setImportPem('')
+      setImportFileName('')
+      setImportErr(t('host.keyPubRejected'))
+      return
+    }
+    if (file.size > KEY_FILE_MAX) {
+      setImportPem('')
+      setImportFileName('')
+      setImportErr(t('keys.fileTooBig'))
+      return
+    }
+    const reader = new FileReader()
+    reader.onerror = () => {
+      if (seq !== keyReadSeqRef.current) return
+      setImportPem('')
+      setImportFileName('')
+      setImportErr(t('host.keyFileReadErr'))
+    }
+    reader.onload = () => {
+      if (seq !== keyReadSeqRef.current) return
+      const text = typeof reader.result === 'string' ? reader.result : ''
+      if (!text.trim()) {
+        setImportPem('')
+        setImportFileName('')
+        setImportErr(t('host.keyFileReadErr'))
+        return
+      }
+      if (/^(ssh-|ecdsa-|sk-)[A-Za-z0-9@.-]+ [A-Za-z0-9+/=]+/.test(text.trim())) {
+        setImportPem('')
+        setImportFileName('')
+        setImportErr(t('host.keyPubRejected'))
+        return
+      }
+      setImportErr('')
+      setImportPem(text)
+      setImportFileName(file.name)
+      setImportName((cur) => cur.trim() || file.name.replace(/\.(pem|key|ppk)$/i, ''))
+      setErrors((prev) => ({ ...prev, credential_id: '', '': '' }))
+    }
+    reader.readAsText(file)
+  }
+
+  const handleDropKey = (e: DragEvent<HTMLDivElement>) => {
+    setImportOver(false)
+    if (!e.dataTransfer.files.length) return
+    e.preventDefault()
+    readPrivateKeyFile(e.dataTransfer.files[0])
+  }
+
+  const handleGenerateKey = async () => {
+    if (busy || generatingKey) return
+    setGeneratingKey(true)
+    setErrors((prev) => ({ ...prev, credential_id: '', '': '' }))
+    setImportErr('')
+    try {
+      const name = generatedKeyName(address.trim() || 'corral')
+      const created = await api<KeyCred>('POST', '/api/credentials', { name, mode: 'generate' })
+      setKeys((prev) => [created, ...prev.filter((k) => k.id !== created.id)])
+      setCredentialId(created.id)
+      setGeneratedKey(created)
+      setImportOpen(false)
+      setImportPem('')
+      setImportFileName('')
+      setImportPassphrase('')
+    } catch (err) {
+      setErrors({ '': errorText(err) })
+    } finally {
+      setGeneratingKey(false)
+    }
+  }
+
+  const buildBody = (
+    a: { address: string; port: string; username: string },
+    override?: { auth?: 'key' | 'password'; credential_id?: number | null; password?: string },
+  ) => ({
     name: a.address,
     address: a.address,
     port: Number(a.port) || 22,
@@ -144,6 +311,8 @@ export function ColdStartHostCard({
     else toast(t('host.savedExistingKeyToast'))
     void api('POST', `/api/hosts/${created.id}/probe`, undefined, { timeoutMs: 30000 }).catch(() => {})
     setPassword('')
+    setImportPem('')
+    setImportPassphrase('')
     onConnected(created)
   }
 
@@ -237,6 +406,17 @@ export function ColdStartHostCard({
       }
       await saveHost(body, { hostKeyToken: c.host_key_token })
     } catch (err) {
+      if (err instanceof ApiError && typeof err.extra?.got === 'string' && err.extra.got) {
+        setKeepCorrald(null)
+        setHostKeyPrompt({
+          kind: 'check_save',
+          mode: typeof err.extra?.expected === 'string' && err.extra.expected ? 'changed' : 'first',
+          fingerprint: err.extra.got,
+          expected: typeof err.extra?.expected === 'string' ? err.extra.expected : undefined,
+          body,
+        })
+        return
+      }
       setErrors({ '': errorText(err) })
     } finally {
       setBusy(false)
@@ -245,15 +425,16 @@ export function ColdStartHostCard({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
-    if (busy || adhocBusy) return
-    const a = parsedFields()
+    if (busy) return
+    const a = applySmartParse(address)
+    const hasPendingImport = auth === 'key' && importPem.trim().length > 0 && (importOpen || credentialId === null)
     const found = hostFormErrors({
       name: a.address,
       address: a.address,
       port: a.port,
       username: a.username,
       auth,
-      credentialId: auth === 'key' ? credentialId : null,
+      credentialId: auth === 'key' ? (hasPendingImport ? 1 : credentialId) : null,
       password: auth === 'password' ? password : '',
       hadPassword: false,
       tmuxSocket: '',
@@ -262,7 +443,38 @@ export function ColdStartHostCard({
       setErrors(Object.fromEntries(found.map(([f, k]) => [f, t(k)])))
       return
     }
-    const body = buildBody(a)
+
+    let resolvedCredId = credentialId
+    if (hasPendingImport) {
+      setBusy(true)
+      setErrors({})
+      setImportErr('')
+      try {
+        const keyLabel =
+          importName.trim() ||
+          importFileName.replace(/\.(pem|key|ppk)$/i, '') ||
+          generatedKeyName(a.address || 'imported')
+        const created = await api<KeyCred>('POST', '/api/credentials', {
+          name: keyLabel,
+          mode: 'import',
+          private_key: importPem,
+          passphrase: importPassphrase,
+        })
+        resolvedCredId = created.id
+        setKeys((prev) => [created, ...prev.filter((k) => k.id !== created.id)])
+        setCredentialId(created.id)
+        setImportPem('')
+        setImportPassphrase('')
+        setImportFileName('')
+        setImportOpen(false)
+      } catch (err) {
+        setBusy(false)
+        setImportErr(errorText(err))
+        return
+      }
+    }
+
+    const body = buildBody(a, auth === 'key' ? { auth: 'key', credential_id: resolvedCredId, password: '' } : undefined)
     if (auth === 'password' && passwordMode === 'auto_key') {
       const pwOnce = password
       const opId = makeInstallKeyOperationId()
@@ -274,297 +486,394 @@ export function ColdStartHostCard({
     await runCheckAndSave(body)
   }
 
-  const openAdhoc = async (acceptFingerprint?: string, existingPayload?: Record<string, unknown>) => {
-    if (busy || adhocBusy) return
-    let payload = existingPayload
-    if (!payload) {
-      const a = parsedFields()
-      const found = hostFormErrors({
-        name: a.address,
-        address: a.address,
-        port: a.port,
-        username: a.username,
-        auth,
-        credentialId: auth === 'key' ? credentialId : null,
-        password: auth === 'password' ? password : '',
-        hadPassword: false,
-        tmuxSocket: '',
-      })
-      if (found.length > 0) {
-        setErrors(Object.fromEntries(found.map(([f, k]) => [f, t(k)])))
-        return
-      }
-      payload = {
-        address: a.address,
-        port: Number(a.port) || 22,
-        username: a.username,
-        auth,
-        ...(auth === 'password' ? { password } : { credential_id: credentialId }),
-        ...estimateSize(),
-      }
-    }
-    setAdhocBusy(true)
-    setErrors({})
-    try {
-      const res = await api<SessionInfo | { hostkey: { fingerprint: string } }>(
-        'POST',
-        '/api/adhoc/sessions',
-        { ...payload, ...(acceptFingerprint ? { accept_fingerprint: acceptFingerprint } : {}) },
-        { timeoutMs: 30000 },
-      )
-      if ('hostkey' in res && res.hostkey?.fingerprint) {
-        setHostKeyPrompt({ kind: 'adhoc', mode: 'first', fingerprint: res.hostkey.fingerprint, payload })
-        return
-      }
-      if ('id' in res && res.id) {
-        setPassword('')
-        navigate('/t/' + res.id)
-      }
-    } catch (err) {
-      if (err instanceof ApiError && (err.code === 'host_key_unknown' || err.code === 'host_key_changed')) {
-        const fp =
-          typeof err.extra?.got === 'string'
-            ? err.extra.got
-            : typeof err.extra?.fingerprint === 'string'
-              ? err.extra.fingerprint
-              : ''
-        const expected = typeof err.extra?.expected === 'string' ? err.extra.expected : undefined
-        if (fp) {
-          setHostKeyPrompt({
-            kind: 'adhoc',
-            mode: err.code === 'host_key_changed' ? 'changed' : 'first',
-            fingerprint: fp,
-            expected,
-            payload,
-          })
-          return
-        }
-      }
-      setErrors({ '': errorText(err) })
-    } finally {
-      setAdhocBusy(false)
-    }
-  }
+  const showImportZone = auth === 'key' && (importOpen || (keysLoaded && keys.length === 0))
 
   return (
     <section className="cold-start-card" aria-label={t('workbench.coldStart.title')}>
-      <div className="cold-start-head">
-        <Server size={18} aria-hidden="true" />
-        <h2>{t('workbench.coldStart.title')}</h2>
-      </div>
-      <p className="hint">{t('workbench.coldStart.sub')}</p>
-      <form className="form cold-start-form" onSubmit={handleSubmit} noValidate>
-        <div className="row2">
-          <Field label={t('host.address')} htmlFor="cs-addr" error={errors.address}>
-            <input
-              id="cs-addr"
-              className="input"
-              value={address}
-              onChange={(e) => {
-                setAddress(e.target.value)
-                setErrors((prev) => ({ ...prev, address: '', '': '' }))
-              }}
-              placeholder={t('host.addressPlaceholder')}
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-              disabled={busy || adhocBusy}
-            />
-          </Field>
-          <div className="port">
-            <Field label={t('host.port')} htmlFor="cs-port" error={errors.port}>
-              <input
-                id="cs-port"
-                className="input"
-                value={port}
-                onChange={(e) => {
-                  setPort(e.target.value.replace(/\D/g, ''))
-                  setErrors((prev) => ({ ...prev, port: '', '': '' }))
-                }}
-                inputMode="numeric"
-                placeholder="22"
-                disabled={busy || adhocBusy}
-              />
-            </Field>
+      <div className="cold-start-shell">
+        <aside className="cold-start-rail" aria-label={t('workbench.coldStart.guideTitle')}>
+          <div className="cold-start-rail-head">
+            <Server size={16} aria-hidden="true" />
+            <span>{t('workbench.coldStart.guideTitle')}</span>
           </div>
-        </div>
-        <Field label={t('host.username')} htmlFor="cs-user" error={errors.username}>
-          <input
-            id="cs-user"
-            className="input"
-            value={username}
-            onChange={(e) => {
-              setUsername(e.target.value)
-              setErrors((prev) => ({ ...prev, username: '', '': '' }))
-            }}
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            disabled={busy || adhocBusy}
-          />
-          <div className="host-preset-chips" role="group" aria-label={t('host.usernamePresets')}>
-            {PRESET_USERS.map((u) => (
-              <button
-                key={u}
-                type="button"
-                className={'preset-chip' + (username === u ? ' is-active' : '')}
-                aria-pressed={username === u}
-                disabled={busy || adhocBusy}
-                onClick={() => {
-                  setUsername(u)
-                  setErrors((prev) => ({ ...prev, username: '', '': '' }))
-                }}
-              >
-                {u}
-              </button>
-            ))}
+          <ol className="cold-start-steps">
+            <li className="cold-start-step">
+              <span className="cold-start-step-num" aria-hidden="true">1</span>
+              <div className="cold-start-step-body">
+                <div className="cold-start-step-title">{t('workbench.coldStart.step1')}</div>
+                <div className="cold-start-step-desc">{t('workbench.coldStart.step1Desc')}</div>
+              </div>
+            </li>
+            <li className="cold-start-step">
+              <span className="cold-start-step-num" aria-hidden="true">2</span>
+              <div className="cold-start-step-body">
+                <div className="cold-start-step-title">{t('workbench.coldStart.step2')}</div>
+                <div className="cold-start-step-desc">{t('workbench.coldStart.step2Desc')}</div>
+              </div>
+            </li>
+            <li className="cold-start-step">
+              <span className="cold-start-step-num" aria-hidden="true">3</span>
+              <div className="cold-start-step-body">
+                <div className="cold-start-step-title">{t('workbench.coldStart.step3')}</div>
+                <div className="cold-start-step-desc">{t('workbench.coldStart.step3Desc')}</div>
+              </div>
+            </li>
+          </ol>
+        </aside>
+
+        <div className="cold-start-main">
+          <div className="cold-start-head">
+            <h2>{t('workbench.coldStart.title')}</h2>
           </div>
-        </Field>
-        <div className="field">
-          <span className="field-label">{t('host.auth')}</span>
-          <div className="seg" role="group" aria-label={t('host.auth')}>
-            <button
-              type="button"
-              aria-pressed={auth === 'key'}
-              disabled={busy || adhocBusy}
-              onClick={() => {
-                setAuth('key')
-                setErrors({})
-              }}
-            >
-              {t('host.authKey')}
-            </button>
-            <button
-              type="button"
-              aria-pressed={auth === 'password'}
-              disabled={busy || adhocBusy}
-              onClick={() => {
-                setAuth('password')
-                if (forbidSavedPassword) setPasswordMode('auto_key')
-                setErrors({})
-              }}
-            >
-              {t('host.authPassword')}
-            </button>
-          </div>
-        </div>
-        {auth === 'password' ? (
-          <>
-            <Field label={t('host.password')} htmlFor="cs-pass" error={errors.password}>
-              <input
-                id="cs-pass"
-                className="input"
-                type="password"
-                autoComplete="new-password"
-                value={password}
-                onChange={(e) => {
-                  setPassword(e.target.value)
-                  setErrors((prev) => ({ ...prev, password: '', '': '' }))
-                }}
-                disabled={busy || adhocBusy}
-              />
-            </Field>
-            <div className="host-pw-mode" role="radiogroup" aria-label={t('host.passwordMode.title')}>
-              <label className={'host-pw-mode-card' + (passwordMode === 'auto_key' ? ' is-selected' : '')}>
+          <p className="hint cold-start-sub">{t('workbench.coldStart.sub')}</p>
+
+          <form className="form cold-start-form" onSubmit={handleSubmit} noValidate>
+            <div className="cold-start-addr-row">
+              <div className="cold-start-col-addr">
+                <Field label={t('host.address')} htmlFor="cs-addr" error={errors.address} hint={!errors.address ? t('host.addressSmartHint') : undefined}>
+                  <input
+                    id="cs-addr"
+                    className="input"
+                    value={address}
+                    onPaste={handleAddressPaste}
+                    onBlur={() => {
+                      if (address.trim()) applySmartParse(address)
+                    }}
+                    onChange={(e) => {
+                      setAddress(e.target.value)
+                      setErrors((prev) => ({ ...prev, address: '', '': '' }))
+                    }}
+                    placeholder={t('host.addressPlaceholder')}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    disabled={busy}
+                  />
+                </Field>
+              </div>
+              <div className="cold-start-col-port">
+                <Field label={t('host.port')} htmlFor="cs-port" error={errors.port}>
+                  <input
+                    id="cs-port"
+                    className="input"
+                    value={port}
+                    onChange={(e) => {
+                      setPort(e.target.value.replace(/\D/g, ''))
+                      setErrors((prev) => ({ ...prev, port: '', '': '' }))
+                    }}
+                    inputMode="numeric"
+                    placeholder="22"
+                    disabled={busy}
+                  />
+                </Field>
+              </div>
+            </div>
+
+            <Field label={t('host.username')} htmlFor="cs-user" error={errors.username}>
+              <div className="cold-start-user-row">
                 <input
-                  type="radio"
-                  name="cs-pw-mode"
-                  value="auto_key"
-                  checked={passwordMode === 'auto_key'}
-                  disabled={busy || adhocBusy}
-                  onChange={() => setPasswordMode('auto_key')}
+                  id="cs-user"
+                  className="input cold-start-user-input"
+                  value={username}
+                  onChange={(e) => {
+                    setUsername(e.target.value)
+                    setErrors((prev) => ({ ...prev, username: '', '': '' }))
+                  }}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  disabled={busy}
                 />
-                <span className="host-pw-mode-text">
-                  <strong>{t('host.passwordMode.autoKey')}</strong>
-                  <small>{t('host.passwordMode.autoKeyHint')}</small>
-                </span>
-              </label>
-              <label
-                className={
-                  'host-pw-mode-card' +
-                  (passwordMode === 'save_password' ? ' is-selected' : '') +
-                  (forbidSavedPassword ? ' is-disabled' : '')
+                <div className="cold-start-preset-chips" role="group" aria-label={t('host.usernamePresets')}>
+                  {PRESET_USERS.map((u) => (
+                    <button
+                      key={u}
+                      type="button"
+                      className={'cold-start-preset-chip' + (username === u ? ' is-active' : '')}
+                      aria-pressed={username === u}
+                      disabled={busy}
+                      onClick={() => {
+                        setUsername(u)
+                        setErrors((prev) => ({ ...prev, username: '', '': '' }))
+                      }}
+                    >
+                      {u}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </Field>
+
+            <div className="field">
+              <span className="field-label">{t('host.auth')}</span>
+              <div className="cold-start-auth-seg" role="radiogroup" aria-label={t('host.auth')}>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={method === 'auto_key'}
+                  className={'cold-start-auth-btn' + (method === 'auto_key' ? ' is-on' : '')}
+                  disabled={busy}
+                  onClick={() => {
+                    setMethod('auto_key')
+                    setErrors({})
+                  }}
+                >
+                  {t('host.passwordMode.autoKey')}
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={method === 'key'}
+                  className={'cold-start-auth-btn' + (method === 'key' ? ' is-on' : '')}
+                  disabled={busy}
+                  onClick={() => {
+                    setMethod('key')
+                    setErrors({})
+                  }}
+                >
+                  {t('host.authKey')}
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={method === 'save_password'}
+                  className={'cold-start-auth-btn' + (method === 'save_password' ? ' is-on' : '')}
+                  disabled={busy || forbidSavedPassword}
+                  title={forbidSavedPassword ? t('host.passwordMode.savePasswordDisabled') : undefined}
+                  onClick={() => {
+                    setMethod('save_password')
+                    setErrors({})
+                  }}
+                >
+                  {t('host.passwordMode.savePassword')}
+                </button>
+              </div>
+            </div>
+
+            {auth === 'password' ? (
+              <Field
+                label={t('host.password')}
+                htmlFor="cs-pass"
+                error={errors.password}
+                hint={
+                  method === 'auto_key'
+                    ? t('host.passwordMode.autoKeyHint')
+                    : forbidSavedPassword
+                      ? t('host.passwordMode.savePasswordDisabled')
+                      : t('host.passwordMode.savePasswordHint')
                 }
               >
-                <input
-                  type="radio"
-                  name="cs-pw-mode"
-                  value="save_password"
-                  checked={passwordMode === 'save_password'}
-                  disabled={forbidSavedPassword || busy || adhocBusy}
-                  onChange={() => setPasswordMode('save_password')}
-                />
-                <span className="host-pw-mode-text">
-                  <strong>{t('host.passwordMode.savePassword')}</strong>
-                  <small>{forbidSavedPassword ? t('host.passwordMode.savePasswordDisabled') : t('host.passwordMode.savePasswordHint')}</small>
-                </span>
-              </label>
-            </div>
-          </>
-        ) : (
-          <div className="field">
-            <label htmlFor="cs-key">{t('host.key')}</label>
-            {keys.length > 0 ? (
-              <select
-                id="cs-key"
-                className="select"
-                value={credentialId ?? ''}
-                disabled={busy || adhocBusy}
-                onChange={(e) => {
-                  setCredentialId(e.target.value ? Number(e.target.value) : null)
-                  setErrors((prev) => ({ ...prev, credential_id: '', '': '' }))
-                }}
-              >
-                <option value="">—</option>
-                {keys.map((k) => (
-                  <option key={k.id} value={k.id}>
-                    {formatKeyOptionLabel(k, keys)}
-                  </option>
-                ))}
-              </select>
+                <div className="cold-start-pass-wrap">
+                  <input
+                    id="cs-pass"
+                    className="input cold-start-pass-input"
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={password}
+                    onChange={(e) => {
+                      setPassword(e.target.value)
+                      setErrors((prev) => ({ ...prev, password: '', '': '' }))
+                    }}
+                    disabled={busy}
+                  />
+                  <button
+                    type="button"
+                    className="icon-btn cold-start-pass-eye"
+                    aria-label={showPassword ? t('common.close') : t('host.password')}
+                    aria-pressed={showPassword}
+                    disabled={busy}
+                    onClick={() => setShowPassword((v) => !v)}
+                  >
+                    {showPassword ? <EyeOff size={15} aria-hidden="true" /> : <Eye size={15} aria-hidden="true" />}
+                  </button>
+                </div>
+              </Field>
             ) : (
-              <p className="hint">{t('host.keyNone')}</p>
+              <div className="field cold-start-key-block">
+                <div className="cold-start-key-head">
+                  <label htmlFor="cs-key">{t('host.key')}</label>
+                  <div className="cold-start-key-acts">
+                    <button
+                      type="button"
+                      className={'btn btn-sm' + (importOpen ? ' is-active' : '')}
+                      disabled={busy || generatingKey}
+                      onClick={() => {
+                        setImportOpen((v) => !v)
+                        setImportErr('')
+                      }}
+                    >
+                      <Upload size={13} aria-hidden="true" />
+                      <span>{t('host.keyImportFile')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy || generatingKey}
+                      onClick={() => void handleGenerateKey()}
+                    >
+                      <KeyRound size={13} aria-hidden="true" />
+                      <span>{t('host.keyGenerateNew')}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {keys.length > 0 && (
+                  <select
+                    id="cs-key"
+                    className="select"
+                    value={credentialId ?? ''}
+                    disabled={busy}
+                    onChange={(e) => {
+                      setCredentialId(e.target.value ? Number(e.target.value) : null)
+                      setErrors((prev) => ({ ...prev, credential_id: '', '': '' }))
+                    }}
+                  >
+                    <option value="">—</option>
+                    {keys.map((k) => (
+                      <option key={k.id} value={k.id}>
+                        {formatKeyOptionLabel(k, keys)}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {generatedKey && (
+                  <div className="cold-start-pubkey-box" role="status">
+                    <div className="cold-start-pubkey-top">
+                      <span>{t('host.keyGeneratedHint')}</span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          void copyText(generatedKey.public_key).then((ok) => {
+                            if (ok) {
+                              setCopiedPubKey(true)
+                              toast(t('common.copied'))
+                              window.setTimeout(() => setCopiedPubKey(false), 1600)
+                            }
+                          })
+                        }}
+                      >
+                        {copiedPubKey ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                        <span>{t('host.copyPubKey')}</span>
+                      </button>
+                    </div>
+                    <code className="cold-start-pubkey-code">{generatedKey.public_key}</code>
+                  </div>
+                )}
+
+                {showImportZone && (
+                  <div
+                    className={'cold-start-import-box' + (importOver ? ' is-over' : '')}
+                    onDragOver={(e) => {
+                      if (![...e.dataTransfer.types].includes('Files')) return
+                      e.preventDefault()
+                      setImportOver(true)
+                    }}
+                    onDragLeave={() => setImportOver(false)}
+                    onDrop={handleDropKey}
+                  >
+                    <div className="cold-start-import-row">
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={busy}
+                        onClick={() => keyFileInputRef.current?.click()}
+                      >
+                        <FileUp size={13} aria-hidden="true" />
+                        <span>{t('host.keyImportFile')}</span>
+                      </button>
+                      <span className="cold-start-import-hint">
+                        {importFileName ? t('host.keyFileLoaded', { name: importFileName }) : t('host.keyDropHint')}
+                      </span>
+                      {importPem && (
+                        <button
+                          type="button"
+                          className="icon-btn cold-start-import-clear"
+                          aria-label={t('common.close')}
+                          onClick={() => {
+                            setImportPem('')
+                            setImportFileName('')
+                            setImportPassphrase('')
+                            setImportErr('')
+                          }}
+                        >
+                          <X size={13} aria-hidden="true" />
+                        </button>
+                      )}
+                      <input
+                        ref={keyFileInputRef}
+                        type="file"
+                        hidden
+                        onChange={(e) => {
+                          readPrivateKeyFile(e.target.files?.[0])
+                          e.target.value = ''
+                        }}
+                      />
+                    </div>
+                    {importPem && (
+                      <div className="cold-start-import-fields">
+                        <input
+                          type="text"
+                          className="input"
+                          value={importName}
+                          placeholder={t('keys.namePlaceholder')}
+                          disabled={busy}
+                          onChange={(e) => setImportName(e.target.value)}
+                        />
+                        <div className="cold-start-pass-wrap">
+                          <input
+                            id="cs-key-pass"
+                            type={showImportPass ? 'text' : 'password'}
+                            className="input cold-start-pass-input"
+                            autoComplete="off"
+                            value={importPassphrase}
+                            placeholder={t('keys.passphrase')}
+                            disabled={busy}
+                            onChange={(e) => setImportPassphrase(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="icon-btn cold-start-pass-eye"
+                            aria-label={t('keys.passphrase')}
+                            aria-pressed={showImportPass}
+                            disabled={busy}
+                            onClick={() => setShowImportPass((v) => !v)}
+                          >
+                            {showImportPass ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {importErr && <p className="err" role="alert">{importErr}</p>}
+                  </div>
+                )}
+
+                {errors.credential_id && <p className="err" role="alert">{errors.credential_id}</p>}
+              </div>
             )}
-            {errors.credential_id && <p className="err" role="alert">{errors.credential_id}</p>}
-            <div className="cold-start-key-acts">
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={busy || adhocBusy}
-                onClick={() => navigate('/hosts/new?from=workbench')}
-              >
-                <KeyRound size={14} aria-hidden="true" />
-                {t('hosts.add')}
+
+            {errors[''] && <p className="err" role="alert">{errors['']}</p>}
+
+            <div className="cold-start-actions">
+              <button type="submit" className="btn btn-primary" disabled={busy || generatingKey}>
+                {busy ? t('workbench.coldStart.connecting') : t('workbench.coldStart.connectBtn')}
               </button>
             </div>
-          </div>
-        )}
-        {errors[''] && <p className="err" role="alert">{errors['']}</p>}
-        <div className="cold-start-actions">
-          <button type="submit" className="btn btn-primary" disabled={busy || adhocBusy}>
-            {busy ? t('workbench.coldStart.connecting') : t('workbench.coldStart.connectBtn')}
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            disabled={busy || adhocBusy}
-            onClick={() => void openAdhoc()}
-          >
-            <SquareTerminal size={15} aria-hidden="true" />
-            {t('workbench.coldStart.adhocLink')}
-          </button>
+          </form>
         </div>
-      </form>
+      </div>
+
       {hostKeyPrompt && (
         <HostKeyDialog
           mode={hostKeyPrompt.mode}
           hostName={`${username.trim()}@${address.trim()}`}
           got={hostKeyPrompt.fingerprint}
           expected={hostKeyPrompt.expected}
-          corraldEnabled={hostKeyPrompt.kind !== 'adhoc' ? hostKeyPrompt.corraldEnabled : undefined}
+          corraldEnabled={hostKeyPrompt.corraldEnabled}
           keepCorrald={keepCorrald}
           onKeepCorraldChange={setKeepCorrald}
-          busy={busy || adhocBusy}
+          busy={busy}
           confirmLabel={t(hostKeyPrompt.mode === 'first' ? 'hostkey.firstTrustContinue' : 'hostkey.trustTest')}
           onCancel={() => {
             setHostKeyPrompt(null)
@@ -573,9 +882,7 @@ export function ColdStartHostCard({
           onConfirm={() => {
             const p = hostKeyPrompt
             setHostKeyPrompt(null)
-            if (p.kind === 'adhoc') {
-              void openAdhoc(p.fingerprint, p.payload)
-            } else if (p.kind === 'auto_key' && autoKeyOpRef.current) {
+            if (p.kind === 'auto_key' && autoKeyOpRef.current) {
               const { opId, password: pw } = autoKeyOpRef.current
               void runAutoKey(p.body, opId, pw, {
                 acceptFingerprint: p.fingerprint,

@@ -7,6 +7,7 @@ import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKe
 import { formatComposerSendTip, resolveComposerSendTips, resolveComposerStopAttrs, resolveComposerStopPlacement } from '../terminal/composerSendTip'
 import { ComposerActionBtn } from '../terminal/ComposerActionBtn'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
+import { randomUUID } from '../lib/uuid'
 import { registerReloadBlocker } from '../leaveGuard'
 import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
 import { estimateSize, useConnect } from '../connect'
@@ -1987,10 +1988,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     revivingKeysRef.current.add(e.key)
     setRevivingKeys((prev) => new Set(prev).add(e.key))
     try {
-      const makeKey = () =>
-        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-          ? crypto.randomUUID()
-          : `revive-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+      const makeKey = () => randomUUID()
       const baseBody = {
         kind: plan.kind,
         dir: plan.dir,
@@ -3630,33 +3628,46 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
 
   const sidebarViewSwitcher = useMemo(
     () => (
-      <div className="wb-view-switch" role="tablist" aria-label={t('wb.viewSwitchAria')}>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={sidebarView === 'inbox'}
-          className={'wb-view-switch-btn' + (sidebarView === 'inbox' ? ' is-on' : '')}
-          onClick={() => setPrefs({ sidebarView: 'inbox' })}
-        >
-          <span className="wb-view-switch-label">{t('wb.view.inbox')}</span>
-          {inboxProjection.badgeCount > 0 && (
-            <span className={'wb-view-switch-badge' + (inboxProjection.hasUrgentAsks ? ' is-urgent' : '')}>
-              {inboxProjection.badgeCount}
-            </span>
-          )}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={sidebarView === 'tree'}
-          className={'wb-view-switch-btn' + (sidebarView === 'tree' ? ' is-on' : '')}
-          onClick={() => setPrefs({ sidebarView: 'tree' })}
-        >
-          <span className="wb-view-switch-label">{t('wb.view.tree')}</span>
-        </button>
+      <div className="wb-side-top">
+        <div className="wb-view-switch" role="tablist" aria-label={t('wb.viewSwitchAria')}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sidebarView === 'inbox'}
+            className={'wb-view-switch-btn' + (sidebarView === 'inbox' ? ' is-on' : '')}
+            onClick={() => setPrefs({ sidebarView: 'inbox' })}
+          >
+            <span className="wb-view-switch-label">{t('wb.view.inbox')}</span>
+            {inboxProjection.badgeCount > 0 && (
+              <span className={'wb-view-switch-badge' + (inboxProjection.hasUrgentAsks ? ' is-urgent' : '')}>
+                {inboxProjection.badgeCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sidebarView === 'tree'}
+            className={'wb-view-switch-btn' + (sidebarView === 'tree' ? ' is-on' : '')}
+            onClick={() => setPrefs({ sidebarView: 'tree' })}
+          >
+            <span className="wb-view-switch-label">{t('wb.view.tree')}</span>
+          </button>
+        </div>
+        {!stack && (
+          <button
+            type="button"
+            className="icon-btn wb-side-new-btn"
+            title={t('newAgent.title')}
+            aria-label={t('newAgent.title')}
+            onClick={() => askNewAgent()}
+          >
+            <Plus size={15} strokeWidth={2} aria-hidden="true" />
+          </button>
+        )}
       </div>
     ),
-    [sidebarView, inboxProjection.badgeCount, inboxProjection.hasUrgentAsks],
+    [sidebarView, inboxProjection.badgeCount, inboxProjection.hasUrgentAsks, stack],
   )
 
   const sidebarCustomBody = useMemo(() => {
@@ -3688,7 +3699,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         }}
         onSnoozeKey={(key) => handleSnoozeByKey(key, DEFAULT_SNOOZE_MS)}
         onUnsnoozeKey={(key) => handleSnoozeByKey(key, 0)}
-        showNew
+        showNew={false}
       />
     )
   }, [
@@ -4759,8 +4770,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     focusGroup(groupId)
   }
 
+  const isZeroHostColdStart =
+    !stack &&
+    sessions !== null &&
+    emptyHostsLoaded &&
+    emptyHosts.length === 0 &&
+    displayEntries.length === 0 &&
+    visibleGroups.every((g) => g.tabs.length === 0)
+
   const renderGroupHeader = (g: AgentTabGroup<AgentTab>, idx: number) => {
-    if (!bar) return null
+    if (!bar || isZeroHostColdStart) return null
     const isFocused = g.id === focusedGroup.id
     const groupTabViews = g.tabs.map((x) => tabViewById.get(x.id) ?? buildTabView(x))
     const isTabBarDropTarget =
@@ -5136,15 +5155,17 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       )}
       {/* (On the workbench: one persistent sidebar runs full-height on the left beside the rail, never unmounting across session/tab switches.) */}
       {wbOn ? (
-        <div className="wb-agent-layout">
-          <div className="wb-side-slot">
-            {sessions !== null && (
-              <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={active} hasConversation={!!sidebarOwnerGroupId} onShownChange={setFallbackSideShown} empty={sideEmpty} sidebarHeader={sidebarViewSwitcher} customBody={sidebarCustomBody} isInboxView={sidebarView === 'inbox'} />
-            )}
-          </div>
+        <div className={'wb-agent-layout' + (isZeroHostColdStart ? ' is-cold-start-root' : '')}>
+          {!isZeroHostColdStart && (
+            <div className="wb-side-slot">
+              {sessions !== null && (
+                <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={active} hasConversation={!!sidebarOwnerGroupId} onShownChange={setFallbackSideShown} empty={sideEmpty} sidebarHeader={sidebarViewSwitcher} customBody={sidebarCustomBody} isInboxView={sidebarView === 'inbox'} />
+              )}
+            </div>
+          )}
           <div className="wb-agent-main">
             {banners}
-            {!fallbackSideShown && corraldHintBanner && <div className="convo-corrald-hint-top">{corraldHintBanner}</div>}
+            {!isZeroHostColdStart && !fallbackSideShown && corraldHintBanner && <div className="convo-corrald-hint-top">{corraldHintBanner}</div>}
             {groupsContent}
           </div>
         </div>
@@ -5172,7 +5193,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         </>
       ) : (
         <>
-          {!sidebarOwnerGroupId && sessions !== null && (
+          {!sidebarOwnerGroupId && !isZeroHostColdStart && sessions !== null && (
             <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={active} hasConversation={false} onShownChange={setFallbackSideShown} empty={sideEmpty} sidebarHeader={sidebarViewSwitcher} customBody={sidebarCustomBody} isInboxView={sidebarView === 'inbox'} />
           )}
           {banners}

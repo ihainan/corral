@@ -906,7 +906,7 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 }
 
 // startTermSession starts a terminal session through the single reviewed
-// s.terms.Start call site (used by both saved-host opens and /t ad-hoc opens).
+// s.terms.Start call site (used by saved-host opens and on-demand attaches).
 func (s *Server) startTermSession(ctx context.Context, res *term.Reservation, u *store.User, h *store.Host, client *ssh.Client, opts term.StartOptions) (*term.Session, error) {
 	sess, err := s.terms.Start(ctx, res, u.ID, h.ID, h.Name, client, opts)
 	if err == nil && sess != nil && s.observer != nil && h != nil && h.ID > 0 {

@@ -10,7 +10,7 @@ import { resetPrefsSession } from '../prefs'
 import { navigate, onNavigate } from '../router'
 import { onOpenRequest } from '../notifyopen'
 import { beginActiveDownload, saveFile } from '../saveFile'
-import { clearUserStorage, local, setStorageUser } from '../storage'
+import { clearUserStorage, setStorageUser } from '../storage'
 import { adminEndSessionCopy, adminSessionModeText, auditAction, auditDetail, auditExportFilename, auditRawText, auditTarget, auditUserLabel, byDay, clockText, dateRangeBounds, inviteCountBadgeText, INVITES_PAGE_SIZE, isDisplayNameTooLong, sessionHosts, shortDateTime, sliceInvites, sliceUsers, USERS_PAGE_SIZE, userPasswordAllowed, userSignInSummary, whenText } from './pageText'
 import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, useMedia, useToast } from '../components/ui'
 import { deskRowKey, useDeskPages } from '../workbench'
@@ -36,17 +36,6 @@ const USER_FILTERS: UserFilter[] = ['all', 'admin', 'disabled', 'no2fa']
 const USER_SEARCH_FROM = 8 // (users: more than this, and the search shows)
 type AdminUsersTab = 'users' | 'sessions' | 'invites' | 'tokens'
 
-const DISMISS_CORRALD_NOTICE_KEY = 'corral.admin.dismissCorraldNotice'
-const DISMISS_SECURITY_NOTICE_KEY = 'corral.admin.dismissSecurityNotice'
-
-function readNoticeDismissed(key: string): boolean {
-  return local.get(key) === '1'
-}
-
-function writeNoticeDismissed(key: string): void {
-  local.set(key, '1')
-}
-
 function initialAdminUsersTab(): AdminUsersTab {
   try {
     const raw = new URLSearchParams(location.search).get('tab')
@@ -59,10 +48,8 @@ function initialAdminUsersTab(): AdminUsersTab {
 
 function CorraldPolicyStatus({ compact }: { compact?: boolean }) {
   const [policy, setPolicy] = useState<CorraldAdminPolicy | null>(null)
-  const [dismissed, setDismissed] = useState(() => readNoticeDismissed(DISMISS_CORRALD_NOTICE_KEY))
 
   useEffect(() => {
-    if (dismissed) return
     let ctl: AbortController | null = null
     const fetchPolicy = () => {
       ctl?.abort()
@@ -78,104 +65,58 @@ function CorraldPolicyStatus({ compact }: { compact?: boolean }) {
       window.removeEventListener(SYSCONF_SAVED_EVENT, onSaved)
       ctl?.abort()
     }
-  }, [dismissed])
+  }, [])
 
-  if (dismissed || !policy) return null
+  if (!policy) return null
 
   const stateText = policy.allowed
     ? t('admin.sysSettings.status.corraldEnabled')
     : t('admin.sysSettings.status.corraldDisabled')
 
   return (
-    <section
-      className={'admin-policy admin-policy-readonly' + (compact ? ' is-desk' : '')}
-      aria-labelledby="admin-corrald-policy-title"
+    <div
+      className={'admin-policy admin-policy-inline' + (compact ? ' is-desk' : '')}
+      role="status"
+      aria-label={t('admin.corrald.title')}
     >
-      <div className="admin-policy-main">
-        <div className="admin-policy-text">
-          <div className="admin-policy-head-line">
-            <h2 id="admin-corrald-policy-title">{t('admin.corrald.title')}</h2>
-            <span className="admin-sys-badge">{stateText}</span>
-            {policy.locked_by_env && (
-              <span className="admin-sys-badge is-locked" title={t('admin.sysSettings.lockedByEnvShort')}>
-                {t('admin.sysSettings.lockedBadge')}
-              </span>
-            )}
-          </div>
-          <p className="admin-policy-sub">
-            {policy.locked_by_env ? t('admin.corrald.envLocked') : t('admin.corrald.readonlyHint')}
-          </p>
-        </div>
-        <div className="admin-policy-actions">
-          <AppLink
-            className="btn admin-policy-jump"
-            href="/admin/settings#features"
-            onClick={(e) => {
-              if (isPlainPrimaryClick(e) && isDesktopSettings()) {
-                e.preventDefault()
-                openSettingsModal('sysconf', 'features')
-              }
-            }}
-          >
-            <span>{t('admin.corrald.openSettings')}</span>
-            <ChevronRight size={15} aria-hidden="true" />
-          </AppLink>
-          <button
-            type="button"
-            className="icon-btn admin-notice-close"
-            aria-label={t('admin.notice.dismiss')}
-            title={t('admin.notice.dismiss')}
-            onClick={() => {
-              writeNoticeDismissed(DISMISS_CORRALD_NOTICE_KEY)
-              setDismissed(true)
-            }}
-          >
-            <X size={15} aria-hidden="true" />
-          </button>
-        </div>
-      </div>
-    </section>
+      <span className="admin-policy-inline-item">
+        <span>{t('admin.corrald.title')}</span>
+        <span className="admin-sys-badge">{stateText}</span>
+      </span>
+      <AppLink
+        className="link-btn admin-policy-inline-link"
+        href="/admin/settings#features"
+        onClick={(e) => {
+          if (isPlainPrimaryClick(e) && isDesktopSettings()) {
+            e.preventDefault()
+            openSettingsModal('sysconf', 'features')
+          }
+        }}
+      >
+        {t('admin.corrald.openSettings')}
+      </AppLink>
+      <span className="admin-policy-inline-sep" aria-hidden="true">·</span>
+      <AppLink
+        className="link-btn admin-policy-inline-link"
+        href="/admin/settings#security"
+        onClick={(e) => {
+          if (isPlainPrimaryClick(e) && isDesktopSettings()) {
+            e.preventDefault()
+            openSettingsModal('sysconf', 'security')
+          }
+        }}
+      >
+        {t('admin.security.title')}
+      </AppLink>
+    </div>
   )
 }
 
-function SecurityPolicyMovedLink({ desk }: { desk?: boolean }) {
-  const [dismissed, setDismissed] = useState(() => readNoticeDismissed(DISMISS_SECURITY_NOTICE_KEY))
-  if (dismissed) return null
-  return (
-    <section
-      className={desk ? 'admin-desk-section admin-policy-moved-sec' : 'section admin-section admin-policy-moved-sec'}
-      aria-label={t('admin.security.title')}
-    >
-      <div className="admin-policy-moved-row">
-        <AppLink
-          className="admin-policy-moved-link"
-          href="/admin/settings#security"
-          onClick={(e) => {
-            if (isPlainPrimaryClick(e) && isDesktopSettings()) {
-              e.preventDefault()
-              openSettingsModal('sysconf', 'security')
-            }
-          }}
-        >
-          <Shield size={16} aria-hidden="true" />
-          <span className="admin-policy-moved-text">{t('admin.security.movedNotice')}</span>
-          <ChevronRight size={15} className="chev" aria-hidden="true" />
-        </AppLink>
-        <button
-          type="button"
-          className="icon-btn admin-notice-close"
-          aria-label={t('admin.notice.dismiss')}
-          title={t('admin.notice.dismiss')}
-          onClick={() => {
-            writeNoticeDismissed(DISMISS_SECURITY_NOTICE_KEY)
-            setDismissed(true)
-          }}
-        >
-          <X size={15} aria-hidden="true" />
-        </button>
-      </div>
-    </section>
-  )
+function auditActionLabel(action: string): string {
+  if (/^host[_.-]?observer\b/i.test(action.trim())) {
+    return t('admin.audit.hostObserver')
+  }
+  return auditAction(action)
 }
 
 export function AdminUsersPage() {
@@ -636,29 +577,32 @@ export function AdminUsersPage() {
   ]
 
   const renderTabs = (isDesk: boolean) => (
-    <div
-      className={isDesk ? 'admin-users-tabs is-desk' : 'admin-users-tabs'}
-      role="tablist"
-      aria-label={t('admin.tabs.label')}
-    >
-      {tabItems.map((tab) => {
-        const active = activeTab === tab.id
-        return (
-          <button
-            key={tab.id}
-            type="button"
-            role="tab"
-            id={`admin-tab-${tab.id}`}
-            aria-selected={active}
-            aria-controls={`admin-panel-${tab.id}`}
-            className={'admin-users-tab' + (active ? ' is-active' : '')}
-            onClick={() => setActiveTab(tab.id)}
-          >
-            <span>{tab.label}</span>
-            {tab.count !== null && <span className="admin-users-tab-n tnum">{tab.count}</span>}
-          </button>
-        )
-      })}
+    <div className={isDesk ? 'admin-users-subbar is-desk' : 'admin-users-subbar'}>
+      <div
+        className={isDesk ? 'admin-users-tabs is-desk' : 'admin-users-tabs'}
+        role="tablist"
+        aria-label={t('admin.tabs.label')}
+      >
+        {tabItems.map((tab) => {
+          const active = activeTab === tab.id
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              id={`admin-tab-${tab.id}`}
+              aria-selected={active}
+              aria-controls={`admin-panel-${tab.id}`}
+              className={'admin-users-tab' + (active ? ' is-active' : '')}
+              onClick={() => setActiveTab(tab.id)}
+            >
+              <span>{tab.label}</span>
+              {tab.count !== null && <span className="admin-users-tab-n tnum">{tab.count}</span>}
+            </button>
+          )
+        })}
+      </div>
+      {activeTab === 'users' && <CorraldPolicyStatus compact={isDesk} />}
     </div>
   )
 
@@ -724,7 +668,6 @@ export function AdminUsersPage() {
         {activeTab === 'users' && (
           <div id="admin-panel-users" role="tabpanel" aria-labelledby="admin-tab-users">
             <div className="desk-body">
-              <CorraldPolicyStatus compact />
               {failed && <LoadError onRetry={retryUsers} />}
               {users === null && !failed && <p className="loading">{t('common.loading')}</p>}
               {users && users.length > 0 && shownUsers.length === 0 && (
@@ -866,7 +809,6 @@ export function AdminUsersPage() {
               )}
               </div>
             )}
-            <SecurityPolicyMovedLink desk />
           </div>
         )}
         {activeTab === 'sessions' && (
@@ -971,7 +913,6 @@ export function AdminUsersPage() {
       {renderTabs(false)}
       {activeTab === 'users' && (
         <div id="admin-panel-users" role="tabpanel" aria-labelledby="admin-tab-users">
-          <CorraldPolicyStatus />
           {failed && <LoadError onRetry={retryUsers} />}
           {users === null ? (
             !failed && <p className="loading">{t('common.loading')}</p>
@@ -1064,7 +1005,6 @@ export function AdminUsersPage() {
             )}
             </>
           )}
-          <SecurityPolicyMovedLink />
         </div>
       )}
       {activeTab === 'sessions' && (
@@ -3650,7 +3590,7 @@ export function AdminAuditPage() {
       return [
         [t('audit.time'), formatDateTime(e.ts * 1000)],
         [t('audit.user'), auditUserLabel(e)],
-        [t('audit.action'), auditAction(e.action), e.action],
+        [t('audit.action'), auditActionLabel(e.action), e.action],
         [t('audit.target'), target || '—', target && target !== e.target ? e.target : undefined],
         [t('audit.detail'), auditDetail(e.detail, true).join('\n') || '—'],
         [t('audit.ip'), e.ip || '—'],
@@ -3724,9 +3664,9 @@ export function AdminAuditPage() {
                         <tr key={e.id} data-entry={e.id} className={on ? 'is-sel' : undefined} aria-selected={on} tabIndex={on || (at < 0 && e.id === flat[0].id) ? 0 : -1} onClick={() => setSel(e.id)} onFocus={() => setSel(e.id)}>
                           <td className="tnum desk-dim" title={formatDateTime(e.ts * 1000)}>{clockText(e.ts)}</td>
                           <td><span className="desk-ellipsis" title={auditUserLabel(e)}>{auditUserLabel(e)}</span></td>
-                          <td><span className="desk-ellipsis" title={e.action}>{auditAction(e.action)}</span></td>
-                          <td><span className="desk-ellipsis" title={e.target}>{target || '—'}</span></td>
-                          <td className="desk-dim"><span className="desk-ellipsis" title={auditDetail(e.detail, true).join('\n') || undefined}>{detail.join(' · ')}</span></td>
+                          <td><span className="desk-ellipsis" title={`${auditActionLabel(e.action)} (${e.action})`}>{auditActionLabel(e.action)}</span></td>
+                          <td><span className="desk-ellipsis" title={target || e.target || '—'}>{target || '—'}</span></td>
+                          <td className="desk-dim"><span className="desk-ellipsis" title={auditDetail(e.detail, true).join('\n') || undefined}>{detail.join(' · ') || '—'}</span></td>
                           <td className="tnum desk-dim"><span className="desk-ellipsis" title={e.ip}>{e.ip}</span></td>
                         </tr>
                       )
@@ -3743,7 +3683,7 @@ export function AdminAuditPage() {
             {chosen && (
               <aside className="desk-aside" aria-label={t('audit.entry')}>
                 <div className="desk-aside-head">
-                  <h2>{auditAction(chosen.action)}</h2>
+                  <h2>{auditActionLabel(chosen.action)}</h2>
                   <button type="button" className="icon-btn" onClick={() => (pageEl.current?.querySelector<HTMLElement>(`tr[data-entry="${chosen.id}"]`)?.focus(), setSel(null))} aria-label={t('common.close')} title={t('common.close')}>
                     <X size={16} />
                   </button>
@@ -4017,7 +3957,7 @@ export function AdminAuditPage() {
                   <tr key={e.id}>
                     <td className="tnum" title={formatDateTime(e.ts * 1000)}>{clockText(e.ts)}</td>
                     <td title={auditUserLabel(e)}>{auditUserLabel(e)}</td>
-                    <td title={e.action}>{auditAction(e.action)}</td>
+                    <td title={`${auditActionLabel(e.action)} (${e.action})`}>{auditActionLabel(e.action)}</td>
                     <td title={[e.target, ...auditDetail(e.detail, true)].filter(Boolean).join('\n')}>
                       {target || '—'}
                       {detail.length > 0 && <span className="detail">{detail.join(' · ')}</span>}
@@ -4040,7 +3980,7 @@ export function AdminAuditPage() {
                 <details className="audit-item" key={e.id}>
                   <summary>
                     <span className="top">
-                      <span className="action" title={e.action}>{auditAction(e.action)}</span>
+                      <span className="action" title={`${auditActionLabel(e.action)} (${e.action})`}>{auditActionLabel(e.action)}</span>
                       <span className="row-meta tnum">{clockText(e.ts)}</span>
                       <ChevronRight className="audit-chev" size={16} aria-hidden="true" />
                     </span>

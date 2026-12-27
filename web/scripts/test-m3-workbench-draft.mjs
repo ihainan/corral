@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
 
@@ -374,7 +374,7 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
   walkApp(appSf)
   assert.equal(checkedAppFn, true, 'App() component must be verified for React hook order')
 
-  // ColdStartHostCard & AdHocTerminalDialog API endpoint + host_key_unknown extra.got contracts:
+  // ColdStartHostCard API endpoint contract & complete removal of ad-hoc temporary SSH:
   const coldStartSrc = readSrc('../src/components/ColdStartHostCard.tsx')
   assert.ok(coldStartSrc.includes("'/api/hosts/test'"), 'ColdStartHostCard must call POST /api/hosts/test')
   assert.match(
@@ -383,13 +383,13 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
     'R2-10: ColdStartHostCard runCheckAndSave must send verify_first_use: true',
   )
   assert.equal(coldStartSrc.includes("'/api/hosts/check'"), false, 'ColdStartHostCard must not call non-existent /api/hosts/check')
-  assert.ok(coldStartSrc.includes("'/api/adhoc/sessions'"), 'ColdStartHostCard must call POST /api/adhoc/sessions')
+  assert.equal(coldStartSrc.includes('/api/adhoc/sessions'), false, 'ColdStartHostCard must not reference removed /api/adhoc/sessions')
   assert.equal(coldStartSrc.includes("'/api/sessions/adhoc'"), false, 'ColdStartHostCard must not call non-existent /api/sessions/adhoc')
-  assert.match(coldStartSrc, /err\.extra\?\.got/, 'ColdStartHostCard must extract host key fingerprint from err.extra.got')
-
-  const adhocSrc = readSrc('../src/components/AdHocTerminalDialog.tsx')
-  assert.ok(adhocSrc.includes("'/api/adhoc/sessions'"), 'AdHocTerminalDialog must call POST /api/adhoc/sessions')
-  assert.match(adhocSrc, /err\.extra\?\.got/, 'AdHocTerminalDialog must extract host key fingerprint from err.extra.got')
+  assert.equal(
+    existsSync(fileURLToPath(new URL('../src/components/AdHocTerminalDialog.tsx', import.meta.url))),
+    false,
+    'AdHocTerminalDialog.tsx must be removed',
+  )
 
   // newAgent.tsx write-ahead launch_intent ordering (P1-02) & remount reconciliation (P2-01) & honest permission copy (P2-02) & R2 fixes:
   const newAgentSrc = readSrc('../src/terminal/newAgent.tsx')

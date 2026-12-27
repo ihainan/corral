@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -20,7 +19,6 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"github.com/ihainan/corral/internal/config"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/testutil"
 	"github.com/ihainan/corral/internal/vault"
@@ -663,87 +661,33 @@ func TestHostKeyChangeFreezesCorraldByDefault(t *testing.T) {
 	}
 }
 
-func TestAdhocTemporaryTerminal(t *testing.T) {
-	t.Run("opens ephemeral session without writing DB rows", func(t *testing.T) {
-		h := newHarness(t)
-		alice := h.member(h.admin(), "alice")
-		uid := h.userID(alice)
-		srv := h.sshServer(t.TempDir())
-		wantFP := ssh.FingerprintSHA256(srv.HostKey)
+func TestAdhocSessionsRouteRemoved(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
 
-		// 1. First connect without accept_fingerprint stops with 409 host_key_unknown + full 43-char SHA256 fp.
-		r1 := alice.do("POST", "/api/adhoc/sessions", map[string]any{
-			"address":  "127.0.0.1",
-			"port":     srv.Addr.Port,
-			"username": "alice",
-			"auth":     "password",
-			"password": "alice-pass",
-		})
-		mustStatus(t, r1, http.StatusConflict, "adhoc first-use stop")
-		if r1.code() != "host_key_unknown" {
-			t.Fatalf("code = %q, want host_key_unknown (%s)", r1.code(), r1.Body)
+	for _, route := range h.srv.Routes() {
+		if route.Pattern == "/api/adhoc/sessions" {
+			t.Fatalf("unexpected route still registered: %+v", route)
 		}
-		extra, _ := r1.json()["extra"].(map[string]any)
-		gotFP, _ := extra["got"].(string)
-		if gotFP != wantFP || !strings.HasPrefix(gotFP, "SHA256:") || len(strings.TrimPrefix(gotFP, "SHA256:")) != 43 {
-			t.Fatalf("expected full 43-char SHA256 fingerprint %q, got %q", wantFP, gotFP)
-		}
+	}
 
-		// 2. Confirm fingerprint -> opens live ephemeral shell.
-		r2 := alice.do("POST", "/api/adhoc/sessions", map[string]any{
-			"address":            "127.0.0.1",
-			"port":               srv.Addr.Port,
-			"username":           "alice",
-			"auth":               "password",
-			"password":           "alice-pass",
-			"accept_fingerprint": wantFP,
-			"cols":               80,
-			"rows":               24,
-		})
-		mustStatus(t, r2, http.StatusCreated, "adhoc open")
-		j2 := r2.json()
-		sid := j2["id"].(string)
-		t.Cleanup(func() { alice.do("DELETE", "/api/sessions/"+sid, nil) })
-		if int64(j2["host_id"].(float64)) != 0 || j2["ephemeral"] != true || j2["persistence"] != store.PersistNone {
-			t.Fatalf("unexpected adhoc session payload: %s", r2.Body)
-		}
-
-		// 3. Verify ZERO rows written to hosts, credentials, host_keys, open_tabs!
-		hosts, err := h.store.ListHosts(t.Context(), uid)
-		if err != nil || len(hosts) != 0 {
-			t.Fatalf("expected 0 hosts, got %d (err=%v)", len(hosts), err)
-		}
-		creds, err := h.store.ListCredentials(t.Context(), uid)
-		if err != nil || len(creds) != 0 {
-			t.Fatalf("expected 0 credentials, got %d (err=%v)", len(creds), err)
-		}
-		pinned, err := h.store.ListPinnedHostIDs(t.Context(), uid)
-		if err != nil || len(pinned) != 0 {
-			t.Fatalf("expected 0 pinned host keys, got %d (err=%v)", len(pinned), err)
-		}
-		tabs, err := h.store.OpenTabs(t.Context(), 100)
-		if err != nil || len(tabs) != 0 {
-			t.Fatalf("expected 0 open_tabs, got %d (err=%v)", len(tabs), err)
-		}
+	r := alice.do("POST", "/api/adhoc/sessions", map[string]any{
+		"address":  "127.0.0.1",
+		"port":     22,
+		"username": "alice",
+		"auth":     "password",
+		"password": "alice-pass",
 	})
-
-	t.Run("enforces netguard allowed/denied networks", func(t *testing.T) {
-		h := newHarness(t, func(c *config.Config) {
-			c.AllowedNetworks = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
-		})
-		alice := h.member(h.admin(), "alice")
-		r := alice.do("POST", "/api/adhoc/sessions", map[string]any{
-			"address":  "127.0.0.1",
-			"port":     22,
-			"username": "alice",
-			"auth":     "password",
-			"password": "pw",
-		})
-		mustStatus(t, r, http.StatusForbidden, "adhoc netguard")
-		if r.code() != "target_forbidden" {
-			t.Fatalf("expected target_forbidden, got %s", r.Body)
-		}
-	})
+	if r.Status != http.StatusNotFound && r.Status != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/adhoc/sessions status = %d, want 404 or 405 (%s)", r.Status, r.Body)
+	}
+	if r.Status == http.StatusNotFound && r.code() != "not_found" {
+		t.Fatalf("POST /api/adhoc/sessions code = %q, want not_found (%s)", r.code(), r.Body)
+	}
+	if sessions := h.terms.List(uid); len(sessions) != 0 {
+		t.Fatalf("expected 0 active sessions after removed adhoc request, got %d", len(sessions))
+	}
 
 	// Sanity check JSON marshaling of Host includes new fields.
 	raw, _ := json.Marshal(&store.Host{AutoDiscoverAgents: true, CredentialKind: store.CredKindPrivateKey, AccessState: store.AccessReady})

@@ -299,8 +299,8 @@ type Info struct {
 	// NoMux is true when a plain shell was opened because tmux/herdr is
 	// missing on the host (rather than chosen on a host that has them).
 	NoMux bool `json:"no_mux,omitempty"`
-	// Ephemeral is true for standalone /t ad-hoc SSH terminals that are not
-	// backed by a saved host or credential and are excluded from agent discovery.
+	// Ephemeral marks non-saved-host terminal sessions excluded from agent
+	// discovery (retained for JSON/struct compatibility).
 	Ephemeral bool `json:"ephemeral,omitempty"`
 	// Observed is true for lightweight HostObserver sessions (zero PTY, zero ring buffer).
 	Observed bool `json:"observed,omitempty"`

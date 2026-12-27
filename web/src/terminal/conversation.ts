@@ -2,6 +2,23 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { shouldCarryConvo } from './convoCarry'
 import { api, ApiError, authGen } from '../api'
 import { triggerCorraldHintsCheck } from '../corraldApi'
+
+function convoRandomUUID(): string {
+  const c = globalThis.crypto
+  if (typeof c?.randomUUID === 'function') return c.randomUUID()
+  if (typeof c?.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16)
+    c.getRandomValues(bytes)
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (ch) => {
+    const r = (Math.random() * 16) | 0
+    return (ch === 'x' ? r : (r & 0x3) | 0x8).toString(16)
+  })
+}
 import type { RowCmds } from './agentOrder'
 import { currentHerdrSnapshot, knownSession, persistAgentTitle, readSessionsNow, registerKeptConvoReader } from './agents'
 import { isPaneOwnershipErrorCode } from './busyCode'
@@ -1148,7 +1165,15 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
       // (Read only while shown — the agents page in front, its chat on
       // screen, the page not hidden: the agent is looked at, and the gateway
       // does not alert about it meanwhile.)
-      if (!look) look = crypto.randomUUID()
+      // (Use self-contained convoRandomUUID in app builds; keep safe fallback when unit tests slice useConversation standalone.)
+      if (!look) {
+        look =
+          typeof convoRandomUUID === 'function'
+            ? convoRandomUUID()
+            : typeof globalThis.crypto?.randomUUID === 'function'
+              ? globalThis.crypto.randomUUID()
+              : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+      }
       q.set('look', look)
       if (pane) looked = { pane, look }
       const asksOlder = wantOlder.current !== null && wantOlder.current === gen

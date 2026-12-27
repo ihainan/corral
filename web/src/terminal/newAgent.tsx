@@ -2,6 +2,23 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type HTMLAttribut
 import { Bot, Check, ChevronDown, Copy, Download, Folder, GitFork, History, Plus, RefreshCw, RotateCw, Search, X } from 'lucide-react'
 import { api, ApiError, authGen, errorText, type Host, type SessionInfo } from '../api'
 import { createMuxSession } from '../connect'
+
+function localRandomUUID(): string {
+  const c = globalThis.crypto
+  if (typeof c?.randomUUID === 'function') return c.randomUUID()
+  if (typeof c?.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16)
+    c.getRandomValues(bytes)
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (ch) => {
+    const r = (Math.random() * 16) | 0
+    return (ch === 'x' ? r : (r & 0x3) | 0x8).toString(16)
+  })
+}
 import { effortName, formatShortDate, t } from '../i18n'
 import { Confirm, copyText, Dialog, Menu, useToast, type MenuItem } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
@@ -1561,7 +1578,7 @@ export function NewAgentDialog({
   const keyOf = (sig: string) => {
     if (keyFor.sig !== sig) {
       keyFor.sig = sig
-      keyFor.key = crypto.randomUUID()
+      keyFor.key = localRandomUUID()
     }
     return keyFor.key
   }
@@ -4343,12 +4360,9 @@ export function NewAgentDialog({
           />
         </div>
       ) : (
-        <div className="field new-agent-perm-field">
-          <span id="new-agent-perm-mode-label">{t('newAgent.permissionMode')}</span>
-          <div className="new-agent-effort-static" aria-label={t('newAgent.permissionPostLaunch')}>
-            {t('newAgent.permissionPostLaunch')}
-          </div>
-        </div>
+        <span className="new-agent-perm-inline" aria-label={t('newAgent.permissionPostLaunch')}>
+          {t('newAgent.permissionPostLaunch')}
+        </span>
       )
     ) : null
   const permissionResetBanner = permissionResetNotice ? (
@@ -4845,6 +4859,215 @@ export function NewAgentDialog({
     isFork: fork && canFork,
     isRunningHistory: pickedExactRunning,
   })
+  const draftLaunchLabel = t(
+    checkingUncertain
+      ? 'newAgent.checking'
+      : creatingSession
+        ? 'newAgent.creatingSession'
+        : busy || waitingPreflight
+          ? 'newAgent.starting'
+          : launchActionKey,
+  )
+  const sessionTargetField = (
+    <>
+      {!parent && !isHistoryTab && terminalPending && !terminalPickable && (
+        <div className="field">
+          <span>{t('newAgent.where')}</span>
+          <div className="new-agent-session-static" role="status" aria-busy="true">
+            {t(terminalHostReconnecting ? 'newAgent.herdrReconnecting' : 'newAgent.loadingSessions')}
+          </div>
+        </div>
+      )}
+      {!parent && !isHistoryTab && (!terminalPending || terminalPickable) && (terminalPickable || sess || createKind || sessionGone || terminalHostUnavailable) && (
+        showStaticSession && sess && !sessionGone && !terminalHostUnavailable ? (
+          <div className="field">
+            <span>{t(sess.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
+            <div ref={staticSessionRef} tabIndex={-1} className="new-agent-session-static">
+              <SessionOptionRow session={sess} hostOnly={sess.persistence === 'tmux'} />
+            </div>
+            {preflightBackendWarn && (
+              <p className="err new-agent-field-err" role="status">
+                {preflightBackendWarn}
+              </p>
+            )}
+          </div>
+        ) : (() => {
+          const existingOptions: ListboxOption<string>[] = hostScopedExisting.map((s) => ({
+            value: s.id,
+            text: sessionOptionLabel(s),
+            render: <SessionOptionRow session={s} />,
+          }))
+          const fallbackNewHost = terminalHostUnavailable && newMuxOptions.length === 0 ? eligibleNewHosts[0] ?? null : null
+          const displayedNewMuxOptions =
+            newMuxOptions.length > 0
+              ? newMuxOptions
+              : fallbackNewHost
+                ? resolveHostNewMuxOptions(fallbackNewHost, allSessions)
+                : []
+          const newOptions: ListboxOption<string>[] = displayedNewMuxOptions.map((opt, idx) => {
+            const muxKind = opt.kind === 'herdr_new' ? 'herdr' : 'tmux'
+            const actionLabel = t(opt.kind === 'herdr_new' ? 'picker.herdrNew' : 'picker.tmuxNew')
+            return {
+              value: opt.kind === 'herdr_new' ? NEW_HERDR_SESSION_VALUE : NEW_TMUX_SESSION_VALUE,
+              text: `${actionLabel} · ${muxKind}`,
+              separator: existingOptions.length > 0 && idx === 0,
+              render: (
+                <span className="session-opt is-new-action" data-mux={muxKind}>
+                  <Plus size={15} className="session-opt-ic" aria-hidden="true" />
+                  <span className="session-opt-main">
+                    <span className="session-opt-name">{actionLabel}</span>
+                  </span>
+                  <span className="sr-only">, </span>
+                  <MuxBadge kind={muxKind} size={12} className="session-opt-kind" />
+                </span>
+              ),
+            }
+          })
+          const sessionSelectOptions = [...existingOptions, ...newOptions]
+          const sessionLabelText = t(sess?.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')
+          return (
+            <div
+              className="field"
+              onFocus={() => {
+                sessionFieldHadFocusRef.current = true
+              }}
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  sessionFieldHadFocusRef.current = false
+                }
+              }}
+            >
+              <span id="new-agent-session-label">{sessionLabelText}</span>
+              <ListboxSelect
+                id="new-agent-session-select"
+                label={sessionLabelText}
+                labelledBy="new-agent-session-label"
+                value={sess || createKind ? sid : ''}
+                placeholder={t(terminalPickable && !terminalHostReconnecting ? 'newAgent.loadingSessions' : 'newAgent.selectSession')}
+                disabled={busy}
+                invalid={sessionGone || terminalHostUnavailable}
+                fallbackFocus={() =>
+                  staticSessionRef.current ??
+                  formRef.current?.querySelector<HTMLElement>(
+                    'button:not(:disabled), input:not(:disabled), textarea:not(:disabled)',
+                  ) ??
+                  null
+                }
+                options={sessionSelectOptions}
+                onChange={switchTargetSession}
+              />
+              {terminalHostReconnecting && (
+                <p className="hint" role="status">
+                  {t('newAgent.terminalHostReconnecting', {
+                    name: resolvedTerminalHostName || terminalTargetHostObj?.name || String(resolvedTerminalHostId ?? ''),
+                  })}
+                </p>
+              )}
+              {terminalHostUnavailable && (
+                <p className="err new-agent-field-err" role="alert">
+                  {t('newAgent.hostNoSession', {
+                    name: resolvedTerminalHostName || terminalTargetHostObj?.name || String(resolvedTerminalHostId ?? ''),
+                  })}
+                </p>
+              )}
+              {!terminalHostUnavailable && sessionGone && (
+                <p className="err new-agent-field-err" role="alert">
+                  {t('newAgent.sessionGone')}
+                </p>
+              )}
+              {!terminalHostUnavailable && !sessionGone && preflightBackendWarn && (
+                <p className="err new-agent-field-err" role="status">
+                  {preflightBackendWarn}
+                </p>
+              )}
+              {createKind && selectedNewHost && (
+                <div className="new-agent-new-session">
+                  {(canCreateForLockedHost || canCreateForUnlockedInitialHost || canCreateWithoutSessions) && (
+                    <p className="hint">
+                      {canCreateForLockedHost || canCreateForUnlockedInitialHost
+                        ? t('newAgent.hostNoSessionCreateHint', { name: selectedNewHost.name })
+                        : t('newAgent.noSessionsCreateHint')}
+                    </p>
+                  )}
+                  {!hostLock && eligibleNewHosts.length > 1 && (
+                    <div className="field">
+                      <span id="new-agent-new-host-label">{t('newAgent.newSessionHost')}</span>
+                      <ListboxSelect
+                        id="new-agent-new-host-select"
+                        label={t('newAgent.newSessionHost')}
+                        labelledBy="new-agent-new-host-label"
+                        value={String(selectedNewHost.id)}
+                        disabled={busy}
+                        options={eligibleNewHosts.map((h) => ({
+                          value: String(h.id),
+                          text: `${h.name} (${h.username}@${h.address})`,
+                          render: (
+                            <span className="session-opt">
+                              <span className="session-opt-main mux-name">
+                                <span className="session-opt-host">{h.name}</span>
+                                <span className="session-opt-sep" aria-hidden="true"> · </span>
+                                <span className="sr-only">, </span>
+                                <span className="session-opt-name">{h.username}@{h.address}</span>
+                              </span>
+                            </span>
+                          ),
+                        }))}
+                        onChange={(val) => {
+                          cancelPendingStart()
+                          setTerminalUserPicked(true)
+                          hostPickedRef.current = true
+                          const nextHostId = Number(val)
+                          if (nextHostId > 0) {
+                            setNewHostId(nextHostId)
+                            setNewSessionNameErr('')
+                            setError('')
+                          }
+                        }}
+                      />
+                    </div>
+                  )}
+                  <label className="field" htmlFor="new-agent-new-session-name">
+                    <span>{t('picker.newName')}</span>
+                    <input
+                      id="new-agent-new-session-name"
+                      className="input"
+                      type="text"
+                      maxLength={256}
+                      autoComplete="off"
+                      spellCheck={false}
+                      disabled={busy}
+                      value={newSessionName}
+                      placeholder={t('newAgent.newSessionNamePlaceholder')}
+                      aria-invalid={!!effectiveNewNameErr || undefined}
+                      aria-describedby={effectiveNewNameErr ? 'new-agent-new-session-err' : undefined}
+                      onChange={(e) => {
+                        cancelPendingStart()
+                        setNewSessionName(e.target.value)
+                        if (newSessionNameErr) setNewSessionNameErr('')
+                      }}
+                    />
+                  </label>
+                  {effectiveNewNameErr && (
+                    <p id="new-agent-new-session-err" className="err" role="alert">
+                      {effectiveNewNameErr}
+                    </p>
+                  )}
+                  {tmuxNewNamePreview && (
+                    <p className="hint">{t('sessionRename.willSaveAs', { name: tmuxNewNamePreview })}</p>
+                  )}
+                  {!effectiveNewNameErr && !tmuxNewNamePreview && (
+                    <p className="hint">
+                      {t(createKind === 'herdr_new' ? 'picker.nameRule.herdrOnly' : 'picker.nameRule.tmuxOnly')}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          )
+        })()
+      )}
+    </>
+  )
   const formNode = (
       <form ref={formRef} className={'new-agent' + (isHistoryTab ? ' is-history' : '') + (mode === 'tab' ? ' is-draft-tab' : '')} data-hosts-loaded={hostsLoaded ? '1' : '0'} onSubmit={submit} onKeyDown={onFormKeyDown}>
         {parent && (
@@ -4853,7 +5076,50 @@ export function NewAgentDialog({
             <span>{t('newAgent.subagentUnder', { name: parent.title })}</span>
           </p>
         )}
-        {isHistoryTab ? (
+        {mode === 'tab' && !parent ? (
+          <div className="new-agent-draft-subbar">
+            {showNarrowPreview ? (
+              <div className="new-agent-draft-back-row">
+                <button
+                  type="button"
+                  className="icon-btn hist-back"
+                  onClick={returnToHistoryList}
+                  aria-label={t('newAgent.history.backToList')}
+                >
+                  <ChevronDown size={18} className="hist-ic-left" aria-hidden="true" />
+                </button>
+                <span className="new-agent-draft-back-title">{t('newAgent.history.previewTitle')}</span>
+              </div>
+            ) : (
+              <div className="seg new-agent-draft-seg" role="tablist" aria-label={t('newAgent.title')}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'new'}
+                  aria-pressed={tab === 'new'}
+                  onClick={() => {
+                    cancelPendingStart()
+                    setTab('new')
+                  }}
+                >
+                  {t('newAgent.tab.new')}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'resume'}
+                  aria-pressed={tab === 'resume'}
+                  onClick={() => {
+                    cancelPendingStart()
+                    setTab('resume')
+                  }}
+                >
+                  {t('newAgent.tab.resume')}
+                </button>
+              </div>
+            )}
+          </div>
+        ) : isHistoryTab ? (
           <div className={'hist-head' + (showNarrowPreview ? ' is-preview' : '')}>
             {showNarrowPreview ? (
               <>
@@ -4937,202 +5203,7 @@ export function NewAgentDialog({
             </button>
           </div>
         ) : null}
-        {!parent && !isHistoryTab && terminalPending && !terminalPickable && (
-          <div className="field">
-            <span>{t('newAgent.where')}</span>
-            <div className="new-agent-session-static" role="status" aria-busy="true">
-              {t(terminalHostReconnecting ? 'newAgent.herdrReconnecting' : 'newAgent.loadingSessions')}
-            </div>
-          </div>
-        )}
-        {!parent && !isHistoryTab && (!terminalPending || terminalPickable) && (terminalPickable || sess || createKind || sessionGone || terminalHostUnavailable) && (
-          showStaticSession && sess && !sessionGone && !terminalHostUnavailable ? (
-            <div className="field">
-              <span>{t(sess.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
-              <div ref={staticSessionRef} tabIndex={-1} className="new-agent-session-static">
-                <SessionOptionRow session={sess} hostOnly={sess.persistence === 'tmux'} />
-              </div>
-              {preflightBackendWarn && (
-                <p className="err new-agent-field-err" role="status">
-                  {preflightBackendWarn}
-                </p>
-              )}
-            </div>
-          ) : (() => {
-            const existingOptions: ListboxOption<string>[] = hostScopedExisting.map((s) => ({
-              value: s.id,
-              text: sessionOptionLabel(s),
-              render: <SessionOptionRow session={s} />,
-            }))
-            const fallbackNewHost = terminalHostUnavailable && newMuxOptions.length === 0 ? eligibleNewHosts[0] ?? null : null
-            const displayedNewMuxOptions =
-              newMuxOptions.length > 0
-                ? newMuxOptions
-                : fallbackNewHost
-                  ? resolveHostNewMuxOptions(fallbackNewHost, allSessions)
-                  : []
-            const newOptions: ListboxOption<string>[] = displayedNewMuxOptions.map((opt, idx) => {
-              const muxKind = opt.kind === 'herdr_new' ? 'herdr' : 'tmux'
-              const actionLabel = t(opt.kind === 'herdr_new' ? 'picker.herdrNew' : 'picker.tmuxNew')
-              return {
-                value: opt.kind === 'herdr_new' ? NEW_HERDR_SESSION_VALUE : NEW_TMUX_SESSION_VALUE,
-                text: `${actionLabel} · ${muxKind}`,
-                separator: existingOptions.length > 0 && idx === 0,
-                render: (
-                  <span className="session-opt is-new-action" data-mux={muxKind}>
-                    <Plus size={15} className="session-opt-ic" aria-hidden="true" />
-                    <span className="session-opt-main">
-                      <span className="session-opt-name">{actionLabel}</span>
-                    </span>
-                    <span className="sr-only">, </span>
-                    <MuxBadge kind={muxKind} size={12} className="session-opt-kind" />
-                  </span>
-                ),
-              }
-            })
-            const sessionSelectOptions = [...existingOptions, ...newOptions]
-            const sessionLabelText = t(sess?.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')
-            return (
-              <div
-                className="field"
-                onFocus={() => {
-                  sessionFieldHadFocusRef.current = true
-                }}
-                onBlur={(e) => {
-                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                    sessionFieldHadFocusRef.current = false
-                  }
-                }}
-              >
-                <span id="new-agent-session-label">{sessionLabelText}</span>
-                <ListboxSelect
-                  id="new-agent-session-select"
-                  label={sessionLabelText}
-                  labelledBy="new-agent-session-label"
-                  value={sess || createKind ? sid : ''}
-                  placeholder={t(terminalPickable && !terminalHostReconnecting ? 'newAgent.loadingSessions' : 'newAgent.selectSession')}
-                  disabled={busy}
-                  invalid={sessionGone || terminalHostUnavailable}
-                  fallbackFocus={() =>
-                    staticSessionRef.current ??
-                    formRef.current?.querySelector<HTMLElement>(
-                      'button:not(:disabled), input:not(:disabled), textarea:not(:disabled)',
-                    ) ??
-                    null
-                  }
-                  options={sessionSelectOptions}
-                  onChange={switchTargetSession}
-                />
-                {terminalHostReconnecting && (
-                  <p className="hint" role="status">
-                    {t('newAgent.terminalHostReconnecting', {
-                      name: resolvedTerminalHostName || terminalTargetHostObj?.name || String(resolvedTerminalHostId ?? ''),
-                    })}
-                  </p>
-                )}
-                {terminalHostUnavailable && (
-                  <p className="err new-agent-field-err" role="alert">
-                    {t('newAgent.hostNoSession', {
-                      name: resolvedTerminalHostName || terminalTargetHostObj?.name || String(resolvedTerminalHostId ?? ''),
-                    })}
-                  </p>
-                )}
-                {!terminalHostUnavailable && sessionGone && (
-                  <p className="err new-agent-field-err" role="alert">
-                    {t('newAgent.sessionGone')}
-                  </p>
-                )}
-                {!terminalHostUnavailable && !sessionGone && preflightBackendWarn && (
-                  <p className="err new-agent-field-err" role="status">
-                    {preflightBackendWarn}
-                  </p>
-                )}
-                {createKind && selectedNewHost && (
-                  <div className="new-agent-new-session">
-                    {(canCreateForLockedHost || canCreateForUnlockedInitialHost || canCreateWithoutSessions) && (
-                      <p className="hint">
-                        {canCreateForLockedHost || canCreateForUnlockedInitialHost
-                          ? t('newAgent.hostNoSessionCreateHint', { name: selectedNewHost.name })
-                          : t('newAgent.noSessionsCreateHint')}
-                      </p>
-                    )}
-                    {!hostLock && eligibleNewHosts.length > 1 && (
-                      <div className="field">
-                        <span id="new-agent-new-host-label">{t('newAgent.newSessionHost')}</span>
-                        <ListboxSelect
-                          id="new-agent-new-host-select"
-                          label={t('newAgent.newSessionHost')}
-                          labelledBy="new-agent-new-host-label"
-                          value={String(selectedNewHost.id)}
-                          disabled={busy}
-                          options={eligibleNewHosts.map((h) => ({
-                            value: String(h.id),
-                            text: `${h.name} (${h.username}@${h.address})`,
-                            render: (
-                              <span className="session-opt">
-                                <span className="session-opt-main mux-name">
-                                  <span className="session-opt-host">{h.name}</span>
-                                  <span className="session-opt-sep" aria-hidden="true"> · </span>
-                                  <span className="sr-only">, </span>
-                                  <span className="session-opt-name">{h.username}@{h.address}</span>
-                                </span>
-                              </span>
-                            ),
-                          }))}
-                          onChange={(val) => {
-                            cancelPendingStart()
-                            setTerminalUserPicked(true)
-                            hostPickedRef.current = true
-                            const nextHostId = Number(val)
-                            if (nextHostId > 0) {
-                              setNewHostId(nextHostId)
-                              setNewSessionNameErr('')
-                              setError('')
-                            }
-                          }}
-                        />
-                      </div>
-                    )}
-                    <label className="field" htmlFor="new-agent-new-session-name">
-                      <span>{t('picker.newName')}</span>
-                      <input
-                        id="new-agent-new-session-name"
-                        className="input"
-                        type="text"
-                        maxLength={256}
-                        autoComplete="off"
-                        spellCheck={false}
-                        disabled={busy}
-                        value={newSessionName}
-                        placeholder={t('newAgent.newSessionNamePlaceholder')}
-                        aria-invalid={!!effectiveNewNameErr || undefined}
-                        aria-describedby={effectiveNewNameErr ? 'new-agent-new-session-err' : undefined}
-                        onChange={(e) => {
-                          cancelPendingStart()
-                          setNewSessionName(e.target.value)
-                          if (newSessionNameErr) setNewSessionNameErr('')
-                        }}
-                      />
-                    </label>
-                    {effectiveNewNameErr && (
-                      <p id="new-agent-new-session-err" className="err" role="alert">
-                        {effectiveNewNameErr}
-                      </p>
-                    )}
-                    {tmuxNewNamePreview && (
-                      <p className="hint">{t('sessionRename.willSaveAs', { name: tmuxNewNamePreview })}</p>
-                    )}
-                    {!effectiveNewNameErr && !tmuxNewNamePreview && (
-                      <p className="hint">
-                        {t(createKind === 'herdr_new' ? 'picker.nameRule.herdrOnly' : 'picker.nameRule.tmuxOnly')}
-                      </p>
-                    )}
-                  </div>
-                )}
-              </div>
-            )
-          })()
-        )}
+        {mode !== 'tab' && sessionTargetField}
         {parent && (
           <div className="field">
             <span>{t('newAgent.placement')}</span>
@@ -5158,10 +5229,118 @@ export function NewAgentDialog({
         )}
 
         {tab === 'new' ? (
-          parent || mode === 'tab' ? (
+          mode === 'tab' && !parent ? (
+            <div className="new-agent-draft-body">
+              <div className="new-agent-draft-center">
+                <div className="new-agent-draft-ctx">
+                  <div className="new-agent-draft-ctx-host">{sessionTargetField}</div>
+                  <div className="new-agent-draft-ctx-dir">{dirField}</div>
+                  {canWorktree && <div className="new-agent-draft-ctx-wt">{worktreeField(true)}</div>}
+                </div>
+
+                <div className="new-agent-draft-brands">{kindField}</div>
+
+                <div className="new-agent-draft-composer">
+                  <textarea
+                    id="new-agent-first-input"
+                    className="new-agent-draft-input"
+                    rows={3}
+                    value={first}
+                    aria-label={t('newAgent.first')}
+                    placeholder={t(isDevinNew ? 'newAgent.firstPlaceholderDevin' : 'newAgent.firstHint')}
+                    onChange={(e) => {
+                      cancelPendingStart()
+                      setFirst(normalizeSendText(e.target.value))
+                    }}
+                  />
+                  <div className="new-agent-draft-toolbar">
+                    <div className="new-agent-draft-triggers">
+                      {modelField}
+                      {kind === 'agy' ? (
+                        <div className="field new-agent-perm-field">
+                          <span id="new-agent-agy-mode-label" className="sr-only">{t('newAgent.agyMode')}</span>
+                          <ListboxSelect
+                            id="new-agent-agy-mode-select"
+                            label={t('newAgent.agyMode')}
+                            labelledBy="new-agent-agy-mode-label"
+                            value={agyMode}
+                            options={agyModeOptions}
+                            disabled={busy}
+                            onChange={(v) => {
+                              cancelPendingStart()
+                              const nextMode = (v === 'accept-edits' || v === 'auto' || v === 'plan' ? v : '') as AgyStartupMode
+                              setAgyMode(nextMode)
+                              setPermissionMode((nextMode || 'default') as DraftPermissionMode)
+                              setPermissionResetNotice(false)
+                            }}
+                          />
+                        </div>
+                      ) : (
+                        permissionModeField
+                      )}
+                      <button
+                        type="button"
+                        className="new-agent-more-toggle new-agent-draft-more-btn"
+                        aria-expanded={moreOpen}
+                        aria-controls="new-agent-more-panel"
+                        onClick={() => setMoreOpen((v) => !v)}
+                      >
+                        <ChevronDown size={13} className="new-agent-more-caret" aria-hidden="true" />
+                        <span>{t('newAgent.more')}</span>
+                      </button>
+                    </div>
+                    <button
+                      type="submit"
+                      className="new-agent-launch-circle"
+                      title={draftLaunchLabel}
+                      aria-label={draftLaunchLabel}
+                      aria-busy={busy || waitingPreflight || undefined}
+                      disabled={submitDisabled || intentLockResend}
+                    >
+                      <svg
+                        width="16"
+                        height="16"
+                        viewBox="0 0 20 20"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.1"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M10 15V5M5.8 9.2L10 5l4.2 4.2" />
+                      </svg>
+                      <span className="sr-only">{draftLaunchLabel}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {isDevinNew && <p className="hint">{t('newAgent.firstHintDevin')}</p>}
+                {permissionResetBanner}
+
+                <div className="new-agent-draft-more-panel" id="new-agent-more-panel" hidden={!moreOpen}>
+                  {labelField}
+                  {kind === 'agy' && (
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={agySandbox}
+                        disabled={busy}
+                        onChange={(e) => {
+                          cancelPendingStart()
+                          setAgySandbox(e.target.checked)
+                        }}
+                      />
+                      <span>{t('newAgent.agySandbox')}</span>
+                    </label>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : parent ? (
             <>
               {dirField}
-              {worktreeField(mode === 'tab')}
+              {worktreeField(false)}
               {kindField}
               {modelField}
               {permissionModeField}
@@ -5691,7 +5870,7 @@ export function NewAgentDialog({
                 )}
               </div>
               <div className="hist-foot-acts">
-                {!isPhone && (
+                {!isPhone && mode !== 'tab' && (
                   <button
                     type="button"
                     className="btn"
@@ -5701,6 +5880,11 @@ export function NewAgentDialog({
                     }}
                     disabled={busy}
                   >
+                    {t('common.cancel')}
+                  </button>
+                )}
+                {fork && mode === 'tab' && (
+                  <button type="button" className="btn" disabled={busy} onClick={() => setFork(false)}>
                     {t('common.cancel')}
                   </button>
                 )}
@@ -5745,7 +5929,7 @@ export function NewAgentDialog({
               </div>
             </div>
           )
-        ) : (
+        ) : mode !== 'tab' || parent ? (
           <div className="dialog-actions">
             {mode !== 'tab' && (
               <button type="button" className="btn" onClick={close} disabled={busy}>
@@ -5758,21 +5942,13 @@ export function NewAgentDialog({
               aria-busy={busy || waitingPreflight || undefined}
               disabled={submitDisabled || intentLockResend}
             >
-              {t(
-                checkingUncertain
-                  ? 'newAgent.checking'
-                  : creatingSession
-                    ? 'newAgent.creatingSession'
-                    : busy || waitingPreflight
-                      ? 'newAgent.starting'
-                      : launchActionKey,
-              )}
+              {draftLaunchLabel}
               {tab === 'new' && !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession && (
                 <kbd className="new-agent-start-kbd" aria-hidden="true">↵</kbd>
               )}
             </button>
           </div>
-        )}
+        ) : null}
       </form>
   )
 

@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { CheckCircle2, ChevronRight, FileKey, KeyRound, PlugZap, SquareTerminal, TriangleAlert, Upload } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react'
+import { CheckCircle2, ChevronRight, FileUp, KeyRound, PlugZap, TriangleAlert, Upload } from 'lucide-react'
 import { api, ApiError, authGen, errorText, isActiveSessionState, onAuthChange, type Host, type HostCapabilities, type HostDiagnostics, type KeyCred, type SessionInfo } from '../api'
 import { registerDraftCheck } from '../leaveGuard'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
-import { estimateSize, useConnect } from '../connect'
+import { useConnect } from '../connect'
 import { useSession } from '../app'
 import { formatList, hasKey, relTime, t } from '../i18n'
 import { navigate, onNavigate } from '../router'
@@ -21,12 +21,37 @@ import { DevinHookRow } from '../terminal/devinHook'
 import { HostCapabilitiesSection } from '../components/AccessTierBadge'
 import { HostKeyConfirmBody, HostKeyDialog } from '../components/HostKeyDialog'
 import { ImportDialog } from './Keys'
+import { useDeskPages } from '../workbench'
 
 type Auth = Host['auth']
 
 export const HOST_USERNAME_PRESETS = ['root', 'ubuntu', 'ec2-user', 'debian'] as const
 
+function normalizeSshPaste(raw: string): string {
+  const s = raw.trim()
+  if (!/^ssh\s+/i.test(s)) return raw
+  const tokens = s.split(/\s+/).slice(1)
+  let port = ''
+  let target = ''
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]
+    if (tok === '-p' && i + 1 < tokens.length && /^\d+$/.test(tokens[i + 1])) {
+      port = tokens[++i]
+    } else if (/^-p\d+$/.test(tok)) {
+      port = tok.slice(2)
+    } else if (tok.startsWith('-')) {
+      if (/^-[iJoFlbBcDEeILmOQRSwW]$/.test(tok) && i + 1 < tokens.length) i++
+    } else if (!target) {
+      target = tok
+    }
+  }
+  if (!target) return raw
+  if (port && !/:\d+$/.test(target)) return `${target}:${port}`
+  return target
+}
+
 export function HostEditPage({ id }: { id?: number }) {
+  const desk = useDeskPages()
   const { boot } = useSession()
   const forbidSavedPassword = !!boot?.forbid_saved_password
   const toast = useToast()
@@ -139,12 +164,6 @@ export function HostEditPage({ id }: { id?: number }) {
         body: ReturnType<typeof formBody>
       }
     | {
-        kind: 'adhoc'
-        mode: 'first'
-        fingerprint: string
-        payload: Record<string, unknown>
-      }
-    | {
         kind: 'jump'
         jumpHost: Host
         mode: 'first' | 'changed'
@@ -156,7 +175,6 @@ export function HostEditPage({ id }: { id?: number }) {
   >(null)
   const [keepCorrald, setKeepCorrald] = useState<boolean | null>(null)
   const [trustingJump, setTrustingJump] = useState(false)
-  const [adhocBusy, setAdhocBusy] = useState(false)
   const autoKeyOpRef = useRef<{ opId: string; password: string } | null>(null)
   // (Counted on at each change of the connection's fields, however made — a
   // key generated or imported meanwhile too: a check's answer of an older
@@ -363,15 +381,19 @@ export function HostEditPage({ id }: { id?: number }) {
   // here, and chosen. (Its dialog is outside the form: its own submit is not
   // the form's.)
   const [importing, setImporting] = useState(false)
+  const [importInitialFile, setImportInitialFile] = useState<File | null>(null)
+  const [keyDropOver, setKeyDropOver] = useState(false)
 
-  // "alice@10.0.0.5:2222" or "ssh://alice@10.0.0.5:2222" pasted into the address
-  // fills user name and port too. Runs on blur and again on submit, since Enter submits without a blur.
+  // "alice@10.0.0.5:2222", "ssh://alice@10.0.0.5:2222", or "ssh -p 2222 alice@10.0.0.5"
+  // pasted into the address fills user name and port too. Runs on blur and again on submit,
+  // since Enter submits without a blur.
   // (forCheck: split as a check of it starts — the split values are the form it is of, not a change after it.)
   const splitAddress = (forCheck = false) => {
-    const parsed = parseHostAddressInput(address)
-    if (!parsed.changed) return { address, username, port }
+    const normalized = normalizeSshPaste(address)
+    const parsed = parseHostAddressInput(normalized)
+    if (!parsed.changed && normalized === address) return { address, username, port }
     const out = {
-      address: parsed.address,
+      address: parsed.changed ? parsed.address : normalized,
       username: parsed.username ?? username,
       port: parsed.port ?? port,
     }
@@ -596,7 +618,7 @@ export function HostEditPage({ id }: { id?: number }) {
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    if (busy || checking || generating || adhocBusy) return
+    if (busy || checking || generating) return
     const a = splitAddress(true)
     if (auth === 'password' && passwordMode === 'auto_key') {
       const found = hostFormErrors({
@@ -648,64 +670,6 @@ export function HostEditPage({ id }: { id?: number }) {
       return
     }
     await save(body)
-  }
-
-  const runAdhocOpen = async (payload: Record<string, unknown>, acceptFingerprint?: string) => {
-    setAdhocBusy(true)
-    setErrors({})
-    try {
-      const s = await api<SessionInfo>('POST', '/api/adhoc/sessions', {
-        ...payload,
-        ...estimateSize(),
-        ...(acceptFingerprint ? { accept_fingerprint: acceptFingerprint } : {}),
-      })
-      setPassword('')
-      setHostKeyPrompt(null)
-      navigate('/t/' + s.id)
-    } catch (err) {
-      if (err instanceof ApiError && err.code === 'host_key_unknown' && typeof err.extra.got === 'string') {
-        setHostKeyPrompt({
-          kind: 'adhoc',
-          mode: 'first',
-          fingerprint: err.extra.got,
-          payload,
-        })
-        return
-      }
-      setHostKeyPrompt(null)
-      showRefusal(err)
-    } finally {
-      setAdhocBusy(false)
-    }
-  }
-
-  const openAdhocTerminal = async () => {
-    if (busy || checking || generating || adhocBusy) return
-    const a = splitAddress(true)
-    const adhocAuth = auth === 'key' ? 'key' : 'password'
-    const found = hostFormErrors({
-      name: '',
-      address: a.address,
-      port: a.port,
-      username: a.username,
-      auth: adhocAuth,
-      credentialId: adhocAuth === 'key' ? credentialId : null,
-      password: adhocAuth === 'password' ? password : undefined,
-      hadPassword: false,
-    })
-    if (found.length > 0) {
-      setErrors(Object.fromEntries(found.map(([f, k]) => [f, t(k)])))
-      focusField(found[0][0])
-      return
-    }
-    const payload: Record<string, unknown> = {
-      address: a.address,
-      port: a.port === '' ? 22 : Number(a.port),
-      username: a.username,
-      auth: adhocAuth,
-      ...(adhocAuth === 'key' ? { credential_id: credentialId } : { password }),
-    }
-    await runAdhocOpen(payload)
   }
 
   const testOnly = async () => {
@@ -962,54 +926,99 @@ export function HostEditPage({ id }: { id?: number }) {
   }
   if (!loaded) {
     return (
-      <main className="page page-form">
-        <div className="page-head">
-          <BackButton onClick={requestLeave} />
-          <h1>{t('host.editTitle')}</h1>
-        </div>
-        {hostLoadError ? (
-          <LoadError text={hostLoadError} onRetry={() => hostCtlRef.current?.retryNow()} />
+      <main className={'page page-form host-edit-page' + (desk ? ' is-desk' : '')}>
+        {desk ? (
+          <header className="desk-bar host-form-bar">
+            <div className="page-head host-form-bar-head">
+              <BackButton onClick={requestLeave} />
+              <h1>{t('host.editTitle')}</h1>
+            </div>
+          </header>
         ) : (
-          <p className="loading">{t('common.loading')}</p>
+          <div className="page-head">
+            <BackButton onClick={requestLeave} />
+            <h1>{t('host.editTitle')}</h1>
+          </div>
         )}
+        <div className="host-form-canvas">
+          {hostLoadError ? (
+            <LoadError text={hostLoadError} onRetry={() => hostCtlRef.current?.retryNow()} />
+          ) : (
+            <p className="loading">{t('common.loading')}</p>
+          )}
+        </div>
       </main>
     )
   }
 
   return (
-    <main className="page page-form">
-      <div className="page-head">
-        <BackButton onClick={requestLeave} />
-        <h1>{editing ? t('host.editTitle') : t('host.newTitle')}</h1>
-      </div>
-      {editing && (
-        <div className="seg host-edit-tabs" role="tablist" aria-label={t('host.editTitle')}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'connection'}
-            aria-pressed={tab === 'connection'}
-            onClick={() => setTab('connection')}
-          >
-            {t('host.tab.connection')}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'tools'}
-            aria-pressed={tab === 'tools'}
-            onClick={() => setTab('tools')}
-          >
-            {t('host.tab.tools')}
-          </button>
-        </div>
+    <main className={'page page-form host-edit-page' + (desk ? ' is-desk' : '')}>
+      {desk ? (
+        <header className="desk-bar host-form-bar">
+          <div className="page-head host-form-bar-head">
+            <BackButton onClick={requestLeave} />
+            <h1>{editing ? t('host.editTitle') : t('host.newTitle')}</h1>
+          </div>
+          {editing && (
+            <div className="seg host-edit-tabs is-bar" role="tablist" aria-label={t('host.editTitle')}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'connection'}
+                aria-pressed={tab === 'connection'}
+                onClick={() => setTab('connection')}
+              >
+                {t('host.tab.connection')}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'tools'}
+                aria-pressed={tab === 'tools'}
+                onClick={() => setTab('tools')}
+              >
+                {t('host.tab.tools')}
+              </button>
+            </div>
+          )}
+        </header>
+      ) : (
+        <>
+          <div className="page-head">
+            <BackButton onClick={requestLeave} />
+            <h1>{editing ? t('host.editTitle') : t('host.newTitle')}</h1>
+          </div>
+          {editing && (
+            <div className="seg host-edit-tabs" role="tablist" aria-label={t('host.editTitle')}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'connection'}
+                aria-pressed={tab === 'connection'}
+                onClick={() => setTab('connection')}
+              >
+                {t('host.tab.connection')}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'tools'}
+                aria-pressed={tab === 'tools'}
+                onClick={() => setTab('tools')}
+              >
+                {t('host.tab.tools')}
+              </button>
+            </div>
+          )}
+        </>
       )}
+      <div className="host-form-canvas">
       {(!editing || tab === 'connection') && (
-      <form className="form" onSubmit={submit} noValidate>
+      <form className="form host-edit-form" onSubmit={submit} noValidate>
         {!editing && <p className="hint">{t('host.newIntro')}</p>}
         {/* (Held while a check runs: what is saved after it is what was checked.) */}
         <fieldset className="form-hold" disabled={checking}>
-        <div className="row2">
+        <div className="row2 host-row-addr">
           <Field label={t('host.address')} htmlFor="h-addr" error={fe('address')}>
             <input id="h-addr" className="input" value={address} onChange={(e) => { setAddress(e.target.value); clearErr('address') }} onBlur={() => splitAddress()} placeholder={t('host.addressPlaceholder')}
               autoCapitalize="none" autoCorrect="off" spellCheck={false} inputMode="url" required aria-invalid={!!fe('address')} />
@@ -1027,51 +1036,53 @@ export function HostEditPage({ id }: { id?: number }) {
             {fe('port')}
           </p>
         )}
-        <Field
-          label={t('host.username')}
-          htmlFor="h-user"
-          error={fe('username')}
-          hint={sharedAccount ? t('host.sharedAccountNotice') : !editing ? t('host.usernameSharedHint') : undefined}
-        >
-          <input
-            id="h-user"
-            className="input"
-            value={username}
-            onChange={(e) => { setUsername(e.target.value); clearErr('username') }}
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            required
-            aria-invalid={!!fe('username')}
-            aria-describedby={fe('username') || sharedAccount || !editing ? 'h-user-desc' : undefined}
-          />
-          <div className="host-preset-chips" role="group" aria-label={t('host.usernamePresets')}>
-            {HOST_USERNAME_PRESETS.map((u) => {
-              const active = username === u
-              return (
-                <button
-                  key={u}
-                  type="button"
-                  className={'preset-chip' + (active ? ' is-active' : '')}
-                  aria-pressed={active}
-                  onClick={() => { setUsername(u); clearErr('username') }}
-                >
-                  {u}
-                </button>
-              )
-            })}
-          </div>
-        </Field>
-        {/* (Optional: left empty, the host is called by its address — said in the box as it will be.) */}
-        <Field
-          label={t('host.name')}
-          htmlFor="h-name"
-          error={fe('name')}
-          hint={duplicateName ? t('host.duplicateNameWarn', { name: duplicateName }) : undefined}
-          optional
-        >
-          <input id="h-name" className="input" value={name} onChange={(e) => { setName(e.target.value); clearErr('name') }} placeholder={address.trim() ? t('host.nameDefault', { addr: address.trim() }) : t('host.namePlaceholder')} aria-invalid={!!fe('name')} />
-        </Field>
+        <div className="host-row-2col">
+          <Field
+            label={t('host.username')}
+            htmlFor="h-user"
+            error={fe('username')}
+            hint={sharedAccount ? t('host.sharedAccountNotice') : !editing ? t('host.usernameSharedHint') : undefined}
+          >
+            <input
+              id="h-user"
+              className="input"
+              value={username}
+              onChange={(e) => { setUsername(e.target.value); clearErr('username') }}
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              required
+              aria-invalid={!!fe('username')}
+              aria-describedby={fe('username') || sharedAccount || !editing ? 'h-user-desc' : undefined}
+            />
+            <div className="host-preset-chips" role="group" aria-label={t('host.usernamePresets')}>
+              {HOST_USERNAME_PRESETS.map((u) => {
+                const active = username === u
+                return (
+                  <button
+                    key={u}
+                    type="button"
+                    className={'preset-chip' + (active ? ' is-active' : '')}
+                    aria-pressed={active}
+                    onClick={() => { setUsername(u); clearErr('username') }}
+                  >
+                    {u}
+                  </button>
+                )
+              })}
+            </div>
+          </Field>
+          {/* (Optional: left empty, the host is called by its address — said in the box as it will be.) */}
+          <Field
+            label={t('host.name')}
+            htmlFor="h-name"
+            error={fe('name')}
+            hint={duplicateName ? t('host.duplicateNameWarn', { name: duplicateName }) : undefined}
+            optional
+          >
+            <input id="h-name" className="input" value={name} onChange={(e) => { setName(e.target.value); clearErr('name') }} placeholder={address.trim() ? t('host.nameDefault', { addr: address.trim() }) : t('host.namePlaceholder')} aria-invalid={!!fe('name')} />
+          </Field>
+        </div>
 
         <div className="field field-group-start">
           <span className="field-label" id="auth-label">{t('host.auth')}</span>
@@ -1116,6 +1127,7 @@ export function HostEditPage({ id }: { id?: number }) {
             </Field>
             <div className="host-pw-mode" role="radiogroup" aria-label={t('host.passwordMode.title')}>
               <span className="field-label">{t('host.passwordMode.title')}</span>
+              <div className="host-pw-mode-grid">
               <label className={'host-pw-mode-card' + (passwordMode === 'auto_key' ? ' is-selected' : '')}>
                 <input
                   type="radio"
@@ -1155,6 +1167,7 @@ export function HostEditPage({ id }: { id?: number }) {
                   <small>{forbidSavedPassword ? t('host.passwordMode.savePasswordDisabled') : t('host.passwordMode.savePasswordHint')}</small>
                 </span>
               </label>
+              </div>
             </div>
           </>
         )}
@@ -1176,7 +1189,22 @@ export function HostEditPage({ id }: { id?: number }) {
           </div>
         )}
         {auth === 'key' && (
-          <div className="field">
+          <div
+            className={'field host-key-panel' + (keyDropOver ? ' is-drop' : '')}
+            onDragOver={(e: DragEvent) => {
+              if (![...e.dataTransfer.types].includes('Files')) return
+              e.preventDefault()
+              setKeyDropOver(true)
+            }}
+            onDragLeave={() => setKeyDropOver(false)}
+            onDrop={(e: DragEvent) => {
+              setKeyDropOver(false)
+              if (!e.dataTransfer.files.length) return
+              e.preventDefault()
+              setImportInitialFile(e.dataTransfer.files[0])
+              setImporting(true)
+            }}
+          >
             <label htmlFor="h-key">{t('host.key')}</label>
             {keys.length > 0 ? (
               <select id="h-key" className="select" value={credentialId ?? ''} onChange={(e) => { setCredentialId(e.target.value ? Number(e.target.value) : null); clearErr('credential_id') }} aria-invalid={!!fe('credential_id')}>
@@ -1194,33 +1222,42 @@ export function HostEditPage({ id }: { id?: number }) {
             <div className="key-acts">
               {!selectedKey && (
                 <button type="button" id="h-switch-key-btn" className="btn" onClick={openSwitchToKey} disabled={busy || checking || generating}>
-                  <Upload size={16} />
+                  <Upload size={15} />
                   {keys.length === 0 ? t('host.installKeyNewRecommended') : t('host.installKeyNew')}
                 </button>
               )}
               <button type="button" id="h-key-new" className="btn" onClick={generateKey} disabled={generating}>
-                <KeyRound size={16} />
-                {t('host.keyCreate')}
+                <KeyRound size={15} />
+                {t('host.keyGenerateNew')}
               </button>
-              <button type="button" className="btn" onClick={() => setImporting(true)}>
-                <FileKey size={16} />
-                {t('keys.import')}
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setImportInitialFile(null)
+                  setImporting(true)
+                }}
+              >
+                <FileUp size={15} />
+                {t('host.keyImportFile')}
               </button>
             </div>
             {selectedKey && (
-              <>
-                <p className="hint">{t('host.keyHint')}</p>
+              <div className={generatedKeyIds.includes(selectedKey.id) ? 'host-generated-key-card' : 'host-selected-key-card'}>
+                <p className="hint">
+                  {generatedKeyIds.includes(selectedKey.id) ? t('host.keyGeneratedHint') : t('host.keyHint')}
+                </p>
                 <div className="pubkey">
                   <code>{selectedKey.public_key}</code>
-                  <CopyButton text={selectedKey.public_key} />
+                  <CopyButton text={selectedKey.public_key} label={t('host.copyPubKey')} />
                 </div>
                 <div className="key-acts">
                   <button type="button" id="h-key-install" className="btn" onClick={() => setInstalling(true)} disabled={busy || checking}>
-                    <Upload size={16} />
+                    <Upload size={15} />
                     {t('host.installKey')}
                   </button>
                 </div>
-              </>
+              </div>
             )}
           </div>
         )}
@@ -1355,16 +1392,16 @@ export function HostEditPage({ id }: { id?: number }) {
           </div>
         )}
         <div className="form-actions">
-          <button type="button" className="btn" onClick={requestLeave} disabled={busy || checking || adhocBusy}>
+          <button type="button" className="btn" onClick={requestLeave} disabled={busy || checking}>
             {t('common.cancel')}
           </button>
           {!(auth === 'password' && passwordMode === 'auto_key') && (
-            <button type="button" className="btn" onClick={testOnly} disabled={busy || checking || generating || adhocBusy}>
+            <button type="button" className="btn" onClick={testOnly} disabled={busy || checking || generating}>
               <PlugZap size={16} />
               {t('host.test')}
             </button>
           )}
-          <button className="btn btn-primary" disabled={busy || checking || generating || adhocBusy} aria-busy={checking || busy}>
+          <button className="btn btn-primary" disabled={busy || checking || generating} aria-busy={checking || busy}>
             {checking
               ? t('host.connecting')
               : busy
@@ -1376,24 +1413,15 @@ export function HostEditPage({ id }: { id?: number }) {
                     : t('common.save')}
           </button>
         </div>
-        {!editing && (
-          <div className="host-adhoc-row">
-            <button
-              type="button"
-              className="btn btn-ghost host-adhoc-btn"
-              disabled={busy || checking || generating || adhocBusy}
-              onClick={() => void openAdhocTerminal()}
-            >
-              <SquareTerminal size={16} aria-hidden="true" />
-              <span>{adhocBusy ? t('host.connecting') : t('host.adhocBtn')}</span>
-            </button>
-          </div>
-        )}
       </form>
       )}
       {importing && (
         <ImportDialog
-          onClose={() => setImporting(false)}
+          initialFile={importInitialFile}
+          onClose={() => {
+            setImporting(false)
+            setImportInitialFile(null)
+          }}
           onDone={(k) => {
             localAddedKeysRef.current = [...localAddedKeysRef.current.filter((x) => x.id !== k.id), k]
             setKeys((ks) => [...ks.filter((x) => x.id !== k.id), k])
@@ -1554,26 +1582,22 @@ export function HostEditPage({ id }: { id?: number }) {
           hostName={
             hostKeyPrompt.kind === 'jump'
               ? hostKeyPrompt.jumpHost.name
-              : hostKeyPrompt.kind === 'adhoc'
-                ? String(hostKeyPrompt.payload.address ?? address.trim())
-                : name.trim() || hostKeyPrompt.body.address || address.trim()
+              : name.trim() || hostKeyPrompt.body.address || address.trim()
           }
-          expected={hostKeyPrompt.kind === 'adhoc' ? undefined : hostKeyPrompt.expected}
+          expected={hostKeyPrompt.expected}
           got={hostKeyPrompt.fingerprint}
-          corraldEnabled={hostKeyPrompt.kind === 'adhoc' ? false : hostKeyPrompt.corraldEnabled}
+          corraldEnabled={hostKeyPrompt.corraldEnabled}
           keepCorrald={keepCorrald}
           onKeepCorraldChange={setKeepCorrald}
-          busy={checking || trustingJump || adhocBusy}
+          busy={checking || trustingJump}
           confirmLabel={
             hostKeyPrompt.kind === 'jump'
               ? t(hostKeyPrompt.mode === 'first' ? 'hostkey.firstTrustJump' : 'hostkey.trustTest')
-              : hostKeyPrompt.kind === 'adhoc'
-                ? t('hostkey.firstTrustConnect')
-                : hostKeyPrompt.kind === 'auto_key'
-                  ? t(hostKeyPrompt.mode === 'first' ? 'hostkey.firstTrustSave' : 'hostkey.trustSave')
-                  : hostKeyPrompt.mode === 'first'
-                    ? t(hostKeyPrompt.forSave ? 'hostkey.firstTrustSave' : 'hostkey.firstTrustContinue')
-                    : t(hostKeyPrompt.forSave ? 'hostkey.trustSave' : 'hostkey.trustTest')
+              : hostKeyPrompt.kind === 'auto_key'
+                ? t(hostKeyPrompt.mode === 'first' ? 'hostkey.firstTrustSave' : 'hostkey.trustSave')
+                : hostKeyPrompt.mode === 'first'
+                  ? t(hostKeyPrompt.forSave ? 'hostkey.firstTrustSave' : 'hostkey.firstTrustContinue')
+                  : t(hostKeyPrompt.forSave ? 'hostkey.trustSave' : 'hostkey.trustTest')
           }
           onCancel={() => {
             if (hostKeyPrompt.kind === 'auto_key') autoKeyOpRef.current = null
@@ -1586,10 +1610,6 @@ export function HostEditPage({ id }: { id?: number }) {
                 acceptFingerprint: p.fingerprint,
                 keepCorrald: p.corraldEnabled ? (keepCorrald ?? false) : undefined,
               })
-              return
-            }
-            if (p.kind === 'adhoc') {
-              void runAdhocOpen(p.payload, p.fingerprint)
               return
             }
             if (p.kind === 'auto_key') {
@@ -1675,6 +1695,7 @@ export function HostEditPage({ id }: { id?: number }) {
           </div>
         </Dialog>
       )}
+      </div>
     </main>
   )
 }

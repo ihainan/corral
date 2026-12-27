@@ -64,7 +64,6 @@ import { AgentIcon } from './terminal/agentIcons'
 import { askNewAgent } from './terminal/newAgent'
 import { buildTerminalNewAgentAsk, NEW_AGENT_KEY } from './terminal/newAgentPolicy'
 import { openSettingsModal } from './pages/settingsModal'
-import { openAdHocTerminalDialog } from './components/AdHocTerminalDialog'
 import { OPEN_PICKER, readFront, readTabs, readWorkspace } from './pages/agentTabs'
 import { flattenWorkspaceTabs } from './terminal/agentTabPolicy'
 import { toggleConvoSidebar } from './terminal/Conversation'
@@ -913,15 +912,6 @@ function Palette({
         },
       })
       pushCmd({
-        key: 'c adhoc-term',
-        icon: <SquareTerminal size={15} strokeWidth={1.75} aria-hidden="true" />,
-        title: t('palette.openAdhocTerminal'),
-        sub: catTerm,
-        keywords: 'adhoc temporary standalone ssh terminal 独立 临时 终端',
-        contextBoost: context === 'terminal' ? 0 : 1,
-        run: () => openAdHocTerminalDialog(),
-      })
-      pushCmd({
         key: 'c new',
         icon: <Plus size={15} aria-hidden="true" />,
         title: t('palette.newAgent'),
@@ -1526,24 +1516,26 @@ function Palette({
         )}
       </div>
       <div className="palette-modes" role="group" aria-label={t('palette.modeHint')}>
-        {modes.map((m) => {
-          const active = parsed.prefix === m.prefix
-          return (
-            <button
-              key={m.prefix}
-              type="button"
-              tabIndex={-1}
-              className={'palette-mode' + (active ? ' is-active' : '')}
-              aria-pressed={active}
-              onClick={() => togglePrefix(m.prefix)}
-            >
-              <span className="palette-mode-sig" aria-hidden="true">
-                {m.prefix}
-              </span>
-              <span>{m.label}</span>
-            </button>
-          )
-        })}
+        <div className="palette-mode-track">
+          {modes.map((m) => {
+            const active = parsed.prefix === m.prefix
+            return (
+              <button
+                key={m.prefix}
+                type="button"
+                tabIndex={-1}
+                className={'palette-mode' + (active ? ' is-active' : '')}
+                aria-pressed={active}
+                onClick={() => togglePrefix(m.prefix)}
+              >
+                <span className="palette-mode-sig" aria-hidden="true">
+                  {m.prefix}
+                </span>
+                <span>{m.label}</span>
+              </button>
+            )
+          })}
+        </div>
         {contextLabelKey && <span className="palette-ctx">{t(contextLabelKey)}</span>}
       </div>
       <div className="palette-list" id="palette-list" role="listbox" ref={listRef} aria-label={t('palette.title')}>

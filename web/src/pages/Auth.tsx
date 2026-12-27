@@ -32,15 +32,44 @@ export function AuthFrame({ title, titleHidden, intro, children }: { title: stri
   )
 }
 
-// A password field whose words can be looked at: typed on a phone, say.
+// A password field whose words can be looked at without losing typed value or focus.
 function PasswordInput(field: React.InputHTMLAttributes<HTMLInputElement>) {
   const [shown, setShown] = useState(false)
+  const inputRef = useRef<HTMLInputElement>(null)
   const label = t(shown ? 'login.hidePassword' : 'login.showPassword')
+  const toggleShown = () => {
+    const el = inputRef.current
+    const hadFocus = el !== null && document.activeElement === el
+    const start = el?.selectionStart ?? null
+    const end = el?.selectionEnd ?? null
+    setShown((prev) => !prev)
+    if (hadFocus && el) {
+      requestAnimationFrame(() => {
+        if (!el.isConnected) return
+        el.focus({ preventScroll: true })
+        if (start !== null && end !== null) {
+          try {
+            el.setSelectionRange(start, end)
+          } catch {
+            // ignore non-selectable input state
+          }
+        }
+      })
+    }
+  }
   return (
     <span className="input-eye">
-      <input {...field} type={shown ? 'text' : 'password'} />
-      <button type="button" className="input-eye-btn" aria-label={label} aria-pressed={shown} title={label} onMouseDown={(e) => e.preventDefault()} onClick={() => setShown(!shown)}>
-        {shown ? <EyeOff size={16} /> : <Eye size={16} />}
+      <input ref={inputRef} {...field} type={shown ? 'text' : 'password'} />
+      <button
+        type="button"
+        className="input-eye-btn"
+        aria-label={label}
+        aria-pressed={shown}
+        title={label}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={toggleShown}
+      >
+        {shown ? <EyeOff size={16} aria-hidden="true" /> : <Eye size={16} aria-hidden="true" />}
       </button>
     </span>
   )

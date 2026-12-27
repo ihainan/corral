@@ -25,7 +25,6 @@ import { isPlainPrimaryClick } from './linkPolicy'
 import { disablePush, syncPush } from './push'
 import { AgentsChat } from './pages/AgentsChat'
 import { MobileTerminalsPage } from './pages/MobileTerminalsPage'
-import { AdHocTerminalHost } from './components/AdHocTerminalDialog'
 import { isDesktopSettings, OPEN_SETTINGS, openSettingsModal, type SettingsCatId, type SettingsSubId } from './pages/settingsModal'
 import { buildSettingsPath, parseLegacyAdminSettingsTarget } from './pages/settingsNav'
 import {
@@ -375,7 +374,6 @@ export function App() {
         {activeUserId && <WaitingTitleSync />}
         {activeUserId && <SettingsModalHost />}
         {activeUserId && <PaletteHost />}
-        {activeUserId && <AdHocTerminalHost />}
         {activeUserId && <NewAgentShortcutHost />}
         {route(path, boot, me, tabs, prefs.defaultHome)}
       </ToastProvider>
