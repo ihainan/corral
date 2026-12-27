@@ -24,18 +24,25 @@ function parseSmartSshInput(raw: string): { changed: boolean; address: string; u
     let target = ''
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i]
+      if (tok === '--') {
+        if (i + 1 < tokens.length) target = tokens[i + 1]
+        break
+      }
       if (tok === '-p' && i + 1 < tokens.length && /^\d{1,5}$/.test(tokens[i + 1])) {
         port = tokens[++i]
       } else if (/^-p\d{1,5}$/.test(tok)) {
         port = tok.slice(2)
       } else if (tok === '-l' && i + 1 < tokens.length) {
         user = tokens[++i]
+      } else if (/^-l.+$/.test(tok)) {
+        user = tok.slice(2)
       } else if (tok.startsWith('-')) {
-        if (['-i', '-o', '-J', '-F', '-b', '-c', '-D', '-L', '-R', '-W'].includes(tok) && i + 1 < tokens.length) {
+        if (['-i', '-o', '-J', '-F', '-b', '-c', '-D', '-L', '-R', '-W', '-E', '-I', '-m', '-O', '-Q', '-S', '-w'].includes(tok) && i + 1 < tokens.length) {
           i++
         }
-      } else if (!target) {
+      } else {
         target = tok
+        break
       }
     }
     if (target) {

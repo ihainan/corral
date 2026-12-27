@@ -2,7 +2,7 @@ import { Check, ChevronDown, ChevronRight, Folder, GitBranch, MoreHorizontal, Pa
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Menu, type MenuItem } from '../components/ui'
 import { t } from '../i18n'
-import { AgentIcon, agentMark } from './agentIcons'
+import { AgentIcon } from './agentIcons'
 import {
   VIRTUAL_TREE_THRESHOLD,
   buildHostProjectTree,
@@ -344,7 +344,6 @@ export const HostProjectTree = memo(function HostProjectTree({
                   : node.isRunning
                     ? 'is-running'
                     : 'is-idle'
-              const cliShort = agentMark(it.program)?.name || it.program || ''
               const subText = formatTreeSessionSub(it.where, node.dirPath, it.title)
               const rowMenu = buildRowMenu(node)
               return (
@@ -407,7 +406,6 @@ export const HostProjectTree = memo(function HostProjectTree({
                         <GitBranch size={11} aria-hidden="true" />
                       </span>
                     )}
-                    {cliShort && <span className="wb-tree-session-cli">{cliShort}</span>}
                   </button>
                   {rowMenu.some(Boolean) && (
                     <span className="wb-tree-menu" onClick={(e) => e.stopPropagation()}>

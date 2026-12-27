@@ -4,7 +4,7 @@ import { api, ApiError, authGen, errorText, onAuthChange, type Host, type KeyCre
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { formatDateTime, joinLabel, relTime, t } from '../i18n'
 import { navigate } from '../router'
-import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, copyText, useToast } from '../components/ui'
+import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, copyText, useMedia, useToast } from '../components/ui'
 import { HostKeyConfirmBody } from '../components/HostKeyDialog'
 import { AppLink } from '../components/AppLink'
 import { buildDeleteKeyConfirm, checkText, resolveInUseHosts, snapshotMatchesInUseNames, type HostCheck } from './pageText'
@@ -33,6 +33,7 @@ export function KeysPage({
 } = {}) {
   const toast = useToast()
   const desk = useDeskPages()
+  const overlayInspector = useMedia('(max-width: 1119.98px)')
   const [keys, setKeys] = useState<KeyCred[] | null>(null)
   const [failed, setFailed] = useState(false)
   const [hosts, setHosts] = useState<Host[] | null>(null)
@@ -41,6 +42,8 @@ export function KeysPage({
   const [dialog, setDialog] = useState<React.ReactNode>(null)
   const [localQ, setLocalQ] = useState('')
   const pageEl = useRef<HTMLElement>(null)
+  const inspectorCloseRef = useRef<HTMLButtonElement>(null)
+  const focusInspectorOnOpenRef = useRef(false)
 
   const keysRef = useRef<KeyCred[] | null>(null)
   keysRef.current = keys
@@ -125,17 +128,38 @@ export function KeysPage({
     if (actionTrigger.kind === 'generate') generate()
     else if (actionTrigger.kind === 'import') importKey()
   }, [actionTrigger, generate, importKey])
+  const closeInspector = useCallback(
+    (restoreFocus?: boolean) => {
+      const prevId = open
+      focusInspectorOnOpenRef.current = false
+      setOpen(null)
+      if (restoreFocus && overlayInspector && prevId !== null) {
+        requestAnimationFrame(() => {
+          pageEl.current?.querySelector<HTMLElement>(`tr[data-key-id="${prevId}"]`)?.focus()
+        })
+      }
+    },
+    [open, overlayInspector],
+  )
+  useEffect(() => {
+    if (!desk || !overlayInspector || open === null) return
+    if (!focusInspectorOnOpenRef.current) return
+    focusInspectorOnOpenRef.current = false
+    requestAnimationFrame(() => {
+      inspectorCloseRef.current?.focus()
+    })
+  }, [desk, overlayInspector, open])
   useEffect(() => {
     if (!desk || open === null) return
     const onEsc = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
       if (document.documentElement.classList.contains('modal-open')) return
       e.preventDefault()
-      setOpen(null)
+      closeInspector(true)
     }
     window.addEventListener('keydown', onEsc)
     return () => window.removeEventListener('keydown', onEsc)
-  }, [desk, open])
+  }, [desk, open, closeInspector])
   const keysPaletteRef = useRef<(a: PaletteAction) => void>(() => {})
   keysPaletteRef.current = (a) => {
     if (a.type === 'keys-generate') generate()
@@ -320,10 +344,19 @@ export function KeysPage({
                       go(from < 0 ? 0 : from + (e.key === 'ArrowDown' ? 1 : -1))
                     } else if (hit === 'row' && (e.key === 'Enter' || e.key === ' ')) {
                       e.preventDefault()
-                      if (Number.isFinite(rowKeyId) && rowKeyId > 0) setOpen(rowKeyId)
+                      if (Number.isFinite(rowKeyId) && rowKeyId > 0) {
+                        if (overlayInspector) {
+                          if (open === rowKeyId) {
+                            inspectorCloseRef.current?.focus()
+                          } else {
+                            focusInspectorOnOpenRef.current = true
+                          }
+                        }
+                        setOpen(rowKeyId)
+                      }
                     } else if (e.key === 'Escape' && open !== null) {
                       e.preventDefault()
-                      setOpen(null)
+                      closeInspector(true)
                     }
                   }}
                 >
@@ -371,7 +404,7 @@ export function KeysPage({
                               button={(o, toggle) => (
                                 <button
                                   type="button"
-                                  className="icon-btn"
+                                  className="icon-btn hosts-row-more"
                                   aria-label={joinLabel(t('common.more'), k.name)}
                                   aria-expanded={o}
                                   onClick={(e) => {
@@ -402,11 +435,12 @@ export function KeysPage({
                     </span>
                   </div>
                   <button
+                    ref={inspectorCloseRef}
                     type="button"
-                    className="icon-btn"
+                    className="icon-btn hosts-inspector-close"
                     aria-label={t('common.close')}
                     title={t('common.close')}
-                    onClick={() => setOpen(null)}
+                    onClick={() => closeInspector(true)}
                   >
                     <X size={15} />
                   </button>
@@ -1124,6 +1158,7 @@ export function ImportDialog({
       // ignore
     }
     activeReaderRef.current = null
+    setReadingFile(false)
     setPk('')
     setPhrase('')
   }, [])
@@ -1135,15 +1170,15 @@ export function ImportDialog({
   // A key file read here, in the browser (doc UI item 11, 11-25): its words put in the box, as
   // if pasted, and sent as those are; its name the key's, where none is typed. Any file may be
   // picked — a key's has no extension (id_ed25519) —; one too big, or a public key, is said so.
-  const readKey = async (f: File | undefined) => {
-    if (!f) return
+  const readKey = async (f: File | undefined): Promise<boolean> => {
+    if (!f) return false
     cancelActiveRead()
     const n = ++reading.current
     if (f.size > KEY_FILE_MAX) {
       setPk('')
       setLoadedFileName('')
       setError({ field: 'private_key', text: t('keys.fileTooBig') })
-      return
+      return true
     }
     let text = ''
     if (!/\.pub$/i.test(f.name.trim())) {
@@ -1158,10 +1193,11 @@ export function ImportDialog({
           setPk('')
           setLoadedFileName('')
           setError({ field: 'private_key', text: t('host.keyFileReadErr') })
+          return true
         }
-        return
+        return false
       }
-      if (n !== reading.current) return
+      if (n !== reading.current) return false
       setReadingFile(false)
     }
     // (A security key's too: sk-ssh-ed25519@openssh.com.)
@@ -1169,20 +1205,28 @@ export function ImportDialog({
       setPk('')
       setLoadedFileName('')
       setError({ field: 'private_key', text: t('host.keyPubRejected') })
-      return
+      return true
     }
     setError(null)
     setPk(text)
     setLoadedFileName(f.name)
     setName((v) => (v.trim() ? v : f.name.replace(/\.(pem|key|ppk|txt)$/i, ''))) // (as it is now: typed meanwhile, kept)
+    return true
   }
-  const initialFileConsumed = useRef(false)
+  const initialFileDoneRef = useRef<File | null>(null)
   useEffect(() => {
-    if (initialFile && !initialFileConsumed.current) {
-      initialFileConsumed.current = true
-      void readKey(initialFile)
+    if (!initialFile || initialFileDoneRef.current === initialFile) return
+    let active = true
+    void readKey(initialFile).then((done) => {
+      if (active && done) initialFileDoneRef.current = initialFile
+    })
+    return () => {
+      active = false
+      if (initialFileDoneRef.current !== initialFile) {
+        cancelActiveRead()
+      }
     }
-  }, [initialFile])
+  }, [initialFile, cancelActiveRead])
   const onDrop = (e: DragEvent) => {
     setOver(false)
     if (!e.dataTransfer.files.length) return // (words dragged in: the box's own)

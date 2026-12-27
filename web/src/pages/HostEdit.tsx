@@ -46,8 +46,9 @@ function normalizeSshPaste(raw: string): string {
       user = tok.slice(2)
     } else if (tok.startsWith('-')) {
       if (/^-[iJoFbBcDEeILmOQRSwW]$/.test(tok) && i + 1 < tokens.length) i++
-    } else if (!target) {
+    } else {
       target = tok
+      break
     }
   }
   if (!target) return raw

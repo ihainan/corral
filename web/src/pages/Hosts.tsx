@@ -485,19 +485,36 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
 
   const coarse = useCoarse()
   const desk = useDeskPages()
+  const overlayInspector = useMedia('(max-width: 1119.98px)')
   const showMoreBtn = useMedia(MORE_BTN_QUERY)
   const showSort = shouldShowHostsSort(hosts?.length ?? 0, !showMoreBtn)
   const [selectedHostId, setSelectedHostId] = useState<number | null>(null)
   const [inspectorTab, setInspectorTab] = useState<'overview' | 'edit' | 'diagnostics'>('overview')
   const [keysCount, setKeysCount] = useState<number | null>(null)
+  const keysActionSeqRef = useRef(0)
   const [keysActionTrigger, setKeysActionTrigger] = useState<{ kind: 'generate' | 'import'; seq: number } | null>(null)
   const triggerKeysAction = (kind: 'generate' | 'import') =>
-    setKeysActionTrigger((prev) => ({ kind, seq: (prev?.seq ?? 0) + 1 }))
+    setKeysActionTrigger({ kind, seq: ++keysActionSeqRef.current })
   const clearKeysActionTrigger = useCallback(() => setKeysActionTrigger(null), [])
+  const inspectorCloseRef = useRef<HTMLButtonElement>(null)
+  const focusInspectorOnOpenRef = useRef(false)
 
   const selectedHost = useMemo(
     () => (selectedHostId !== null ? (hosts ?? []).find((x) => x.id === selectedHostId) ?? null : null),
     [hosts, selectedHostId],
+  )
+  const closeInspector = useCallback(
+    (restoreFocus?: boolean) => {
+      const prevId = selectedHostId
+      focusInspectorOnOpenRef.current = false
+      setSelectedHostId(null)
+      if (restoreFocus && overlayInspector && prevId !== null) {
+        requestAnimationFrame(() => {
+          pageEl.current?.querySelector<HTMLElement>(`tr[data-host="${prevId}"]`)?.focus()
+        })
+      }
+    },
+    [selectedHostId, overlayInspector],
   )
   useEffect(() => {
     if (selectedHostId !== null && hosts && !hosts.some((h) => h.id === selectedHostId)) {
@@ -505,16 +522,24 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
     }
   }, [hosts, selectedHostId])
   useEffect(() => {
+    if (!desk || !overlayInspector || selectedHostId === null || sectionTab !== 'hosts') return
+    if (!focusInspectorOnOpenRef.current) return
+    focusInspectorOnOpenRef.current = false
+    requestAnimationFrame(() => {
+      inspectorCloseRef.current?.focus()
+    })
+  }, [desk, overlayInspector, selectedHostId, sectionTab])
+  useEffect(() => {
     if (!desk || selectedHostId === null || sectionTab !== 'hosts') return
     const onEsc = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
       if (document.documentElement.classList.contains('modal-open')) return
       e.preventDefault()
-      setSelectedHostId(null)
+      closeInspector(true)
     }
     window.addEventListener('keydown', onEsc)
     return () => window.removeEventListener('keydown', onEsc)
-  }, [desk, selectedHostId, sectionTab])
+  }, [desk, selectedHostId, sectionTab, closeInspector])
 
   const browseFiles = useCallback(
     (h: Host) => {
@@ -788,7 +813,7 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
                   button={(open, toggle) => (
                     <button
                       type="button"
-                      className="icon-btn hosts-desk-help"
+                      className="icon-btn hosts-help-btn hosts-desk-help"
                       aria-label={t('hosts.helpMenu')}
                       title={t('hosts.helpMenu')}
                       aria-expanded={open}
@@ -887,16 +912,29 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
                     <ul className="desk-strip-list hosts-desk-live-list">
                       {shownRunning.map((s) => {
                         const which = sessionWhich(s, running)
+                        const mux = sessionMuxKind(s)
+                        const ag = sessionAgents(s)
+                        const model = buildSessionRowModel({
+                          session: s,
+                          which,
+                          agents: ag,
+                          stale: sessFailed,
+                          relCreated: relTime(s.created_at),
+                          tr: (k, p) => t(k as Parameters<typeof t>[0], p),
+                        })
                         const waiting = waitingIn(s)
                         return (
                           <li key={s.id} className="hosts-item hosts-desk-live-item">
-                            <AppLink className="hosts-desk-pill" href={'/t/' + s.id}>
+                            <AppLink className="hosts-desk-pill" href={'/t/' + s.id} title={model.subtitle}>
                               <span
                                 className={'hosts-desk-dot' + (waiting > 0 ? ' is-warn' : ' is-ok')}
                                 aria-hidden="true"
                               />
-                              <span className="hosts-desk-pill-title">{s.host_name}</span>
-                              <span className="hosts-desk-pill-sub">{which}</span>
+                              <span className="hosts-row-title-wrap">
+                                <span className="hosts-row-title mux-name">{model.title}</span>
+                                {mux && <MuxBadge kind={mux} size={12} />}
+                              </span>
+                              <span className="hosts-desk-pill-sub">{s.host_name}</span>
                             </AppLink>
                           </li>
                         )
@@ -1018,10 +1056,19 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
                             moveSel(from < 0 ? 0 : from + (e.key === 'ArrowDown' ? 1 : -1))
                           } else if (hit === 'row' && (e.key === 'Enter' || e.key === ' ')) {
                             e.preventDefault()
-                            if (Number.isFinite(rowHostId) && rowHostId > 0) setSelectedHostId(rowHostId)
+                            if (Number.isFinite(rowHostId) && rowHostId > 0) {
+                              if (overlayInspector) {
+                                if (selectedHostId === rowHostId) {
+                                  inspectorCloseRef.current?.focus()
+                                } else {
+                                  focusInspectorOnOpenRef.current = true
+                                }
+                              }
+                              setSelectedHostId(rowHostId)
+                            }
                           } else if (e.key === 'Escape' && selectedHostId !== null) {
                             e.preventDefault()
-                            setSelectedHostId(null)
+                            closeInspector(true)
                           }
                         }}
                       >
@@ -1137,7 +1184,7 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
                                     button={(o, toggle) => (
                                       <button
                                         type="button"
-                                        className="icon-btn"
+                                        className="icon-btn hosts-row-more"
                                         aria-label={joinLabel(t('common.more'), h.name)}
                                         aria-expanded={o}
                                         onClick={(e) => {
@@ -1170,11 +1217,12 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
                           </span>
                         </div>
                         <button
+                          ref={inspectorCloseRef}
                           type="button"
-                          className="icon-btn"
+                          className="icon-btn hosts-inspector-close"
                           aria-label={t('common.close')}
                           title={t('common.close')}
-                          onClick={() => setSelectedHostId(null)}
+                          onClick={() => closeInspector(true)}
                         >
                           <X size={15} />
                         </button>

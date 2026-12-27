@@ -5311,6 +5311,9 @@ export function NewAgentDialog({
                         <path d="M10 15V5M5.8 9.2L10 5l4.2 4.2" />
                       </svg>
                       <span className="sr-only">{draftLaunchLabel}</span>
+                      {tab === 'new' && !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession && (
+                        <kbd className="sr-only new-agent-start-kbd" aria-hidden="true">↵</kbd>
+                      )}
                     </button>
                   </div>
                 </div>
