@@ -3606,9 +3606,10 @@ export function NewAgentDialog({
     kindRefs.current[next]?.focus()
   }
   const activeKindIdx = visibleKinds.indexOf(kind)
+  const isDraftComposer = mode === 'tab' && !parent
   const kindField = (
     <div className="field">
-      <span>{t('newAgent.kind')}</span>
+      <span className={isDraftComposer ? 'sr-only' : undefined}>{t('newAgent.kind')}</span>
       {noneInstalled ? (
         <div ref={noneBoxRef} className="new-agent-none-box" role="status">
           <p>{t(piInstalled ? 'newAgent.piOnlyInstalled' : 'newAgent.noneInstalled')}</p>
@@ -4116,7 +4117,7 @@ export function NewAgentDialog({
         <div className={'new-agent-model-row' + (effortState.visible || cliDraftCaps.effortDisplay === 'tool_default' ? ' has-effort' : '')}>
           <div className="new-agent-model-col">
             <div className="new-agent-field-head">
-              <span id="new-agent-model-label">{t('newAgent.model')}</span>
+              <span id="new-agent-model-label" className={isDraftComposer ? 'sr-only' : undefined}>{t('newAgent.model')}</span>
               {(canRefreshModels || modelLoadFailed) && (
                 <button
                   type="button"
@@ -4151,7 +4152,7 @@ export function NewAgentDialog({
           {effortState.visible ? (
             <div className="new-agent-effort-col">
               <div className="new-agent-field-head">
-                <span id="new-agent-effort-label">{t('newAgent.effort')}</span>
+                <span id="new-agent-effort-label" className={isDraftComposer ? 'sr-only' : undefined}>{t('newAgent.effort')}</span>
               </div>
               <ListboxSelect
                 id="new-agent-effort-select"
@@ -4176,7 +4177,7 @@ export function NewAgentDialog({
           ) : cliDraftCaps.effortDisplay === 'tool_default' ? (
             <div className="new-agent-effort-col">
               <div className="new-agent-field-head">
-                <span>{t('newAgent.effort')}</span>
+                <span className={isDraftComposer ? 'sr-only' : undefined}>{t('newAgent.effort')}</span>
               </div>
               <div className="new-agent-effort-static" aria-label={t('newAgent.effortToolDefault')}>
                 {t('newAgent.effortToolDefault')}
@@ -4231,7 +4232,7 @@ export function NewAgentDialog({
       </div>
     ) : (
       <div className="field new-agent-model">
-        <span>{t('newAgent.model')}</span>
+        <span className={isDraftComposer ? 'sr-only' : undefined}>{t('newAgent.model')}</span>
         <p className="hint">{t('newAgent.modelUnsupported')}</p>
       </div>
     )
@@ -4341,7 +4342,7 @@ export function NewAgentDialog({
     tab === 'new' && mode === 'tab' && kind !== 'agy' ? (
       cliDraftCaps.permissionModes.length > 1 ? (
         <div className="field new-agent-perm-field">
-          <span id="new-agent-perm-mode-label">{t('newAgent.permissionMode')}</span>
+          <span id="new-agent-perm-mode-label" className={isDraftComposer ? 'sr-only' : undefined}>{t('newAgent.permissionMode')}</span>
           <ListboxSelect
             id="new-agent-perm-mode-select"
             label={t('newAgent.permissionMode')}
@@ -5289,6 +5290,9 @@ export function NewAgentDialog({
                         <span>{t('newAgent.more')}</span>
                       </button>
                     </div>
+                    {tab === 'new' && !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession && (
+                      <kbd className="new-agent-start-kbd" aria-hidden="true">↵</kbd>
+                    )}
                     <button
                       type="submit"
                       className="new-agent-launch-circle"
@@ -5311,9 +5315,6 @@ export function NewAgentDialog({
                         <path d="M10 15V5M5.8 9.2L10 5l4.2 4.2" />
                       </svg>
                       <span className="sr-only">{draftLaunchLabel}</span>
-                      {tab === 'new' && !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession && (
-                        <kbd className="sr-only new-agent-start-kbd" aria-hidden="true">↵</kbd>
-                      )}
                     </button>
                   </div>
                 </div>

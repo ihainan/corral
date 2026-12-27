@@ -8809,9 +8809,6 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   justify-content: flex-start;
   gap: 8px;
 }
-@media (pointer: coarse) {
-  .new-agent-draft-subbar { height: 44px; padding: 0 12px; }
-}
 .new-agent-draft-seg.seg {
   flex: none;
   width: auto;
@@ -8826,6 +8823,10 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   font-size: var(--fs-note);
   line-height: var(--lh-note);
   white-space: nowrap;
+}
+@media (pointer: coarse) {
+  .new-agent-draft-subbar { height: auto; min-height: 48px; padding: 2px 12px; }
+  .new-agent-draft-seg.seg button { min-height: 44px; padding: 6px 12px; }
 }
 .new-agent-draft-back-row {
   display: flex;
@@ -8843,6 +8844,11 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   min-height: 0;
   overflow-y: auto;
   padding: 20px 24px 24px;
+}
+@media (max-width: 900px) {
+  .new-agent-draft-body {
+    padding: 12px 12px 20px;
+  }
 }
 .new-agent-draft-center {
   width: min(760px, 100%);
@@ -8889,38 +8895,30 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 .new-agent-draft-brands .field {
   gap: 0;
 }
-.new-agent-draft-brands .field > span:first-child {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-  white-space: nowrap;
-}
 /* 5-Agent Authentic Brand Pill Strip inside inline Draft Tab (preserves dialog .new-agent-kinds rules untouched) */
 .new-agent.is-draft-tab .new-agent-kinds {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   gap: 4px;
-  padding: 3px;
+  padding: 4px;
   border-radius: var(--r);
   background: var(--term-seg-track);
   border: 1px solid var(--term-line);
 }
 .new-agent.is-draft-tab .new-agent-kinds button {
-  flex: 1 0 auto;
   flex-direction: row;
+  min-width: 0;
   min-height: 34px;
   height: 34px;
-  padding: 0 10px;
+  padding: 0 6px;
   gap: 6px;
   border-radius: var(--r-sm);
   border-color: transparent;
   background: transparent;
   color: var(--term-fg-2);
-  font-size: var(--fs-sub);
-  line-height: var(--lh-sub);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
   font-weight: 500;
 }
 .new-agent.is-draft-tab .new-agent-kinds button:hover {
@@ -8937,6 +8935,41 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 .new-agent.is-draft-tab .new-agent-kinds .agent-glyph {
   width: 16px;
   height: 16px;
+}
+@media (max-width: 460px) {
+  .new-agent-draft-body {
+    padding: 12px 12px 20px;
+  }
+  .new-agent.is-draft-tab .new-agent-kinds[data-count='5'] {
+    grid-auto-flow: row;
+    grid-auto-columns: auto;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .new-agent.is-draft-tab .new-agent-kinds[data-count='5'] > button:nth-child(-n+3) {
+    grid-column: span 2;
+  }
+  .new-agent.is-draft-tab .new-agent-kinds[data-count='5'] > button:nth-child(n+4) {
+    grid-column: span 3;
+  }
+  .new-agent.is-draft-tab .new-agent-kinds[data-count='4'] {
+    grid-auto-flow: row;
+    grid-auto-columns: auto;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .new-agent.is-draft-tab .new-agent-kinds[data-count='3'] {
+    grid-auto-flow: row;
+    grid-auto-columns: auto;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .new-agent.is-draft-tab .new-agent-kinds button {
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 4px;
+    min-height: 48px;
+    height: auto;
+    font-size: var(--fs-micro);
+    line-height: var(--lh-micro);
+  }
 }
 @media (pointer: coarse) {
   .new-agent.is-draft-tab .new-agent-kinds button {
@@ -9026,46 +9059,57 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   gap: 6px;
 }
 .new-agent.is-draft-tab .new-agent-model {
-  flex: 0 1 auto;
+  flex: 1 1 380px;
   min-width: 0;
+  max-width: 100%;
   gap: 4px;
 }
 .new-agent.is-draft-tab .new-agent-model-row {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-items: center;
   gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+.new-agent.is-draft-tab .new-agent-model-row.has-effort {
+  grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr);
+}
+.new-agent.is-draft-tab .new-agent-model-origin {
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
 }
 .new-agent.is-draft-tab .new-agent-model-col,
 .new-agent.is-draft-tab .new-agent-effort-col {
-  flex: 0 1 auto;
+  width: 100%;
   min-width: 0;
-  display: inline-flex;
+  display: flex;
+  flex-direction: row;
   align-items: center;
   gap: 4px;
 }
 .new-agent.is-draft-tab .new-agent-field-head {
+  flex: none;
   display: inline-flex;
   align-items: center;
-}
-.new-agent.is-draft-tab .new-agent-field-head > span {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
 }
 .new-agent.is-draft-tab .new-agent-model-trigger,
 .new-agent.is-draft-tab .new-agent-effort-trigger,
 .new-agent.is-draft-tab .new-agent-perm-field .listbox-select-trigger {
   height: 28px;
   min-height: 28px;
-  padding: 0 8px;
+  min-width: 0;
+  padding: 0 6px;
   border-radius: var(--r-sm);
   background: var(--term-control);
   border-color: var(--term-line);
   font-size: var(--fs-note);
   line-height: var(--lh-note);
+}
+.new-agent.is-draft-tab .new-agent-model-trigger,
+.new-agent.is-draft-tab .new-agent-effort-trigger {
+  flex: 1 1 0;
+  width: 100%;
 }
 .new-agent.is-draft-tab .new-agent-model-refresh {
   width: 28px;
@@ -9082,12 +9126,14 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   min-width: 0;
   gap: 0;
 }
-.new-agent.is-draft-tab .new-agent-perm-field > span {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
+@media (pointer: coarse) {
+  .new-agent.is-draft-tab .new-agent-model-trigger,
+  .new-agent.is-draft-tab .new-agent-effort-trigger,
+  .new-agent.is-draft-tab .new-agent-perm-field .listbox-select-trigger,
+  .new-agent-draft-more-btn {
+    height: 44px;
+    min-height: 44px;
+  }
 }
 .new-agent-perm-inline {
   font-size: var(--fs-note);
@@ -9149,8 +9195,22 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   color: var(--term-fg-3);
   cursor: default;
 }
-.new-agent-launch-circle .new-agent-start-kbd {
+.new-agent.is-draft-tab .new-agent-start-kbd {
+  flex: none;
   margin-left: 0;
+  padding: 2px 6px;
+  border: 1px solid var(--term-line);
+  border-radius: var(--r-xs);
+  background: var(--term-chrome);
+  color: var(--term-fg-3);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  opacity: 0.85;
+}
+@media (pointer: coarse) {
+  .new-agent.is-draft-tab .new-agent-start-kbd {
+    display: none;
+  }
 }
 @media (pointer: coarse) {
   .new-agent-launch-circle {
