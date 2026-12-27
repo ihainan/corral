@@ -13,7 +13,7 @@ import { api, ApiError, authGen, choiceOf, errorText, isActiveSessionState, uplo
 import { isActiveTerminalStatus, registerReloadBlocker } from '../leaveGuard'
 import { joinClause, relTime, t } from '../i18n'
 import { navigate, onNavigate } from '../router'
-import { getPrefs, prefsConfirmed, setChromeColor, setPrefs, termScheme, usePrefs } from '../prefs'
+import { getPrefs, isDark, prefsConfirmed, setChromeColor, setPrefs, termScheme, usePrefs } from '../prefs'
 import { local } from '../storage'
 import { CLOSE_MENUS, Confirm, Menu, MenuLayer, copyText as copyToClipboard, keysInUse, useFocusTrap, useToast, type MenuItem } from '../components/ui'
 import { useConnect } from '../connect'
@@ -673,6 +673,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     if (codeHost) refreshCode([codeHost])
   }, [codeHost, refreshCode])
   const [schemesOpen, setSchemesOpen] = useState(false)
+  const uiDark = isDark()
   const scheme = termScheme()
   // Links to localhost in the terminal open through port forwarding.
   const linkTarget = useRef<(uri: string, e?: MouseEvent) => void>(() => {})
@@ -2069,13 +2070,13 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     const scheme = termScheme()
     term.options.theme = scheme.theme
     syncSchemeRef.current()
-    // Menus and dialogs opened over the terminal follow its colours — this
-    // tab's only while it is the one in front: one in the back, its prefs
-    // changed from the agents page, made that page's dialogs dark (11-14).
+    // Menus and dialogs opened over the terminal follow the app's own chrome theme
+    // rather than the terminal canvas palette — active tab only (11-14).
     if (activeRef.current) {
       const desktopBar = !isTouch && window.matchMedia('(pointer: fine)').matches
-      setChromeColor(desktopBar ? (scheme.dark ? '#15181d' : '#f6f7f9') : (scheme.theme.background ?? null))
-      document.documentElement.classList.toggle('term-dark', scheme.dark)
+      const darkUi = isDark()
+      setChromeColor(desktopBar ? (darkUi ? '#15181d' : '#f6f7f9') : (darkUi ? '#0f1115' : '#ffffff'))
+      document.documentElement.classList.toggle('term-dark', darkUi)
     }
     // Through the follow check: while another viewer's size is shown the grid
     // stays at that size (only its scale changes).
@@ -2100,10 +2101,10 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       setShortcutsOpen(false) // (its listeners are on the window)
       return
     }
-    const scheme = termScheme()
     const desktopBar = !isTouch && window.matchMedia('(pointer: fine)').matches
-    setChromeColor(desktopBar ? (scheme.dark ? '#15181d' : '#f6f7f9') : (scheme.theme.background ?? null))
-    document.documentElement.classList.toggle('term-dark', scheme.dark)
+    const darkUi = isDark()
+    setChromeColor(desktopBar ? (darkUi ? '#15181d' : '#f6f7f9') : (darkUi ? '#0f1115' : '#ffffff'))
+    document.documentElement.classList.toggle('term-dark', darkUi)
     safeFitRef.current()
     // (Not under a dialog of this tab's, drawn again and focused just before.)
     if (!isTouch && !document.querySelector('[aria-modal="true"]')) termRef.current?.focus()
@@ -3729,10 +3730,9 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
 
   return (
     <div
-      className={'term-root ' + (scheme.dark ? 'dark' : 'light') + (active ? '' : ' inactive') + (wbOn ? ' wb-on' : '')}
+      className={'term-root ' + (uiDark ? 'dark' : 'light') + (active ? '' : ' inactive') + (wbOn ? ' wb-on' : '')}
       inert={!active}
       aria-hidden={active ? undefined : true}
-      style={chromeVars(scheme) as React.CSSProperties}
       ref={rootRef}
       onDragOver={(e) => {
         if (!watch && e.dataTransfer.types.includes('Files')) {
@@ -4208,7 +4208,10 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           <pre>{imeLines.join('\n')}</pre>
         </div>
       )}
-      <div className={'term-body' + (paused ? ' is-paused' : '') + (ended ? ' is-ended' : '')}>
+      <div
+        className={'term-body' + ' term-stage term-vars ' + (scheme.dark ? 'dark' : 'light') + (paused ? ' is-paused' : '') + (ended ? ' is-ended' : '')}
+        style={{ background: scheme.theme.background, ...chromeVars(scheme) } as React.CSSProperties}
+      >
         {paused && <div className="term-paused is-overlay" role="status">{watch ? t('watch.paused') : t('term.paused')}</div>}
         <div className="term-host-el" ref={hostEl} onContextMenu={handleTermContextMenu} />
         {copyHint && (

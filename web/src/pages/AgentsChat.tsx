@@ -10239,6 +10239,128 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
 
   // (Files dropped on the conversation go up as picked ones do; disabled for read-only agents.)
   const dropping = (e: React.DragEvent) => !pi && e.dataTransfer.types.includes('Files')
+  const showStarting = shouldShowStartingCanvas({
+    starting: !!starting,
+    hasRow: !!row,
+    hasBind: !!convo.bind,
+    composerBlock,
+    entryCount: convo.entries.length,
+    pendingCount: shownSent.length,
+  })
+  const askNode =
+    suppressScreenCard && structuredPerms.length > 0 ? (
+      <StructuredPermissionStack
+        sessionId={sid}
+        pane={cur.pane}
+        agentSession={receiptAgentSession}
+        requests={structuredPerms}
+        receipts={receipts}
+        latestEntryMs={latestEntryMs}
+        agentRunning={agentRunningForOutcome}
+        onReceiptConfirmed={handleReceiptConfirmed}
+        onAct={handleApprovalAct}
+        onDone={handlePermDone}
+      />
+    ) : waits && replyTo ? (
+      <>
+        {permOutcome && isFallbackOutcome(permOutcome) ? (
+          <ApprovalStatusRow text={outcomeTextFor(permOutcome)} warn />
+        ) : activeDevinNotice ? (
+          <ApprovalStatusRow text={formatDevinOutcomeText({ reason: activeDevinNotice.reason, behavior: activeDevinNotice.behavior }, t)} warn />
+        ) : null}
+        {/* (One a pane, and a process in it: nothing of another's carries over. Not tied to a terminal: no size to wait for.) */}
+        <InlineReply
+          key={replyTo.key}
+          target={replyTo}
+          externalReceipt={liveReceipt}
+          agentSession={receiptAgentSession}
+          latestEntryMs={latestEntryMs}
+          agentRunning={agentRunningForOutcome}
+          resizedAt={0}
+          active={kActive}
+          visible={active}
+          held={() => false}
+          call={asked}
+          pending={pendingCall}
+          agentVersion={convo.meta?.version}
+          onTyped={handleApprovalAct}
+          onAct={handleApprovalAct}
+          onRefreshStatus={() => {
+            readSessionsNow()
+            convo.refresh()
+          }}
+          onRefreshConvo={() => convo.refresh()}
+          postAnswerGraceActive={postAnswerGraceActive}
+          onNotWaiting={() => {
+            setAnswered(true)
+            const pane = cur.pane
+            if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
+            readSessionsNow()
+            convo.refresh()
+          }}
+          onAnswered={(yes) => {
+            invalidateClaudeCardScope(sid, convo.bind ? pressBody() : null, convo.gen)
+            setAnswered(yes)
+            // (Answered: not waiting in the list and the title either, at once — not at its next read. 11-14.)
+            const pane = cur.pane
+            if (yes) {
+              onAskResolved?.(cur.key)
+              setAnsweredGrace({
+                bind: bindKey,
+                atMs: Date.now(),
+                endSeq: endSeqNow.current,
+                waitSince: currentWaitSince,
+                waitingCallId: currentWaitingCallId,
+              })
+              if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
+              convo.refresh()
+              readSessionsNow()
+              clearTimeout(inlineAnswerRefreshTimerRef.current)
+              const refreshBind = bindKey
+              const refreshAccount = authGen()
+              inlineAnswerRefreshTimerRef.current = setTimeout(() => {
+                if (alive.current && authGen() === refreshAccount && bindKeyNow.current === refreshBind) {
+                  convo.refresh()
+                }
+              }, 750)
+            } else {
+              setAnsweredGrace((prev) => (prev && prev.bind === bindKey ? null : prev))
+            }
+          }}
+          onFocusComposer={() => {
+            if (activeNow.current) requestAnimationFrame(() => composerRef.current?.focus())
+          }}
+          waitSince={cur.row && !cur.row.lost && cur.row.a.since ? cur.row.a.since : undefined}
+        />
+      </>
+    ) : permOutcome && !isFallbackOutcome(permOutcome) ? (
+      <>
+        {recentReceiptsNode ?? (
+          <ApprovalStatusRow text={outcomeTextFor(permOutcome)} />
+        )}
+      </>
+    ) : (permOutcome && permOutcome.agent_kind === 'devin' && isFallbackOutcome(permOutcome)) || activeDevinNotice ? (
+      <>
+        <ApprovalStatusRow
+          text={
+            permOutcome && permOutcome.agent_kind === 'devin' && isFallbackOutcome(permOutcome)
+              ? outcomeTextFor(permOutcome)
+              : formatDevinOutcomeText({ reason: activeDevinNotice!.reason, behavior: activeDevinNotice!.behavior }, t)
+          }
+          warn
+        />
+        {recentReceiptsNode}
+      </>
+    ) : recentReceiptsNode ?? undefined
+  const hideDuplicateExitedComposer =
+    !showStarting &&
+    shownConvo.status === 'none' &&
+    !!agent?.exited &&
+    composerBlock.reasonCode === 'exited' &&
+    shownSent.length === 0 &&
+    !hasVisibleDraft &&
+    !hasActiveUpload &&
+    !askNode
   return (
     <div
       className="agents-chat-drop"
@@ -10296,112 +10418,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       retrying={retrying}
       reviewing={reviewing}
       pending={panelOpen ? shownSent.map((p) => (p.state === 'waiting' && isCommand(p.text) ? { ...p, opened: true } : p)) : shownSent}
-      ask={
-        suppressScreenCard && structuredPerms.length > 0 ? (
-          <StructuredPermissionStack
-            sessionId={sid}
-            pane={cur.pane}
-            agentSession={receiptAgentSession}
-            requests={structuredPerms}
-            receipts={receipts}
-            latestEntryMs={latestEntryMs}
-            agentRunning={agentRunningForOutcome}
-            onReceiptConfirmed={handleReceiptConfirmed}
-            onAct={handleApprovalAct}
-            onDone={handlePermDone}
-          />
-        ) : waits && replyTo ? (
-          <>
-            {permOutcome && isFallbackOutcome(permOutcome) ? (
-              <ApprovalStatusRow text={outcomeTextFor(permOutcome)} warn />
-            ) : activeDevinNotice ? (
-              <ApprovalStatusRow text={formatDevinOutcomeText({ reason: activeDevinNotice.reason, behavior: activeDevinNotice.behavior }, t)} warn />
-            ) : null}
-            {/* (One a pane, and a process in it: nothing of another's carries over. Not tied to a terminal: no size to wait for.) */}
-            <InlineReply
-              key={replyTo.key}
-              target={replyTo}
-              externalReceipt={liveReceipt}
-              agentSession={receiptAgentSession}
-              latestEntryMs={latestEntryMs}
-              agentRunning={agentRunningForOutcome}
-              resizedAt={0}
-              active={kActive}
-              visible={active}
-              held={() => false}
-              call={asked}
-              pending={pendingCall}
-              agentVersion={convo.meta?.version}
-              onTyped={handleApprovalAct}
-              onAct={handleApprovalAct}
-              onRefreshStatus={() => {
-                readSessionsNow()
-                convo.refresh()
-              }}
-              onRefreshConvo={() => convo.refresh()}
-              postAnswerGraceActive={postAnswerGraceActive}
-              onNotWaiting={() => {
-                setAnswered(true)
-                const pane = cur.pane
-                if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
-                readSessionsNow()
-                convo.refresh()
-              }}
-              onAnswered={(yes) => {
-                invalidateClaudeCardScope(sid, convo.bind ? pressBody() : null, convo.gen)
-                setAnswered(yes)
-                // (Answered: not waiting in the list and the title either, at once — not at its next read. 11-14.)
-                const pane = cur.pane
-                if (yes) {
-                  onAskResolved?.(cur.key)
-                  setAnsweredGrace({
-                    bind: bindKey,
-                    atMs: Date.now(),
-                    endSeq: endSeqNow.current,
-                    waitSince: currentWaitSince,
-                    waitingCallId: currentWaitingCallId,
-                  })
-                  if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
-                  convo.refresh()
-                  readSessionsNow()
-                  clearTimeout(inlineAnswerRefreshTimerRef.current)
-                  const refreshBind = bindKey
-                  const refreshAccount = authGen()
-                  inlineAnswerRefreshTimerRef.current = setTimeout(() => {
-                    if (alive.current && authGen() === refreshAccount && bindKeyNow.current === refreshBind) {
-                      convo.refresh()
-                    }
-                  }, 750)
-                } else {
-                  setAnsweredGrace((prev) => (prev && prev.bind === bindKey ? null : prev))
-                }
-              }}
-              onFocusComposer={() => {
-                if (activeNow.current) requestAnimationFrame(() => composerRef.current?.focus())
-              }}
-              waitSince={cur.row && !cur.row.lost && cur.row.a.since ? cur.row.a.since : undefined}
-            />
-          </>
-        ) : permOutcome && !isFallbackOutcome(permOutcome) ? (
-          <>
-            {recentReceiptsNode ?? (
-              <ApprovalStatusRow text={outcomeTextFor(permOutcome)} />
-            )}
-          </>
-        ) : (permOutcome && permOutcome.agent_kind === 'devin' && isFallbackOutcome(permOutcome)) || activeDevinNotice ? (
-          <>
-            <ApprovalStatusRow
-              text={
-                permOutcome && permOutcome.agent_kind === 'devin' && isFallbackOutcome(permOutcome)
-                  ? outcomeTextFor(permOutcome)
-                  : formatDevinOutcomeText({ reason: activeDevinNotice!.reason, behavior: activeDevinNotice!.behavior }, t)
-              }
-              warn
-            />
-            {recentReceiptsNode}
-          </>
-        ) : recentReceiptsNode ?? undefined
-      }
+      ask={askNode}
       renderSubAsk={stableRenderSubAsk}
       // (The top bar's stop is only shown when the composer itself is hidden
       // behind an approval card; otherwise Stop stays anchored in the composer.)
@@ -10453,7 +10470,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       viewOf={cur.s.persistence === 'herdr' ? cur.key : undefined}
       onLook={liveFor(convo.bind?.agent) && convo.bind ? () => setLiveOf(bindKey) : undefined}
       onCopied={stableCopied}
-      composer={composer}
+      composer={hideDuplicateExitedComposer ? null : composer}
       readOnly={pi}
       onRevive={curRevivePlan && onReviveEntry ? handleReviveCur : undefined}
       reviving={curReviving}
@@ -10492,14 +10509,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             ? { list: null, fresh: false, busy: false, can: false, lockedNote: t('convo.opencodeModelAfterFirst'), onOpen: () => {}, onPick: () => {}, of: bindKey }
             : undefined
       }
-      starting={shouldShowStartingCanvas({
-        starting: !!starting,
-        hasRow: !!row,
-        hasBind: !!convo.bind,
-        composerBlock,
-        entryCount: convo.entries.length,
-        pendingCount: shownSent.length,
-      })}
+      starting={showStarting}
       effort={{ now: effortNow?.bind === bindKey ? effortNow.effort : undefined, busy: effortBusy, can: canEffort, onPick: pickEffort }}
       lead={lead}
       more={more}

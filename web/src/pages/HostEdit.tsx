@@ -1094,7 +1094,7 @@ export function HostEditPage({ id }: { id?: number }) {
 
         <div className="field field-group-start">
           <span className="field-label" id="auth-label">{t('host.auth')}</span>
-          <div className="seg" role="group" aria-labelledby="auth-label">
+          <div className="seg host-auth-seg" role="group" aria-labelledby="auth-label">
             {(['key', 'password'] as const).map((a) => (
               <button
                 type="button"

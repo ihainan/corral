@@ -5290,32 +5290,34 @@ export function NewAgentDialog({
                         <span>{t('newAgent.more')}</span>
                       </button>
                     </div>
-                    {tab === 'new' && !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession && (
-                      <kbd className="new-agent-start-kbd" aria-hidden="true">↵</kbd>
-                    )}
-                    <button
-                      type="submit"
-                      className="new-agent-launch-circle"
-                      title={draftLaunchLabel}
-                      aria-label={draftLaunchLabel}
-                      aria-busy={busy || waitingPreflight || undefined}
-                      disabled={submitDisabled || intentLockResend}
-                    >
-                      <svg
-                        width="16"
-                        height="16"
-                        viewBox="0 0 20 20"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2.1"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
+                    <div className="new-agent-draft-actions">
+                      {tab === 'new' && !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession && (
+                        <kbd className="new-agent-start-kbd" aria-hidden="true">↵</kbd>
+                      )}
+                      <button
+                        type="submit"
+                        className="new-agent-launch-circle"
+                        title={draftLaunchLabel}
+                        aria-label={draftLaunchLabel}
+                        aria-busy={busy || waitingPreflight || undefined}
+                        disabled={submitDisabled || intentLockResend}
                       >
-                        <path d="M10 15V5M5.8 9.2L10 5l4.2 4.2" />
-                      </svg>
-                      <span className="sr-only">{draftLaunchLabel}</span>
-                    </button>
+                        <svg
+                          width="16"
+                          height="16"
+                          viewBox="0 0 20 20"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.1"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="M10 15V5M5.8 9.2L10 5l4.2 4.2" />
+                        </svg>
+                        <span className="sr-only">{draftLaunchLabel}</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
 

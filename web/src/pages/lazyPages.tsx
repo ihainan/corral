@@ -126,14 +126,25 @@ export function LoadFailed() {
 }
 
 export function TerminalPage(props: ComponentProps<TerminalModule['TerminalPage']>) {
-  usePrefs() // (its colours, should they change meanwhile)
+  const prefs = usePrefs() // (its colours, should they change meanwhile)
   const { mod: m, failed } = useModule(terminalLoader.get(), terminalLoader.load)
-  // (Its place held, in the terminal's colours, while it loads.)
+  // (Outer shell follows app theme; inner terminal stage holds the terminal palette while loading.)
   if (m) return <m.TerminalPage {...props} />
   const scheme = termScheme()
+  const uiDark =
+    prefs.theme === 'dark' ||
+    (prefs.theme !== 'light' &&
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches)
   return (
-    <div className={'term-root ' + (scheme.dark ? 'dark' : 'light') + (props.active === false ? ' inactive' : '')} style={chromeVars(scheme) as CSSProperties} aria-busy={!failed}>
-      {failed && <LoadFailed />}
+    <div className={'term-root ' + (uiDark ? 'dark' : 'light') + (props.active === false ? ' inactive' : '')} aria-busy={!failed}>
+      <div
+        className={'term-body' + ' term-stage term-vars ' + (scheme.dark ? 'dark' : 'light')}
+        style={{ background: scheme.theme?.background, ...chromeVars(scheme) } as CSSProperties}
+      >
+        {failed && <LoadFailed />}
+      </div>
     </div>
   )
 }

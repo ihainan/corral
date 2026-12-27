@@ -1895,7 +1895,7 @@ function DeliveriesSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
   }
 
   return (
-    <section className="section" data-setting-item="deliveries">
+    <section className="section sm-sub-head-sr" data-setting-item="deliveries">
       <h2>{t('push.delivery.title')}</h2>
       <div className="settings-group">
         <div className="setting setting-stack">
@@ -2449,7 +2449,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
       if (sub === 'shortcuts') {
         return (
           <>
-            <section className="section" data-setting-item="shortcuts">
+            <section className="section sm-sub-head-sr" data-setting-item="shortcuts">
               <h2>{t('settings.sub.shortcuts')}</h2>
               <div className="settings-group">
                 <Setting label={t('settings.general.scSettings')}>
@@ -2527,7 +2527,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
       }
       if (sub === 'advanced') {
         return (
-          <section className="section">
+          <section className="section sm-sub-head-sr">
             <h2>{t('settings.sub.advanced')}</h2>
             <div className="settings-group">
               {isSettingItemVisible('keysFirst', visibility) && (
@@ -2569,7 +2569,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
         const docs = corralDocLinks(getLang())
         return (
           <>
-            <section className="section">
+            <section className="section sm-sub-head-sr">
               <h2>{t('settings.sub.about')}</h2>
               <div className="settings-group">
                 <AboutMascotHero />
@@ -2725,7 +2725,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
       if (sub === 'sidebar') {
         const pinnedCount = prefs.pinnedAgents.length
         return (
-          <section className="section">
+          <section className="section sm-sub-head-sr">
             <h2>{t('settings.sub.sidebar')}</h2>
             <div className="settings-group">
               <Setting label={t('convo.order.groupBy')} hint={t('settings.syncedHint')} icon={<Layers {...ROW_ICON} />} id={grpId} itemId="sidebarGroup" wide>
@@ -2801,7 +2801,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
     case 'terminal':
       if (sub === 'advanced') {
         return (
-          <section className="section">
+          <section className="section sm-sub-head-sr">
             <h2>{t('settings.sub.advanced')}</h2>
             <div className="settings-group">
               {isSettingItemVisible('optionIsMeta', visibility) && (
@@ -2916,7 +2916,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
       const touchLayout = layoutIn(prefs.keyLayout, prefs.customKeys)
       const customKeyCount = [...touchLayout.pinned, ...touchLayout.row].filter((k) => !isBuiltin(k)).length
       return (
-        <section className="section">
+        <section className="section sm-sub-head-sr">
           <h2>{t('settings.touch')}</h2>
           <div className="settings-group">
             <Switch
@@ -2962,7 +2962,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
       if (sub === 'tokens') return <AccessTokensSubpage />
       return (
         <>
-          <section className="section">
+          <section className="section sm-sub-head-sr">
             <h2>{t('settings.account')}</h2>
             <div className="settings-group">
               <div className="sm-profile-banner">

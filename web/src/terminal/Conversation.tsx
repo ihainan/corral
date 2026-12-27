@@ -3564,20 +3564,26 @@ export function ConversationView({
   const showLiveBgBadge = headerBgBadge.mode === 'live'
   const bgCoveredByRunningStrip = headerBgBadge.allLiveCoveredByStrip
   let status = ''
+  let statusDetail = ''
   if (agent && barDisplay) {
-    const exitedLabel = agent.exitUnknown
-      ? t('convo.status.exitedUnknownWithReason', { reason: unknownExitWhy(agent.exitUnknownReason) })
-      : t('convo.status.exited')
+    const exitedLabel = agent.exitAbnormal ? t('convo.status.failed') : t('convo.status.exited')
+    const exitedDetail = agent.exitAbnormal
+      ? failedWhy(agent.failed || 'exit_unknown')
+      : agent.exitUnknown
+        ? t('convo.status.exitedUnknownWithReason', { reason: unknownExitWhy(agent.exitUnknownReason) })
+        : ''
     if (answered && waits) {
       status = t('convo.answered')
     } else if (barDisplay.primary === 'blocked') {
       status = t('convo.status.blocked')
     } else if (barDisplay.primary === 'failed') {
-      status = agent.exited && agent.exitAbnormal ? failedWhy(agent.failed || 'exit_unknown') : t('convo.status.failed')
+      status = agent.exited ? exitedLabel : t('convo.status.failed')
+      if (agent.exited) statusDetail = exitedDetail
     } else if (barDisplay.primary === 'stale') {
       status = t('convo.status.bgStale')
     } else if (barDisplay.primary === 'done') {
       status = agent.exited ? exitedLabel : t(agent.interrupted ? 'convo.status.interrupted' : 'convo.status.done')
+      if (agent.exited) statusDetail = exitedDetail
     } else if (barDisplay.primary === 'working') {
       status = t(
         compacting && working
@@ -3589,16 +3595,15 @@ export function ConversationView({
     } else if (barDisplay.primary === 'bg') {
       if (!showLiveBgBadge && !bgCoveredByRunningStrip) status = t('convo.status.bg')
     } else if (barDisplay.primary === 'idle') {
-      status =
-        agent.exited && agent.exitAbnormal
-          ? failedWhy(agent.failed || 'exit_unknown')
-          : agent.exited
-            ? exitedLabel
-            : t(agent.interrupted ? 'convo.status.interrupted' : 'convo.status.idle')
+      status = agent.exited
+        ? exitedLabel
+        : t(agent.interrupted ? 'convo.status.interrupted' : 'convo.status.idle')
+      if (agent.exited) statusDetail = exitedDetail
     } else {
       status = agent.exited
         ? exitedLabel
         : t(agent.interrupted ? 'convo.status.interrupted' : (`convo.status.${effectiveStatus}` as I18nKey))
+      if (agent.exited) statusDetail = exitedDetail
     }
   }
   const barBgNote =
@@ -4218,7 +4223,10 @@ export function ConversationView({
                 )}
               </>
             )
-            return <span className={cls} title={barBgNote ? `${status} · ${barBgNote}` : undefined}>{says}</span>
+            const statusTitle = barBgNote
+              ? `${statusDetail || status} · ${barBgNote}`
+              : statusDetail || undefined
+            return <span className={cls} title={statusTitle}>{says}</span>
           })()}
           {showBgBadge && (() => {
             const isEndedBadge = headerBgBadge.mode === 'ended'

@@ -625,8 +625,8 @@ export function AdminUsersPage() {
         <div className="desk-bar">
           <AdminBack size={16} />
           <h1>{t('admin.users')}</h1>
-          {activeTab === 'users' && users && (
-            <span className="desk-n">{filtering ? t('admin.shownOfShort', { n: shownUsers.length, all: users.length }) : users.length}</span>
+          {activeTab === 'users' && users && filtering && (
+            <span className="desk-n">{t('admin.shownOfShort', { n: shownUsers.length, all: users.length })}</span>
           )}
           <div className="spacer" />
           {activeTab === 'users' && users && users.length > 0 && (
@@ -2753,42 +2753,45 @@ export function AdminAuditPage() {
   useEffect(() => {
     activeTabRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }, [auditTab, fallbacks?.total, refusals?.total])
-  const auditTabsBar = (isDesk: boolean) => (
-    <div className={isDesk ? 'admin-users-tabs is-desk' : 'admin-users-tabs'} role="tablist" aria-label={t('admin.audit')}>
-      <button
-        ref={auditTab === 'audit' ? activeTabRef : undefined}
-        type="button"
-        role="tab"
-        aria-selected={auditTab === 'audit'}
-        className={'admin-users-tab' + (auditTab === 'audit' ? ' is-active' : '')}
-        onClick={() => switchAuditTab('audit')}
-      >
-        <span>{t('admin.auditTabLog')}</span>
-      </button>
-      <button
-        ref={auditTab === 'refusals' ? activeTabRef : undefined}
-        type="button"
-        role="tab"
-        aria-selected={auditTab === 'refusals'}
-        className={'admin-users-tab' + (auditTab === 'refusals' ? ' is-active' : '')}
-        onClick={() => switchAuditTab('refusals')}
-      >
-        <span>{t('admin.auditTabRefusals')}</span>
-        {refusals && <span className="admin-users-tab-n tnum">{refusals.total ?? refusals.records.length}</span>}
-      </button>
-      <button
-        ref={auditTab === 'fallbacks' ? activeTabRef : undefined}
-        type="button"
-        role="tab"
-        aria-selected={auditTab === 'fallbacks'}
-        className={'admin-users-tab' + (auditTab === 'fallbacks' ? ' is-active' : '')}
-        onClick={() => switchAuditTab('fallbacks')}
-      >
-        <span>{t('admin.auditTabFallbacks')}</span>
-        {fallbacks && <span className="admin-users-tab-n tnum">{fallbacks.total ?? fallbacks.records.length}</span>}
-      </button>
-    </div>
-  )
+  const auditTabsBar = (isDesk: boolean) => {
+    const tabs = (
+      <div className={isDesk ? 'admin-users-tabs is-desk' : 'admin-users-tabs'} role="tablist" aria-label={t('admin.audit')}>
+        <button
+          ref={auditTab === 'audit' ? activeTabRef : undefined}
+          type="button"
+          role="tab"
+          aria-selected={auditTab === 'audit'}
+          className={'admin-users-tab' + (auditTab === 'audit' ? ' is-active' : '')}
+          onClick={() => switchAuditTab('audit')}
+        >
+          <span>{t('admin.auditTabLog')}</span>
+        </button>
+        <button
+          ref={auditTab === 'refusals' ? activeTabRef : undefined}
+          type="button"
+          role="tab"
+          aria-selected={auditTab === 'refusals'}
+          className={'admin-users-tab' + (auditTab === 'refusals' ? ' is-active' : '')}
+          onClick={() => switchAuditTab('refusals')}
+        >
+          <span>{t('admin.auditTabRefusals')}</span>
+          {refusals && <span className="admin-users-tab-n tnum">{refusals.total ?? refusals.records.length}</span>}
+        </button>
+        <button
+          ref={auditTab === 'fallbacks' ? activeTabRef : undefined}
+          type="button"
+          role="tab"
+          aria-selected={auditTab === 'fallbacks'}
+          className={'admin-users-tab' + (auditTab === 'fallbacks' ? ' is-active' : '')}
+          onClick={() => switchAuditTab('fallbacks')}
+        >
+          <span>{t('admin.auditTabFallbacks')}</span>
+          {fallbacks && <span className="admin-users-tab-n tnum">{fallbacks.total ?? fallbacks.records.length}</span>}
+        </button>
+      </div>
+    )
+    return isDesk ? <div className="admin-users-subbar is-desk">{tabs}</div> : tabs
+  }
   const refusalFiltered = refusalFilter.reason !== '' || refusalFilter.host !== '' || refusalFilter.agent !== ''
   const refusalUserLabel = (r: ReplyRefusalRecord): string => {
     if (!r.user_id) return '—'
