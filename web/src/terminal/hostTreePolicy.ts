@@ -126,6 +126,7 @@ export interface VirtualTreeWindowInput {
   scrollTop: number
   viewportHeight: number
   rowHeight: number
+  rowHeights?: readonly number[]
   overscan?: number
   threshold?: number
 }
@@ -537,8 +538,45 @@ export function computeVirtualTreeWindow(input: VirtualTreeWindowInput): Virtual
   const totalRows = Math.max(0, Math.floor(input.totalRows))
   const rowHeight = Math.max(1, input.rowHeight)
   const threshold = input.threshold ?? VIRTUAL_TREE_THRESHOLD
-  const totalHeightPx = totalRows * rowHeight
+  const heights = input.rowHeights && input.rowHeights.length === totalRows ? input.rowHeights : null
 
+  if (!heights) {
+    const totalHeightPx = totalRows * rowHeight
+    if (totalRows <= threshold) {
+      return {
+        virtualized: false,
+        startIndex: 0,
+        endIndex: totalRows,
+        topSpacerPx: 0,
+        bottomSpacerPx: 0,
+        totalHeightPx,
+      }
+    }
+
+    const overscan = Math.max(0, input.overscan ?? 8)
+    const scrollTop = Math.max(0, input.scrollTop)
+    const viewportHeight = Math.max(rowHeight, input.viewportHeight)
+    const firstVisible = Math.floor(scrollTop / rowHeight)
+    const visibleCount = Math.ceil(viewportHeight / rowHeight)
+    const startIndex = Math.max(0, Math.min(totalRows, firstVisible - overscan))
+    const endIndex = Math.max(startIndex, Math.min(totalRows, firstVisible + visibleCount + overscan))
+
+    return {
+      virtualized: true,
+      startIndex,
+      endIndex,
+      topSpacerPx: startIndex * rowHeight,
+      bottomSpacerPx: Math.max(0, (totalRows - endIndex) * rowHeight),
+      totalHeightPx,
+    }
+  }
+
+  const offsets = new Array<number>(totalRows + 1)
+  offsets[0] = 0
+  for (let i = 0; i < totalRows; i++) {
+    offsets[i + 1] = offsets[i] + Math.max(1, heights[i])
+  }
+  const totalHeightPx = offsets[totalRows]
   if (totalRows <= threshold) {
     return {
       virtualized: false,
@@ -553,17 +591,35 @@ export function computeVirtualTreeWindow(input: VirtualTreeWindowInput): Virtual
   const overscan = Math.max(0, input.overscan ?? 8)
   const scrollTop = Math.max(0, input.scrollTop)
   const viewportHeight = Math.max(rowHeight, input.viewportHeight)
-  const firstVisible = Math.floor(scrollTop / rowHeight)
-  const visibleCount = Math.ceil(viewportHeight / rowHeight)
-  const startIndex = Math.max(0, Math.min(totalRows, firstVisible - overscan))
-  const endIndex = Math.max(startIndex, Math.min(totalRows, firstVisible + visibleCount + overscan))
+  const viewBottom = scrollTop + viewportHeight
+
+  let lo = 0
+  let hi = totalRows
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (offsets[mid + 1] <= scrollTop) lo = mid + 1
+    else hi = mid
+  }
+  const firstVisible = lo
+
+  lo = firstVisible
+  hi = totalRows
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (offsets[mid] < viewBottom) lo = mid + 1
+    else hi = mid
+  }
+  const lastVisibleExclusive = lo
+
+  const startIndex = Math.max(0, firstVisible - overscan)
+  const endIndex = Math.min(totalRows, lastVisibleExclusive + overscan)
 
   return {
     virtualized: true,
     startIndex,
     endIndex,
-    topSpacerPx: startIndex * rowHeight,
-    bottomSpacerPx: Math.max(0, (totalRows - endIndex) * rowHeight),
+    topSpacerPx: offsets[startIndex],
+    bottomSpacerPx: Math.max(0, totalHeightPx - offsets[endIndex]),
     totalHeightPx,
   }
 }

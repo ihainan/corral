@@ -32,6 +32,7 @@ function normalizeSshPaste(raw: string): string {
   if (!/^ssh\s+/i.test(s)) return raw
   const tokens = s.split(/\s+/).slice(1)
   let port = ''
+  let user = ''
   let target = ''
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i]
@@ -39,15 +40,21 @@ function normalizeSshPaste(raw: string): string {
       port = tokens[++i]
     } else if (/^-p\d+$/.test(tok)) {
       port = tok.slice(2)
+    } else if (tok === '-l' && i + 1 < tokens.length && !tokens[i + 1].startsWith('-')) {
+      user = tokens[++i]
+    } else if (/^-l.+$/.test(tok)) {
+      user = tok.slice(2)
     } else if (tok.startsWith('-')) {
-      if (/^-[iJoFlbBcDEeILmOQRSwW]$/.test(tok) && i + 1 < tokens.length) i++
+      if (/^-[iJoFbBcDEeILmOQRSwW]$/.test(tok) && i + 1 < tokens.length) i++
     } else if (!target) {
       target = tok
     }
   }
   if (!target) return raw
-  if (port && !/:\d+$/.test(target)) return `${target}:${port}`
-  return target
+  let out = target
+  if (user && !out.includes('@')) out = `${user}@${out}`
+  if (port && !/:\d+$/.test(out)) out = `${out}:${port}`
+  return out
 }
 
 export function HostEditPage({ id }: { id?: number }) {
@@ -1094,6 +1101,10 @@ export function HostEditPage({ id }: { id?: number }) {
                 aria-pressed={auth === a}
                 onClick={() => {
                   setAuth(a)
+                  if (a !== 'key') {
+                    setImporting(false)
+                    setImportInitialFile(null)
+                  }
                   if (a === 'password' && forbidSavedPassword) setPasswordMode('auto_key')
                   clearErr('auth', 'password', 'credential_id')
                 }}

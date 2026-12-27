@@ -417,7 +417,7 @@ export function AgentTabBar(p: {
         })}
         {dropIdx !== null && dropIdx >= p.views.length && <span className="agent-tab-drop-slot" aria-hidden="true" />}
       </nav>
-      {fade && (
+      {(fade || p.views.length > 1) && (
         <button type="button" ref={allBtn} className="icon-btn term-tab-new" aria-haspopup="menu" aria-expanded={!!all} aria-label={t('agentTabs.all')} title={t('agentTabs.all')} onClick={(e) => setAll(e.currentTarget.getBoundingClientRect())}>
           <ChevronDown size={17} />
         </button>

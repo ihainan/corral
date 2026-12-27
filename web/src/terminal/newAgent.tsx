@@ -5253,7 +5253,7 @@ export function NewAgentDialog({
                       setFirst(normalizeSendText(e.target.value))
                     }}
                   />
-                  <div className="new-agent-draft-toolbar">
+                  <div className="new-agent-draft-toolbar dialog-actions">
                     <div className="new-agent-draft-triggers">
                       {modelField}
                       {kind === 'agy' ? (

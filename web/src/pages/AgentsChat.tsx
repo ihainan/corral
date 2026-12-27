@@ -3657,7 +3657,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         {!stack && (
           <button
             type="button"
-            className="icon-btn wb-side-new-btn"
+            className="icon-btn wb-side-new-btn wb-tree-new-btn"
             title={t('newAgent.title')}
             aria-label={t('newAgent.title')}
             onClick={() => askNewAgent()}

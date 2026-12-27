@@ -881,7 +881,7 @@ try {
   await waitFor('!!document.querySelector(".menu [role=menuitem]")', 'host menu opened')
   const menuLabels = await evalJson(`({
     menu: [...document.querySelectorAll('.menu [role=menuitem] .menu-item-label')].map((el) => el.textContent),
-    page: [...document.querySelectorAll('li[data-host] .hosts-row-title')].map((el) => el.textContent),
+    page: [...document.querySelectorAll('[data-host] .hosts-row-title')].map((el) => el.textContent),
   })`)
   assert.deepEqual(menuLabels.menu, menuLabels.page, 'menu host order must match host list order')
 
@@ -929,7 +929,7 @@ try {
     setter.call(inp, 'app-box')
     inp.dispatchEvent(new Event('input', { bubbles: true }))
   })()`)
-  await waitFor('document.querySelectorAll("li[data-host]").length === 0 && document.querySelectorAll("[aria-labelledby=hosts-live-title] .hosts-item").length > 0', 'search filtered hosts while keeping running session match')
+  await waitFor('document.querySelectorAll("[data-host]").length === 0 && document.querySelectorAll("[aria-labelledby=hosts-live-title] .hosts-item").length > 0', 'search filtered hosts while keeping running session match')
   await evalJson(`document.querySelector('.hosts-new-btn').click()`)
   await waitFor('document.querySelectorAll(".menu [role=menuitem]").length === 24', 'menu still lists all 24 hosts despite page search')
   const manyGeom = await evalJson(`(() => {
@@ -994,7 +994,7 @@ try {
   await setState({ hostsMode: 'multi', sessionsMode: 'empty', resetGates: true })
   await setGate({ name: 'sessions', hold: true })
   await openHostsPage({ hostsMode: 'multi', sessionsMode: 'empty', resetGates: false, seedStorage: null })
-  await waitFor('document.querySelectorAll("li[data-host]").length === 3', 'hosts loaded while sessions still in flight')
+  await waitFor('document.querySelectorAll("[data-host]").length === 3', 'hosts loaded while sessions still in flight')
   const gateState = await getGates()
   assert.ok(gateState.sessions.pending >= 1, 'sessions request is held in flight')
   assert.equal(await evalJson('!!document.querySelector(".hosts-live-empty")'), false, 'must not show empty running while sessions loading')

@@ -22,11 +22,13 @@ export function KeysPage({
   embedded = false,
   searchQuery,
   actionTrigger,
+  onActionConsumed,
   onCountChange,
 }: {
   embedded?: boolean
   searchQuery?: string
   actionTrigger?: { kind: 'generate' | 'import'; seq: number } | null
+  onActionConsumed?: () => void
   onCountChange?: (count: number) => void
 } = {}) {
   const toast = useToast()
@@ -114,12 +116,26 @@ export function KeysPage({
     setDialog(<ImportDialog onClose={() => setDialog(null)} onDone={load} />)
   }, [load])
   const lastTriggerSeq = useRef(0)
+  const onActionConsumedRef = useRef(onActionConsumed)
+  onActionConsumedRef.current = onActionConsumed
   useEffect(() => {
     if (!actionTrigger || actionTrigger.seq === lastTriggerSeq.current) return
     lastTriggerSeq.current = actionTrigger.seq
+    onActionConsumedRef.current?.()
     if (actionTrigger.kind === 'generate') generate()
     else if (actionTrigger.kind === 'import') importKey()
   }, [actionTrigger, generate, importKey])
+  useEffect(() => {
+    if (!desk || open === null) return
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (document.documentElement.classList.contains('modal-open')) return
+      e.preventDefault()
+      setOpen(null)
+    }
+    window.addEventListener('keydown', onEsc)
+    return () => window.removeEventListener('keydown', onEsc)
+  }, [desk, open])
   const keysPaletteRef = useRef<(a: PaletteAction) => void>(() => {})
   keysPaletteRef.current = (a) => {
     if (a.type === 'keys-generate') generate()
@@ -292,16 +308,19 @@ export function KeysPage({
                 </thead>
                 <tbody
                   onKeyDown={(e) => {
-                    if (!deskRowKey(e)) return
+                    const hit = deskRowKey(e)
+                    if (!hit) return
+                    const rowKeyId = Number((e.target as HTMLElement).closest('tr')?.dataset.keyId)
                     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                       e.preventDefault()
                       const from =
                         at >= 0
                           ? at
-                          : filteredKeys.findIndex(
-                              (k) => String(k.id) === (e.target as HTMLElement).closest('tr')?.dataset.keyId,
-                            )
+                          : filteredKeys.findIndex((k) => k.id === rowKeyId)
                       go(from < 0 ? 0 : from + (e.key === 'ArrowDown' ? 1 : -1))
+                    } else if (hit === 'row' && (e.key === 'Enter' || e.key === ' ')) {
+                      e.preventDefault()
+                      if (Number.isFinite(rowKeyId) && rowKeyId > 0) setOpen(rowKeyId)
                     } else if (e.key === 'Escape' && open !== null) {
                       e.preventDefault()
                       setOpen(null)
@@ -1016,14 +1035,23 @@ function GenerateDialog({ onClose, onDone, hosts }: { onClose: () => void; onDon
 // A key file larger than this is not one (an RSA 4096 key in PEM is some 3.3 KB).
 const KEY_FILE_MAX = 64 << 10
 
-function readFileWithReader(file: File): Promise<string> {
+function readFileWithReader(file: File, activeReaderRef: React.MutableRefObject<FileReader | null>): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
+    activeReaderRef.current = reader
     reader.onload = () => {
+      if (activeReaderRef.current === reader) activeReaderRef.current = null
       if (typeof reader.result === 'string') resolve(reader.result)
       else reject(new Error('non-text key file'))
     }
-    reader.onerror = () => reject(reader.error ?? new Error('read failed'))
+    reader.onerror = () => {
+      if (activeReaderRef.current === reader) activeReaderRef.current = null
+      reject(reader.error ?? new Error('read failed'))
+    }
+    reader.onabort = () => {
+      if (activeReaderRef.current === reader) activeReaderRef.current = null
+      reject(new Error('aborted'))
+    }
     reader.readAsText(file)
   })
 }
@@ -1050,21 +1078,52 @@ export function ImportDialog({
   const [phrase, setPhrase] = useState('')
   const [showPhrase, setShowPhrase] = useState(false)
   const [loadedFileName, setLoadedFileName] = useState('')
+  const [readingFile, setReadingFile] = useState(false)
   const [error, setError] = useState<{ field?: string; text: string } | null>(null)
   const [busy, setBusy] = useState(false)
   const [over, setOver] = useState(false)
   const picker = useRef<HTMLInputElement>(null)
   const phraseRef = useRef<HTMLInputElement>(null)
+  const activeReaderRef = useRef<FileReader | null>(null)
   // (Files are dropped with a mouse: on a phone, nothing to say of it.)
   const canDrop = typeof window !== 'undefined' && window.matchMedia('(pointer: fine)').matches
 
+  // (The last file picked only: one read slower before it does not come after it.)
+  const reading = useRef(0)
+
+  const cancelActiveRead = useCallback(() => {
+    reading.current++
+    if (activeReaderRef.current) {
+      try {
+        activeReaderRef.current.abort()
+      } catch {
+        // ignore
+      }
+      activeReaderRef.current = null
+    }
+    setReadingFile(false)
+  }, [])
+
+  const clearLoadedKey = useCallback(() => {
+    setPk('')
+    setLoadedFileName('')
+  }, [])
+
   // Wipe private key plaintext from component state on close or unmount.
   const clearSecrets = useCallback(() => {
+    cancelActiveRead()
     setPk('')
     setPhrase('')
     setLoadedFileName('')
-  }, [])
+  }, [cancelActiveRead])
   useEffect(() => () => {
+    reading.current++
+    try {
+      activeReaderRef.current?.abort()
+    } catch {
+      // ignore
+    }
+    activeReaderRef.current = null
     setPk('')
     setPhrase('')
   }, [])
@@ -1076,10 +1135,9 @@ export function ImportDialog({
   // A key file read here, in the browser (doc UI item 11, 11-25): its words put in the box, as
   // if pasted, and sent as those are; its name the key's, where none is typed. Any file may be
   // picked — a key's has no extension (id_ed25519) —; one too big, or a public key, is said so.
-  // (The last file picked only: one read slower before it does not come after it.)
-  const reading = useRef(0)
   const readKey = async (f: File | undefined) => {
     if (!f) return
+    cancelActiveRead()
     const n = ++reading.current
     if (f.size > KEY_FILE_MAX) {
       setPk('')
@@ -1089,10 +1147,14 @@ export function ImportDialog({
     }
     let text = ''
     if (!/\.pub$/i.test(f.name.trim())) {
+      clearLoadedKey()
+      setError(null)
+      setReadingFile(true)
       try {
-        text = await readFileWithReader(f)
+        text = await readFileWithReader(f, activeReaderRef)
       } catch {
         if (n === reading.current) {
+          setReadingFile(false)
           setPk('')
           setLoadedFileName('')
           setError({ field: 'private_key', text: t('host.keyFileReadErr') })
@@ -1100,6 +1162,7 @@ export function ImportDialog({
         return
       }
       if (n !== reading.current) return
+      setReadingFile(false)
     }
     // (A security key's too: sk-ssh-ed25519@openssh.com.)
     if (isPublicKeyFileOrText(f.name, text)) {
@@ -1148,7 +1211,7 @@ export function ImportDialog({
   }
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    if (busy) return
+    if (busy || readingFile) return
     if (isPublicKeyFileOrText('', pk)) {
       setError({ field: 'private_key', text: t('host.keyPubRejected') })
       return
@@ -1166,7 +1229,7 @@ export function ImportDialog({
   }
   const phraseEyeLabel = t(showPhrase ? 'login.hidePassword' : 'login.showPassword')
   return (
-    <Dialog title={t('keys.import')} onClose={handleClose} busy={busy} guard={!!(name.trim() || pk.trim() || phrase)} icon={<Import size={18} />}>
+    <Dialog title={t('keys.import')} onClose={handleClose} busy={busy} guard={!!(name.trim() || pk.trim() || phrase || readingFile)} icon={<Import size={18} />}>
       <form className="form" onSubmit={submit}>
         <Field label={t('keys.name')} htmlFor="ki-name" error={error?.field === 'name' ? error.text : undefined}>
           <input
@@ -1186,13 +1249,22 @@ export function ImportDialog({
             label={t('keys.privateKey')}
             htmlFor="ki-key"
             error={error?.field === 'private_key' ? error.text : undefined}
-            hint={loadedFileName ? t('host.keyFileLoaded', { name: loadedFileName }) : canDrop ? t('host.keyDropHint') : undefined}
+            hint={
+              readingFile
+                ? t('common.loading')
+                : loadedFileName
+                  ? t('host.keyFileLoaded', { name: loadedFileName })
+                  : canDrop
+                    ? t('host.keyDropHint')
+                    : undefined
+            }
           >
             <textarea
               id="ki-key"
               className={'textarea' + (over ? ' is-drop' : '')}
               value={pk}
               onChange={(e) => {
+                cancelActiveRead()
                 setPk(e.target.value)
                 setLoadedFileName('')
                 if (error?.field === 'private_key') setError(null)
@@ -1256,7 +1328,7 @@ export function ImportDialog({
         {error && !error.field && <p className="err">{error.text}</p>}
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={handleClose}>{t('common.cancel')}</button>
-          <button className="btn btn-primary" disabled={busy || !name.trim() || !pk.trim()}>{t('keys.import')}</button>
+          <button className="btn btn-primary" disabled={busy || readingFile || !name.trim() || !pk.trim()}>{t('keys.import')}</button>
         </div>
       </form>
     </Dialog>

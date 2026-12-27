@@ -4,7 +4,7 @@ import { api, errorText, type DiscoveredShell, type Host, type OpenChoice, type 
 import { useConnect } from '../connect'
 import { t } from '../i18n'
 import { navigate } from '../router'
-import { Menu, useToast } from '../components/ui'
+import { LoadError, Menu, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { sessionWhich } from '../terminal/sessionName'
 
@@ -12,7 +12,8 @@ export function MobileTerminalsPage() {
   const toast = useToast()
   const [sessions, setSessions] = useState<SessionInfo[] | null>(null)
   const [shells, setShells] = useState<DiscoveredShell[]>([])
-  const [hosts, setHosts] = useState<Host[]>([])
+  const [hosts, setHosts] = useState<Host[] | null>(null)
+  const [hostsFailed, setHostsFailed] = useState(false)
   const [loading, setLoading] = useState(true)
   const [attachingKey, setAttachingKey] = useState<string | null>(null)
 
@@ -23,18 +24,29 @@ export function MobileTerminalsPage() {
   const refresh = useCallback(async () => {
     setLoading(true)
     try {
-      const [sessList, shellRes, hostList] = await Promise.all([
-        api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000 }).catch(() => [] as SessionInfo[]),
-        api<{ shells: DiscoveredShell[] }>('GET', '/api/discovered-shells', undefined, { timeoutMs: 15000 }).catch(() => ({ shells: [] as DiscoveredShell[] })),
-        api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000 }).catch(() => [] as Host[]),
+      const [sessRes, shellRes, hostRes] = await Promise.allSettled([
+        api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000 }),
+        api<{ shells: DiscoveredShell[] }>('GET', '/api/discovered-shells', undefined, { timeoutMs: 15000 }),
+        api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000 }),
       ])
-      setSessions(
-        Array.isArray(sessList)
-          ? sessList.filter((s) => !s.observed && !s.id.startsWith('obs_') && s.state !== 'exited')
-          : [],
-      )
-      setShells(Array.isArray(shellRes?.shells) ? shellRes.shells : [])
-      setHosts(Array.isArray(hostList) ? hostList : [])
+      if (sessRes.status === 'fulfilled') {
+        setSessions(
+          Array.isArray(sessRes.value)
+            ? sessRes.value.filter((s) => !s.observed && !s.id.startsWith('obs_') && s.state !== 'exited')
+            : [],
+        )
+      } else {
+        setSessions((prev) => prev ?? [])
+      }
+      if (shellRes.status === 'fulfilled') {
+        setShells(Array.isArray(shellRes.value?.shells) ? shellRes.value.shells : [])
+      }
+      if (hostRes.status === 'fulfilled' && Array.isArray(hostRes.value)) {
+        setHosts(hostRes.value)
+        setHostsFailed(false)
+      } else {
+        setHostsFailed(true)
+      }
     } finally {
       setLoading(false)
     }
@@ -71,6 +83,7 @@ export function MobileTerminalsPage() {
   }
 
   const activeList = sessions ?? []
+  const hostList = hosts ?? []
 
   return (
     <main className="page mobile-terminals-page">
@@ -88,22 +101,22 @@ export function MobileTerminalsPage() {
           >
             <RefreshCw size={16} strokeWidth={1.75} aria-hidden="true" />
           </button>
-          {hosts.length === 1 ? (
+          {hosts !== null && hostList.length === 1 ? (
             <button
               type="button"
               className="btn mobile-term-new-btn"
-              disabled={busyHost === hosts[0].id}
-              onClick={() => connect(hosts[0])}
+              disabled={busyHost === hostList[0].id}
+              onClick={() => connect(hostList[0])}
             >
               <Plus size={15} strokeWidth={2} aria-hidden="true" />
               <span>{t('hosts.newSession')}</span>
             </button>
-          ) : hosts.length > 1 ? (
+          ) : hosts !== null && hostList.length > 1 ? (
             <Menu
               label={t('hosts.newSession')}
               heading={t('hosts.newSession')}
               items={() =>
-                hosts.map((h) => ({
+                hostList.map((h) => ({
                   label: h.name,
                   hint: `${h.username}@${h.address}${h.port !== 22 ? ':' + h.port : ''}`,
                   icon: <Server size={16} />,
@@ -123,12 +136,12 @@ export function MobileTerminalsPage() {
                 </button>
               )}
             />
-          ) : (
+          ) : hosts !== null && !hostsFailed ? (
             <AppLink className="btn mobile-term-new-btn" href="/hosts/new">
               <Plus size={15} strokeWidth={2} aria-hidden="true" />
               <span>{t('hosts.add')}</span>
             </AppLink>
-          )}
+          ) : null}
         </div>
       </header>
 
@@ -212,38 +225,41 @@ export function MobileTerminalsPage() {
         )}
       </section>
 
-      {hosts.length > 0 && (
+      {(hostsFailed || hostList.length > 0) && (
         <section className="mobile-term-sec" aria-label={t('hosts.title')}>
           <h2 className="mobile-term-sec-head">{t('hosts.title')}</h2>
-          <div className="mobile-term-list" role="list">
-            {hosts.map((h) => (
-              <button
-                key={h.id}
-                type="button"
-                role="listitem"
-                className="mobile-term-row"
-                disabled={busyHost === h.id}
-                onClick={() => connect(h)}
-              >
-                <span className="mobile-term-ic" aria-hidden="true">
-                  <Server size={16} strokeWidth={1.75} />
-                </span>
-                <span className="mobile-term-row-main">
-                  <span className="mobile-term-row-title">{h.name}</span>
-                  <span className="mobile-term-row-sub mono">
-                    {h.username}@{h.address}
-                    {h.port !== 22 ? `:${h.port}` : ''}
+          {hostsFailed && <LoadError text={t('hosts.loadFailed')} onRetry={() => void refresh()} />}
+          {hostList.length > 0 && (
+            <div className="mobile-term-list" role="list">
+              {hostList.map((h) => (
+                <button
+                  key={h.id}
+                  type="button"
+                  role="listitem"
+                  className="mobile-term-row"
+                  disabled={busyHost === h.id}
+                  onClick={() => connect(h)}
+                >
+                  <span className="mobile-term-ic" aria-hidden="true">
+                    <Server size={16} strokeWidth={1.75} />
                   </span>
-                </span>
-                <span className="mobile-term-trail">
-                  <span className="mobile-term-cue" aria-hidden="true">
-                    {busyHost === h.id ? t('hosts.connecting') : t('hosts.connect')}
-                    <ChevronRight size={14} strokeWidth={1.75} />
+                  <span className="mobile-term-row-main">
+                    <span className="mobile-term-row-title">{h.name}</span>
+                    <span className="mobile-term-row-sub mono">
+                      {h.username}@{h.address}
+                      {h.port !== 22 ? `:${h.port}` : ''}
+                    </span>
                   </span>
-                </span>
-              </button>
-            ))}
-          </div>
+                  <span className="mobile-term-trail">
+                    <span className="mobile-term-cue" aria-hidden="true">
+                      {busyHost === h.id ? t('hosts.connecting') : t('hosts.connect')}
+                      <ChevronRight size={14} strokeWidth={1.75} />
+                    </span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
         </section>
       )}
 

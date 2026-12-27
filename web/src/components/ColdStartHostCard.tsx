@@ -88,6 +88,7 @@ export function ColdStartHostCard({
   const [showImportPass, setShowImportPass] = useState(false)
   const [importErr, setImportErr] = useState('')
   const [importOver, setImportOver] = useState(false)
+  const [readingKeyFile, setReadingKeyFile] = useState(false)
   const [generatingKey, setGeneratingKey] = useState(false)
   const [generatedKey, setGeneratedKey] = useState<KeyCred | null>(null)
   const [copiedPubKey, setCopiedPubKey] = useState(false)
@@ -107,9 +108,29 @@ export function ColdStartHostCard({
   const autoKeyOpRef = useRef<{ opId: string; password: string } | null>(null)
   const keyFileInputRef = useRef<HTMLInputElement>(null)
   const keyReadSeqRef = useRef(0)
+  const activeReaderRef = useRef<FileReader | null>(null)
 
   const auth: 'key' | 'password' = method === 'key' ? 'key' : 'password'
   const passwordMode: PasswordFlowMode = method === 'save_password' && !forbidSavedPassword ? 'save_password' : 'auto_key'
+
+  const clearImportState = () => {
+    keyReadSeqRef.current++
+    if (activeReaderRef.current) {
+      try {
+        activeReaderRef.current.abort()
+      } catch {
+        /* ignore */
+      }
+      activeReaderRef.current = null
+    }
+    setReadingKeyFile(false)
+    setImportPem('')
+    setImportName('')
+    setImportFileName('')
+    setImportPassphrase('')
+    setImportErr('')
+    setImportOver(false)
+  }
 
   useEffect(() => {
     if (forbidSavedPassword && method === 'save_password') {
@@ -117,10 +138,18 @@ export function ColdStartHostCard({
     }
   }, [forbidSavedPassword, method])
 
-  // Wipe ephemeral secret material on unmount.
+  // Wipe ephemeral secret material and abort any active FileReader on unmount.
   useEffect(() => {
     return () => {
       keyReadSeqRef.current++
+      if (activeReaderRef.current) {
+        try {
+          activeReaderRef.current.abort()
+        } catch {
+          /* ignore */
+        }
+        activeReaderRef.current = null
+      }
       autoKeyOpRef.current = null
       setImportPem('')
       setImportPassphrase('')
@@ -134,7 +163,18 @@ export function ColdStartHostCard({
     void api<KeyCred[]>('GET', '/api/credentials')
       .then((list) => {
         if (!alive || !Array.isArray(list)) return
-        setKeys(list)
+        setKeys((prev) => {
+          const seen = new Set(prev.map((k) => k.id))
+          const merged = [...prev]
+          for (const k of list) {
+            if (!seen.has(k.id)) {
+              seen.add(k.id)
+              merged.push(k)
+            }
+          }
+          if (merged.length === 0) setImportOpen(true)
+          return merged
+        })
         if (list.length > 0) {
           setCredentialId((cur) => cur ?? list[0].id)
         }
@@ -216,29 +256,48 @@ export function ColdStartHostCard({
 
   const readPrivateKeyFile = (file: File | undefined) => {
     if (!file) return
+    if (activeReaderRef.current) {
+      try {
+        activeReaderRef.current.abort()
+      } catch {
+        /* ignore */
+      }
+      activeReaderRef.current = null
+    }
     const seq = ++keyReadSeqRef.current
     setImportErr('')
+    setImportPem('')
+    setImportFileName('')
     if (/\.pub$/i.test(file.name)) {
-      setImportPem('')
-      setImportFileName('')
+      setReadingKeyFile(false)
       setImportErr(t('host.keyPubRejected'))
       return
     }
     if (file.size > KEY_FILE_MAX) {
-      setImportPem('')
-      setImportFileName('')
+      setReadingKeyFile(false)
       setImportErr(t('keys.fileTooBig'))
       return
     }
+    setReadingKeyFile(true)
     const reader = new FileReader()
+    activeReaderRef.current = reader
+    reader.onabort = () => {
+      if (seq !== keyReadSeqRef.current) return
+      activeReaderRef.current = null
+      setReadingKeyFile(false)
+    }
     reader.onerror = () => {
       if (seq !== keyReadSeqRef.current) return
+      activeReaderRef.current = null
+      setReadingKeyFile(false)
       setImportPem('')
       setImportFileName('')
       setImportErr(t('host.keyFileReadErr'))
     }
     reader.onload = () => {
       if (seq !== keyReadSeqRef.current) return
+      activeReaderRef.current = null
+      setReadingKeyFile(false)
       const text = typeof reader.result === 'string' ? reader.result : ''
       if (!text.trim()) {
         setImportPem('')
@@ -270,19 +329,16 @@ export function ColdStartHostCard({
 
   const handleGenerateKey = async () => {
     if (busy || generatingKey) return
+    setImportOpen(false)
+    clearImportState()
     setGeneratingKey(true)
     setErrors((prev) => ({ ...prev, credential_id: '', '': '' }))
-    setImportErr('')
     try {
       const name = generatedKeyName(address.trim() || 'corral')
       const created = await api<KeyCred>('POST', '/api/credentials', { name, mode: 'generate' })
       setKeys((prev) => [created, ...prev.filter((k) => k.id !== created.id)])
       setCredentialId(created.id)
       setGeneratedKey(created)
-      setImportOpen(false)
-      setImportPem('')
-      setImportFileName('')
-      setImportPassphrase('')
     } catch (err) {
       setErrors({ '': errorText(err) })
     } finally {
@@ -425,9 +481,9 @@ export function ColdStartHostCard({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
-    if (busy) return
+    if (busy || generatingKey || readingKeyFile) return
     const a = applySmartParse(address)
-    const hasPendingImport = auth === 'key' && importPem.trim().length > 0 && (importOpen || credentialId === null)
+    const hasPendingImport = auth === 'key' && importOpen && !readingKeyFile && importPem.trim().length > 0
     const found = hostFormErrors({
       name: a.address,
       address: a.address,
@@ -463,10 +519,8 @@ export function ColdStartHostCard({
         resolvedCredId = created.id
         setKeys((prev) => [created, ...prev.filter((k) => k.id !== created.id)])
         setCredentialId(created.id)
-        setImportPem('')
-        setImportPassphrase('')
-        setImportFileName('')
         setImportOpen(false)
+        clearImportState()
       } catch (err) {
         setBusy(false)
         setImportErr(errorText(err))
@@ -486,7 +540,7 @@ export function ColdStartHostCard({
     await runCheckAndSave(body)
   }
 
-  const showImportZone = auth === 'key' && (importOpen || (keysLoaded && keys.length === 0))
+  const showImportZone = auth === 'key' && importOpen
 
   return (
     <section className="cold-start-card" aria-label={t('workbench.coldStart.title')}>
@@ -615,6 +669,8 @@ export function ColdStartHostCard({
                   disabled={busy}
                   onClick={() => {
                     setMethod('auto_key')
+                    setImportOpen(false)
+                    clearImportState()
                     setErrors({})
                   }}
                 >
@@ -628,6 +684,7 @@ export function ColdStartHostCard({
                   disabled={busy}
                   onClick={() => {
                     setMethod('key')
+                    if (keysLoaded && keys.length === 0) setImportOpen(true)
                     setErrors({})
                   }}
                 >
@@ -642,6 +699,8 @@ export function ColdStartHostCard({
                   title={forbidSavedPassword ? t('host.passwordMode.savePasswordDisabled') : undefined}
                   onClick={() => {
                     setMethod('save_password')
+                    setImportOpen(false)
+                    clearImportState()
                     setErrors({})
                   }}
                 >
@@ -698,8 +757,13 @@ export function ColdStartHostCard({
                       className={'btn btn-sm' + (importOpen ? ' is-active' : '')}
                       disabled={busy || generatingKey}
                       onClick={() => {
-                        setImportOpen((v) => !v)
-                        setImportErr('')
+                        if (importOpen) {
+                          setImportOpen(false)
+                          clearImportState()
+                        } else {
+                          setImportOpen(true)
+                          setImportErr('')
+                        }
                       }}
                     >
                       <Upload size={13} aria-hidden="true" />
@@ -724,7 +788,12 @@ export function ColdStartHostCard({
                     value={credentialId ?? ''}
                     disabled={busy}
                     onChange={(e) => {
-                      setCredentialId(e.target.value ? Number(e.target.value) : null)
+                      const nextId = e.target.value ? Number(e.target.value) : null
+                      setCredentialId(nextId)
+                      if (nextId !== null && importOpen) {
+                        setImportOpen(false)
+                        clearImportState()
+                      }
                       setErrors((prev) => ({ ...prev, credential_id: '', '': '' }))
                     }}
                   >
@@ -784,19 +853,18 @@ export function ColdStartHostCard({
                         <span>{t('host.keyImportFile')}</span>
                       </button>
                       <span className="cold-start-import-hint">
-                        {importFileName ? t('host.keyFileLoaded', { name: importFileName }) : t('host.keyDropHint')}
+                        {readingKeyFile
+                          ? t('common.loading')
+                          : importFileName
+                            ? t('host.keyFileLoaded', { name: importFileName })
+                            : t('host.keyDropHint')}
                       </span>
-                      {importPem && (
+                      {(importPem || readingKeyFile) && (
                         <button
                           type="button"
                           className="icon-btn cold-start-import-clear"
                           aria-label={t('common.close')}
-                          onClick={() => {
-                            setImportPem('')
-                            setImportFileName('')
-                            setImportPassphrase('')
-                            setImportErr('')
-                          }}
+                          onClick={clearImportState}
                         >
                           <X size={13} aria-hidden="true" />
                         </button>
@@ -856,7 +924,7 @@ export function ColdStartHostCard({
             {errors[''] && <p className="err" role="alert">{errors['']}</p>}
 
             <div className="cold-start-actions">
-              <button type="submit" className="btn btn-primary" disabled={busy || generatingKey}>
+              <button type="submit" className="btn btn-primary" disabled={busy || generatingKey || readingKeyFile}>
                 {busy ? t('workbench.coldStart.connecting') : t('workbench.coldStart.connectBtn')}
               </button>
             </div>

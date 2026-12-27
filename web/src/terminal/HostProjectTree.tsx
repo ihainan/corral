@@ -7,6 +7,7 @@ import {
   VIRTUAL_TREE_THRESHOLD,
   buildHostProjectTree,
   computeVirtualTreeWindow,
+  shortTreeDirLabel,
   type HostTreeAgentInput,
   type HostTreeFilter,
   type HostTreeFlatNode,
@@ -25,7 +26,36 @@ export interface HostProjectTreeProps {
   showNew?: boolean
 }
 
-const TREE_ROW_HEIGHT = 32
+const TREE_HEADER_HEIGHT = 28
+const TREE_SESSION_HEIGHT = 32
+const TREE_SESSION_SUB_HEIGHT = 44
+const TREE_COARSE_HEADER_HEIGHT = 40
+const TREE_COARSE_SESSION_HEIGHT = 44
+const TREE_COARSE_SESSION_SUB_HEIGHT = 52
+
+function formatTreeSessionSub(where: string | undefined, dirPath: string, title: string): string {
+  const raw = (where ?? '').trim()
+  if (!raw) return ''
+  const titleNorm = title.trim().toLowerCase()
+  if (raw.toLowerCase() === titleNorm) return ''
+  const dirNorm = dirPath.trim().replace(/\/+$/, '').toLowerCase()
+  const dirBase = dirNorm.split('/').filter(Boolean).pop() ?? ''
+  const dirShort = shortTreeDirLabel(dirPath).trim().toLowerCase()
+  const isRedundantDir = (seg: string) => {
+    const s = seg.trim().replace(/\/+$/, '').toLowerCase()
+    if (!s) return true
+    if (s === titleNorm) return true
+    if (dirNorm && dirNorm !== '~' && dirNorm !== '/' && (s === dirNorm || s === dirShort || (dirBase && s === dirBase))) {
+      return true
+    }
+    return false
+  }
+  if (raw.includes(' · ')) {
+    const kept = raw.split(' · ').filter((seg) => !isRedundantDir(seg))
+    return kept.join(' · ')
+  }
+  return isRedundantDir(raw) ? '' : raw
+}
 
 function renderGitLabel(badge: GitLandedBadge): string {
   if (badge.kind === 'dirty') {
@@ -55,11 +85,25 @@ export const HostProjectTree = memo(function HostProjectTree({
   const [scrollTop, setScrollTop] = useState(0)
   const [viewportHeight, setViewportHeight] = useState(600)
   const [nowMs, setNowMs] = useState(() => Date.now())
+  const [coarsePointer, setCoarsePointer] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(pointer: coarse)').matches
+      : false,
+  )
   const scrollRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 30000)
     return () => clearInterval(id)
+  }, [])
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(pointer: coarse)')
+    const sync = () => setCoarsePointer(mq.matches)
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
   }, [])
 
   useEffect(() => {
@@ -87,17 +131,29 @@ export const HostProjectTree = memo(function HostProjectTree({
     [items, filter, query, nowMs, collapsedHosts, collapsedDirs, collapsedParents, expandedIdleGroups],
   )
 
+  const rowHeights = useMemo(() => {
+    const headerH = coarsePointer ? TREE_COARSE_HEADER_HEIGHT : TREE_HEADER_HEIGHT
+    const sessH = coarsePointer ? TREE_COARSE_SESSION_HEIGHT : TREE_SESSION_HEIGHT
+    const sessSubH = coarsePointer ? TREE_COARSE_SESSION_SUB_HEIGHT : TREE_SESSION_SUB_HEIGHT
+    return tree.nodes.map((node) => {
+      if (node.kind !== 'session') return headerH
+      const sub = formatTreeSessionSub(node.item.where, node.dirPath, node.item.title)
+      return sub ? sessSubH : sessH
+    })
+  }, [tree.nodes, coarsePointer])
+
   const win = useMemo(
     () =>
       computeVirtualTreeWindow({
         totalRows: tree.nodes.length,
         scrollTop,
         viewportHeight,
-        rowHeight: TREE_ROW_HEIGHT,
+        rowHeight: coarsePointer ? TREE_COARSE_SESSION_HEIGHT : TREE_SESSION_HEIGHT,
+        rowHeights,
         overscan: 10,
         threshold: VIRTUAL_TREE_THRESHOLD,
       }),
-    [tree.nodes.length, scrollTop, viewportHeight],
+    [tree.nodes.length, scrollTop, viewportHeight, coarsePointer, rowHeights],
   )
 
   const visibleNodes = useMemo(
@@ -289,6 +345,7 @@ export const HostProjectTree = memo(function HostProjectTree({
                     ? 'is-running'
                     : 'is-idle'
               const cliShort = agentMark(it.program)?.name || it.program || ''
+              const subText = formatTreeSessionSub(it.where, node.dirPath, it.title)
               const rowMenu = buildRowMenu(node)
               return (
                 <div
@@ -298,6 +355,7 @@ export const HostProjectTree = memo(function HostProjectTree({
                   aria-current={it.current ? 'true' : undefined}
                   className={
                     'wb-tree-row wb-tree-session' +
+                    (subText ? ' has-sub' : '') +
                     (node.isChild ? ' is-child' : '') +
                     (it.current ? ' is-current' : '') +
                     (it.inSplit ? ' is-split' : '') +
@@ -330,7 +388,10 @@ export const HostProjectTree = memo(function HostProjectTree({
                   >
                     <span className={'wb-tree-dot ' + statusDotCls} aria-hidden="true" />
                     <AgentIcon program={it.program} size={13} bare />
-                    <span className="wb-tree-session-title">{it.title}</span>
+                    <span className="wb-tree-session-text">
+                      <span className="wb-tree-session-title">{it.title}</span>
+                      {subText && <span className="wb-tree-session-sub">{subText}</span>}
+                    </span>
                     {node.foldedChildAskCount > 0 && (
                       <span className="wb-tree-child-badge is-ask">
                         {t('inbox.childAskCount', { n: node.foldedChildAskCount })}

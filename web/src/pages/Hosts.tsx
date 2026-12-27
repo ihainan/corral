@@ -36,7 +36,7 @@ import { GettingStartedCard } from '../components/GettingStartedCard'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { KeysPage } from './Keys'
 import { HostDiagnosticsPanel } from './HostDiagnostics'
-import { checkText, parseHostAddressInput, type HostCheck } from './pageText'
+import { checkText, type HostCheck } from './pageText'
 import { computeHostAccessBadge, type HostAccessBadgeModel } from './m1HostAccessLogic'
 import { hostExperienceLevel, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
 import {
@@ -493,6 +493,7 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
   const [keysActionTrigger, setKeysActionTrigger] = useState<{ kind: 'generate' | 'import'; seq: number } | null>(null)
   const triggerKeysAction = (kind: 'generate' | 'import') =>
     setKeysActionTrigger((prev) => ({ kind, seq: (prev?.seq ?? 0) + 1 }))
+  const clearKeysActionTrigger = useCallback(() => setKeysActionTrigger(null), [])
 
   const selectedHost = useMemo(
     () => (selectedHostId !== null ? (hosts ?? []).find((x) => x.id === selectedHostId) ?? null : null),
@@ -503,6 +504,17 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
       setSelectedHostId(null)
     }
   }, [hosts, selectedHostId])
+  useEffect(() => {
+    if (!desk || selectedHostId === null || sectionTab !== 'hosts') return
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (document.documentElement.classList.contains('modal-open')) return
+      e.preventDefault()
+      setSelectedHostId(null)
+    }
+    window.addEventListener('keydown', onEsc)
+    return () => window.removeEventListener('keydown', onEsc)
+  }, [desk, selectedHostId, sectionTab])
 
   const browseFiles = useCallback(
     (h: Host) => {
@@ -722,7 +734,7 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
     const selectedSessions = selectedHost ? running.filter((s) => s.host_id === selectedHost.id) : []
     return (
       <>
-        <main className="page page-desk hosts-desk-page" ref={pageEl}>
+        <main className="page page-desk hosts-page hosts-desk-page" ref={pageEl}>
           <header className="desk-bar hosts-head hosts-desk-bar">
             <h1>{t('hosts.title')}</h1>
             <div className="seg hosts-tab-seg" role="tablist" aria-label={t('hosts.title')}>
@@ -748,7 +760,7 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
               </button>
             </div>
             <div className="spacer" />
-            <label className="page-search desk-search">
+            <label className="page-search desk-search hosts-search">
               <Search size={14} aria-hidden="true" />
               <input
                 type="search"
@@ -811,51 +823,105 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
               embedded
               searchQuery={q}
               actionTrigger={keysActionTrigger}
+              onActionConsumed={clearKeysActionTrigger}
               onCountChange={setKeysCount}
             />
           ) : (
             <>
-              {(shownRunning.length > 0 || shownShared.length > 0) && (
-                <div className="desk-strip hosts-desk-strip">
-                  {shownRunning.length > 0 && (
-                    <>
-                      <span className="desk-strip-label">{t('hosts.sessions')}</span>
-                      <ul className="desk-strip-list">
-                        {shownRunning.map((s) => {
-                          const which = sessionWhich(s, running)
-                          const waiting = waitingIn(s)
-                          return (
-                            <li key={s.id}>
-                              <AppLink className="hosts-desk-pill" href={'/t/' + s.id}>
-                                <span
-                                  className={'hosts-desk-dot' + (waiting > 0 ? ' is-warn' : ' is-ok')}
-                                  aria-hidden="true"
-                                />
-                                <span className="hosts-desk-pill-title">{s.host_name}</span>
-                                <span className="hosts-desk-pill-sub">{which}</span>
-                              </AppLink>
-                            </li>
-                          )
-                        })}
-                      </ul>
-                    </>
-                  )}
-                  {shownShared.length > 0 && (
-                    <>
-                      <span className="desk-strip-label">{t('watch.sharedTitle')}</span>
-                      <ul className="desk-strip-list">
-                        {shownShared.map((s) => (
-                          <li key={s.id}>
-                            <AppLink className="hosts-desk-pill" href={'/w/' + s.id}>
-                              <Eye size={13} aria-hidden="true" />
+              {showRunningSection && (
+                <section className="hosts-section hosts-desk-live-sec" aria-labelledby="hosts-live-title">
+                  <div className="hosts-sec-head">
+                    <h2 id="hosts-live-title">
+                      {t('hosts.sessions')}
+                      {shownRunning.length > 0 && <span className="hosts-sec-count">{shownRunning.length}</span>}
+                    </h2>
+                    {orderedHosts.length === 1 && (
+                      <button
+                        ref={newSessionBtnRef}
+                        type="button"
+                        className="hosts-new-btn"
+                        onClick={() => connect(orderedHosts[0], undefined, getNewSessionBtn)}
+                      >
+                        <Plus size={14} strokeWidth={2} aria-hidden="true" />
+                        <span>{t('hosts.newSession')}</span>
+                      </button>
+                    )}
+                    {orderedHosts.length > 1 && (
+                      <Menu
+                        label={t('hosts.newSession')}
+                        heading={t('hosts.newSession')}
+                        items={() =>
+                          orderedHosts.map((h) => ({
+                            label: h.name,
+                            labelClassName: 'hosts-new-menu-label',
+                            icon: <Server size={16} />,
+                            hint: formatNewSessionHostMenuHint(h, orderedHosts, {
+                              viaLabel: (name) => t('host.via', { name }),
+                              relTime,
+                              lastConnectedLabel: (when) => t('hosts.lastConnected', { when }),
+                              neverConnectedLabel: t('hosts.neverConnected'),
+                            }),
+                            onSelect: () => {
+                              newSessionBtnRef.current?.focus()
+                              connect(h, undefined, getNewSessionBtn)
+                            },
+                          }))
+                        }
+                        button={(open, toggle) => (
+                          <button
+                            ref={newSessionBtnRef}
+                            type="button"
+                            className="hosts-new-btn"
+                            aria-expanded={open}
+                            aria-haspopup="menu"
+                            onClick={toggle}
+                          >
+                            <Plus size={14} strokeWidth={2} aria-hidden="true" />
+                            <span>{t('hosts.newSession')}</span>
+                          </button>
+                        )}
+                      />
+                    )}
+                  </div>
+                  {shownRunning.length > 0 ? (
+                    <ul className="desk-strip-list hosts-desk-live-list">
+                      {shownRunning.map((s) => {
+                        const which = sessionWhich(s, running)
+                        const waiting = waitingIn(s)
+                        return (
+                          <li key={s.id} className="hosts-item hosts-desk-live-item">
+                            <AppLink className="hosts-desk-pill" href={'/t/' + s.id}>
+                              <span
+                                className={'hosts-desk-dot' + (waiting > 0 ? ' is-warn' : ' is-ok')}
+                                aria-hidden="true"
+                              />
                               <span className="hosts-desk-pill-title">{s.host_name}</span>
-                              <span className="hosts-desk-pill-sub">{s.owner_name}</span>
+                              <span className="hosts-desk-pill-sub">{which}</span>
                             </AppLink>
                           </li>
-                        ))}
-                      </ul>
-                    </>
+                        )
+                      })}
+                    </ul>
+                  ) : (
+                    <p className="hosts-live-empty">{t('hosts.sessionsEmpty')}</p>
                   )}
+                </section>
+              )}
+
+              {shownShared.length > 0 && (
+                <div className="desk-strip hosts-desk-strip">
+                  <span className="desk-strip-label">{t('watch.sharedTitle')}</span>
+                  <ul className="desk-strip-list">
+                    {shownShared.map((s) => (
+                      <li key={s.id}>
+                        <AppLink className="hosts-desk-pill" href={'/w/' + s.id}>
+                          <Eye size={13} aria-hidden="true" />
+                          <span className="hosts-desk-pill-title">{s.host_name}</span>
+                          <span className="hosts-desk-pill-sub">{s.owner_name}</span>
+                        </AppLink>
+                      </li>
+                    ))}
+                  </ul>
                 </div>
               )}
 
@@ -940,16 +1006,19 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
                       </thead>
                       <tbody
                         onKeyDown={(e) => {
-                          if (!deskRowKey(e)) return
+                          const hit = deskRowKey(e)
+                          if (!hit) return
+                          const rowHostId = Number((e.target as HTMLElement).closest('tr')?.dataset.host)
                           if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                             e.preventDefault()
                             const from =
                               selAt >= 0
                                 ? selAt
-                                : shownHosts.findIndex(
-                                    (h) => String(h.id) === (e.target as HTMLElement).closest('tr')?.dataset.host,
-                                  )
+                                : shownHosts.findIndex((h) => h.id === rowHostId)
                             moveSel(from < 0 ? 0 : from + (e.key === 'ArrowDown' ? 1 : -1))
+                          } else if (hit === 'row' && (e.key === 'Enter' || e.key === ' ')) {
+                            e.preventDefault()
+                            if (Number.isFinite(rowHostId) && rowHostId > 0) setSelectedHostId(rowHostId)
                           } else if (e.key === 'Escape' && selectedHostId !== null) {
                             e.preventDefault()
                             setSelectedHostId(null)
@@ -992,7 +1061,7 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
                               <td className="hosts-col-host">
                                 <span className="desk-name">
                                   <span className={'hosts-desk-dot ' + dotClass} aria-hidden="true" />
-                                  <span className="desk-ellipsis">{h.name}</span>
+                                  <span className="desk-ellipsis hosts-row-title">{h.name}</span>
                                   {mine.length > 0 && (
                                     <span className="hosts-desk-sess-n tnum">
                                       {mine.length === 1
@@ -2266,43 +2335,32 @@ function HostInspectorQuickEdit({
 }) {
   const toast = useToast()
   const [name, setName] = useState(h.name)
-  const [address, setAddress] = useState(h.address)
-  const [port, setPort] = useState(String(h.port || 22))
-  const [username, setUsername] = useState(h.username)
   const [autoDiscover, setAutoDiscover] = useState(h.auto_discover_agents ?? true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
-  const splitAddr = () => {
-    const parsed = parseHostAddressInput(address)
-    if (!parsed.changed) return { address, username, port }
-    const out = {
-      address: parsed.address,
-      username: parsed.username ?? username,
-      port: parsed.port ?? port,
-    }
-    setAddress(out.address)
-    setUsername(out.username)
-    setPort(out.port)
-    return out
-  }
+  const endpoint = `${h.username}@${h.address}${h.port !== 22 ? ':' + h.port : ''}`
+  const authText =
+    h.auth === 'key'
+      ? t('host.authKey')
+      : h.auth === 'password'
+        ? t('host.authPassword')
+        : t('hosts.access.legacyAsk')
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
     if (busy) return
-    const a = splitAddr()
-    if (!a.address.trim() || !a.username.trim()) {
-      setError(t('hostField.address'))
-      return
-    }
     setBusy(true)
     setError('')
     try {
+      // Only update non-connection metadata inline so host fingerprint,
+      // capability cache, and active port forwards are never wiped without
+      // running the full connection test & host key verification flow.
       const updated = await api<Host>('PUT', `/api/hosts/${h.id}`, {
-        name: name.trim() || a.address.trim(),
-        address: a.address.trim(),
-        port: a.port === '' ? 22 : Number(a.port),
-        username: a.username.trim(),
+        name: name.trim() || h.address,
+        address: h.address,
+        port: h.port || 22,
+        username: h.username,
         auth: h.auth,
         password: '',
         credential_id: h.auth === 'key' ? h.credential_id : null,
@@ -2323,41 +2381,13 @@ function HostInspectorQuickEdit({
   return (
     <form className="form hosts-insp-edit-form" onSubmit={(e) => void submit(e)} noValidate>
       <Field label={t('host.name')} htmlFor="insp-h-name" optional>
-        <input id="insp-h-name" className="input" value={name} onChange={(e) => setName(e.target.value)} disabled={busy} />
-      </Field>
-      <div className="row2 hosts-insp-row-addr">
-        <Field label={t('host.address')} htmlFor="insp-h-addr">
-          <input
-            id="insp-h-addr"
-            className="input mono"
-            value={address}
-            onChange={(e) => setAddress(e.target.value)}
-            onBlur={splitAddr}
-            disabled={busy}
-            spellCheck={false}
-          />
-        </Field>
-        <div className="port">
-          <Field label={t('host.port')} htmlFor="insp-h-port">
-            <input
-              id="insp-h-port"
-              className="input mono"
-              value={port}
-              onChange={(e) => setPort(e.target.value.replace(/\D/g, ''))}
-              inputMode="numeric"
-              disabled={busy}
-            />
-          </Field>
-        </div>
-      </div>
-      <Field label={t('host.username')} htmlFor="insp-h-user">
         <input
-          id="insp-h-user"
-          className="input mono"
-          value={username}
-          onChange={(e) => setUsername(e.target.value)}
+          id="insp-h-name"
+          className="input"
+          value={name}
+          placeholder={h.address}
+          onChange={(e) => setName(e.target.value)}
           disabled={busy}
-          spellCheck={false}
         />
       </Field>
       <label className="host-discover-check">
@@ -2372,13 +2402,25 @@ function HostInspectorQuickEdit({
           <small>{t('host.autoDiscoverHint')}</small>
         </span>
       </label>
+      <div className="hosts-insp-readonly">
+        <dl className="hosts-insp-kv">
+          <div className="hosts-insp-kv-row">
+            <dt>{t('hosts.col.address')}</dt>
+            <dd className="mono">{endpoint}</dd>
+          </div>
+          <div className="hosts-insp-kv-row">
+            <dt>{t('hosts.col.auth')}</dt>
+            <dd>{authText}</dd>
+          </div>
+        </dl>
+      </div>
       {error && (
         <p className="err" role="alert">
           {error}
         </p>
       )}
       <div className="hosts-insp-actions is-split">
-        <AppLink className="btn btn-ghost" href={`/hosts/${h.id}/edit`}>
+        <AppLink className="btn" href={`/hosts/${h.id}/edit`}>
           {t('hosts.inspector.fullEdit')}
         </AppLink>
         <button type="submit" className="btn btn-primary" disabled={busy}>
