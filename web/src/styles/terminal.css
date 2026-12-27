@@ -8439,6 +8439,22 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
     padding-top: 40px;
   }
 }
+@keyframes cm-term-perch-in {
+  0% { opacity: 0; transform: translateY(10px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .cold-start-perch,
+  .agents-empty-perch {
+    animation: cm-term-perch-in 0.32s cubic-bezier(0.22, 1.1, 0.36, 1) backwards;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cold-start-perch,
+  .agents-empty-perch {
+    animation: none;
+  }
+}
 @media (hover: hover) and (prefers-reduced-motion: no-preference) {
   .cold-start-perch .corral-mascot {
     transition: transform 0.2s var(--ease);

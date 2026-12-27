@@ -243,8 +243,12 @@ assert.ok(appCss.includes('@keyframes cm-peek-pop'), 'app.css must define @keyfr
 assert.ok(appCss.includes('.corral-mascot.is-perch.mood-cover'), 'app.css must animate cover mood via cm-shy-duck')
 assert.ok(appCss.includes('.corral-mascot.mood-peek .cm-peek-eye'), 'app.css must animate peek eye via cm-peek-pop')
 assert.ok(
-  appCss.includes('animation: cm-perch-in 0.32s cubic-bezier(0.22, 1.1, 0.36, 1) backwards;'),
-  'app.css must use backwards fill-mode on cm-perch-in so hover transform is not shadowed',
+  appCss.includes('.auth-perch { animation: cm-perch-in 0.32s cubic-bezier(0.22, 1.1, 0.36, 1) backwards; }'),
+  'app.css must mount cm-perch-in on .auth-perch with backwards fill-mode',
+)
+assert.ok(
+  !appCss.includes('.corral-mascot.is-perch { animation: cm-perch-in'),
+  'app.css must not bind cm-perch-in on .corral-mascot.is-perch so mood switches never replay entrance',
 )
 assert.ok(appCss.includes('@media (prefers-reduced-motion: reduce)'), 'app.css must honor prefers-reduced-motion: reduce')
 assert.ok(appCss.includes('@media (prefers-reduced-motion: no-preference)'), 'app.css must gate ambient animations on no-preference')
@@ -253,6 +257,11 @@ assert.ok(appCss.includes('.about-mascot-btn'), 'app.css must style .about-masco
 
 assert.ok(termCss.includes('.cold-start-stage'), 'terminal.css must style .cold-start-stage')
 assert.ok(termCss.includes('.cold-start-perch'), 'terminal.css must style .cold-start-perch')
+assert.ok(termCss.includes('@keyframes cm-term-perch-in'), 'terminal.css must define @keyframes cm-term-perch-in')
+assert.ok(
+  termCss.includes('animation: cm-term-perch-in 0.32s cubic-bezier(0.22, 1.1, 0.36, 1) backwards;'),
+  'terminal.css must mount cm-term-perch-in on perch wrappers with backwards fill-mode',
+)
 assert.ok(termCss.includes('.agents-empty-card-wrap'), 'terminal.css must style .agents-empty-card-wrap')
 assert.ok(termCss.includes('.agents-empty-perch'), 'terminal.css must style .agents-empty-perch')
 assert.ok(termCss.includes('@media (max-height: 500px)'), 'terminal.css must hide empty perch in short viewports (max-height: 500px)')

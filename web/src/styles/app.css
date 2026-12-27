@@ -643,7 +643,7 @@ html.has-corrald-banner { scroll-padding-top: var(--corrald-banner-h, 0px); }
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .corral-mascot.is-perch { animation: cm-perch-in 0.32s cubic-bezier(0.22, 1.1, 0.36, 1) backwards; }
+  .auth-perch { animation: cm-perch-in 0.32s cubic-bezier(0.22, 1.1, 0.36, 1) backwards; }
   .corral-mascot.is-perch.mood-cover { transform-origin: 50% 93%; animation: cm-shy-duck 0.22s cubic-bezier(0.22, 1.15, 0.36, 1); }
   .corral-mascot.mood-peek .cm-peek-eye { transform-box: fill-box; transform-origin: center; animation: cm-peek-pop 0.2s cubic-bezier(0.22, 1.2, 0.36, 1); }
   .corral-mascot .cm-ribbon-tails { animation: cm-ribbon-sway 5.2s ease-in-out infinite; }
@@ -653,6 +653,7 @@ html.has-corrald-banner { scroll-padding-top: var(--corrald-banner-h, 0px); }
   .corral-mascot.mood-petted .cm-chibi-tail { animation: cm-tail-wag 0.32s ease-in-out 3; }
 }
 @media (prefers-reduced-motion: reduce) {
+  .auth-perch,
   .corral-mascot,
   .corral-mascot .cm-ear-up,
   .corral-mascot .cm-ribbon-tails,

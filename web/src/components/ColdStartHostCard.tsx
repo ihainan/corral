@@ -147,6 +147,7 @@ export function ColdStartHostCard({
   useEffect(() => {
     if (forbidSavedPassword && method === 'save_password') {
       setMethod('auto_key')
+      setShowPassword(false)
     }
   }, [forbidSavedPassword, method])
 
