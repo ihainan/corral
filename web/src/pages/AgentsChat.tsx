@@ -4326,26 +4326,43 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       )
     }
     if (missingKind === 'empty_tabs') {
+      const wbSessions = sessions !== null ? filterWorkbenchSessions(sessions) : null
+      const canNew = wbSessions !== null && canCreateAgentInSessions(wbSessions)
       return (
-        <div className="agents-chat-empty">
-          <CorralMascot variant="watermark" height={60} className="agents-empty-mascot" />
-          <p>{t('agentTabs.emptyNote')}</p>
-          {!fallbackSideShown && (
-            <button
-              type="button"
-              className="btn btn-ghost"
-              onClick={() => {
-                if (window.innerWidth >= 900) {
-                  local.set('corral.convoSide', '1')
-                  window.dispatchEvent(new Event('corral:convo-side'))
-                } else {
-                  window.dispatchEvent(new Event(OPEN_PICKER))
-                }
-              }}
-            >
-              {t('convo.openSide')}
-            </button>
-          )}
+        <div className="agents-chat-empty is-empty-card">
+          <div className="agents-empty-card-wrap">
+            <div className="agents-empty-perch" aria-hidden="true">
+              <CorralMascot variant="perch" mood="resting" height={48} />
+            </div>
+            <div className="agents-empty-card">
+              <p>{t('agentTabs.emptyNote')}</p>
+              {(canNew || !fallbackSideShown) && (
+                <div className="agents-chat-empty-acts">
+                  {canNew && (
+                    <button type="button" className="btn btn-primary" onClick={() => openDraftTab(g.id)}>
+                      {t('workbench.coldStart.newConvo')}
+                    </button>
+                  )}
+                  {!fallbackSideShown && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => {
+                        if (window.innerWidth >= 900) {
+                          local.set('corral.convoSide', '1')
+                          window.dispatchEvent(new Event('corral:convo-side'))
+                        } else {
+                          window.dispatchEvent(new Event(OPEN_PICKER))
+                        }
+                      }}
+                    >
+                      {t('convo.openSide')}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )
     }
@@ -4424,101 +4441,113 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         (emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts)) ||
         (emptyKind === 'none' && herdrReadyHosts.length > 0) ||
         showInstallHerdr
-      return (
-        <div className="agents-chat-empty">
-          {sessions !== null && missingKind === 'empty_sessions' && (
-            <CorralMascot variant="watermark" height={60} className="agents-empty-mascot" />
-          )}
-          <p>{emptyMessageText}</p>
-          {discoveredShellCount > 0 && sessions !== null && missingKind === 'empty_sessions' && (
-            <p className="agents-diag-hint">
-              <span>{t('workbench.coldStart.divertedShells', { n: discoveredShellCount })}</span>
-              <AppLink className="agents-diag-link" href="/t">
-                {t('workbench.coldStart.openTerminals')}
-              </AppLink>
-            </p>
-          )}
-          {emptyDiagHint && (
-            <p className="agents-diag-hint">
-              <span>
-                {emptyDiagIssueText
-                  ? t('hostDiag.emptyWithIssue', { host: emptyDiagHint.hostName, issue: emptyDiagIssueText })
-                  : t('hostDiag.emptyFallback')}
-              </span>
-              <AppLink className="agents-diag-link" href={hostDiagnosticsHref(emptyDiagHint.hostId)}>
-                {emptyDiagIssueText ? t('hostDiag.viewLink') : t('hostDiag.viewHostLink', { host: emptyDiagHint.hostName })}
-              </AppLink>
-            </p>
-          )}
-          {sessions !== null && held && (
-            <button type="button" className="btn btn-ghost" onClick={() => setGaveUp(true)}>
-              {t('agents.holdStop')}
-            </button>
-          )}
-          {sessions !== null && missingKind === 'empty_sessions' && isFocused && (
-            <div className="agents-chat-empty-acts">
-              {showAddFirstHost && (
-                <button type="button" className="btn btn-primary" onClick={() => navigate('/hosts/new?from=workbench')}>
-                  {t('hosts.addFirst')}
-                </button>
-              )}
-              {(canNew || readyForDraft) && (
-                <button type="button" className="btn btn-primary" onClick={() => openDraftTab(g.id)}>
-                  {t('workbench.coldStart.newConvo')}
-                </button>
-              )}
-              {emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts) && (
-                <button type="button" className="btn btn-primary" disabled={reopening || reopenConnect.busyHost !== null} onClick={() => void reopenPlainHost()}>
-                  {t('agents.reopenMux')}
-                </button>
-              )}
-              {!canNew && !readyForDraft && emptyKind === 'none' && herdrReadyHosts.length > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={reopening || reopenConnect.busyHost !== null}
-                  onClick={() => openHerdrOnReadyHost()}
-                >
-                  {t('agents.openHerdr')}
-                </button>
-              )}
-              {!readyForDraft && showOpenTmux && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={reopening || reopenConnect.busyHost !== null}
-                  onClick={() => void connectHostById(emptyPlan.hostId!, 'tmux')}
-                >
-                  {t('agents.openTmux')}
-                </button>
-              )}
-              {showOpenReadiness && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => navigate(`/hosts/${emptyPlan.hostId}/diagnostics`)}
-                >
-                  {t('agents.openReadiness')}
-                </button>
-              )}
-              {showInstallHerdr && (
-                <button
-                  type="button"
-                  className={emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts) ? 'btn' : 'btn btn-primary'}
-                  onClick={() => setInstallHerdrHost(installHerdrTarget)}
-                >
-                  {t('agents.installHerdr')}
-                </button>
-              )}
-              <button
-                type="button"
-                className={hasPrimaryCta ? 'btn btn-ghost' : 'btn btn-primary'}
-                onClick={() => navigate('/hosts')}
-              >
-                {t('agents.toHosts')}
+      const isQuietEmptySessions = sessions !== null && missingKind === 'empty_sessions'
+      if (!isQuietEmptySessions) {
+        return (
+          <div className="agents-chat-empty">
+            <p>{emptyMessageText}</p>
+            {sessions !== null && held && (
+              <button type="button" className="btn btn-ghost" onClick={() => setGaveUp(true)}>
+                {t('agents.holdStop')}
               </button>
+            )}
+          </div>
+        )
+      }
+      return (
+        <div className="agents-chat-empty is-empty-card">
+          <div className="agents-empty-card-wrap">
+            <div className="agents-empty-perch" aria-hidden="true">
+              <CorralMascot variant="perch" mood="resting" height={48} />
             </div>
-          )}
+            <div className="agents-empty-card">
+              <p>{emptyMessageText}</p>
+              {discoveredShellCount > 0 && (
+                <p className="agents-diag-hint">
+                  <span>{t('workbench.coldStart.divertedShells', { n: discoveredShellCount })}</span>
+                  <AppLink className="agents-diag-link" href="/t">
+                    {t('workbench.coldStart.openTerminals')}
+                  </AppLink>
+                </p>
+              )}
+              {emptyDiagHint && (
+                <p className="agents-diag-hint">
+                  <span>
+                    {emptyDiagIssueText
+                      ? t('hostDiag.emptyWithIssue', { host: emptyDiagHint.hostName, issue: emptyDiagIssueText })
+                      : t('hostDiag.emptyFallback')}
+                  </span>
+                  <AppLink className="agents-diag-link" href={hostDiagnosticsHref(emptyDiagHint.hostId)}>
+                    {emptyDiagIssueText ? t('hostDiag.viewLink') : t('hostDiag.viewHostLink', { host: emptyDiagHint.hostName })}
+                  </AppLink>
+                </p>
+              )}
+              {isFocused && (
+                <div className="agents-chat-empty-acts">
+                  {showAddFirstHost && (
+                    <button type="button" className="btn btn-primary" onClick={() => navigate('/hosts/new?from=workbench')}>
+                      {t('hosts.addFirst')}
+                    </button>
+                  )}
+                  {(canNew || readyForDraft) && (
+                    <button type="button" className="btn btn-primary" onClick={() => openDraftTab(g.id)}>
+                      {t('workbench.coldStart.newConvo')}
+                    </button>
+                  )}
+                  {emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts) && (
+                    <button type="button" className="btn btn-primary" disabled={reopening || reopenConnect.busyHost !== null} onClick={() => void reopenPlainHost()}>
+                      {t('agents.reopenMux')}
+                    </button>
+                  )}
+                  {!canNew && !readyForDraft && emptyKind === 'none' && herdrReadyHosts.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={reopening || reopenConnect.busyHost !== null}
+                      onClick={() => openHerdrOnReadyHost()}
+                    >
+                      {t('agents.openHerdr')}
+                    </button>
+                  )}
+                  {!readyForDraft && showOpenTmux && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={reopening || reopenConnect.busyHost !== null}
+                      onClick={() => void connectHostById(emptyPlan.hostId!, 'tmux')}
+                    >
+                      {t('agents.openTmux')}
+                    </button>
+                  )}
+                  {showOpenReadiness && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => navigate(`/hosts/${emptyPlan.hostId}/diagnostics`)}
+                    >
+                      {t('agents.openReadiness')}
+                    </button>
+                  )}
+                  {showInstallHerdr && (
+                    <button
+                      type="button"
+                      className={emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts) ? 'btn' : 'btn btn-primary'}
+                      onClick={() => setInstallHerdrHost(installHerdrTarget)}
+                    >
+                      {t('agents.installHerdr')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={hasPrimaryCta ? 'btn btn-ghost' : 'btn btn-primary'}
+                    onClick={() => navigate('/hosts')}
+                  >
+                    {t('agents.toHosts')}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )
     }

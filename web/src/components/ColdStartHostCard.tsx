@@ -5,7 +5,7 @@ import { t } from '../i18n'
 import { navigate } from '../router'
 import { useSession } from '../app'
 import { copyText, Field, useToast } from './ui'
-import { CorralMascot } from './CorralMascot'
+import { CorralMascot, type MascotMood } from './CorralMascot'
 import { HostKeyDialog } from './HostKeyDialog'
 import { checkText, formatKeyOptionLabel, hostFormErrors, parseHostAddressInput, type HostCheck } from '../pages/pageText'
 import { makeInstallKeyOperationId, type PasswordFlowMode } from '../pages/m1HostAccessLogic'
@@ -83,6 +83,7 @@ export function ColdStartHostCard({
   const [method, setMethod] = useState<ColdAuthMethod>('auto_key')
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
+  const [passFocused, setPassFocused] = useState(false)
   const [credentialId, setCredentialId] = useState<number | null>(null)
   const [keys, setKeys] = useState<KeyCred[]>([])
   const [keysLoaded, setKeysLoaded] = useState(false)
@@ -94,6 +95,7 @@ export function ColdStartHostCard({
   const [importPem, setImportPem] = useState('')
   const [importPassphrase, setImportPassphrase] = useState('')
   const [showImportPass, setShowImportPass] = useState(false)
+  const [importPassFocused, setImportPassFocused] = useState(false)
   const [importErr, setImportErr] = useState('')
   const [importOver, setImportOver] = useState(false)
   const [readingKeyFile, setReadingKeyFile] = useState(false)
@@ -136,6 +138,8 @@ export function ColdStartHostCard({
     setImportName('')
     setImportFileName('')
     setImportPassphrase('')
+    setShowImportPass(false)
+    setImportPassFocused(false)
     setImportErr('')
     setImportOver(false)
   }
@@ -145,6 +149,21 @@ export function ColdStartHostCard({
       setMethod('auto_key')
     }
   }, [forbidSavedPassword, method])
+
+  useEffect(() => {
+    if (auth !== 'password') setPassFocused(false)
+  }, [auth])
+
+  useEffect(() => {
+    if (!(auth === 'key' && importOpen && importPem)) setImportPassFocused(false)
+  }, [auth, importOpen, importPem])
+
+  useEffect(() => {
+    if (busy) {
+      setPassFocused(false)
+      setImportPassFocused(false)
+    }
+  }, [busy])
 
   // Wipe ephemeral secret material and abort any active FileReader on unmount.
   useEffect(() => {
@@ -549,41 +568,53 @@ export function ColdStartHostCard({
   }
 
   const showImportZone = auth === 'key' && importOpen
+  const coldMascotMood: MascotMood =
+    auth === 'password' && passFocused
+      ? showPassword
+        ? 'peek'
+        : 'cover'
+      : showImportZone && importPassFocused
+        ? showImportPass
+          ? 'peek'
+          : 'cover'
+        : 'alert'
 
   return (
-    <section className="cold-start-card" aria-label={t('workbench.coldStart.title')}>
-      <div className="cold-start-shell">
-        <aside className="cold-start-rail" aria-label={t('workbench.coldStart.guideTitle')}>
-          <div className="cold-start-rail-head">
-            <span>{t('workbench.coldStart.guideTitle')}</span>
-          </div>
-          <ol className="cold-start-steps">
-            <li className="cold-start-step">
-              <span className="cold-start-step-num" aria-hidden="true">1</span>
-              <div className="cold-start-step-body">
-                <div className="cold-start-step-title">{t('workbench.coldStart.step1')}</div>
-                <div className="cold-start-step-desc">{t('workbench.coldStart.step1Desc')}</div>
-              </div>
-            </li>
-            <li className="cold-start-step">
-              <span className="cold-start-step-num" aria-hidden="true">2</span>
-              <div className="cold-start-step-body">
-                <div className="cold-start-step-title">{t('workbench.coldStart.step2')}</div>
-                <div className="cold-start-step-desc">{t('workbench.coldStart.step2Desc')}</div>
-              </div>
-            </li>
-            <li className="cold-start-step">
-              <span className="cold-start-step-num" aria-hidden="true">3</span>
-              <div className="cold-start-step-body">
-                <div className="cold-start-step-title">{t('workbench.coldStart.step3')}</div>
-                <div className="cold-start-step-desc">{t('workbench.coldStart.step3Desc')}</div>
-              </div>
-            </li>
-          </ol>
-          <div className="cold-start-rail-mascot" aria-hidden="true">
-            <CorralMascot variant="sitting" height={64} />
-          </div>
-        </aside>
+    <div className="cold-start-stage">
+      <div className="cold-start-perch" aria-hidden="true">
+        <CorralMascot variant="perch" mood={coldMascotMood} height={54} />
+      </div>
+      <section className="cold-start-card" aria-label={t('workbench.coldStart.title')}>
+        <div className="cold-start-shell">
+          <aside className="cold-start-rail" aria-label={t('workbench.coldStart.guideTitle')}>
+            <div className="cold-start-rail-head">
+              <Server size={16} aria-hidden="true" />
+              <span>{t('workbench.coldStart.guideTitle')}</span>
+            </div>
+            <ol className="cold-start-steps">
+              <li className="cold-start-step">
+                <span className="cold-start-step-num" aria-hidden="true">1</span>
+                <div className="cold-start-step-body">
+                  <div className="cold-start-step-title">{t('workbench.coldStart.step1')}</div>
+                  <div className="cold-start-step-desc">{t('workbench.coldStart.step1Desc')}</div>
+                </div>
+              </li>
+              <li className="cold-start-step">
+                <span className="cold-start-step-num" aria-hidden="true">2</span>
+                <div className="cold-start-step-body">
+                  <div className="cold-start-step-title">{t('workbench.coldStart.step2')}</div>
+                  <div className="cold-start-step-desc">{t('workbench.coldStart.step2Desc')}</div>
+                </div>
+              </li>
+              <li className="cold-start-step">
+                <span className="cold-start-step-num" aria-hidden="true">3</span>
+                <div className="cold-start-step-body">
+                  <div className="cold-start-step-title">{t('workbench.coldStart.step3')}</div>
+                  <div className="cold-start-step-desc">{t('workbench.coldStart.step3Desc')}</div>
+                </div>
+              </li>
+            </ol>
+          </aside>
 
         <div className="cold-start-main">
           <div className="cold-start-head">
@@ -740,6 +771,8 @@ export function ColdStartHostCard({
                     type={showPassword ? 'text' : 'password'}
                     autoComplete="new-password"
                     value={password}
+                    onFocus={() => setPassFocused(true)}
+                    onBlur={() => setPassFocused(false)}
                     onChange={(e) => {
                       setPassword(e.target.value)
                       setErrors((prev) => ({ ...prev, password: '', '': '' }))
@@ -752,6 +785,7 @@ export function ColdStartHostCard({
                     aria-label={showPassword ? t('common.close') : t('host.password')}
                     aria-pressed={showPassword}
                     disabled={busy}
+                    onMouseDown={(e) => e.preventDefault()}
                     onClick={() => setShowPassword((v) => !v)}
                   >
                     {showPassword ? <EyeOff size={15} aria-hidden="true" /> : <Eye size={15} aria-hidden="true" />}
@@ -909,6 +943,8 @@ export function ColdStartHostCard({
                             value={importPassphrase}
                             placeholder={t('keys.passphrase')}
                             disabled={busy}
+                            onFocus={() => setImportPassFocused(true)}
+                            onBlur={() => setImportPassFocused(false)}
                             onChange={(e) => setImportPassphrase(e.target.value)}
                           />
                           <button
@@ -917,6 +953,7 @@ export function ColdStartHostCard({
                             aria-label={t('keys.passphrase')}
                             aria-pressed={showImportPass}
                             disabled={busy}
+                            onMouseDown={(e) => e.preventDefault()}
                             onClick={() => setShowImportPass((v) => !v)}
                           >
                             {showImportPass ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
@@ -973,6 +1010,7 @@ export function ColdStartHostCard({
           }}
         />
       )}
-    </section>
+      </section>
+    </div>
   )
 }

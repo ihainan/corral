@@ -17,7 +17,6 @@ import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErr
 import { isAgentsWorkbenchPath, isHostsListPath, primaryNavHref, resolveRootTarget, type DefaultHome } from './routePolicy'
 import { isRouterTraversalPending, isServerRoute, match, navigate, onNavigate, safeNextPath, useHash, usePath } from './router'
 import { BackButton, BrandMark, clearAllToasts, Confirm, onClearToasts, ToastProvider, useToast } from './components/ui'
-import { CorralMascot } from './components/CorralMascot'
 import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
 import { APP_CHANGELOG_OPEN_EVENT, ChangelogDialog, openAppChangelog, type AppChangelogOpenDetail } from './components/ChangelogDialog'
 import { InPageAlerts } from './components/InPageAlerts'
@@ -346,7 +345,7 @@ export function App() {
         <main className="auth">
           <div className="auth-brand">
             <div className="brand">
-              <CorralMascot variant="bust" height={34} className="auth-mascot" />
+              <BrandMark />
               {t('app.name')}
             </div>
           </div>

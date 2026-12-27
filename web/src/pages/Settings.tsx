@@ -79,6 +79,7 @@ import { triggerCorraldHintsCheck } from '../corraldApi'
 import { navigate, registerNavGuard, usePath } from '../router'
 import { rememberSettingsScroll, signOut, takeSettingsScroll, useSession } from '../app'
 import { BackButton, Confirm, CopyButton, Dialog, Field, LoadError, useMedia, useToast } from '../components/ui'
+import { CorralMascot } from '../components/CorralMascot'
 import { InfoTip, Seg, Setting, SettingNavRow, Switch } from '../components/SettingsControls'
 import { LlmConnectionDialog, type LlmConnectionValue } from '../components/LlmConnectionDialog'
 import { ConnectionSummary } from '../components/ConnectionSummary'
@@ -2571,13 +2572,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
             <section className="section">
               <h2>{t('settings.sub.about')}</h2>
               <div className="settings-group">
-                <div className="setting">
-                  <span className="setting-row-ic" aria-hidden="true"><Info {...ROW_ICON} /></span>
-                  <div className="setting-label">
-                    <span>Corral</span>
-                    <span className="hint">{t('settings.about.appDesc')}</span>
-                  </div>
-                </div>
+                <AboutMascotHero />
                 <Setting label={t('settings.about.version')} hint={fullCommitText} icon={<Hash {...ROW_ICON} />} itemId="version">
                   <div className="settings-inline">
                     <span className="sm-version-val mono" title={fullCommitText}>{versionInfo.display}</span>
@@ -4468,9 +4463,74 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
         {error && <p className="err" role="alert">{error}</p>}
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={close} disabled={busy}>{t('common.cancel')}</button>
-          <button className="btn btn-primary" disabled={busy || !cur || next.length < 8 || !again}>{t('settings.password')}</button>
+          <button type="submit" className="btn btn-primary" disabled={busy || !cur || next.length < 8 || !again}>{t('settings.password')}</button>
         </div>
       </form>
     </Dialog>
+  )
+}
+
+function AboutMascotHero() {
+  const [petted, setPetted] = useState(false)
+  const pettedRef = useRef(false)
+  const timerRef = useRef<number | null>(null)
+  const rafRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current)
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
+    }
+  }, [])
+
+  const handlePet = () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+    const armReset = () => {
+      timerRef.current = window.setTimeout(() => {
+        pettedRef.current = false
+        setPetted(false)
+        timerRef.current = null
+      }, 1200)
+    }
+    if (pettedRef.current) {
+      pettedRef.current = false
+      setPetted(false)
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null
+        pettedRef.current = true
+        setPetted(true)
+        armReset()
+      })
+      return
+    }
+    pettedRef.current = true
+    setPetted(true)
+    armReset()
+  }
+
+  return (
+    <div className="setting about-mascot-row">
+      <button
+        type="button"
+        className="about-mascot-btn"
+        aria-label={t('settings.about.petMascot')}
+        title={t('settings.about.petMascot')}
+        onClick={handlePet}
+      >
+        <CorralMascot variant="chibi" mood={petted ? 'petted' : 'alert'} height={60} />
+      </button>
+      <div className="setting-label about-mascot-copy">
+        <span>Corral</span>
+        <span className="hint">{t('settings.about.appDesc')}</span>
+        <span className="about-mascot-caption">{t(petted ? 'settings.about.pettedHint' : 'settings.about.petHint')}</span>
+      </div>
+    </div>
   )
 }

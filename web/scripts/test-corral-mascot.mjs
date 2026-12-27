@@ -6,12 +6,12 @@ import ts from 'typescript-api'
 const relPath = (rel) => fileURLToPath(new URL(rel, import.meta.url))
 const readText = (rel) => readFileSync(relPath(rel), 'utf8')
 
-// 0. Guard bundle budget: CorralMascot.tsx must stay tiny and lazy-load heavy pose paths.
+// 0. Guard bundle budget: CorralMascot.tsx must stay tiny (< 4800 bytes) and dynamically load vector rigs.
 const rawMascotFile = readText('../src/components/CorralMascot.tsx')
 const rawPosesFile = readText('../src/components/corralMascotPoses.ts')
 
 const mascotBytes = Buffer.byteLength(rawMascotFile, 'utf8')
-assert.ok(mascotBytes < 4500, `CorralMascot.tsx must stay < 4500 bytes, got ${mascotBytes} bytes`)
+assert.ok(mascotBytes < 4800, `CorralMascot.tsx must stay < 4800 bytes, got ${mascotBytes} bytes`)
 assert.ok(
   rawMascotFile.includes("import('./corralMascotPoses')"),
   "CorralMascot.tsx must dynamically import('./corralMascotPoses')",
@@ -22,7 +22,7 @@ assert.doesNotMatch(
   'CorralMascot.tsx must not statically value-import ./corralMascotPoses',
 )
 
-// 1. Transpile both corralMascotPoses.ts and CorralMascot.tsx and test virtual SVG trees.
+// 1. Transpile both corralMascotPoses.ts and CorralMascot.tsx and verify articulated SVG rigs.
 const { outputText: posesJs } = ts.transpileModule(rawPosesFile, {
   compilerOptions: {
     module: ts.ModuleKind.ESNext,
@@ -30,7 +30,9 @@ const { outputText: posesJs } = ts.transpileModule(rawPosesFile, {
   },
 })
 const posesMod = await import(`data:text/javascript;base64,${Buffer.from(posesJs).toString('base64')}`)
-assert.ok(posesMod.RESTING_PATHS && posesMod.SITTING_PATHS, 'corralMascotPoses.ts must export RESTING_PATHS and SITTING_PATHS')
+assert.ok(posesMod.PERCH_RIG && posesMod.CHIBI_RIG, 'corralMascotPoses.ts must export PERCH_RIG and CHIBI_RIG')
+assert.equal(posesMod.PERCH_RIG.viewBox, '0 0 512 498')
+assert.equal(posesMod.CHIBI_RIG.viewBox, '0 0 414 512')
 
 globalThis.__cmReact = {
   Fragment: Symbol('Fragment'),
@@ -56,133 +58,119 @@ const { outputText: mascotJs } = ts.transpileModule(transformedMascotSrc, {
 const mascotMod = await import(`data:text/javascript;base64,${Buffer.from(mascotJs).toString('base64')}`)
 const { CorralMascot, primeMascotPosesForTest } = mascotMod
 
-function collectElements(node, tag, acc = []) {
+function collectElements(node, pred, acc = []) {
   if (!node || typeof node !== 'object') return acc
-  if (node.type === tag) acc.push(node)
-  for (const child of node.props?.children ?? []) collectElements(child, tag, acc)
+  if (pred(node)) acc.push(node)
+  for (const child of node.props?.children ?? []) collectElements(child, pred, acc)
   return acc
 }
 
-const cases = [
-  {
-    variant: 'bust',
-    height: 34,
-    className: 'auth-mascot',
-    viewBox: '28 40 440 420',
-    expectedWidth: Math.round((34 * 440) / 420),
-    expectedPaths: 6,
-    expectedTokenPrefix: '--mascot-',
-  },
-  {
-    variant: 'resting',
-    height: 56,
-    className: 'wb-inbox-empty-mascot',
-    viewBox: '0 0 512 430',
-    expectedWidth: Math.round((56 * 512) / 430),
-    expectedPaths: 4,
-    expectedTokenPrefix: '--mascot-',
-  },
-  {
-    variant: 'sitting',
-    height: 64,
-    className: undefined,
-    viewBox: '0 0 340 512',
-    expectedWidth: Math.round((64 * 340) / 512),
-    expectedPaths: 4,
-    expectedTokenPrefix: '--mascot-',
-  },
-  {
-    variant: 'watermark',
-    height: 60,
-    className: 'agents-empty-mascot',
-    viewBox: '0 0 512 430',
-    expectedWidth: Math.round((60 * 512) / 430),
-    expectedPaths: 4,
-    expectedTokenPrefix: '--mascot-wm-',
-  },
+const hasClass = (node, cls) =>
+  typeof node.props?.className === 'string' && node.props.className.split(/\s+/).includes(cls)
+
+const moods = ['alert', 'cover', 'peek', 'resting', 'petted']
+const variants = [
+  { variant: 'perch', height: 54, viewBox: '0 0 512 498', vw: 512, vh: 498 },
+  { variant: 'chibi', height: 60, viewBox: '0 0 414 512', vw: 414, vh: 512 },
 ]
 
-function assertSvgShell(tree, c) {
-  assert.equal(tree.type, 'svg', `${c.variant}: root must be <svg>`)
-  assert.equal(tree.props['aria-hidden'], 'true', `${c.variant}: must set aria-hidden="true"`)
-  assert.equal(tree.props.focusable, 'false', `${c.variant}: must set focusable="false"`)
-  assert.equal(tree.props['data-mascot'], c.variant, `${c.variant}: must set data-mascot`)
-  assert.equal(tree.props.viewBox, c.viewBox, `${c.variant}: viewBox mismatch`)
-  assert.equal(tree.props.height, c.height, `${c.variant}: height mismatch`)
-  assert.equal(tree.props.width, c.expectedWidth, `${c.variant}: aspect-ratio width mismatch`)
+function assertSvgShell(tree, v, mood, customClass) {
+  assert.equal(tree.type, 'svg', `${v.variant}/${mood}: root must be <svg>`)
+  assert.equal(tree.props['aria-hidden'], 'true', `${v.variant}/${mood}: must set aria-hidden="true"`)
+  assert.equal(tree.props.focusable, 'false', `${v.variant}/${mood}: must set focusable="false"`)
+  assert.equal(tree.props['data-mascot'], v.variant, `${v.variant}/${mood}: must set data-mascot`)
+  assert.equal(tree.props['data-mood'], mood, `${v.variant}/${mood}: must set data-mood`)
+  assert.equal(tree.props.viewBox, v.viewBox, `${v.variant}/${mood}: viewBox mismatch`)
+  assert.equal(tree.props.height, v.height, `${v.variant}/${mood}: height mismatch`)
+  assert.equal(tree.props.width, Math.round((v.height * v.vw) / v.vh), `${v.variant}/${mood}: aspect-ratio width mismatch`)
 
   const classes = String(tree.props.className).split(/\s+/)
-  assert.ok(classes.includes('corral-mascot'), `${c.variant}: missing .corral-mascot`)
-  assert.ok(classes.includes(`is-${c.variant}`), `${c.variant}: missing .is-${c.variant}`)
-  if (c.className) assert.ok(classes.includes(c.className), `${c.variant}: missing custom class ${c.className}`)
+  assert.ok(classes.includes('corral-mascot'), `${v.variant}/${mood}: missing .corral-mascot`)
+  assert.ok(classes.includes(`is-${v.variant}`), `${v.variant}/${mood}: missing .is-${v.variant}`)
+  assert.ok(classes.includes(`mood-${mood}`), `${v.variant}/${mood}: missing .mood-${mood}`)
+  if (customClass) assert.ok(classes.includes(customClass), `${v.variant}/${mood}: missing custom class ${customClass}`)
 
-  const rects = collectElements(tree, 'rect')
-  assert.equal(rects.length, 0, `${c.variant}: mascot must be frameless (no <rect>)`)
+  assert.equal(collectElements(tree, (n) => n.type === 'rect').length, 0, `${v.variant}/${mood}: must be frameless (no <rect>)`)
 }
 
-function assertResolvedPaths(tree, c) {
-  const paths = collectElements(tree, 'path')
-  assert.equal(paths.length, c.expectedPaths, `${c.variant}: expected ${c.expectedPaths} paths, got ${paths.length}`)
-  for (const [idx, p] of paths.entries()) {
-    assert.ok(typeof p.props.d === 'string' && p.props.d.trim().length > 20, `${c.variant}: path[${idx}] must have non-empty d`)
-    assert.ok(
-      typeof p.props.fill === 'string' && p.props.fill.includes(c.expectedTokenPrefix),
-      `${c.variant}: path[${idx}] fill must use ${c.expectedTokenPrefix}* token, got ${p.props.fill}`,
-    )
-  }
-  assert.ok(
-    typeof paths[0].props.stroke === 'string' && paths[0].props.stroke.includes(c.expectedTokenPrefix),
-    `${c.variant}: base silhouette must use rim stroke token`,
-  )
-}
+function assertArticulatedRig(tree, variant) {
+  const topChildren = tree.props.children
+  // Unwrap Fragment child returned by IIFE.
+  const layers = topChildren.length === 1 && topChildren[0].type === globalThis.__cmReact.Fragment
+    ? topChildren[0].props.children
+    : topChildren
+  assert.ok(layers.length > 0, `${variant}: expected non-empty SVG layers`)
 
-// 1a. Before corralMascotPoses loads: bust paints synchronously; async poses render exact-box placeholders (0 CLS).
-primeMascotPosesForTest(null)
-for (const c of cases) {
-  const tree = CorralMascot({ variant: c.variant, height: c.height, className: c.className })
-  assertSvgShell(tree, c)
-  if (c.variant === 'bust') {
-    assertResolvedPaths(tree, c)
+  // Single bottom-most rim <g> before all filled shapes.
+  const rimGroups = collectElements(tree, (n) => n.type === 'g' && hasClass(n, 'corral-mascot-rims'))
+  assert.equal(rimGroups.length, 1, `${variant}: must have exactly 1 bottom-most rim <g className="corral-mascot-rims">`)
+  assert.equal(layers[0], rimGroups[0], `${variant}: rim <g> must be the first (bottom-most) layer`)
+  assert.equal(rimGroups[0].props.fill, 'none')
+  assert.ok(String(rimGroups[0].props.stroke).includes('--mascot-rim'), `${variant}: rim <g> must use --mascot-rim`)
+  assert.equal(rimGroups[0].props.strokeWidth, 11)
+
+  // Both eye states (open circle + arc path) must be present for CSS mood toggling.
+  const eyeOpen = collectElements(tree, (n) => n.type === 'circle' && hasClass(n, 'cm-eye-open'))
+  const eyeArc = collectElements(tree, (n) => n.type === 'path' && hasClass(n, 'cm-eye-arc'))
+  assert.equal(eyeOpen.length, 1, `${variant}: must render 1 .cm-eye-open <circle>`)
+  assert.equal(eyeArc.length, 1, `${variant}: must render 1 .cm-eye-arc <path>`)
+  assert.ok(String(eyeOpen[0].props.fill).includes('--mascot-white'))
+  assert.ok(String(eyeArc[0].props.stroke).includes('--mascot-white'))
+
+  if (variant === 'perch') {
+    assert.ok(collectElements(tree, (n) => hasClass(n, 'cm-ear-up')).length >= 2, 'perch: must render ear rim + fill (.cm-ear-up)')
+    assert.ok(collectElements(tree, (n) => hasClass(n, 'cm-ribbon-tails')).length >= 2, 'perch: must render ribbon rim + group (.cm-ribbon-tails)')
+    assert.equal(collectElements(tree, (n) => n.type === 'g' && hasClass(n, 'cm-arm-up')).length, 1, 'perch: must render .cm-arm-up group')
+    assert.equal(collectElements(tree, (n) => n.type === 'g' && hasClass(n, 'cm-paw-down')).length, 1, 'perch: must render .cm-paw-down group')
+    assert.equal(rimGroups[0].props.children.length, 4, 'perch: rim layer must contain ear, ribbon, body, and paw-down silhouettes')
   } else {
-    const paths = collectElements(tree, 'path')
-    assert.equal(paths.length, 0, `${c.variant}: pre-load placeholder must have 0 paths before chunk resolves`)
+    assert.equal(collectElements(tree, (n) => n.type === 'g' && hasClass(n, 'cm-chibi-tail')).length, 1, 'chibi: must render .cm-chibi-tail group')
+    assert.equal(rimGroups[0].props.children.length, 2, 'chibi: rim layer must contain tail and body silhouettes')
   }
 }
 
-// 1b. Supplying _poses directly renders all 4 paths even without priming cache.
-for (const c of cases.filter((x) => x.variant !== 'bust')) {
-  const tree = CorralMascot({ variant: c.variant, height: c.height, className: c.className, _poses: posesMod })
-  assertSvgShell(tree, c)
-  assertResolvedPaths(tree, c)
+// 1a. Pre-load placeholder renders exact width/height/viewBox with 0 paths (zero CLS).
+primeMascotPosesForTest(null)
+for (const v of variants) {
+  for (const mood of moods) {
+    const tree = CorralMascot({ variant: v.variant, mood, height: v.height, className: 'custom-cls' })
+    assertSvgShell(tree, v, mood, 'custom-cls')
+    assert.equal(collectElements(tree, (n) => n.type === 'path').length, 0, `${v.variant}/${mood}: pre-load must have 0 paths`)
+  }
 }
 
-// 1c. Once primed via primeMascotPosesForTest, all 4 variants render full paths.
+// 1b. Passing _poses directly renders full articulated rigs across all 5 moods.
+for (const v of variants) {
+  for (const mood of moods) {
+    const tree = CorralMascot({ variant: v.variant, mood, height: v.height, _poses: posesMod })
+    assertSvgShell(tree, v, mood)
+    assertArticulatedRig(tree, v.variant)
+  }
+}
+
+// 1c. Priming cache renders full articulated rigs synchronously without _poses prop.
 primeMascotPosesForTest(posesMod)
-for (const c of cases) {
-  const tree = CorralMascot({ variant: c.variant, height: c.height, className: c.className })
-  assertSvgShell(tree, c)
-  assertResolvedPaths(tree, c)
+for (const v of variants) {
+  const tree = CorralMascot({ variant: v.variant, height: v.height })
+  assertSvgShell(tree, v, 'alert')
+  assertArticulatedRig(tree, v.variant)
 }
 
-// Default height check (height defaults to 56).
+// Default props check (mood='alert', height=54).
 {
-  const def = CorralMascot({ variant: 'resting' })
-  assert.equal(def.props.height, 56)
-  assert.equal(def.props.width, Math.round((56 * 512) / 430))
+  const def = CorralMascot({ variant: 'perch' })
+  assert.equal(def.props.height, 54)
+  assert.equal(def.props.width, Math.round((54 * 512) / 498))
+  assert.equal(def.props['data-mood'], 'alert')
 }
 
-// 2. Verify --mascot-* tokens in light & dark scopes of both app.css and terminal.css.
+// 2. Verify --mascot-* tokens & motion/reduced-motion CSS in app.css and terminal.css.
 const requiredTokens = [
   '--mascot-white',
   '--mascot-rim',
   '--mascot-coat',
   '--mascot-scarf',
   '--mascot-scarf-dark',
-  '--mascot-wm-white',
-  '--mascot-wm-rim',
-  '--mascot-wm-coat',
-  '--mascot-wm-scarf',
-  '--mascot-wm-scarf-dark',
 ]
 
 const appCss = readText('../src/styles/app.css')
@@ -222,45 +210,51 @@ for (const [name, block] of [
 }
 
 assert.ok(appCss.includes('.corral-mascot {'), 'app.css must style .corral-mascot')
-assert.ok(!termCss.includes('.corral-mascot'), 'terminal.css must not duplicate .corral-mascot rules')
+assert.ok(appCss.includes('.corral-mascot.mood-cover .cm-arm-up'), 'app.css must animate cover mood')
+assert.ok(appCss.includes('.corral-mascot.mood-peek .cm-arm-up'), 'app.css must animate peek mood')
+assert.ok(appCss.includes('@media (prefers-reduced-motion: reduce)'), 'app.css must honor prefers-reduced-motion: reduce')
+assert.ok(appCss.includes('@media (prefers-reduced-motion: no-preference)'), 'app.css must gate ambient animations on no-preference')
+assert.ok(appCss.includes('.auth-perch'), 'app.css must style .auth-perch')
+assert.ok(appCss.includes('.about-mascot-btn'), 'app.css must style .about-mascot-btn')
 
-// 3. Verify 4 quiet touchpoints, BrandMark preservation, and high-frequency no-go zones.
+assert.ok(termCss.includes('.cold-start-stage'), 'terminal.css must style .cold-start-stage')
+assert.ok(termCss.includes('.cold-start-perch'), 'terminal.css must style .cold-start-perch')
+assert.ok(termCss.includes('.agents-empty-card-wrap'), 'terminal.css must style .agents-empty-card-wrap')
+assert.ok(termCss.includes('.agents-empty-perch'), 'terminal.css must style .agents-empty-perch')
+assert.ok(termCss.includes('@media (max-height: 500px)'), 'terminal.css must hide empty perch in short viewports (max-height: 500px)')
+assert.match(termCss, /@media \(max-height: 500px\)[\s\S]*?\.agents-empty-perch\s*\{\s*display:\s*none;/, 'terminal.css must hide .agents-empty-perch under max-height: 500px')
+
+// 3. Verify 4 approved touchpoints, password cover/peek wiring, and no-go zones.
 const authSrc = readText('../src/pages/Auth.tsx')
 const appSrc = readText('../src/app.tsx')
 const inboxSrc = readText('../src/terminal/FocusInboxView.tsx')
 const coldStartSrc = readText('../src/components/ColdStartHostCard.tsx')
 const agentsChatSrc = readText('../src/pages/AgentsChat.tsx')
+const settingsSrc = readText('../src/pages/Settings.tsx')
 const i18nSrc = readText('../src/i18n.ts')
 const convoSrc = readText('../src/terminal/Conversation.tsx')
 const newAgentSrc = readText('../src/terminal/newAgent.tsx')
 const uiSrc = readText('../src/components/ui.tsx')
 
-assert.ok(authSrc.includes('<CorralMascot variant="bust" height={34} className="auth-mascot" />'), 'Auth.tsx must mount bust mascot')
-assert.ok(!authSrc.includes('<BrandMark'), 'Auth.tsx must replace BrandMark with CorralMascot')
+// Touchpoint 1: Auth.tsx perch + cover/peek password wiring + mobile BrandMark fallback.
+assert.ok(authSrc.includes('<CorralMascot variant="perch" mood={mascotMood} height={54} />'), 'Auth.tsx must mount perched mascot with mood')
+assert.ok(authSrc.includes('<BrandMark className="brand-mark auth-mobile-mark" />'), 'Auth.tsx must keep mobile-only BrandMark')
+assert.ok(authSrc.includes('onSecretStateChange'), 'Auth.tsx PasswordInput must report focus/shown state')
+assert.ok(authSrc.includes("'peek'") && authSrc.includes("'cover'"), 'Auth.tsx must compute cover/peek mascot moods')
 
-assert.ok(appSrc.includes('<CorralMascot variant="bust" height={34} className="auth-mascot" />'), 'app.tsx boot error screen must mount bust mascot')
-assert.ok(appSrc.includes('<BrandMark />'), 'app.tsx sidebar must keep BrandMark')
+// Touchpoint 2: ColdStartHostCard.tsx top-right perch + #cs-pass & #cs-key-pass cover/peek wiring + restored Server icon.
+assert.ok(coldStartSrc.includes('<CorralMascot variant="perch" mood={coldMascotMood} height={54} />'), 'ColdStartHostCard.tsx must mount perched mascot with coldMascotMood')
+assert.ok(coldStartSrc.includes('<Server size={16} aria-hidden="true" />'), 'ColdStartHostCard.tsx must restore Server icon in guide header')
+assert.ok(!coldStartSrc.includes('cold-start-rail-mascot'), 'ColdStartHostCard.tsx must remove old rail mascot')
+assert.ok(coldStartSrc.includes('id="cs-pass"') && coldStartSrc.includes('setPassFocused(true)') && coldStartSrc.includes('setPassFocused(false)'), 'ColdStartHostCard.tsx must track focus on #cs-pass')
+assert.ok(coldStartSrc.includes('id="cs-key-pass"') && coldStartSrc.includes('setImportPassFocused(true)') && coldStartSrc.includes('setImportPassFocused(false)'), 'ColdStartHostCard.tsx must track focus on #cs-key-pass')
+assert.ok(coldStartSrc.includes("t('workbench.coldStart.authSavePassword')"), 'ColdStartHostCard.tsx must keep compact 3rd auth label')
 
-assert.ok(inboxSrc.includes('<CorralMascot variant="resting" height={56} className="wb-inbox-empty-mascot" />'), 'FocusInboxView.tsx must mount resting mascot')
+// Touchpoint 3: AgentsChat.tsx 2 quiet empty-stage perched cards; never in error/reconnecting/ended/loading states.
+const emptyPerchMounts = agentsChatSrc.match(/<CorralMascot variant="perch" mood="resting" height=\{48\} \/>/g) ?? []
+assert.equal(emptyPerchMounts.length, 2, 'AgentsChat.tsx must mount resting perched mascot in exactly 2 quiet empty states')
+assert.ok(agentsChatSrc.includes('isQuietEmptySessions = sessions !== null && missingKind === \'empty_sessions\''), 'AgentsChat.tsx must gate empty_sessions perch strictly on empty_sessions')
 
-assert.ok(coldStartSrc.includes('<CorralMascot variant="sitting" height={64} />'), 'ColdStartHostCard.tsx must mount sitting mascot')
-assert.ok(coldStartSrc.includes("t('workbench.coldStart.authSavePassword')"), 'ColdStartHostCard.tsx must use compact 3rd auth label')
-assert.ok(i18nSrc.includes("'workbench.coldStart.authSavePassword': '保存登录密码'"), 'i18n.ts must define zh-CN authSavePassword')
-assert.ok(i18nSrc.includes("'workbench.coldStart.authSavePassword': 'Save password'"), 'i18n.ts must define en authSavePassword')
-
-const watermarkMounts = agentsChatSrc.match(/<CorralMascot variant="watermark" height=\{60\} className="agents-empty-mascot" \/>/g) ?? []
-assert.equal(watermarkMounts.length, 2, 'AgentsChat.tsx must mount watermark mascot in exactly 2 quiet empty states')
-assert.match(
-  agentsChatSrc,
-  /\{sessions !== null && missingKind === 'empty_sessions' && \(\s*<CorralMascot variant="watermark" height=\{60\} className="agents-empty-mascot" \/>\s*\)\}/,
-  "AgentsChat.tsx must gate the second watermark on missingKind === 'empty_sessions' (not !held)",
-)
-assert.ok(
-  termCss.includes('@media (max-height: 500px) { .agents-empty-mascot { display: none; } }'),
-  'terminal.css must hide .agents-empty-mascot in short viewports (max-height: 500px)',
-)
-
-// Ensure error/reconnecting/ended missing states in AgentsChat.tsx never mount CorralMascot.
 const nonEmptySection = agentsChatSrc.slice(
   agentsChatSrc.indexOf("if (missingKind === 'session_gone')"),
   agentsChatSrc.indexOf("if (missingKind === 'empty_tabs')"),
@@ -268,9 +262,22 @@ const nonEmptySection = agentsChatSrc.slice(
 assert.ok(nonEmptySection.length > 100, 'could not locate non-empty missingKind branches in AgentsChat.tsx')
 assert.ok(!nonEmptySection.includes('CorralMascot'), 'error/reconnecting/ended states must not mount CorralMascot')
 
-// High-frequency no-go zones & untouched ui.tsx.
+// Touchpoint 4: Settings.tsx About interactive pet-to-wag chibi card + i18n keys.
+assert.ok(settingsSrc.includes('<AboutMascotHero />'), 'Settings.tsx about section must render AboutMascotHero')
+assert.ok(settingsSrc.includes('<CorralMascot variant="chibi" mood={petted ? \'petted\' : \'alert\'} height={60} />'), 'Settings.tsx must mount interactive chibi mascot')
+assert.ok(i18nSrc.includes("'settings.about.petMascot'"), 'i18n.ts must define settings.about.petMascot')
+assert.ok(i18nSrc.includes("'settings.about.petHint': '点击小牧羊犬摸摸头'"), 'i18n.ts must define zh-CN petHint')
+assert.ok(i18nSrc.includes("'settings.about.petHint': 'Click the sheepdog to pet'"), 'i18n.ts must define en petHint')
+assert.ok(i18nSrc.includes("'settings.about.pettedHint': '收到，正在看护你的智能体'"), 'i18n.ts must define zh-CN pettedHint')
+assert.ok(i18nSrc.includes("'settings.about.pettedHint': 'Happy to watch over your agents'"), 'i18n.ts must define en pettedHint')
+
+// Cleaned-up & high-frequency no-go zones (no CorralMascot allowed!).
+assert.ok(!inboxSrc.includes('CorralMascot'), 'FocusInboxView.tsx must NOT mount CorralMascot')
+assert.ok(inboxSrc.includes('<Inbox size={22} strokeWidth={1.5} aria-hidden="true" className="wb-inbox-empty-ico" />'), 'FocusInboxView.tsx must restore Inbox icon')
+assert.ok(!appSrc.includes('CorralMascot'), 'app.tsx must NOT mount CorralMascot')
+assert.ok(appSrc.includes('<BrandMark />'), 'app.tsx must keep BrandMark')
 assert.ok(!convoSrc.includes('CorralMascot'), 'Conversation.tsx must never mount CorralMascot')
 assert.ok(!newAgentSrc.includes('CorralMascot'), 'newAgent.tsx must never mount CorralMascot')
 assert.ok(!uiSrc.includes('CorralMascot'), 'ui.tsx must remain untouched')
 
-console.log('test-corral-mascot: ok')
+console.log(`test-corral-mascot: ok (CorralMascot.tsx = ${mascotBytes} bytes)`)

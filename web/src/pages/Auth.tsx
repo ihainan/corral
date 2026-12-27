@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, errorText, type Me } from '../api'
 import { hasKey, t } from '../i18n'
 import { allowLeave, registerDraftCheck } from '../leaveGuard'
@@ -7,16 +7,47 @@ import { isServerRoute, navigate, safeNextPath } from '../router'
 import { syncPrefsFromServer } from '../prefs'
 import { useSession } from '../app'
 import { Eye, EyeOff, KeyRound } from 'lucide-react'
-import { CorralMascot } from '../components/CorralMascot'
-import { Field, isCoarse, useToast } from '../components/ui'
+import { CorralMascot, type MascotMood } from '../components/CorralMascot'
+import { BrandMark, Field, isCoarse, useToast } from '../components/ui'
 
-export function AuthFrame({ title, titleHidden, intro, children }: { title: string; titleHidden?: boolean; intro?: string; children: React.ReactNode }) {
+type SecretInputState = { focused: boolean; shown: boolean }
+
+function usePasswordMascotMood(): [MascotMood, (key: string, state: SecretInputState) => void] {
+  const [states, setStates] = useState<Record<string, SecretInputState>>({})
+  const update = useCallback((key: string, state: SecretInputState) => {
+    setStates((prev) => {
+      const cur = prev[key]
+      if (cur && cur.focused === state.focused && cur.shown === state.shown) return prev
+      return { ...prev, [key]: state }
+    })
+  }, [])
+  const active = Object.values(states).find((s) => s.focused)
+  const mood: MascotMood = active ? (active.shown ? 'peek' : 'cover') : 'alert'
+  return [mood, update]
+}
+
+export function AuthFrame({
+  title,
+  titleHidden,
+  intro,
+  mascotMood = 'alert',
+  children,
+}: {
+  title: string
+  titleHidden?: boolean
+  intro?: string
+  mascotMood?: MascotMood
+  children: React.ReactNode
+}) {
   return (
     <div className="auth-wrap">
       <main className="auth">
+        <div className="auth-perch" aria-hidden="true">
+          <CorralMascot variant="perch" mood={mascotMood} height={54} />
+        </div>
         <div className="auth-brand">
           <div className="brand">
-            <CorralMascot variant="bust" height={34} className="auth-mascot" />
+            <BrandMark className="brand-mark auth-mobile-mark" />
             {t('app.name')}
           </div>
           {/* (What it is, once, where one comes in — 11-05: the only place it says so.) */}
@@ -34,9 +65,30 @@ export function AuthFrame({ title, titleHidden, intro, children }: { title: stri
 }
 
 // A password field whose words can be looked at without losing typed value or focus.
-function PasswordInput(field: React.InputHTMLAttributes<HTMLInputElement>) {
+function PasswordInput({
+  onSecretStateChange,
+  onFocus,
+  onBlur,
+  ...field
+}: React.InputHTMLAttributes<HTMLInputElement> & {
+  onSecretStateChange?: (state: SecretInputState) => void
+}) {
   const [shown, setShown] = useState(false)
+  const [focused, setFocused] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
+  const secretCbRef = useRef(onSecretStateChange)
+  secretCbRef.current = onSecretStateChange
+
+  useEffect(() => {
+    secretCbRef.current?.({ focused, shown })
+  }, [focused, shown])
+
+  useEffect(() => {
+    return () => {
+      secretCbRef.current?.({ focused: false, shown: false })
+    }
+  }, [])
+
   const label = t(shown ? 'login.hidePassword' : 'login.showPassword')
   const toggleShown = () => {
     const el = inputRef.current
@@ -60,7 +112,19 @@ function PasswordInput(field: React.InputHTMLAttributes<HTMLInputElement>) {
   }
   return (
     <span className="input-eye">
-      <input ref={inputRef} {...field} type={shown ? 'text' : 'password'} />
+      <input
+        ref={inputRef}
+        {...field}
+        type={shown ? 'text' : 'password'}
+        onFocus={(e) => {
+          setFocused(true)
+          onFocus?.(e)
+        }}
+        onBlur={(e) => {
+          setFocused(false)
+          onBlur?.(e)
+        }}
+      />
       <button
         type="button"
         className="input-eye-btn"
@@ -100,6 +164,7 @@ export function LoginPage() {
   // browser's bubble (ux1101 PG-50).
   const [missing, setMissing] = useState<{ user?: boolean; pass?: boolean }>({})
   const [challenge, setChallenge] = useState('') // set once the password was right and a code is due
+  const [mascotMood, onSecretState] = usePasswordMascotMood()
   const loginDirtyRef = useRef(false)
   loginDirtyRef.current = !!(username.trim() || password)
   useEffect(() => registerDraftCheck(() => loginDirtyRef.current, { alwaysConfirm: true }), [])
@@ -167,7 +232,7 @@ export function LoginPage() {
     </a>
   )
   return (
-    <AuthFrame title={t('login.title')} titleHidden>
+    <AuthFrame title={t('login.title')} titleHidden mascotMood={mascotMood}>
       {ssoError && (
         <p className="err auth-sso-err" role="alert">
           {ssoErrorText(ssoError)}
@@ -185,6 +250,7 @@ export function LoginPage() {
         </Field>
         <Field label={t('login.password')} htmlFor="login-pass" error={missing.pass ? t('login.fillPassword') : undefined}>
           <PasswordInput id="login-pass" className="input" autoComplete="current-password" value={password}
+            onSecretStateChange={(s) => onSecretState('login', s)}
             onChange={(e) => (setPassword(e.target.value), missing.pass && setMissing({ ...missing, pass: false }))} required aria-invalid={!!missing.pass} />
         </Field>
         {error && <p className="err" role="alert">{error}</p>}
@@ -269,7 +335,11 @@ function CodeStep({ token, onSignedIn, onRestart }: { token: string; onSignedIn:
   )
 }
 
-function AccountForm(props: { submitLabel: string; onSubmit: (v: { username: string; display_name: string; password: string }) => Promise<void> }) {
+function AccountForm(props: {
+  submitLabel: string
+  onSubmit: (v: { username: string; display_name: string; password: string }) => Promise<void>
+  onMascotMoodChange?: (mood: MascotMood) => void
+}) {
   const [username, setUsername] = useState('')
   const [display, setDisplay] = useState('')
   const [password, setPassword] = useState('')
@@ -277,6 +347,13 @@ function AccountForm(props: { submitLabel: string; onSubmit: (v: { username: str
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [field, setField] = useState('')
+  const [mascotMood, onSecretState] = usePasswordMascotMood()
+  const moodCbRef = useRef(props.onMascotMoodChange)
+  moodCbRef.current = props.onMascotMoodChange
+  useEffect(() => {
+    moodCbRef.current?.(mascotMood)
+  }, [mascotMood])
+  useEffect(() => () => moodCbRef.current?.('alert'), [])
   const accountDirtyRef = useRef(false)
   accountDirtyRef.current = !!(username.trim() || display.trim() || password || again)
   useEffect(() => registerDraftCheck(() => accountDirtyRef.current, { alwaysConfirm: true }), [])
@@ -311,6 +388,7 @@ function AccountForm(props: { submitLabel: string; onSubmit: (v: { username: str
       </Field>
       <Field label={t('login.password')} htmlFor="acct-pass" hint={t('setup.passwordHint')} error={field === 'weak_password' ? error : undefined}>
         <PasswordInput id="acct-pass" className="input" autoComplete="new-password" minLength={8} value={password}
+          onSecretStateChange={(s) => onSecretState('pass', s)}
           onChange={(e) => {
             setPassword(e.target.value)
             if (field === 'mismatch' || field === 'weak_password') {
@@ -321,6 +399,7 @@ function AccountForm(props: { submitLabel: string; onSubmit: (v: { username: str
       </Field>
       <Field label={t('setup.passwordAgain')} htmlFor="acct-pass-again" error={field === 'mismatch' ? error : undefined}>
         <PasswordInput id="acct-pass-again" className="input" autoComplete="new-password" minLength={8} value={again}
+          onSecretStateChange={(s) => onSecretState('again', s)}
           onChange={(e) => {
             setAgain(e.target.value)
             if (field === 'mismatch') {
@@ -339,6 +418,7 @@ export function SetupPage() {
   const { setMe, boot } = useSession()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [mascotMood, setMascotMood] = useState<MascotMood>('alert')
   const ssoError = new URLSearchParams(location.search).get('sso_error') ?? ''
   // The token travels in the URL fragment so it never reaches proxies or access logs.
   const token = location.hash.slice(1)
@@ -377,10 +457,11 @@ export function SetupPage() {
     )
   }
   return (
-    <AuthFrame title={t('setup.title')} intro={t('setup.intro')}>
+    <AuthFrame title={t('setup.title')} intro={t('setup.intro')} mascotMood={mascotMood}>
       {ssoError && <p className="err auth-sso-err" role="alert">{ssoErrorText(ssoError)}</p>}
       <AccountForm
         submitLabel={t('setup.submit')}
+        onMascotMoodChange={setMascotMood}
         onSubmit={async (v) => {
           const r = await api<{ user: Me }>('POST', '/api/setup', { token, ...v })
           setMe(r.user)
@@ -399,6 +480,7 @@ export function InvitePage({ token }: { token: string }) {
   const [state, setState] = useState<'checking' | 'ok' | 'bad' | 'local_off' | 'failed'>('checking')
   const [role, setRole] = useState('')
   const [tries, setTries] = useState(0)
+  const [mascotMood, setMascotMood] = useState<MascotMood>('alert')
   useEffect(() => {
     setState('checking')
     api<{ role: string }>('GET', '/api/invites/' + encodeURIComponent(token), undefined, { timeoutMs: 20000 })
@@ -427,9 +509,10 @@ export function InvitePage({ token }: { token: string }) {
       </AuthFrame>
     )
   return (
-    <AuthFrame title={t('invite.title')} intro={t('invite.intro') + (role === 'admin' ? ' ' + t('invite.roleAdmin') : '')}>
+    <AuthFrame title={t('invite.title')} intro={t('invite.intro') + (role === 'admin' ? ' ' + t('invite.roleAdmin') : '')} mascotMood={mascotMood}>
       <AccountForm
         submitLabel={t('invite.submit')}
+        onMascotMoodChange={setMascotMood}
         onSubmit={async (v) => {
           const r = await api<{ user: Me }>('POST', '/api/invites/' + encodeURIComponent(token) + '/redeem', v)
           setMe(r.user)
@@ -450,6 +533,7 @@ export function NewPasswordPage() {
   const [again, setAgain] = useState('')
   const [error, setError] = useState<{ field?: string; text: string } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [mascotMood, onSecretState] = usePasswordMascotMood()
   const pwDirtyRef = useRef(false)
   pwDirtyRef.current = !!(current || next || again)
   useEffect(() => registerDraftCheck(() => pwDirtyRef.current, { alwaysConfirm: true }), [])
@@ -483,16 +567,16 @@ export function NewPasswordPage() {
   }
   const fe = (f: string) => (error?.field === f ? error.text : undefined)
   return (
-    <AuthFrame title={t('newpw.title')} intro={t('newpw.intro', { name: me?.display_name || me?.username || '' })}>
+    <AuthFrame title={t('newpw.title')} intro={t('newpw.intro', { name: me?.display_name || me?.username || '' })} mascotMood={mascotMood}>
       <form className="form" onSubmit={submit} noValidate>
         <Field label={t('newpw.current')} htmlFor="np-cur" error={fe('current')}>
-          <PasswordInput id="np-cur" className="input" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} required aria-invalid={!!fe('current')} />
+          <PasswordInput id="np-cur" className="input" autoComplete="current-password" value={current} onSecretStateChange={(s) => onSecretState('cur', s)} onChange={(e) => setCurrent(e.target.value)} required aria-invalid={!!fe('current')} />
         </Field>
         <Field label={t('settings.newPassword')} htmlFor="np-new" hint={t('setup.passwordHint')} error={fe('next')}>
-          <PasswordInput id="np-new" className="input" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} required aria-invalid={!!fe('next')} />
+          <PasswordInput id="np-new" className="input" autoComplete="new-password" value={next} onSecretStateChange={(s) => onSecretState('next', s)} onChange={(e) => setNext(e.target.value)} required aria-invalid={!!fe('next')} />
         </Field>
         <Field label={t('newpw.again')} htmlFor="np-again" error={fe('again')}>
-          <PasswordInput id="np-again" className="input" autoComplete="new-password" value={again} onChange={(e) => setAgain(e.target.value)} required aria-invalid={!!fe('again')} />
+          <PasswordInput id="np-again" className="input" autoComplete="new-password" value={again} onSecretStateChange={(s) => onSecretState('again', s)} onChange={(e) => setAgain(e.target.value)} required aria-invalid={!!fe('again')} />
         </Field>
         {error && !error.field && <p className="err" role="alert">{error.text}</p>}
         <button className="btn btn-primary btn-block" disabled={busy || !current || !next || !again}>{t('newpw.submit')}</button>

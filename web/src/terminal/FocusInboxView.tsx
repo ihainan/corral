@@ -1,6 +1,5 @@
-import { Check, CheckCheck, ChevronDown, ChevronRight, GitBranch, Pause, Play, Sparkles } from 'lucide-react'
+import { Check, CheckCheck, ChevronDown, ChevronRight, GitBranch, Inbox, Pause, Play, Sparkles } from 'lucide-react'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { CorralMascot } from '../components/CorralMascot'
 import { t } from '../i18n'
 import { AgentIcon } from './agentIcons'
 import {
@@ -237,7 +236,7 @@ export const FocusInboxView = memo(function FocusInboxView({
       <div className="wb-inbox-scroll">
         {isEmpty ? (
           <div className="wb-inbox-empty">
-            <CorralMascot variant="resting" height={56} className="wb-inbox-empty-mascot" />
+            <Inbox size={22} strokeWidth={1.5} aria-hidden="true" className="wb-inbox-empty-ico" />
             <div className="wb-inbox-empty-title">{t('inbox.emptyTitle')}</div>
             <p className="wb-inbox-empty-body">{t('inbox.emptyBody')}</p>
           </div>
