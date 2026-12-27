@@ -190,6 +190,15 @@ assert.ok(i18nSrc.includes("'workbench.coldStart.authSavePassword': 'Save passwo
 
 const watermarkMounts = agentsChatSrc.match(/<CorralMascot variant="watermark" height=\{60\} className="agents-empty-mascot" \/>/g) ?? []
 assert.equal(watermarkMounts.length, 2, 'AgentsChat.tsx must mount watermark mascot in exactly 2 quiet empty states')
+assert.match(
+  agentsChatSrc,
+  /\{sessions !== null && missingKind === 'empty_sessions' && \(\s*<CorralMascot variant="watermark" height=\{60\} className="agents-empty-mascot" \/>\s*\)\}/,
+  "AgentsChat.tsx must gate the second watermark on missingKind === 'empty_sessions' (not !held)",
+)
+assert.ok(
+  termCss.includes('@media (max-height: 500px) { .agents-empty-mascot { display: none; } }'),
+  'terminal.css must hide .agents-empty-mascot in short viewports (max-height: 500px)',
+)
 
 // Ensure error/reconnecting/ended missing states in AgentsChat.tsx never mount CorralMascot.
 const nonEmptySection = agentsChatSrc.slice(

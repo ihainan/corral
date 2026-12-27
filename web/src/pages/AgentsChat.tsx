@@ -4426,7 +4426,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         showInstallHerdr
       return (
         <div className="agents-chat-empty">
-          {sessions !== null && !held && (
+          {sessions !== null && missingKind === 'empty_sessions' && (
             <CorralMascot variant="watermark" height={60} className="agents-empty-mascot" />
           )}
           <p>{emptyMessageText}</p>
