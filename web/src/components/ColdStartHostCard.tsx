@@ -673,6 +673,7 @@ export function ColdStartHostCard({
                   role="radio"
                   aria-checked={method === 'auto_key'}
                   className={'cold-start-auth-btn' + (method === 'auto_key' ? ' is-on' : '')}
+                  title={t('host.passwordMode.autoKey')}
                   disabled={busy}
                   onClick={() => {
                     setMethod('auto_key')
@@ -681,7 +682,7 @@ export function ColdStartHostCard({
                     setErrors({})
                   }}
                 >
-                  {t('host.passwordMode.autoKey')}
+                  {t('workbench.coldStart.authAutoKey')}
                 </button>
                 <button
                   type="button"

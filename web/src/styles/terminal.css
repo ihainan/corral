@@ -83,6 +83,13 @@ html.has-corrald-banner .term-bar { padding-top: 0; }
    needs no refit), not seen, not reachable. */
 .term-root.inactive { visibility: hidden; pointer-events: none; }
 .term-root.dark, .term-vars.dark, html.term-dark .overlay .term-vars {
+  --bg: #0f1115; --surface: #14171c; --bg-chrome: #111419; --bg-subtle: #171b22; --bg-seg-track: #22262f; --bg-control: #1c2028; --bg-hover: #232832; --bg-active: #2a303c;
+  --fg: #e6e9ef; --fg-2: #a5adba; --fg-3: #87909f; --fg-4: #525966; --line: #232831; --line-subtle: #1b1f27; --line-strong: #38404e; --line-input: #343c4a;
+  --accent: #3b68dc; --accent-hover: #4775eb; --accent-text: #7da2f8; --accent-fg: #ffffff; --accent-soft: rgba(74, 120, 236, 0.16);
+  --ok: #5cc28a; --warn: #e0a24a; --danger: #f07c73; --danger-soft: rgba(240, 124, 115, 0.12);
+  --focus: 0 0 0 3px rgba(74, 120, 236, 0.35);
+  --shadow-pop: 0 0 0 1px #2c313a, 0 12px 32px rgba(0, 0, 0, 0.55);
+  --bg-1: var(--bg-subtle); --bg-2: var(--bg-seg-track); --surface-2: var(--bg-subtle); --surface-3: var(--bg-control); --surface-hover: var(--bg-hover); --line-2: var(--line); --muted: var(--fg-3);
   --term-bg: #0f1115; --term-chrome: #111419; --term-subtle: #171b22; --term-seg-track: #22262f; --term-control: #1c2028; --term-line: #232831;
   --term-key: #23272e; --term-key-active: #323741; --term-fg: #e6e9ef; --term-fg-2: #a5adba; --term-fg-3: #87909f; --term-fg-way: #8a919e;
   --term-hover: rgba(255, 255, 255, 0.07);
@@ -102,6 +109,13 @@ html.has-corrald-banner .term-bar { padding-top: 0; }
   color-scheme: dark;
 }
 .term-root.light, .term-vars.light {
+  --bg: #ffffff; --surface: #ffffff; --bg-chrome: #f5f6f8; --bg-subtle: #f8f9fb; --bg-seg-track: #eceef2; --bg-control: #f3f4f7; --bg-hover: #eaecef; --bg-active: #e2e5eb;
+  --fg: #16181d; --fg-2: #4b525e; --fg-3: #626a77; --fg-4: #9ea6b3; --line: #e6e8ec; --line-subtle: #eff1f4; --line-strong: #cfd4dc; --line-input: #cfd4dc;
+  --accent: #2554b8; --accent-hover: #1e4499; --accent-text: #2554b8; --accent-fg: #ffffff; --accent-soft: #edf2fc;
+  --ok: #1d7a49; --warn: #9e5b06; --danger: #c2352f; --danger-soft: rgba(196, 43, 43, 0.08);
+  --focus: 0 0 0 3px rgba(37, 84, 184, 0.22);
+  --shadow-pop: 0 0 0 1px rgba(16, 18, 24, 0.06), 0 8px 24px rgba(16, 18, 24, 0.1);
+  --bg-1: var(--bg-subtle); --bg-2: var(--bg-seg-track); --surface-2: var(--bg-subtle); --surface-3: var(--bg-control); --surface-hover: var(--bg-hover); --line-2: var(--line); --muted: var(--fg-3);
   --term-bg: #ffffff; --term-chrome: #f5f6f8; --term-subtle: #f8f9fb; --term-seg-track: #eceef2; --term-control: #f3f4f7; --term-line: #e6e8ec;
   --term-key: #ffffff; --term-key-active: #e2e5eb; --term-fg: #16181d; --term-fg-2: #4b525e; --term-fg-3: #626a77; --term-fg-way: #707683;
   --term-hover: #eaecef;
@@ -8535,8 +8549,8 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   font-weight: 600;
 }
 .cold-start-auth-seg {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  display: flex;
+  align-items: stretch;
   gap: 2px;
   padding: 2px;
   border-radius: var(--r);
@@ -8544,8 +8558,10 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   border: 1px solid var(--term-line);
 }
 .cold-start-auth-btn {
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 30px;
-  padding: 4px 6px;
+  padding: 4px 8px;
   border: 1px solid transparent;
   border-radius: var(--r-sm);
   background: transparent;
@@ -8766,7 +8782,8 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
     grid-template-columns: minmax(0, 1fr);
   }
   .cold-start-auth-seg {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    display: flex;
+    align-items: stretch;
   }
 }
 
@@ -9059,7 +9076,7 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   gap: 6px;
 }
 .new-agent.is-draft-tab .new-agent-model {
-  flex: 1 1 380px;
+  flex: 1 1 420px;
   min-width: 0;
   max-width: 100%;
   gap: 4px;
@@ -9073,7 +9090,11 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   min-width: 0;
 }
 .new-agent.is-draft-tab .new-agent-model-row.has-effort {
-  grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
+}
+.new-agent.is-draft-tab .new-agent-model-val,
+.new-agent.is-draft-tab .new-agent-effort-val {
+  gap: 4px;
 }
 .new-agent.is-draft-tab .new-agent-model-origin {
   font-size: var(--fs-micro);
@@ -9100,6 +9121,7 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   min-height: 28px;
   min-width: 0;
   padding: 0 6px;
+  gap: 4px;
   border-radius: var(--r-sm);
   background: var(--term-control);
   border-color: var(--term-line);
