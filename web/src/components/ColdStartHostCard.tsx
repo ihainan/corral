@@ -295,6 +295,8 @@ export function ColdStartHostCard({
     setImportErr('')
     setImportPem('')
     setImportFileName('')
+    setImportPassphrase('')
+    setShowImportPass(false)
     if (/\.pub$/i.test(file.name)) {
       setReadingKeyFile(false)
       setImportErr(t('host.keyPubRejected'))
@@ -711,6 +713,7 @@ export function ColdStartHostCard({
                   disabled={busy}
                   onClick={() => {
                     setMethod('auto_key')
+                    setShowPassword(false)
                     setImportOpen(false)
                     clearImportState()
                     setErrors({})
@@ -726,6 +729,7 @@ export function ColdStartHostCard({
                   disabled={busy}
                   onClick={() => {
                     setMethod('key')
+                    setShowPassword(false)
                     if (keysLoaded && keys.length === 0) setImportOpen(true)
                     setErrors({})
                   }}
@@ -741,6 +745,7 @@ export function ColdStartHostCard({
                   title={forbidSavedPassword ? t('host.passwordMode.savePasswordDisabled') : t('host.passwordMode.savePassword')}
                   onClick={() => {
                     setMethod('save_password')
+                    setShowPassword(false)
                     setImportOpen(false)
                     clearImportState()
                     setErrors({})

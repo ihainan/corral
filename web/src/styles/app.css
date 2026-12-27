@@ -602,19 +602,20 @@ html.has-corrald-banner { scroll-padding-top: var(--corrald-banner-h, 0px); }
 .corral-mascot.mood-petted .cm-eye-open { opacity: 0; }
 .corral-mascot.mood-resting .cm-eye-arc,
 .corral-mascot.mood-petted .cm-eye-arc { opacity: 1; }
-.corral-mascot .cm-arm-up,
-.corral-mascot .cm-paw-down { transition: transform 0.24s cubic-bezier(0.22, 1.15, 0.36, 1), opacity 0.18s ease; }
-.corral-mascot .cm-arm-up { opacity: 0; transform: translate(-8px, 64px) rotate(-32deg) scale(0.86); pointer-events: none; }
-.corral-mascot .cm-paw-down { opacity: 1; transform: translate(0, 0); }
-.corral-mascot.mood-cover .cm-arm-up { opacity: 1; transform: translate(0, 0) rotate(0deg) scale(1); }
-.corral-mascot.mood-cover .cm-paw-down { opacity: 0; transform: translate(4px, -14px) scale(0.85); }
-.corral-mascot.mood-peek .cm-arm-up { opacity: 1; transform: translate(8px, 22px) rotate(16deg) scale(1); }
-.corral-mascot.mood-peek .cm-paw-down { opacity: 0; transform: translate(4px, -14px) scale(0.85); }
 .corral-mascot .cm-ear-up { transition: transform 0.2s var(--ease); }
 
 @keyframes cm-perch-in {
   0% { opacity: 0; transform: translateY(10px); }
   100% { opacity: 1; transform: translateY(0); }
+}
+@keyframes cm-shy-duck {
+  0% { transform: translateY(3px) scale(0.97, 0.94); }
+  60% { transform: translateY(-1px) scale(1.01, 1.02); }
+  100% { transform: translateY(0) scale(1); }
+}
+@keyframes cm-peek-pop {
+  0% { opacity: 0.2; transform: scale(0.35); }
+  100% { opacity: 1; transform: scale(1); }
 }
 @keyframes cm-ribbon-sway {
   0%, 100% { transform: rotate(-2deg); }
@@ -642,7 +643,9 @@ html.has-corrald-banner { scroll-padding-top: var(--corrald-banner-h, 0px); }
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .corral-mascot.is-perch { animation: cm-perch-in 0.32s cubic-bezier(0.22, 1.1, 0.36, 1) both; }
+  .corral-mascot.is-perch { animation: cm-perch-in 0.32s cubic-bezier(0.22, 1.1, 0.36, 1) backwards; }
+  .corral-mascot.is-perch.mood-cover { transform-origin: 50% 93%; animation: cm-shy-duck 0.22s cubic-bezier(0.22, 1.15, 0.36, 1); }
+  .corral-mascot.mood-peek .cm-peek-eye { transform-box: fill-box; transform-origin: center; animation: cm-peek-pop 0.2s cubic-bezier(0.22, 1.2, 0.36, 1); }
   .corral-mascot .cm-ribbon-tails { animation: cm-ribbon-sway 5.2s ease-in-out infinite; }
   .corral-mascot.mood-alert .cm-ear-up { animation: cm-ear-twitch 8.5s ease-in-out infinite; }
   .corral-mascot.mood-resting { animation: cm-rest-breathe 4.6s ease-in-out infinite; }
@@ -653,11 +656,10 @@ html.has-corrald-banner { scroll-padding-top: var(--corrald-banner-h, 0px); }
   .corral-mascot,
   .corral-mascot .cm-ear-up,
   .corral-mascot .cm-ribbon-tails,
-  .corral-mascot .cm-arm-up,
-  .corral-mascot .cm-paw-down,
   .corral-mascot .cm-chibi-tail,
   .corral-mascot .cm-eye-open,
   .corral-mascot .cm-eye-arc,
+  .corral-mascot .cm-peek-eye,
   .about-mascot-btn {
     animation: none;
     transition: none;
@@ -1068,14 +1070,14 @@ a.setting:hover { text-decoration: none; background: var(--bg-hover); }
 /* Auth pages: clean cold chrome backdrop with a 380px refined surface panel on desktop/tablet; edge-to-edge on phone. */
 .auth-wrap { min-height: 100dvh; display: grid; place-items: center; background: var(--bg-chrome); padding: 40px max(var(--pad-x), env(safe-area-inset-right, 0px)) 40px max(var(--pad-x), env(safe-area-inset-left, 0px)); }
 .auth { position: relative; width: 100%; max-width: 380px; display: flex; flex-direction: column; gap: 20px; padding: 28px 24px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); box-shadow: 0 1px 3px rgba(15, 18, 24, 0.05), 0 8px 24px rgba(15, 18, 24, 0.06); }
-:root[data-theme='dark'] .auth { box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 10px 28px rgba(0, 0, 0, 0.42); }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) .auth { box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 10px 28px rgba(0, 0, 0, 0.42); }
-}
 @media (min-width: 700px) {
   .auth { margin-top: 28px; }
+  :root[data-theme='dark'] .auth { box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 10px 28px rgba(0, 0, 0, 0.42); }
   .auth-perch { position: absolute; right: 20px; bottom: 100%; margin-bottom: -4px; pointer-events: none; }
   .auth-mobile-mark { display: none; }
+}
+@media (min-width: 700px) and (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .auth { box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 10px 28px rgba(0, 0, 0, 0.42); }
 }
 @media (pointer: fine) {
   .auth .btn-primary,

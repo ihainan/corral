@@ -30,9 +30,14 @@ const { outputText: posesJs } = ts.transpileModule(rawPosesFile, {
   },
 })
 const posesMod = await import(`data:text/javascript;base64,${Buffer.from(posesJs).toString('base64')}`)
-assert.ok(posesMod.PERCH_RIG && posesMod.CHIBI_RIG, 'corralMascotPoses.ts must export PERCH_RIG and CHIBI_RIG')
+assert.ok(
+  posesMod.PERCH_RIG && posesMod.COVER_RIG && posesMod.PEEK_RIG && posesMod.CHIBI_RIG,
+  'corralMascotPoses.ts must export PERCH_RIG, COVER_RIG, PEEK_RIG, and CHIBI_RIG',
+)
 assert.equal(posesMod.PERCH_RIG.viewBox, '0 0 512 498')
 assert.equal(posesMod.CHIBI_RIG.viewBox, '0 0 414 512')
+assert.equal(posesMod.COVER_RIG.eye, undefined, 'COVER_RIG must not define an open eye')
+assert.ok(posesMod.PEEK_RIG.eye && typeof posesMod.PEEK_RIG.eye.cx === 'number', 'PEEK_RIG must define eye')
 
 globalThis.__cmReact = {
   Fragment: Symbol('Fragment'),
@@ -93,34 +98,56 @@ function assertSvgShell(tree, v, mood, customClass) {
   assert.equal(collectElements(tree, (n) => n.type === 'rect').length, 0, `${v.variant}/${mood}: must be frameless (no <rect>)`)
 }
 
-function assertArticulatedRig(tree, variant) {
+function assertArticulatedRig(tree, variant, mood) {
   const topChildren = tree.props.children
-  // Unwrap Fragment child returned by IIFE.
+  // Unwrap Fragment child returned by conditional branches.
   const layers = topChildren.length === 1 && topChildren[0].type === globalThis.__cmReact.Fragment
     ? topChildren[0].props.children
     : topChildren
-  assert.ok(layers.length > 0, `${variant}: expected non-empty SVG layers`)
+  assert.ok(layers.length > 0, `${variant}/${mood}: expected non-empty SVG layers`)
 
   // Single bottom-most rim <g> before all filled shapes.
   const rimGroups = collectElements(tree, (n) => n.type === 'g' && hasClass(n, 'corral-mascot-rims'))
-  assert.equal(rimGroups.length, 1, `${variant}: must have exactly 1 bottom-most rim <g className="corral-mascot-rims">`)
-  assert.equal(layers[0], rimGroups[0], `${variant}: rim <g> must be the first (bottom-most) layer`)
+  assert.equal(rimGroups.length, 1, `${variant}/${mood}: must have exactly 1 bottom-most rim <g className="corral-mascot-rims">`)
+  assert.equal(layers[0], rimGroups[0], `${variant}/${mood}: rim <g> must be the first (bottom-most) layer`)
   assert.equal(rimGroups[0].props.fill, 'none')
-  assert.ok(String(rimGroups[0].props.stroke).includes('--mascot-rim'), `${variant}: rim <g> must use --mascot-rim`)
+  assert.ok(String(rimGroups[0].props.stroke).includes('--mascot-rim'), `${variant}/${mood}: rim <g> must use --mascot-rim`)
   assert.equal(rimGroups[0].props.strokeWidth, 11)
+
+  if (variant === 'perch' && mood === 'cover') {
+    assert.equal(rimGroups[0].props.children.length, 2, 'perch/cover: rim layer must contain tails and bodySil (2 paths)')
+    assert.equal(rimGroups[0].props.children[0].props.d, posesMod.COVER_RIG.tails, 'perch/cover: rim[0] must match COVER_RIG.tails')
+    assert.equal(rimGroups[0].props.children[1].props.d, posesMod.COVER_RIG.bodySil, 'perch/cover: rim[1] must match COVER_RIG.bodySil')
+    assert.ok(collectElements(tree, (n) => hasClass(n, 'cm-ribbon-tails')).length >= 2, 'perch/cover: must render ribbon rim + group (.cm-ribbon-tails)')
+    assert.equal(collectElements(tree, (n) => n.type === 'circle').length, 0, 'perch/cover: must not render any open eye <circle>')
+    return
+  }
+
+  if (variant === 'perch' && mood === 'peek') {
+    assert.equal(rimGroups[0].props.children.length, 2, 'perch/peek: rim layer must contain tails and bodySil (2 paths)')
+    assert.equal(rimGroups[0].props.children[0].props.d, posesMod.PEEK_RIG.tails, 'perch/peek: rim[0] must match PEEK_RIG.tails')
+    assert.equal(rimGroups[0].props.children[1].props.d, posesMod.PEEK_RIG.bodySil, 'perch/peek: rim[1] must match PEEK_RIG.bodySil')
+    assert.ok(collectElements(tree, (n) => hasClass(n, 'cm-ribbon-tails')).length >= 2, 'perch/peek: must render ribbon rim + group (.cm-ribbon-tails)')
+    const circles = collectElements(tree, (n) => n.type === 'circle')
+    const peekEyes = collectElements(tree, (n) => n.type === 'circle' && hasClass(n, 'cm-peek-eye'))
+    assert.equal(circles.length, 1, 'perch/peek: must render exactly 1 <circle>')
+    assert.equal(peekEyes.length, 1, 'perch/peek: must render exactly 1 .cm-peek-eye <circle>')
+    assert.ok(String(peekEyes[0].props.fill).includes('--mascot-white'))
+    return
+  }
 
   // Both eye states (open circle + arc path) must be present for CSS mood toggling.
   const eyeOpen = collectElements(tree, (n) => n.type === 'circle' && hasClass(n, 'cm-eye-open'))
   const eyeArc = collectElements(tree, (n) => n.type === 'path' && hasClass(n, 'cm-eye-arc'))
-  assert.equal(eyeOpen.length, 1, `${variant}: must render 1 .cm-eye-open <circle>`)
-  assert.equal(eyeArc.length, 1, `${variant}: must render 1 .cm-eye-arc <path>`)
+  assert.equal(eyeOpen.length, 1, `${variant}/${mood}: must render 1 .cm-eye-open <circle>`)
+  assert.equal(eyeArc.length, 1, `${variant}/${mood}: must render 1 .cm-eye-arc <path>`)
   assert.ok(String(eyeOpen[0].props.fill).includes('--mascot-white'))
   assert.ok(String(eyeArc[0].props.stroke).includes('--mascot-white'))
 
   if (variant === 'perch') {
     assert.ok(collectElements(tree, (n) => hasClass(n, 'cm-ear-up')).length >= 2, 'perch: must render ear rim + fill (.cm-ear-up)')
     assert.ok(collectElements(tree, (n) => hasClass(n, 'cm-ribbon-tails')).length >= 2, 'perch: must render ribbon rim + group (.cm-ribbon-tails)')
-    assert.equal(collectElements(tree, (n) => n.type === 'g' && hasClass(n, 'cm-arm-up')).length, 1, 'perch: must render .cm-arm-up group')
+    assert.equal(collectElements(tree, (n) => hasClass(n, 'cm-arm-up')).length, 0, 'perch: deprecated .cm-arm-up must be removed')
     assert.equal(collectElements(tree, (n) => n.type === 'g' && hasClass(n, 'cm-paw-down')).length, 1, 'perch: must render .cm-paw-down group')
     assert.equal(rimGroups[0].props.children.length, 4, 'perch: rim layer must contain ear, ribbon, body, and paw-down silhouettes')
   } else {
@@ -144,7 +171,7 @@ for (const v of variants) {
   for (const mood of moods) {
     const tree = CorralMascot({ variant: v.variant, mood, height: v.height, _poses: posesMod })
     assertSvgShell(tree, v, mood)
-    assertArticulatedRig(tree, v.variant)
+    assertArticulatedRig(tree, v.variant, mood)
   }
 }
 
@@ -153,7 +180,7 @@ primeMascotPosesForTest(posesMod)
 for (const v of variants) {
   const tree = CorralMascot({ variant: v.variant, height: v.height })
   assertSvgShell(tree, v, 'alert')
-  assertArticulatedRig(tree, v.variant)
+  assertArticulatedRig(tree, v.variant, 'alert')
 }
 
 // Default props check (mood='alert', height=54).
@@ -210,8 +237,15 @@ for (const [name, block] of [
 }
 
 assert.ok(appCss.includes('.corral-mascot {'), 'app.css must style .corral-mascot')
-assert.ok(appCss.includes('.corral-mascot.mood-cover .cm-arm-up'), 'app.css must animate cover mood')
-assert.ok(appCss.includes('.corral-mascot.mood-peek .cm-arm-up'), 'app.css must animate peek mood')
+assert.ok(!appCss.includes('.cm-arm-up'), 'app.css must remove deprecated .cm-arm-up rules')
+assert.ok(appCss.includes('@keyframes cm-shy-duck'), 'app.css must define @keyframes cm-shy-duck')
+assert.ok(appCss.includes('@keyframes cm-peek-pop'), 'app.css must define @keyframes cm-peek-pop')
+assert.ok(appCss.includes('.corral-mascot.is-perch.mood-cover'), 'app.css must animate cover mood via cm-shy-duck')
+assert.ok(appCss.includes('.corral-mascot.mood-peek .cm-peek-eye'), 'app.css must animate peek eye via cm-peek-pop')
+assert.ok(
+  appCss.includes('animation: cm-perch-in 0.32s cubic-bezier(0.22, 1.1, 0.36, 1) backwards;'),
+  'app.css must use backwards fill-mode on cm-perch-in so hover transform is not shadowed',
+)
 assert.ok(appCss.includes('@media (prefers-reduced-motion: reduce)'), 'app.css must honor prefers-reduced-motion: reduce')
 assert.ok(appCss.includes('@media (prefers-reduced-motion: no-preference)'), 'app.css must gate ambient animations on no-preference')
 assert.ok(appCss.includes('.auth-perch'), 'app.css must style .auth-perch')
