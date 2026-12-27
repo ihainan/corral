@@ -5,6 +5,7 @@ import { t } from '../i18n'
 import { navigate } from '../router'
 import { useSession } from '../app'
 import { copyText, Field, useToast } from './ui'
+import { CorralMascot } from './CorralMascot'
 import { HostKeyDialog } from './HostKeyDialog'
 import { checkText, formatKeyOptionLabel, hostFormErrors, parseHostAddressInput, type HostCheck } from '../pages/pageText'
 import { makeInstallKeyOperationId, type PasswordFlowMode } from '../pages/m1HostAccessLogic'
@@ -554,7 +555,6 @@ export function ColdStartHostCard({
       <div className="cold-start-shell">
         <aside className="cold-start-rail" aria-label={t('workbench.coldStart.guideTitle')}>
           <div className="cold-start-rail-head">
-            <Server size={16} aria-hidden="true" />
             <span>{t('workbench.coldStart.guideTitle')}</span>
           </div>
           <ol className="cold-start-steps">
@@ -580,6 +580,9 @@ export function ColdStartHostCard({
               </div>
             </li>
           </ol>
+          <div className="cold-start-rail-mascot" aria-hidden="true">
+            <CorralMascot variant="sitting" height={64} />
+          </div>
         </aside>
 
         <div className="cold-start-main">
@@ -704,7 +707,7 @@ export function ColdStartHostCard({
                   aria-checked={method === 'save_password'}
                   className={'cold-start-auth-btn' + (method === 'save_password' ? ' is-on' : '')}
                   disabled={busy || forbidSavedPassword}
-                  title={forbidSavedPassword ? t('host.passwordMode.savePasswordDisabled') : undefined}
+                  title={forbidSavedPassword ? t('host.passwordMode.savePasswordDisabled') : t('host.passwordMode.savePassword')}
                   onClick={() => {
                     setMethod('save_password')
                     setImportOpen(false)
@@ -712,7 +715,7 @@ export function ColdStartHostCard({
                     setErrors({})
                   }}
                 >
-                  {t('host.passwordMode.savePassword')}
+                  {t('workbench.coldStart.authSavePassword')}
                 </button>
               </div>
             </div>

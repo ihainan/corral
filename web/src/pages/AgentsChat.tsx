@@ -41,6 +41,7 @@ import { offerAlerts } from '../push'
 import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePrefs, getPrefs } from '../prefs'
 import { isAgentsWorkbenchPath, primaryNavHref } from '../routePolicy'
 import { ColdStartHostCard } from '../components/ColdStartHostCard'
+import { CorralMascot } from '../components/CorralMascot'
 import { createFreshDraftState, isDraftTabKey, makeDraftTabKey, type DraftTabSnapshot } from '../terminal/draftTabPolicy'
 import { shouldShowMobileNewAgentFab } from '../terminal/mobileRoundTripPolicy'
 import { local } from '../storage'
@@ -4327,6 +4328,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (missingKind === 'empty_tabs') {
       return (
         <div className="agents-chat-empty">
+          <CorralMascot variant="watermark" height={60} className="agents-empty-mascot" />
           <p>{t('agentTabs.emptyNote')}</p>
           {!fallbackSideShown && (
             <button
@@ -4424,6 +4426,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         showInstallHerdr
       return (
         <div className="agents-chat-empty">
+          {sessions !== null && !held && (
+            <CorralMascot variant="watermark" height={60} className="agents-empty-mascot" />
+          )}
           <p>{emptyMessageText}</p>
           {discoveredShellCount > 0 && sessions !== null && missingKind === 'empty_sessions' && (
             <p className="agents-diag-hint">

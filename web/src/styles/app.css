@@ -41,6 +41,8 @@
   --wb-hint-bg: #181c24; --wb-hint-fg: #f4f6fa; --wb-hint-border: #2e3440;
   --wb-hint-shadow: 0 4px 14px rgba(15, 18, 24, 0.28), 0 1px 3px rgba(15, 18, 24, 0.18);
   --wb-hint-kbd-bg: #3b68dc; --wb-hint-kbd-fg: #ffffff;
+  --mascot-white: #ffffff; --mascot-rim: transparent; --mascot-coat: #16181d; --mascot-scarf: #2e60bc; --mascot-scarf-dark: #204588;
+  --mascot-wm-white: #ffffff; --mascot-wm-rim: #d0d6e0; --mascot-wm-coat: #aeb6c3; --mascot-wm-scarf: #7d9be0; --mascot-wm-scarf-dark: #6785cc;
 
   --font-ui: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, Menlo, Consolas, 'PingFang SC', monospace;
@@ -128,6 +130,8 @@
     --wb-hint-bg: #262b36; --wb-hint-fg: #f4f6fa; --wb-hint-border: #4d5566;
     --wb-hint-shadow: 0 6px 20px rgba(0, 0, 0, 0.65), 0 1px 4px rgba(0, 0, 0, 0.45);
     --wb-hint-kbd-bg: #3b68dc; --wb-hint-kbd-fg: #ffffff;
+    --mascot-white: #e8ecf3; --mascot-rim: #4a566b; --mascot-coat: #181e29; --mascot-scarf: #4a78d6; --mascot-scarf-dark: #3459a4;
+    --mascot-wm-white: #8e98a8; --mascot-wm-rim: #2e3645; --mascot-wm-coat: #202632; --mascot-wm-scarf: #4568b5; --mascot-wm-scarf-dark: #34508f;
     color-scheme: dark;
   }
 }
@@ -142,6 +146,8 @@
   --wb-hint-bg: #262b36; --wb-hint-fg: #f4f6fa; --wb-hint-border: #4d5566;
   --wb-hint-shadow: 0 6px 20px rgba(0, 0, 0, 0.65), 0 1px 4px rgba(0, 0, 0, 0.45);
   --wb-hint-kbd-bg: #3b68dc; --wb-hint-kbd-fg: #ffffff;
+  --mascot-white: #e8ecf3; --mascot-rim: #4a566b; --mascot-coat: #181e29; --mascot-scarf: #4a78d6; --mascot-scarf-dark: #3459a4;
+  --mascot-wm-white: #8e98a8; --mascot-wm-rim: #2e3645; --mascot-wm-coat: #202632; --mascot-wm-scarf: #4568b5; --mascot-wm-scarf-dark: #34508f;
   color-scheme: dark;
 }
 
@@ -588,6 +594,8 @@ html.has-corrald-banner { scroll-padding-top: var(--corrald-banner-h, 0px); }
 .brand { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 8px; margin-bottom: 12px; color: var(--fg); font-weight: 600; font-size: 15px; }
 .brand:hover { text-decoration: none; }
 .brand-mark { width: 22px; height: 22px; flex: none; }
+.corral-mascot { display: block; flex: none; user-select: none; pointer-events: none; overflow: visible; }
+.corral-mascot.is-watermark { opacity: 0.72; }
 .nav-item {
   display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 8px; border-radius: var(--r);
   color: var(--fg-2); font-weight: 500; font-size: var(--fs-ui); line-height: var(--lh-ui); border: 0; background: none; cursor: pointer; width: 100%; text-align: left;
@@ -2392,7 +2400,7 @@ details.adv > .form { margin-top: 16px; }
 /* A form's second group (a host's sign-in, after where it is): a little further off (11-05). */
 .form > .field-group-start { margin-top: 8px; }
 .auth-brand { display: flex; flex-direction: column; gap: 6px; }
-.auth-brand .brand { margin-bottom: 0; padding: 0; font-size: var(--fs-head); line-height: var(--lh-head); }
+.auth-brand .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 0; padding: 0; font-size: var(--fs-head); line-height: var(--lh-head); }
 .auth-tagline { margin: 0; color: var(--fg-2); font-size: var(--fs-sub); line-height: var(--lh-sub); }
 
 /* The session card (sessionCard.tsx): what the agent works in and on, in

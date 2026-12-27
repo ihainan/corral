@@ -7,7 +7,8 @@ import { isServerRoute, navigate, safeNextPath } from '../router'
 import { syncPrefsFromServer } from '../prefs'
 import { useSession } from '../app'
 import { Eye, EyeOff, KeyRound } from 'lucide-react'
-import { BrandMark, Field, isCoarse, useToast } from '../components/ui'
+import { CorralMascot } from '../components/CorralMascot'
+import { Field, isCoarse, useToast } from '../components/ui'
 
 export function AuthFrame({ title, titleHidden, intro, children }: { title: string; titleHidden?: boolean; intro?: string; children: React.ReactNode }) {
   return (
@@ -15,7 +16,7 @@ export function AuthFrame({ title, titleHidden, intro, children }: { title: stri
       <main className="auth">
         <div className="auth-brand">
           <div className="brand">
-            <BrandMark />
+            <CorralMascot variant="bust" height={34} className="auth-mascot" />
             {t('app.name')}
           </div>
           {/* (What it is, once, where one comes in — 11-05: the only place it says so.) */}
