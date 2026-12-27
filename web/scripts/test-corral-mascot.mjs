@@ -6,16 +6,47 @@ import ts from 'typescript-api'
 const relPath = (rel) => fileURLToPath(new URL(rel, import.meta.url))
 const readText = (rel) => readFileSync(relPath(rel), 'utf8')
 
-// 1. Transpile and test CorralMascot virtual SVG trees for all 4 variants.
+// 0. Guard bundle budget: CorralMascot.tsx must stay tiny and lazy-load heavy pose paths.
+const rawMascotFile = readText('../src/components/CorralMascot.tsx')
+const rawPosesFile = readText('../src/components/corralMascotPoses.ts')
+
+const mascotBytes = Buffer.byteLength(rawMascotFile, 'utf8')
+assert.ok(mascotBytes < 4500, `CorralMascot.tsx must stay < 4500 bytes, got ${mascotBytes} bytes`)
+assert.ok(
+  rawMascotFile.includes("import('./corralMascotPoses')"),
+  "CorralMascot.tsx must dynamically import('./corralMascotPoses')",
+)
+assert.doesNotMatch(
+  rawMascotFile,
+  /^import\s+(?!type\b)[^\n]*from\s+['"]\.\/corralMascotPoses['"]/m,
+  'CorralMascot.tsx must not statically value-import ./corralMascotPoses',
+)
+
+// 1. Transpile both corralMascotPoses.ts and CorralMascot.tsx and test virtual SVG trees.
+const { outputText: posesJs } = ts.transpileModule(rawPosesFile, {
+  compilerOptions: {
+    module: ts.ModuleKind.ESNext,
+    target: ts.ScriptTarget.ES2022,
+  },
+})
+const posesMod = await import(`data:text/javascript;base64,${Buffer.from(posesJs).toString('base64')}`)
+assert.ok(posesMod.RESTING_PATHS && posesMod.SITTING_PATHS, 'corralMascotPoses.ts must export RESTING_PATHS and SITTING_PATHS')
+
 globalThis.__cmReact = {
+  Fragment: Symbol('Fragment'),
   createElement(type, props, ...children) {
     const flat = children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false && c !== true)
     return { type, props: { ...(props ?? {}), children: flat } }
   },
+  useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+  useEffect: () => {},
 }
 
-const rawMascotSrc = `const React = globalThis.__cmReact;\n` + readText('../src/components/CorralMascot.tsx')
-const { outputText: mascotJs } = ts.transpileModule(rawMascotSrc, {
+const transformedMascotSrc = rawMascotFile.replace(
+  /^import \{[^}]+\} from 'react'\r?\n/m,
+  'const React = globalThis.__cmReact;\nconst { useEffect, useState } = React;\n',
+)
+const { outputText: mascotJs } = ts.transpileModule(transformedMascotSrc, {
   compilerOptions: {
     module: ts.ModuleKind.ESNext,
     target: ts.ScriptTarget.ES2022,
@@ -23,7 +54,7 @@ const { outputText: mascotJs } = ts.transpileModule(rawMascotSrc, {
   },
 })
 const mascotMod = await import(`data:text/javascript;base64,${Buffer.from(mascotJs).toString('base64')}`)
-const { CorralMascot } = mascotMod
+const { CorralMascot, primeMascotPosesForTest } = mascotMod
 
 function collectElements(node, tag, acc = []) {
   if (!node || typeof node !== 'object') return acc
@@ -71,8 +102,7 @@ const cases = [
   },
 ]
 
-for (const c of cases) {
-  const tree = CorralMascot({ variant: c.variant, height: c.height, className: c.className })
+function assertSvgShell(tree, c) {
   assert.equal(tree.type, 'svg', `${c.variant}: root must be <svg>`)
   assert.equal(tree.props['aria-hidden'], 'true', `${c.variant}: must set aria-hidden="true"`)
   assert.equal(tree.props.focusable, 'false', `${c.variant}: must set focusable="false"`)
@@ -88,7 +118,9 @@ for (const c of cases) {
 
   const rects = collectElements(tree, 'rect')
   assert.equal(rects.length, 0, `${c.variant}: mascot must be frameless (no <rect>)`)
+}
 
+function assertResolvedPaths(tree, c) {
   const paths = collectElements(tree, 'path')
   assert.equal(paths.length, c.expectedPaths, `${c.variant}: expected ${c.expectedPaths} paths, got ${paths.length}`)
   for (const [idx, p] of paths.entries()) {
@@ -102,6 +134,34 @@ for (const c of cases) {
     typeof paths[0].props.stroke === 'string' && paths[0].props.stroke.includes(c.expectedTokenPrefix),
     `${c.variant}: base silhouette must use rim stroke token`,
   )
+}
+
+// 1a. Before corralMascotPoses loads: bust paints synchronously; async poses render exact-box placeholders (0 CLS).
+primeMascotPosesForTest(null)
+for (const c of cases) {
+  const tree = CorralMascot({ variant: c.variant, height: c.height, className: c.className })
+  assertSvgShell(tree, c)
+  if (c.variant === 'bust') {
+    assertResolvedPaths(tree, c)
+  } else {
+    const paths = collectElements(tree, 'path')
+    assert.equal(paths.length, 0, `${c.variant}: pre-load placeholder must have 0 paths before chunk resolves`)
+  }
+}
+
+// 1b. Supplying _poses directly renders all 4 paths even without priming cache.
+for (const c of cases.filter((x) => x.variant !== 'bust')) {
+  const tree = CorralMascot({ variant: c.variant, height: c.height, className: c.className, _poses: posesMod })
+  assertSvgShell(tree, c)
+  assertResolvedPaths(tree, c)
+}
+
+// 1c. Once primed via primeMascotPosesForTest, all 4 variants render full paths.
+primeMascotPosesForTest(posesMod)
+for (const c of cases) {
+  const tree = CorralMascot({ variant: c.variant, height: c.height, className: c.className })
+  assertSvgShell(tree, c)
+  assertResolvedPaths(tree, c)
 }
 
 // Default height check (height defaults to 56).
