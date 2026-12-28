@@ -569,6 +569,98 @@ function makeInput(overrides = {}) {
 }
 
 // ============================================================================
+// 7b. Adaptive single-host mode, basename disambiguation, smart title promotion,
+//     isLastChild lineage flags & formatTreeShortAgo
+// ============================================================================
+{
+  const mkTreeItem = (key, hostId, hostName, cwd, title, status, extra = {}) => ({
+    key,
+    hostId,
+    hostName,
+    cwd,
+    title,
+    status,
+    createdAt: NOW - 100_000,
+    since: NOW - 5_000,
+    ...extra,
+  })
+
+  // Single-host mode omits kind: 'host' when effectiveHostCount <= 1 and no lost/reconnecting.
+  const singleItems = [
+    mkTreeItem('s-1', 1, 'solo', '/home/ihainan/shared/Projects/AI', 'AI', 'working', {
+      where: 'solo · AI · 当前分支代码变更提交',
+      createdAt: 1000,
+    }),
+    mkTreeItem('s-child-1', 1, 'solo', '/home/ihainan/shared/Projects/AI', 'Worker A', 'working', {
+      parentKey: 's-1',
+      createdAt: 1100,
+    }),
+    mkTreeItem('s-child-2', 1, 'solo', '/home/ihainan/shared/Projects/AI', 'Worker B', 'idle', {
+      parentKey: 's-1',
+      createdAt: 1200,
+    }),
+    // Two distinct directories sharing basename 'web' -> disambiguated via shortTreeDirLabel
+    mkTreeItem('s-2', 1, 'solo', '/srv/alpha/web', 'alpha-task', 'idle', { createdAt: 2000 }),
+    mkTreeItem('s-3', 1, 'solo', '/srv/beta/web', 'beta-task', 'idle', { createdAt: 2100 }),
+    // Duplicate sibling titles in same directory -> promote cleaned where
+    mkTreeItem('s-dup-1', 1, 'solo', '/srv/ZGCAI-PPT', 'ZGCAI-Agent-Platform', 'idle', {
+      where: '50人并发下的交互稳定性与并发安全',
+      createdAt: 3000,
+    }),
+    mkTreeItem('s-dup-2', 1, 'solo', '/srv/ZGCAI-PPT', 'ZGCAI-Agent-Platform', 'idle', {
+      where: '请先读取 ~/tmp/handoff/HANDOFF.md',
+      createdAt: 3100,
+    }),
+  ]
+
+  const tSingle = tree.buildHostProjectTree(singleItems, { filter: 'all', nowMs: NOW, totalHosts: 1 })
+  assert.equal(tSingle.singleHostMode, true, 'single host without issues must enable singleHostMode')
+  assert.equal(tSingle.nodes.some((n) => n.kind === 'host'), false, 'singleHostMode must omit host nodes')
+
+  // Basename-first directory labels + collision disambiguation
+  const dirs = tSingle.nodes.filter((n) => n.kind === 'dir')
+  assert.equal(dirs.find((d) => d.dirPath === '/home/ihainan/shared/Projects/AI')?.dirLabel, 'AI')
+  assert.equal(dirs.find((d) => d.dirPath === '/home/ihainan/shared/Projects/AI')?.runningCount, 1)
+  assert.equal(dirs.find((d) => d.dirPath === '/srv/ZGCAI-PPT')?.dirLabel, 'ZGCAI-PPT')
+  assert.equal(dirs.find((d) => d.dirPath === '/srv/alpha/web')?.dirLabel, 'alpha/web')
+  assert.equal(dirs.find((d) => d.dirPath === '/srv/beta/web')?.dirLabel, 'beta/web')
+
+  // Smart title promotion & noise filtering
+  const s1Node = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-1')
+  assert.equal(s1Node?.displayTitle, '当前分支代码变更提交', 'dir-echoing title must promote clean where task')
+  const dup1Node = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-dup-1')
+  const dup2Node = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-dup-2')
+  assert.equal(dup1Node?.displayTitle, '50人并发下的交互稳定性与并发安全', 'duplicate sibling title must promote clean where')
+  assert.equal(dup2Node?.displayTitle, 'ZGCAI-Agent-Platform', 'handoff file-read noise in where must be dropped and keep title')
+
+  // isLastChild flags on child Workers
+  const c1Node = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-child-1')
+  const c2Node = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-child-2')
+  assert.equal(c1Node?.isLastChild, false)
+  assert.equal(c2Node?.isLastChild, true)
+
+  // Multi-host via totalHosts >= 2 OR lost/reconnecting disables singleHostMode
+  const tMultiByTotal = tree.buildHostProjectTree(singleItems, { filter: 'all', nowMs: NOW, totalHosts: 2 })
+  assert.equal(tMultiByTotal.singleHostMode, false)
+  assert.equal(tMultiByTotal.nodes.some((n) => n.kind === 'host'), true)
+
+  const tReconn = tree.buildHostProjectTree(
+    [mkTreeItem('s-r', 1, 'solo', '/srv/app', 'Task', 'working', { reconnecting: true })],
+    { filter: 'all', nowMs: NOW, totalHosts: 1 },
+  )
+  assert.equal(tReconn.singleHostMode, false, 'reconnecting host must show host header')
+  assert.equal(tReconn.nodes.some((n) => n.kind === 'host'), true)
+
+  // formatTreeShortAgo handles ms, Unix seconds, and boundaries
+  assert.equal(tree.formatTreeShortAgo(undefined, NOW), '')
+  assert.equal(tree.formatTreeShortAgo(NOW - 10_000, NOW), '1m')
+  assert.equal(tree.formatTreeShortAgo(NOW - 5 * 60_000, NOW), '5m')
+  assert.equal(tree.formatTreeShortAgo(Math.floor((NOW - 3 * 3600_000) / 1000), NOW), '3h')
+  assert.equal(tree.formatTreeShortAgo(NOW - 4 * 86400_000, NOW), '4d')
+  assert.equal(tree.formatTreeShortAgo(NOW - 65 * 86400_000, NOW), '2mo')
+}
+
+// ============================================================================
 // 8. PushEvent inbox_state_changed parsing
 // ============================================================================
 {

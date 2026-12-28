@@ -185,7 +185,7 @@ const patchedNewAgent = newAgentTsx
   )
   .replace(
     /^import \{[^}]+\} from 'lucide-react'\r?\n/m,
-    'const Bot = () => null, Check = () => null, ChevronDown = () => null, Copy = () => null, Download = () => null, Folder = () => null, GitFork = () => null, History = () => null, Plus = () => null, RefreshCw = () => null, RotateCw = () => null, Search = () => null, X = () => null;\n',
+    'const Bot = () => null, Check = () => null, ChevronDown = () => null, Copy = () => null, Download = () => null, Folder = () => null, GitBranch = () => null, GitFork = () => null, History = () => null, Plus = () => null, RefreshCw = () => null, RotateCw = () => null, Search = () => null, X = () => null;\n',
   )
   .replace(
     /^import \{[^}]+\} from '\.\.\/api'\r?\n/m,
@@ -210,7 +210,7 @@ const patchedNewAgent = newAgentTsx
   .replace(/^import \{[^}]+\} from '\.\/sessionRenamePolicy'\r?\n/m, 'const isDuplicateMuxName = () => false, newSessionNameErrorKey = () => "", tmuxNormalizedPreview = () => null;\n')
   .replace(/^import \{ RemoteDirPickerDialog \} from '\.\/RemoteDirPickerDialog'\r?\n/m, 'const RemoteDirPickerDialog = () => null;\n')
   .replace(/^import \{ WorktreePickerDialog \} from '\.\/WorktreePickerDialog'\r?\n/m, 'const WorktreePickerDialog = () => null;\n')
-  .replace(/^import \{[^}]+\} from '\.\/worktreeCache'\r?\n/m, 'const fetchHostWorktrees = async () => null, recordCreatedWorktree = () => {};\n')
+  .replace(/^import \{[^}]+\} from '\.\/worktreeCache'\r?\n/m, 'const fetchHostWorktrees = async () => null, getCachedWorktreeForDir = () => null, getWorktreeCacheVersion = () => 0, peekCachedWorktrees = () => null, recordCreatedWorktree = () => {}, subscribeWorktreeCache = () => () => {};\n')
   .replace(/^import \{[^}]+\} from '\.\/worktreeLogic'\r?\n/m, 'const computeScopeDirs = (d) => [d];\n')
   .replace(
     /^import \{[^}]*\} from '\.\/newAgentPolicy'\r?\n/m,

@@ -88,7 +88,7 @@ const patchedNewAgent = readSrc('../src/terminal/newAgent.tsx')
     /^import \{[^}]+\} from 'react'\r?\n/m,
     'const useEffect = (...a) => globalThis.__r6.react.useEffect(...a), useMemo = (...a) => globalThis.__r6.react.useMemo(...a), useRef = (...a) => globalThis.__r6.react.useRef(...a), useState = (...a) => globalThis.__r6.react.useState(...a);\n',
   )
-  .replace(/^import \{[^}]+\} from 'lucide-react'\r?\n/m, 'const Bot=()=>null, Check=()=>null, ChevronDown=()=>null, Copy=()=>null, Download=()=>null, Folder=()=>null, GitFork=()=>null, History=()=>null, Plus=()=>null, RefreshCw=()=>null, RotateCw=()=>null, Search=()=>null, X=()=>null;\n')
+  .replace(/^import \{[^}]+\} from 'lucide-react'\r?\n/m, 'const Bot=()=>null, Check=()=>null, ChevronDown=()=>null, Copy=()=>null, Download=()=>null, Folder=()=>null, GitBranch=()=>null, GitFork=()=>null, History=()=>null, Plus=()=>null, RefreshCw=()=>null, RotateCw=()=>null, Search=()=>null, X=()=>null;\n')
   .replace(
     /^import \{[^}]+\} from '\.\.\/api'\r?\n/m,
     'const api = (...a) => globalThis.__r6.api(...a), ApiError = globalThis.__r6ApiError, authGen = () => globalThis.__r6.authGeneration, errorText = (e) => e?.message || String(e);\n',
@@ -114,7 +114,7 @@ const patchedNewAgent = readSrc('../src/terminal/newAgent.tsx')
   .replace(/^import \{[^}]+\} from '\.\/sessionRenamePolicy'\r?\n/m, 'const isDuplicateMuxName = () => false, newSessionNameErrorKey = () => "", tmuxNormalizedPreview = () => null;\n')
   .replace(/^import \{ RemoteDirPickerDialog \} from '\.\/RemoteDirPickerDialog'\r?\n/m, 'const RemoteDirPickerDialog = () => null;\n')
   .replace(/^import \{ WorktreePickerDialog \} from '\.\/WorktreePickerDialog'\r?\n/m, 'const WorktreePickerDialog = () => null;\n')
-  .replace(/^import \{[^}]+\} from '\.\/worktreeCache'\r?\n/m, 'const fetchHostWorktrees = async () => null, recordCreatedWorktree = () => {};\n')
+  .replace(/^import \{[^}]+\} from '\.\/worktreeCache'\r?\n/m, 'const fetchHostWorktrees = async () => null, getCachedWorktreeForDir = () => null, getWorktreeCacheVersion = () => 0, peekCachedWorktrees = () => null, recordCreatedWorktree = () => {}, subscribeWorktreeCache = () => () => {};\n')
   .replace(/^import \{[^}]+\} from '\.\/worktreeLogic'\r?\n/m, 'const computeScopeDirs = (dir) => [dir];\n')
   .replace(
     /^import \{[^}]*\} from '\.\/newAgentPolicy'\r?\n/m,

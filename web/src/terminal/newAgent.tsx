@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type HTMLAttributes, type KeyboardEvent } from 'react'
-import { Bot, Check, ChevronDown, Copy, Download, Folder, GitFork, History, Plus, RefreshCw, RotateCw, Search, X } from 'lucide-react'
+import { Bot, Check, ChevronDown, Copy, Download, Folder, GitBranch, GitFork, History, Plus, RefreshCw, RotateCw, Search, X } from 'lucide-react'
 import { api, ApiError, authGen, errorText, type DiscoveredShell, type Host, type HostChoices, type SessionInfo } from '../api'
 import { createMuxSession } from '../connect'
 
@@ -34,8 +34,15 @@ import { hostMuxAvailability, resolveHostNewMuxOptions } from './openPickerLogic
 import { isDuplicateMuxName, newSessionNameErrorKey, tmuxNormalizedPreview } from './sessionRenamePolicy'
 import { RemoteDirPickerDialog } from './RemoteDirPickerDialog'
 import { WorktreePickerDialog } from './WorktreePickerDialog'
-import { recordCreatedWorktree } from './worktreeCache'
-import { type RunningAgentRef } from './worktreeLogic'
+import {
+  fetchHostWorktrees,
+  getCachedWorktreeForDir,
+  getWorktreeCacheVersion,
+  peekCachedWorktrees,
+  recordCreatedWorktree,
+  subscribeWorktreeCache,
+} from './worktreeCache'
+import { type GitWorktreesResponse, type RunningAgentRef } from './worktreeLogic'
 import {
   AGENT_INSTALL_GUIDES,
   agentModelFlightKey,
@@ -1161,13 +1168,103 @@ export function NewAgentDialog({
   const [refreshNotice, setRefreshNotice] = useState('')
   const [dirPickerOpen, setDirPickerOpen] = useState(false)
   const [wtPickerOpen, setWtPickerOpen] = useState(false)
+  const [wtMenuOpen, setWtMenuOpen] = useState(false)
+  const [wtPopData, setWtPopData] = useState<GitWorktreesResponse | null>(null)
+  const [wtPopLoading, setWtPopLoading] = useState(false)
+  const [wtPopErr, setWtPopErr] = useState('')
+  const [wtCacheVer, setWtCacheVer] = useState(getWorktreeCacheVersion)
   const [confirmDiscard, setConfirmDiscard] = useState(false)
   const browseDirBtn = useRef<HTMLButtonElement>(null)
   const wtPickerBtn = useRef<HTMLButtonElement>(null)
+  const wtTriggerRef = useRef<HTMLButtonElement>(null)
+  const wtPopRef = useRef<HTMLDivElement>(null)
+  const wtBranchInputRef = useRef<HTMLInputElement>(null)
+  const wtPopReqSeqRef = useRef(0)
   const customModelInput = useRef<HTMLInputElement>(null)
   const modelReqSeq = useRef(0)
   const prevModelTargetRef = useRef('')
   const mountedRef = useRef(true)
+  useEffect(() => subscribeWorktreeCache(() => setWtCacheVer(getWorktreeCacheVersion())), [])
+  useEffect(() => {
+    setWtMenuOpen(false)
+    setWtPopData(null)
+    setWtPopErr('')
+    setWtPopLoading(false)
+  }, [activeHostId, tab])
+  useEffect(() => {
+    if (!wtMenuOpen) return
+    const checkDir = dir.trim() || '~/'
+    const cached = activeHostId > 0 ? peekCachedWorktrees(activeHostId, checkDir) : null
+    if (cached) {
+      setWtPopData(cached)
+      setWtPopErr('')
+      setWtPopLoading(false)
+      return
+    }
+    if (!hostHelperSess || activeHostId <= 0 || !isValidAgentDir(checkDir)) {
+      setWtPopData(null)
+      setWtPopLoading(false)
+      setWtPopErr('')
+      return
+    }
+    const seq = ++wtPopReqSeqRef.current
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
+    setWtPopLoading(true)
+    setWtPopErr('')
+    void fetchHostWorktrees(hostHelperSess.id, activeHostId, checkDir, ctl ? { signal: ctl.signal } : undefined)
+      .then((res) => {
+        if (!mountedRef.current || wtPopReqSeqRef.current !== seq) return
+        setWtPopData(res)
+        setWtPopErr('')
+      })
+      .catch((err) => {
+        if (!mountedRef.current || wtPopReqSeqRef.current !== seq) return
+        if (err instanceof ApiError && err.code === 'aborted') return
+        setWtPopErr(errorText(err))
+      })
+      .finally(() => {
+        if (mountedRef.current && wtPopReqSeqRef.current === seq) {
+          setWtPopLoading(false)
+        }
+      })
+    return () => {
+      ctl?.abort()
+    }
+  }, [wtMenuOpen, hostHelperSess, activeHostId, dir])
+  useEffect(() => {
+    if (!wtMenuOpen) return
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setWtMenuOpen(false)
+        wtTriggerRef.current?.focus()
+      }
+    }
+    const onDown = (e: MouseEvent | PointerEvent) => {
+      const targetNode = e.target instanceof Node ? e.target : null
+      if (targetNode && (wtPopRef.current?.contains(targetNode) || wtTriggerRef.current?.contains(targetNode))) return
+      setWtMenuOpen(false)
+    }
+    window.addEventListener('keydown', onKey, true)
+    document.addEventListener('pointerdown', onDown, true)
+    document.addEventListener('mousedown', onDown, true)
+    return () => {
+      window.removeEventListener('keydown', onKey, true)
+      document.removeEventListener('pointerdown', onDown, true)
+      document.removeEventListener('mousedown', onDown, true)
+    }
+  }, [wtMenuOpen])
+  const linkedWtInfo = useMemo(
+    () => (activeHostId > 0 ? getCachedWorktreeForDir(activeHostId, dir) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeHostId, dir, wtCacheVer],
+  )
+  const cachedWtList = useMemo(
+    () => (activeHostId > 0 ? peekCachedWorktrees(activeHostId, dir) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeHostId, dir, wtCacheVer],
+  )
   useEffect(() => {
     mountedRef.current = true
     return () => {
@@ -2205,7 +2302,7 @@ export function NewAgentDialog({
     )
   useEffect(() => {
     if (!showingMainForm || tab !== 'new') return
-    if (dirPickerOpen || wtPickerOpen || confirmDiscard || inlineInstallHost) return
+    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || confirmDiscard || inlineInstallHost) return
     const active = typeof document !== 'undefined' ? document.activeElement : null
     const droppedToBody =
       typeof document !== 'undefined' &&
@@ -2477,7 +2574,7 @@ export function NewAgentDialog({
   }
   const tabDismissRef = useRef<() => void>(() => {})
   tabDismissRef.current = () => {
-    if (dirPickerOpen || wtPickerOpen || confirmDiscard || !!inlineInstallHost) return
+    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || confirmDiscard || !!inlineInstallHost) return
     const form = formRef.current
     if (form?.querySelector('[aria-haspopup][aria-expanded="true"]')) return
     if (typeof document !== 'undefined' && document.querySelector('[aria-modal="true"], [role="dialog"], .menu[role="menu"], .listbox-select-pop')) return
@@ -3144,6 +3241,7 @@ export function NewAgentDialog({
     }
 
     submittingRef.current = true
+    setWtMenuOpen(false)
     setDupConfirmRec(null)
     setUncertainRec(null)
     setBusy(true)
@@ -3700,7 +3798,7 @@ export function NewAgentDialog({
     const form = formRef.current
     if (!form) return false
     if (form.querySelector('[aria-haspopup][aria-expanded="true"]')) return true
-    if (dirPickerOpen || wtPickerOpen || confirmDiscard || !!inlineInstallHost) return true
+    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || confirmDiscard || !!inlineInstallHost) return true
     return false
   }
 
@@ -3780,6 +3878,22 @@ export function NewAgentDialog({
     })
   }
   const isDraftComposer = mode === 'tab' && !parent
+  const wtListSource = wtPopData?.repo ? wtPopData : cachedWtList
+  const mainWtEntry = wtListSource?.repo ? wtListSource.worktrees?.find((w) => w.main) : undefined
+  const mainCheckoutPath = (wtPopData?.main_path || cachedWtList?.main_path || linkedWtInfo?.mainPath || mainWtEntry?.path || '').trim()
+  const isLinkedWt = !inWorktree && linkedWtInfo?.worktree === true
+  const isWtActive = inWorktree || isLinkedWt
+  const wtTriggerLabel = inWorktree
+    ? worktreeBranch.trim()
+      ? `+ ${worktreeBranch.trim()}`
+      : `+ ${t('newAgent.wtInline.newShort')}`
+    : isLinkedWt
+      ? linkedWtInfo?.branch?.trim() || formatShortDir(linkedWtInfo?.path || dir)
+      : mainWtEntry?.branch?.trim() || t('newAgent.wtInline.localShort')
+  const linkedWorktrees = wtPopData?.repo
+    ? (wtPopData.worktrees ?? []).filter((w) => !w.main && !w.bare && !w.prunable)
+    : []
+  const curDirNorm = normalizeLaunchDir(dir)
   const dirField = (
     <div className="field">
       <div className="new-agent-field-head">
@@ -3802,104 +3916,261 @@ export function NewAgentDialog({
           </button>
         )}
       </div>
-      <div className={'new-agent-dir-box' + (preflightDirWarn ? ' is-invalid' : '')}>
-        <div className="new-agent-dir-field">
-          <input
-            id="new-agent-dir-input"
-            className={'input new-agent-dir-input' + (!dirFocused && displayDir ? ' is-masked' : '')}
-            value={dir}
-            title={dir.trim() || displayDir}
-            data-touch-nofocus=""
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            disabled={busy}
-            onFocus={() => setDirFocused(true)}
-            onBlur={() => setDirFocused(false)}
-            onChange={(e) => {
-              pickDir(e.target.value)
-            }}
-          />
-          {!dirFocused && displayDir && (
-            <span className="new-agent-dir-display" aria-hidden="true">
-              <span className="new-agent-dir-display-text">
-                <bdi dir="ltr">{displayDir}</bdi>
+      <div className="new-agent-dir-wrap">
+        <div className={'new-agent-dir-box' + (preflightDirWarn ? ' is-invalid' : '')}>
+          <div className="new-agent-dir-field">
+            <input
+              id="new-agent-dir-input"
+              className={'input new-agent-dir-input' + (!dirFocused && displayDir ? ' is-masked' : '')}
+              value={dir}
+              title={dir.trim() || displayDir}
+              data-touch-nofocus=""
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              disabled={busy}
+              onFocus={() => setDirFocused(true)}
+              onBlur={() => setDirFocused(false)}
+              onChange={(e) => {
+                pickDir(e.target.value)
+              }}
+            />
+            {!dirFocused && displayDir && (
+              <span className="new-agent-dir-display" aria-hidden="true">
+                <span className="new-agent-dir-display-text">
+                  <bdi dir="ltr">{displayDir}</bdi>
+                </span>
               </span>
-            </span>
-          )}
-        </div>
-        {dirs.length > 0 && (
-          <Menu
-            label={t('newAgent.dirRecent')}
-            heading={t('newAgent.dirRecent')}
-            items={buildRecentDirMenuItems}
-            button={(open, toggle) => (
-              <button
-                type="button"
-                className="new-agent-dir-recent"
-                aria-label={t('newAgent.dirRecent')}
-                title={t('newAgent.dirRecent')}
-                aria-haspopup="menu"
-                aria-expanded={open}
-                disabled={busy}
-                onClick={toggle}
-              >
-                <ChevronDown size={15} aria-hidden="true" />
-              </button>
             )}
-          />
-        )}
-        <button
-          ref={browseDirBtn}
-          type="button"
-          className="new-agent-dir-browse"
-          aria-label={t('newAgent.dirBrowse')}
-          title={t('newAgent.dirBrowse')}
-          disabled={!hostHelperSess || busy}
-          onClick={() => {
-            cancelPendingStart()
-            setDirPickerOpen(true)
-          }}
-        >
-          <Folder size={16} aria-hidden="true" />
-        </button>
-      </div>
-      {isDraftComposer && (
-        <div className="new-agent-dir-wt-bar">
-          {canWorktree && (
-            <>
-              <label className="check new-agent-wt-inline-check" title={t('newAgent.worktree')}>
-                <input
-                  id="new-agent-worktree-check"
-                  type="checkbox"
-                  checked={worktree}
-                  onChange={(e) => {
-                    cancelPendingStart()
-                    setWorktree(e.target.checked)
-                  }}
-                />
-                <span>{t('newAgent.worktreeShort')}</span>
-              </label>
-              <span className="new-agent-dir-wt-sep" aria-hidden="true">·</span>
-            </>
+          </div>
+          {dirs.length > 0 && (
+            <Menu
+              label={t('newAgent.dirRecent')}
+              heading={t('newAgent.dirRecent')}
+              items={buildRecentDirMenuItems}
+              button={(open, toggle) => (
+                <button
+                  type="button"
+                  className="new-agent-dir-recent"
+                  aria-label={t('newAgent.dirRecent')}
+                  title={t('newAgent.dirRecent')}
+                  aria-haspopup="menu"
+                  aria-expanded={open}
+                  disabled={busy}
+                  onClick={toggle}
+                >
+                  <ChevronDown size={15} aria-hidden="true" />
+                </button>
+              )}
+            />
+          )}
+          {isDraftComposer && (canWorktree || !!hostHelperSess) && (
+            <button
+              ref={wtTriggerRef}
+              id="new-agent-worktree-trigger"
+              type="button"
+              className={'new-agent-dir-wt-trigger' + (isWtActive ? ' is-active' : '') + (wtMenuOpen ? ' is-open' : '')}
+              aria-haspopup="menu"
+              aria-expanded={wtMenuOpen}
+              title={wtTriggerLabel}
+              disabled={busy}
+              onClick={() => setWtMenuOpen((v) => !v)}
+            >
+              {isLinkedWt ? (
+                <GitFork size={13} aria-hidden="true" />
+              ) : (
+                <GitBranch size={13} aria-hidden="true" />
+              )}
+              <span className="new-agent-dir-wt-label">{wtTriggerLabel}</span>
+              <ChevronDown size={12} aria-hidden="true" />
+            </button>
           )}
           <button
-            ref={wtPickerBtn}
+            ref={browseDirBtn}
             type="button"
-            className="new-agent-label-link"
+            className="new-agent-dir-browse"
+            aria-label={t('newAgent.dirBrowse')}
+            title={t('newAgent.dirBrowse')}
             disabled={!hostHelperSess || busy}
-            aria-label={t('worktree.picker.title')}
-            title={t('worktree.picker.title')}
             onClick={() => {
               cancelPendingStart()
-              setWtPickerOpen(true)
+              setDirPickerOpen(true)
             }}
           >
-            <GitFork size={12} aria-hidden="true" />
-            <span>{t('newAgent.dirWorktree')}</span>
+            <Folder size={16} aria-hidden="true" />
           </button>
         </div>
-      )}
+        {isDraftComposer && wtMenuOpen && (
+          <div
+            ref={wtPopRef}
+            className="new-agent-wt-pop"
+            role="menu"
+            aria-label={t('worktree.picker.title')}
+          >
+            <div className="new-agent-wt-pop-sec">
+              <button
+                id="new-agent-wt-opt-local"
+                type="button"
+                role="menuitemradio"
+                aria-checked={!inWorktree && !isLinkedWt}
+                className={'new-agent-wt-opt' + (!inWorktree && !isLinkedWt ? ' is-selected' : '')}
+                onClick={() => {
+                  cancelPendingStart()
+                  setWorktree(false)
+                  setWorktreeBranch('')
+                  if (linkedWtInfo?.worktree && mainCheckoutPath) {
+                    pickDir(mainCheckoutPath)
+                  }
+                  setWtMenuOpen(false)
+                }}
+              >
+                <GitBranch size={14} className="new-agent-wt-opt-ic" aria-hidden="true" />
+                <span className="new-agent-wt-opt-body">
+                  <span className="new-agent-wt-opt-title">{t('newAgent.wtInline.currentFolder')}</span>
+                  <span className="new-agent-wt-opt-sub">
+                    {mainWtEntry?.branch?.trim() || formatShortDir(mainCheckoutPath || dir)}
+                  </span>
+                </span>
+                {!inWorktree && !isLinkedWt && <Check size={14} className="new-agent-wt-opt-chk" aria-hidden="true" />}
+              </button>
+              {canWorktree && (
+                <button
+                  id="new-agent-wt-opt-new"
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={inWorktree}
+                  className={'new-agent-wt-opt' + (inWorktree ? ' is-selected' : '')}
+                  onClick={() => {
+                    cancelPendingStart()
+                    setWorktree(true)
+                    if (linkedWtInfo?.worktree && mainCheckoutPath) {
+                      pickDir(mainCheckoutPath)
+                    }
+                    if (!canCustomWorktreeBranch) {
+                      setWtMenuOpen(false)
+                    } else {
+                      requestAnimationFrame(() => wtBranchInputRef.current?.focus())
+                    }
+                  }}
+                >
+                  <Plus size={14} className="new-agent-wt-opt-ic" aria-hidden="true" />
+                  <span className="new-agent-wt-opt-body">
+                    <span className="new-agent-wt-opt-title">{t('newAgent.worktreeShort')}</span>
+                  </span>
+                  {inWorktree && <Check size={14} className="new-agent-wt-opt-chk" aria-hidden="true" />}
+                </button>
+              )}
+              {inWorktree && (
+                <div className="new-agent-wt-pop-newcfg">
+                  <p className="hint">
+                    {t(
+                      isHerdrSess && (kind === 'agy' || kind === 'opencode' || kind === 'devin' || !!worktreeBranch.trim())
+                        ? 'newAgent.worktreeHintHerdr'
+                        : 'newAgent.worktreeHint',
+                      { agent: t(`newAgent.kind.${kind}`) },
+                    )}
+                  </p>
+                  {canCustomWorktreeBranch && (
+                    <label className="field new-agent-wt-branch">
+                      <span>{t('newAgent.worktreeBranch')}</span>
+                      <input
+                        ref={wtBranchInputRef}
+                        id="new-agent-wt-branch-input"
+                        className="input"
+                        value={worktreeBranch}
+                        maxLength={120}
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        placeholder={t('newAgent.worktreeBranchHint')}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            e.stopPropagation()
+                            setWtMenuOpen(false)
+                          }
+                        }}
+                        onChange={(e) => {
+                          cancelPendingStart()
+                          setWorktreeBranch(e.target.value)
+                        }}
+                      />
+                    </label>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {wtPopLoading ? (
+              <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
+                <p className="new-agent-wt-pop-note">{t('common.loading')}</p>
+              </div>
+            ) : wtPopErr ? (
+              <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
+                <p className="new-agent-wt-pop-note">{wtPopErr}</p>
+              </div>
+            ) : wtPopData && !wtPopData.repo ? (
+              <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
+                <p className="new-agent-wt-pop-note">{t('worktree.err.norepo')}</p>
+              </div>
+            ) : linkedWorktrees.length > 0 ? (
+              <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
+                <div className="new-agent-wt-pop-head">{t('newAgent.wtInline.existingHeading')}</div>
+                <div className="new-agent-wt-pop-list">
+                  {linkedWorktrees.map((w) => {
+                    const selected = !inWorktree && normalizeLaunchDir(w.path) === curDirNorm
+                    const wTitle =
+                      w.branch?.trim() ||
+                      (w.detached && w.head ? t('worktree.detachedHead', { head: w.head.slice(0, 7) }) : formatShortDir(w.path))
+                    const wPath = formatDisplayDir(w.path, currentHost?.username)
+                    return (
+                      <button
+                        key={w.path}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={selected}
+                        className={'new-agent-wt-opt' + (selected ? ' is-selected' : '')}
+                        title={w.path}
+                        onClick={() => {
+                          cancelPendingStart()
+                          setWorktree(false)
+                          setWorktreeBranch('')
+                          pickDir(w.path)
+                          setWtMenuOpen(false)
+                        }}
+                      >
+                        <GitFork size={13} className="new-agent-wt-opt-ic" aria-hidden="true" />
+                        <span className="new-agent-wt-opt-body">
+                          <span className="new-agent-wt-opt-title">{wTitle}</span>
+                          <span className="new-agent-wt-opt-sub">{wPath}</span>
+                        </span>
+                        {selected && <Check size={14} className="new-agent-wt-opt-chk" aria-hidden="true" />}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            <div className="new-agent-wt-pop-foot">
+              <button
+                id="new-agent-wt-manage-btn"
+                type="button"
+                className="new-agent-wt-manage"
+                disabled={!hostHelperSess || busy}
+                onClick={() => {
+                  cancelPendingStart()
+                  setWtMenuOpen(false)
+                  setWtPickerOpen(true)
+                }}
+              >
+                <GitFork size={13} aria-hidden="true" />
+                <span>{t('newAgent.wtInline.manage')}</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
       {preflightDirWarn && (
         <p className="err new-agent-field-err" role="status">
           {preflightDirWarn}
@@ -5668,29 +5939,6 @@ export function NewAgentDialog({
                 <div className="new-agent-draft-ctx">
                   <div className="new-agent-draft-ctx-host">{sessionTargetField}</div>
                   <div className="new-agent-draft-ctx-dir">{dirField}</div>
-                  {inWorktree && (
-                    <div className="new-agent-draft-ctx-wt is-expanded">
-                      <p className="hint">{t(isHerdrSess && (kind === 'agy' || kind === 'opencode' || kind === 'devin' || !!worktreeBranch.trim()) ? 'newAgent.worktreeHintHerdr' : 'newAgent.worktreeHint', { agent: t(`newAgent.kind.${kind}`) })}</p>
-                      {canCustomWorktreeBranch && (
-                        <label className="field new-agent-wt-branch">
-                          <span>{t('newAgent.worktreeBranch')}</span>
-                          <input
-                            className="input"
-                            value={worktreeBranch}
-                            maxLength={120}
-                            autoCapitalize="none"
-                            autoCorrect="off"
-                            spellCheck={false}
-                            placeholder={t('newAgent.worktreeBranchHint')}
-                            onChange={(e) => {
-                              cancelPendingStart()
-                              setWorktreeBranch(e.target.value)
-                            }}
-                          />
-                        </label>
-                      )}
-                    </div>
-                  )}
                 </div>
 
                 <div className="new-agent-draft-brands">{kindField}</div>
@@ -6461,10 +6709,12 @@ export function NewAgentDialog({
           initialDir={dir}
           runningAgents={hostRunningAgents}
           onSelect={(pickedDir) => {
+            setWorktree(false)
+            setWorktreeBranch('')
             pickDir(pickedDir)
           }}
           onClose={() => setWtPickerOpen(false)}
-          returnFocus={() => wtPickerBtn.current}
+          returnFocus={() => wtPickerBtn.current ?? wtTriggerRef.current}
         />
       )}
       {discardConfirmNode}

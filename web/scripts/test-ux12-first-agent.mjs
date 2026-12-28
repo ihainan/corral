@@ -340,7 +340,7 @@ const patchedNewAgent = newAgentTsx
   )
   .replace(
     /^import \{[^}]+\} from 'lucide-react'\r?\n/m,
-    'const Bot = () => null, Check = () => null, ChevronDown = () => null, Copy = () => null, Download = () => null, Folder = () => null, GitFork = () => null, History = () => null, Plus = () => null, RefreshCw = () => null, RotateCw = () => null, Search = () => null, X = () => null;\n',
+    'const Bot = () => null, Check = () => null, ChevronDown = () => null, Copy = () => null, Download = () => null, Folder = () => null, GitBranch = () => null, GitFork = () => null, History = () => null, Plus = () => null, RefreshCw = () => null, RotateCw = () => null, Search = () => null, X = () => null;\n',
   )
   .replace(
     /^import \{[^}]+\} from '\.\.\/api'\r?\n/m,
@@ -369,7 +369,7 @@ const patchedNewAgent = newAgentTsx
   .replace(/^import \{ WorktreePickerDialog \} from '\.\/WorktreePickerDialog'\r?\n/m, 'const WorktreePickerDialog = () => null;\n')
   .replace(
     /^import \{[^}]+\} from '\.\/worktreeCache'\r?\n/m,
-    'const fetchHostWorktrees = (...a) => globalThis.__uxWorktrees(...a), recordCreatedWorktree = () => {};\n',
+    'const fetchHostWorktrees = (...a) => globalThis.__uxWorktrees(...a), getCachedWorktreeForDir = () => null, getWorktreeCacheVersion = () => 0, peekCachedWorktrees = () => null, recordCreatedWorktree = () => {}, subscribeWorktreeCache = () => () => {};\n',
   )
   .replace(
     /^import \{[^}]+\} from '\.\/worktreeLogic'\r?\n/m,

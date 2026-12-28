@@ -7,7 +7,7 @@ import {
   VIRTUAL_TREE_THRESHOLD,
   buildHostProjectTree,
   computeVirtualTreeWindow,
-  shortTreeDirLabel,
+  formatTreeShortAgo,
   type HostTreeAgentInput,
   type HostTreeFilter,
   type HostTreeFlatNode,
@@ -17,6 +17,7 @@ import { askNewAgent } from './newAgent'
 
 export interface HostProjectTreeProps {
   items: readonly HostTreeAgentInput[]
+  totalHostCount?: number
   query: string
   onQuery: (q: string) => void
   onSelect: (key: string, how?: 'tab' | 'split' | 'pin') => void
@@ -28,62 +29,8 @@ export interface HostProjectTreeProps {
 
 const TREE_HEADER_HEIGHT = 28
 const TREE_SESSION_HEIGHT = 28
-const TREE_SESSION_SUB_HEIGHT = 40
 const TREE_COARSE_HEADER_HEIGHT = 40
 const TREE_COARSE_SESSION_HEIGHT = 44
-const TREE_COARSE_SESSION_SUB_HEIGHT = 52
-
-const TREE_SUB_BRAND_NOISE = new Set([
-  'claude',
-  'claude code',
-  'antigravity',
-  'agy',
-  'codex',
-  'openai codex',
-  'opencode',
-  'devin',
-  'pi',
-])
-
-const TREE_SUB_SHELL_NOISE = new Set([
-  'bash',
-  'zsh',
-  'sh',
-  'fish',
-  'tmux',
-  'herdr',
-  'main',
-  'default',
-  'term',
-  'terminal',
-])
-
-function formatTreeSessionSub(where: string | undefined, dirPath: string, title: string, program?: string): string {
-  const raw = (where ?? '').trim()
-  if (!raw) return ''
-  const titleNorm = title.trim().toLowerCase()
-  const progNorm = (program ?? '').trim().toLowerCase()
-  if (raw.toLowerCase() === titleNorm) return ''
-  const dirNorm = dirPath.trim().replace(/\/+$/, '').toLowerCase()
-  const dirBase = dirNorm.split('/').filter(Boolean).pop() ?? ''
-  const dirShort = shortTreeDirLabel(dirPath).trim().toLowerCase()
-  const isNoiseSeg = (seg: string) => {
-    const s = seg.trim().replace(/\/+$/, '').toLowerCase()
-    if (!s) return true
-    if (s === titleNorm || (progNorm && s === progNorm)) return true
-    if (TREE_SUB_BRAND_NOISE.has(s) || TREE_SUB_SHELL_NOISE.has(s)) return true
-    if (/^\d+$/.test(s)) return true
-    if (/^(?:term|pane|tab|ws|w|p)\d+$/i.test(s)) return true
-    if (/^[a-z0-9_-]{1,2}$/i.test(s)) return true
-    if (dirNorm && dirNorm !== '~' && dirNorm !== '/' && (s === dirNorm || s === dirShort || (dirBase && s === dirBase))) {
-      return true
-    }
-    return false
-  }
-  const parts = raw.includes(' · ') ? raw.split(' · ') : [raw]
-  const kept = parts.map((p) => p.trim()).filter((seg) => !isNoiseSeg(seg))
-  return kept.join(' · ')
-}
 
 function renderGitLabel(badge: GitLandedBadge): string {
   if (badge.kind === 'dirty') {
@@ -97,6 +44,7 @@ function renderGitLabel(badge: GitLandedBadge): string {
 
 export const HostProjectTree = memo(function HostProjectTree({
   items,
+  totalHostCount,
   query,
   onQuery,
   onSelect,
@@ -151,36 +99,26 @@ export const HostProjectTree = memo(function HostProjectTree({
         filter,
         query,
         nowMs,
+        totalHosts: totalHostCount,
         collapsedHosts,
         collapsedDirs,
         collapsedParents,
         expandedIdleGroups,
       }),
-    [items, filter, query, nowMs, collapsedHosts, collapsedDirs, collapsedParents, expandedIdleGroups],
+    [items, filter, query, nowMs, totalHostCount, collapsedHosts, collapsedDirs, collapsedParents, expandedIdleGroups],
   )
-
-  const dirsWithChildren = useMemo(() => {
-    const set = new Set<string>()
-    for (const node of tree.nodes) {
-      if (node.kind === 'session' && node.hasChildren) {
-        set.add(`${node.hostId}\0${node.dirPath}`)
-      }
-    }
-    return set
-  }, [tree.nodes])
 
   const rowHeights = useMemo(() => {
     const headerH = coarsePointer ? TREE_COARSE_HEADER_HEIGHT : TREE_HEADER_HEIGHT
     const sessH = coarsePointer ? TREE_COARSE_SESSION_HEIGHT : TREE_SESSION_HEIGHT
-    const sessSubH = coarsePointer ? TREE_COARSE_SESSION_SUB_HEIGHT : TREE_SESSION_SUB_HEIGHT
     return tree.nodes.map((node, idx) => {
       if (node.kind === 'dir') {
         const prev = idx > 0 ? tree.nodes[idx - 1] : null
-        return headerH + (prev?.kind === 'host' ? 2 : 6)
+        if (!prev) return headerH
+        return headerH + (prev.kind === 'host' ? 2 : 6)
       }
       if (node.kind !== 'session') return headerH
-      const sub = formatTreeSessionSub(node.item.where, node.dirPath, node.item.title, node.item.program)
-      return sub ? sessSubH : sessH
+      return sessH
     })
   }, [tree.nodes, coarsePointer])
 
@@ -254,51 +192,57 @@ export const HostProjectTree = memo(function HostProjectTree({
     filter === 'needs' ? tree.counts.needs : filter === 'outcomes' ? tree.counts.outcomes : 0
 
   return (
-    <div className="wb-tree" data-testid="host-project-tree" data-virtualized={win.virtualized ? '1' : '0'}>
+    <div
+      className={'wb-tree' + (tree.singleHostMode ? ' is-single-host' : '')}
+      data-testid="host-project-tree"
+      data-virtualized={win.virtualized ? '1' : '0'}
+      data-single-host={tree.singleHostMode ? '1' : '0'}
+    >
       <div className="wb-tree-controls">
         <div className="wb-tree-search-row">
           <div className="wb-tree-search-wrap">
             <Search size={13} aria-hidden="true" className="wb-tree-search-ico" />
             <input
               type="search"
-              className="wb-tree-search"
+              className={'wb-tree-search' + (query ? ' has-query' : '') + (filter !== 'all' ? ' is-filtered' : '')}
               value={query}
               placeholder={t('tree.searchPlaceholder')}
               onChange={(e) => onQuery(e.target.value)}
             />
-            {query && (
-              <button
-                type="button"
-                className="wb-tree-search-clear"
-                aria-label={t('tree.clearSearch')}
-                onClick={() => onQuery('')}
-              >
-                <X size={13} aria-hidden="true" />
-              </button>
-            )}
-          </div>
-          <Menu
-            label={t('wb.filterLabel')}
-            heading={t('wb.filterLabel')}
-            items={filterMenuItems}
-            button={(open, toggle) => (
-              <button
-                type="button"
-                className={'wb-tree-filter-trigger' + (filter !== 'all' ? ' is-filtered' : '') + (open ? ' is-open' : '')}
-                aria-haspopup="menu"
-                aria-expanded={open}
-                aria-label={t('wb.filterLabel')}
-                title={t('wb.filterLabel')}
-                onClick={toggle}
-              >
-                <SlidersHorizontal size={12} aria-hidden="true" />
-                <span className="wb-tree-filter-trigger-label">{t('wb.filterLabel')}</span>
-                {filter !== 'all' && (
-                  <span className="wb-tree-filter-count">{activeFilterCount}</span>
+            <div className="wb-tree-search-right">
+              {query && (
+                <button
+                  type="button"
+                  className="wb-tree-search-clear"
+                  aria-label={t('tree.clearSearch')}
+                  onClick={() => onQuery('')}
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              )}
+              <Menu
+                label={t('wb.filterLabel')}
+                heading={t('wb.filterLabel')}
+                items={filterMenuItems}
+                button={(open, toggle) => (
+                  <button
+                    type="button"
+                    className={'wb-tree-filter-trigger' + (filter !== 'all' ? ' is-filtered' : '') + (open ? ' is-open' : '')}
+                    aria-haspopup="menu"
+                    aria-expanded={open}
+                    aria-label={t('wb.filterLabel')}
+                    title={t('wb.filterLabel')}
+                    onClick={toggle}
+                  >
+                    <SlidersHorizontal size={13} aria-hidden="true" />
+                    {filter !== 'all' && (
+                      <span className="wb-tree-filter-count">{activeFilterCount}</span>
+                    )}
+                  </button>
                 )}
-              </button>
-            )}
-          />
+              />
+            </div>
+          </div>
           {showNew && (
             <button
               type="button"
@@ -325,7 +269,7 @@ export const HostProjectTree = memo(function HostProjectTree({
         ) : (
           <div style={win.virtualized ? { minHeight: win.totalHeightPx } : undefined}>
             {win.topSpacerPx > 0 && <div style={{ height: win.topSpacerPx }} aria-hidden="true" />}
-            {visibleNodes.map((node) => {
+            {visibleNodes.map((node, visIdx) => {
               if (node.kind === 'host') {
                 return (
                   <button
@@ -336,7 +280,9 @@ export const HostProjectTree = memo(function HostProjectTree({
                     className="wb-tree-row wb-tree-host"
                     onClick={() => toggleSet(setCollapsedHosts, node.id)}
                   >
-                    {node.collapsed ? <ChevronRight size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
+                    <span className="wb-tree-chev" aria-hidden="true">
+                      {node.collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                    </span>
                     <Server size={12} aria-hidden="true" className="wb-tree-host-ico" />
                     <span className="wb-tree-label">{node.hostName}</span>
                     {node.needsCount > 0 && <span className="wb-tree-badge is-ask">{node.needsCount}</span>}
@@ -345,21 +291,61 @@ export const HostProjectTree = memo(function HostProjectTree({
                 )
               }
               if (node.kind === 'dir') {
+                const globalIdx = win.startIndex + visIdx
+                const prevNode = globalIdx > 0 ? tree.nodes[globalIdx - 1] : null
+                const dirMarginCls =
+                  globalIdx === 0 ? ' is-top-row' : prevNode?.kind === 'host' ? ' is-after-host' : ''
                 return (
-                  <button
+                  <div
                     key={node.id}
-                    type="button"
                     role="treeitem"
                     aria-expanded={!node.collapsed}
-                    className="wb-tree-row wb-tree-dir"
-                    title={node.dirPath}
-                    onClick={() => toggleSet(setCollapsedDirs, node.id)}
+                    className={'wb-tree-row wb-tree-dir' + dirMarginCls + (node.collapsed ? ' is-collapsed' : '')}
                   >
-                    {node.collapsed ? <ChevronRight size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
-                    <Folder size={12} aria-hidden="true" className="wb-tree-dir-ico" />
-                    <span className="wb-tree-label">{node.dirLabel}</span>
-                    {node.needsCount > 0 && <span className="wb-tree-badge is-ask">{node.needsCount}</span>}
-                  </button>
+                    <button
+                      type="button"
+                      className="wb-tree-dir-main"
+                      title={node.dirPath}
+                      onClick={() => toggleSet(setCollapsedDirs, node.id)}
+                    >
+                      <span className="wb-tree-chev" aria-hidden="true">
+                        {node.collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                      </span>
+                      <Folder size={13} aria-hidden="true" className="wb-tree-dir-ico" />
+                      <span className="wb-tree-label">{node.dirLabel}</span>
+                    </button>
+                    <span className="wb-tree-dir-trail">
+                      {node.collapsed && (
+                        <>
+                          {node.needsCount > 0 ? (
+                            <span className="wb-tree-badge is-ask">{node.needsCount}</span>
+                          ) : node.outcomeCount > 0 ? (
+                            <span className="wb-tree-dot is-outcome" aria-hidden="true" />
+                          ) : node.runningCount > 0 ? (
+                            <span className="wb-tree-spinner" aria-hidden="true" />
+                          ) : null}
+                          <span className="wb-tree-dir-count">{node.totalCount}</span>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        className="icon-btn wb-tree-dir-new"
+                        title={t('tree.newInDir', { dir: node.dirLabel })}
+                        aria-label={t('tree.newInDir', { dir: node.dirLabel })}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          askNewAgent({
+                            hostId: node.hostId,
+                            hostName: node.hostName,
+                            dir: node.dirPath,
+                            skipCurrentDir: true,
+                          })
+                        }}
+                      >
+                        <Plus size={13} aria-hidden="true" />
+                      </button>
+                    </span>
+                  </div>
                 )
               }
               if (node.kind === 'idle_group') {
@@ -372,22 +358,19 @@ export const HostProjectTree = memo(function HostProjectTree({
                     className="wb-tree-row wb-tree-idle-group"
                     onClick={() => toggleSet(setExpandedIdleGroups, node.id)}
                   >
-                    {node.collapsed ? <ChevronRight size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
+                    <span className="wb-tree-chev" aria-hidden="true">
+                      {node.collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                    </span>
                     <span className="wb-tree-label">{t('tree.idleGroup', { n: node.count })}</span>
                   </button>
                 )
               }
               const it = node.item
               const gitBadge = node.isOutcome ? formatGitLandedBadge(it.gitLanded) : null
-              const statusDotCls = node.isHardAsk
-                ? 'is-ask'
-                : node.isOutcome
-                  ? 'is-outcome'
-                  : node.isRunning
-                    ? 'is-running'
-                    : ''
-              const dirHasExpand = dirsWithChildren.has(`${node.hostId}\0${node.dirPath}`)
-              const subText = formatTreeSessionSub(it.where, node.dirPath, it.title, it.program)
+              const ageText =
+                !node.isHardAsk && !node.isRunning && !node.isOutcome
+                  ? formatTreeShortAgo(it.since || it.createdAt, nowMs)
+                  : ''
               const rowMenu = buildRowMenu(node)
               return (
                 <div
@@ -397,15 +380,17 @@ export const HostProjectTree = memo(function HostProjectTree({
                   aria-current={it.current ? 'true' : undefined}
                   className={
                     'wb-tree-row wb-tree-session' +
-                    (dirHasExpand ? ' has-expand-col' : '') +
-                    (subText ? ' has-sub' : '') +
+                    (node.hasChildren ? ' has-children' : '') +
                     (node.isChild ? ' is-child' : '') +
+                    (node.isChild && node.isLastChild ? ' is-last-child' : '') +
                     (it.current ? ' is-current' : '') +
                     (it.inSplit ? ' is-split' : '') +
+                    (node.isRunning ? ' is-running' : '') +
+                    (node.isHardAsk ? ' is-ask' : '') +
                     (node.isSnoozed ? ' is-snoozed' : '')
                   }
                 >
-                  {node.hasChildren ? (
+                  {node.hasChildren && (
                     <button
                       type="button"
                       className="wb-tree-expand"
@@ -418,23 +403,22 @@ export const HostProjectTree = memo(function HostProjectTree({
                     >
                       {node.childrenCollapsed ? <ChevronRight size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
                     </button>
-                  ) : dirHasExpand ? (
-                    <span className="wb-tree-expand-spacer" aria-hidden="true" />
-                  ) : null}
+                  )}
                   <button
                     type="button"
                     className="wb-tree-session-main"
+                    title={node.tooltipText}
                     onClick={(e) => {
                       const how = e.metaKey || e.ctrlKey ? 'tab' : e.altKey ? 'split' : undefined
                       onSelect(node.key, how)
                     }}
                   >
-                    <AgentIcon program={it.program} size={13} bare />
-                    <span className="wb-tree-session-text">
-                      <span className="wb-tree-session-title">{it.title}</span>
-                      {subText && <span className="wb-tree-session-sub">{subText}</span>}
+                    <span className="wb-tree-agent-ico">
+                      <AgentIcon program={it.program} size={13} bare />
                     </span>
-                    {statusDotCls && <span className={'wb-tree-dot ' + statusDotCls} aria-hidden="true" />}
+                    <span className="wb-tree-session-text">
+                      <span className="wb-tree-session-title">{node.displayTitle}</span>
+                    </span>
                     {node.foldedChildAskCount > 0 && (
                       <span className="wb-tree-child-badge is-ask">
                         {t('inbox.childAskCount', { n: node.foldedChildAskCount })}
@@ -450,6 +434,15 @@ export const HostProjectTree = memo(function HostProjectTree({
                         <GitBranch size={11} aria-hidden="true" />
                       </span>
                     )}
+                    {node.isHardAsk ? (
+                      <span className="wb-tree-dot is-ask" aria-hidden="true" />
+                    ) : node.isRunning ? (
+                      <span className="wb-tree-spinner" aria-hidden="true" />
+                    ) : node.isOutcome ? (
+                      <span className="wb-tree-dot is-outcome" aria-hidden="true" />
+                    ) : ageText ? (
+                      <span className="wb-tree-age">{ageText}</span>
+                    ) : null}
                   </button>
                   {rowMenu.some(Boolean) && (
                     <span className="wb-tree-menu" onClick={(e) => e.stopPropagation()}>

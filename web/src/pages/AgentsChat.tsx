@@ -3685,7 +3685,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             role="tab"
             aria-selected={sidebarView === 'inbox'}
             className={'wb-view-switch-btn' + (sidebarView === 'inbox' ? ' is-on' : '')}
-            onClick={() => setPrefs({ sidebarView: 'inbox' })}
+            onClick={(e) => {
+              if (e.detail > 0) e.currentTarget.blur()
+              setPrefs({ sidebarView: 'inbox' })
+            }}
           >
             <span className="wb-view-switch-label">{t('wb.view.inbox')}</span>
             {inboxProjection.badgeCount > 0 && (
@@ -3699,7 +3702,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             role="tab"
             aria-selected={sidebarView === 'tree'}
             className={'wb-view-switch-btn' + (sidebarView === 'tree' ? ' is-on' : '')}
-            onClick={() => setPrefs({ sidebarView: 'tree' })}
+            onClick={(e) => {
+              if (e.detail > 0) e.currentTarget.blur()
+              setPrefs({ sidebarView: 'tree' })
+            }}
           >
             <span className="wb-view-switch-label">{t('wb.view.tree')}</span>
           </button>
@@ -3718,6 +3724,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       </div>
     ),
     [sidebarView, inboxProjection.badgeCount, inboxProjection.hasUrgentAsks, stack],
+  )
+
+  const treeTotalHostCount = useMemo(
+    () => Math.max(hostCount(entries), emptyHostsLoaded ? emptyHosts.length : 0),
+    [entries, emptyHostsLoaded, emptyHosts.length],
   )
 
   const sidebarCustomBody = useMemo(() => {
@@ -3739,6 +3750,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return (
       <HostProjectTree
         items={treeInputs}
+        totalHostCount={treeTotalHostCount}
         query={sideQuery}
         onQuery={setSideQuery}
         onSelect={handleSelectTreeKey}
@@ -3763,6 +3775,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     handleMarkAllInboxOutcomesRead,
     handleSnoozeInboxCard,
     treeInputs,
+    treeTotalHostCount,
     sideQuery,
     handleSelectTreeKey,
     entryByKey,

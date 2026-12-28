@@ -69,6 +69,7 @@ export type HostTreeFlatNode =
       collapsed: boolean
       needsCount: number
       outcomeCount: number
+      runningCount: number
       totalCount: number
     }
   | {
@@ -79,6 +80,7 @@ export type HostTreeFlatNode =
       dirPath: string
       depth: 2 | 3
       isChild: boolean
+      isLastChild: boolean
       parentKey?: string
       hasChildren: boolean
       childrenCollapsed: boolean
@@ -89,6 +91,8 @@ export type HostTreeFlatNode =
       isRunning: boolean
       isSnoozed: boolean
       canSnooze: boolean
+      displayTitle: string
+      tooltipText: string
       item: HostTreeAgentInput
     }
   | {
@@ -105,6 +109,7 @@ export interface BuildHostTreeOptions {
   filter: HostTreeFilter
   query?: string
   nowMs: number
+  totalHosts?: number
   collapsedHosts?: ReadonlySet<string>
   collapsedDirs?: ReadonlySet<string>
   collapsedParents?: ReadonlySet<string>
@@ -114,6 +119,7 @@ export interface BuildHostTreeOptions {
 
 export interface HostTreeResult {
   nodes: HostTreeFlatNode[]
+  singleHostMode: boolean
   counts: {
     all: number
     needs: number
@@ -152,6 +158,127 @@ export function shortTreeDirLabel(dirPath: string): string {
   const parts = dirPath.split('/').filter(Boolean)
   if (parts.length <= 2) return dirPath
   return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`
+}
+
+export function treeDirBaseName(dirPath: string): string {
+  const norm = normalizeTreeDirPath(dirPath)
+  if (!norm || norm === '~' || norm === '/') return norm || '~'
+  const parts = norm.split('/').filter(Boolean)
+  return parts[parts.length - 1] || norm
+}
+
+const TREE_SUB_BRAND_NOISE = new Set([
+  'claude',
+  'claude code',
+  'antigravity',
+  'agy',
+  'codex',
+  'openai codex',
+  'opencode',
+  'devin',
+  'pi',
+])
+
+const TREE_SUB_SHELL_NOISE = new Set([
+  'bash',
+  'zsh',
+  'sh',
+  'fish',
+  'tmux',
+  'herdr',
+  'main',
+  'default',
+  'term',
+  'terminal',
+])
+
+export function extractCleanTaskFromWhere(
+  where: string | undefined,
+  dirPath: string,
+  title: string,
+  program?: string,
+  hostName?: string,
+): string {
+  const raw = (where ?? '').trim()
+  if (!raw) return ''
+  const titleNorm = title.trim().toLowerCase()
+  const progNorm = (program ?? '').trim().toLowerCase()
+  const hostNorm = (hostName ?? '').trim().toLowerCase()
+  const dirNorm = normalizeTreeDirPath(dirPath).toLowerCase()
+  const dirBase = treeDirBaseName(dirPath).toLowerCase()
+  const dirShort = shortTreeDirLabel(dirPath).trim().toLowerCase()
+
+  const isNoiseSeg = (seg: string): boolean => {
+    const trimmed = seg.trim()
+    if (!trimmed) return true
+    if (/^(?:请先读取|先读取|请读取|读取|please\s+read|read)\s+(?:~\/|\/|\.\.?\/)/i.test(trimmed)) {
+      return true
+    }
+    if (/^(?:~\/|\/[\w.-]+\/)/.test(trimmed)) {
+      return true
+    }
+    const s = trimmed.replace(/\/+$/, '').toLowerCase()
+    if (!s) return true
+    if (s === titleNorm) return true
+    if (progNorm && s === progNorm) return true
+    if (hostNorm && s === hostNorm) return true
+    if (TREE_SUB_BRAND_NOISE.has(s) || TREE_SUB_SHELL_NOISE.has(s)) return true
+    if (/^\d+$/.test(s)) return true
+    if (/^(?:term|pane|tab|ws|w|p)\d+$/i.test(s)) return true
+    if (/^[a-z0-9_-]{1,2}$/i.test(s)) return true
+    if (dirNorm && dirNorm !== '~' && dirNorm !== '/' && (s === dirNorm || s === dirShort || (dirBase && s === dirBase))) {
+      return true
+    }
+    return false
+  }
+
+  const parts = raw.includes(' · ') ? raw.split(' · ') : [raw]
+  const kept = parts.map((p) => p.trim()).filter((seg) => !isNoiseSeg(seg))
+  return kept.join(' · ')
+}
+
+export function formatTreeShortAgo(ts: number | undefined, nowMs: number): string {
+  if (!ts || ts <= 0 || !Number.isFinite(ts)) return ''
+  const ms = ts < 1e11 ? ts * 1000 : ts
+  const diff = Math.max(0, nowMs - ms)
+  if (diff < 60_000) return '1m'
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h`
+  if (diff < 30 * 86_400_000) return `${Math.floor(diff / 86_400_000)}d`
+  return `${Math.floor(diff / (30 * 86_400_000))}mo`
+}
+
+function resolveSessionDisplayTitle(
+  item: HostTreeAgentInput,
+  dirPath: string,
+  titleCountInBucket: number,
+): { displayTitle: string; tooltipText: string } {
+  const rawTitle = item.title.trim()
+  const titleNorm = rawTitle.toLowerCase()
+  const dirNorm = normalizeTreeDirPath(dirPath).toLowerCase()
+  const dirBase = treeDirBaseName(dirPath).toLowerCase()
+  const dirShort = shortTreeDirLabel(dirPath).trim().toLowerCase()
+  const cleanedWhere = extractCleanTaskFromWhere(item.where, dirPath, rawTitle, item.program, item.hostName)
+
+  const shouldPromote =
+    cleanedWhere.length > 0 &&
+    (titleNorm === dirBase ||
+      titleNorm === dirShort ||
+      titleNorm === dirNorm ||
+      titleCountInBucket > 1 ||
+      TREE_SUB_BRAND_NOISE.has(titleNorm) ||
+      TREE_SUB_SHELL_NOISE.has(titleNorm))
+
+  const displayTitle = shouldPromote ? cleanedWhere : item.title
+  const tipParts: string[] = []
+  const addTip = (v: string) => {
+    const s = v.trim()
+    if (s && !tipParts.includes(s)) tipParts.push(s)
+  }
+  addTip(displayTitle)
+  if (cleanedWhere && cleanedWhere !== displayTitle) addTip(cleanedWhere)
+  addTip(dirPath)
+  return { displayTitle, tooltipText: tipParts.join(' — ') }
 }
 
 function effectiveStatus(item: HostTreeAgentInput): HostTreeAgentInput['status'] {
@@ -323,6 +450,7 @@ export function buildHostProjectTree(
     idle: ParentMeta[]
     needsCount: number
     outcomeCount: number
+    runningCount: number
     totalCount: number
   }
   interface HostBucket {
@@ -356,11 +484,12 @@ export function buildHostProjectTree(
     if (!db) {
       db = {
         dirPath,
-        dirLabel: shortTreeDirLabel(dirPath),
+        dirLabel: treeDirBaseName(dirPath),
         active: [],
         idle: [],
         needsCount: 0,
         outcomeCount: 0,
+        runningCount: 0,
         totalCount: 0,
       }
       hb.dirs.set(dirPath, db)
@@ -379,6 +508,7 @@ export function buildHostProjectTree(
     }
     if (pm.effectiveRunning) {
       hb.runningCount++
+      db.runningCount++
     }
 
     const foldToIdle =
@@ -401,12 +531,32 @@ export function buildHostProjectTree(
     return a.hostId - b.hostId
   })
 
+  // Basename-first directory labels within each host, falling back to
+  // parent/base only when >= 2 directories on the same host collide.
+  for (const hb of sortedHosts) {
+    const baseCounts = new Map<string, number>()
+    for (const db of hb.dirs.values()) {
+      const b = treeDirBaseName(db.dirPath).toLowerCase()
+      baseCounts.set(b, (baseCounts.get(b) ?? 0) + 1)
+    }
+    for (const db of hb.dirs.values()) {
+      const base = treeDirBaseName(db.dirPath)
+      db.dirLabel = (baseCounts.get(base.toLowerCase()) ?? 0) > 1 ? shortTreeDirLabel(db.dirPath) : base
+    }
+  }
+
+  const effectiveHostCount = Math.max(sortedHosts.length, opts.totalHosts ?? 0)
+  const hasHostIssue = items.some((it) => it.lost || it.reconnecting)
+  const singleHostMode = effectiveHostCount <= 1 && !hasHostIssue
+
   const nodes: HostTreeFlatNode[] = []
-  const pushParent = (pm: ParentMeta, dirPath: string) => {
+  const pushParent = (pm: ParentMeta, dirPath: string, parentTitleCounts: ReadonlyMap<string, number>) => {
     const hasChildren = pm.children.length > 0
     const childrenCollapsed = hasChildren && !searching && collapsedParents.has(pm.item.key)
     const isSnoozed = !pm.effectiveNeeds && (pm.item.snoozedUntil ?? 0) > opts.nowMs
     const canSnooze = !pm.effectiveNeeds && isTreeRunning(pm.item)
+    const pTitleCount = parentTitleCounts.get(pm.item.title.trim().toLowerCase()) ?? 1
+    const { displayTitle, tooltipText } = resolveSessionDisplayTitle(pm.item, dirPath, pTitleCount)
     nodes.push({
       kind: 'session',
       id: `sess:${pm.item.key}`,
@@ -415,6 +565,7 @@ export function buildHostProjectTree(
       dirPath,
       depth: 2,
       isChild: false,
+      isLastChild: false,
       hasChildren,
       childrenCollapsed,
       foldedChildAskCount: childrenCollapsed ? pm.childAskCount : 0,
@@ -424,13 +575,22 @@ export function buildHostProjectTree(
       isRunning: pm.effectiveRunning,
       isSnoozed,
       canSnooze,
+      displayTitle,
+      tooltipText,
       item: pm.item,
     })
     if (hasChildren && !childrenCollapsed) {
+      const childTitleCounts = new Map<string, number>()
       for (const child of pm.children) {
+        const k = child.title.trim().toLowerCase()
+        childTitleCounts.set(k, (childTitleCounts.get(k) ?? 0) + 1)
+      }
+      pm.children.forEach((child, idx) => {
         const cAsk = isTreeHardAsk(child)
         const cRun = !cAsk && isTreeRunning(child)
         const cOut = !cAsk && isTreeOutcome(child)
+        const cTitleCount = childTitleCounts.get(child.title.trim().toLowerCase()) ?? 1
+        const childResolved = resolveSessionDisplayTitle(child, dirPath, cTitleCount)
         nodes.push({
           kind: 'session',
           id: `sess:${child.key}`,
@@ -439,6 +599,7 @@ export function buildHostProjectTree(
           dirPath,
           depth: 3,
           isChild: true,
+          isLastChild: idx === pm.children.length - 1,
           parentKey: pm.item.key,
           hasChildren: false,
           childrenCollapsed: false,
@@ -449,28 +610,32 @@ export function buildHostProjectTree(
           isRunning: cRun,
           isSnoozed: false,
           canSnooze: false,
+          displayTitle: childResolved.displayTitle,
+          tooltipText: childResolved.tooltipText,
           item: child,
         })
-      }
+      })
     }
   }
 
   for (const hb of sortedHosts) {
-    const hostNodeId = `host:${hb.hostId}`
-    const hostCollapsed = !searching && collapsedHosts.has(hostNodeId)
-    nodes.push({
-      kind: 'host',
-      id: hostNodeId,
-      hostId: hb.hostId,
-      hostName: hb.hostName,
-      depth: 0,
-      collapsed: hostCollapsed,
-      needsCount: hb.needsCount,
-      outcomeCount: hb.outcomeCount,
-      runningCount: hb.runningCount,
-      totalCount: hb.totalCount,
-    })
-    if (hostCollapsed) continue
+    if (!singleHostMode) {
+      const hostNodeId = `host:${hb.hostId}`
+      const hostCollapsed = !searching && collapsedHosts.has(hostNodeId)
+      nodes.push({
+        kind: 'host',
+        id: hostNodeId,
+        hostId: hb.hostId,
+        hostName: hb.hostName,
+        depth: 0,
+        collapsed: hostCollapsed,
+        needsCount: hb.needsCount,
+        outcomeCount: hb.outcomeCount,
+        runningCount: hb.runningCount,
+        totalCount: hb.totalCount,
+      })
+      if (hostCollapsed) continue
+    }
 
     const sortedDirs = [...hb.dirs.values()].sort((a, b) => {
       const da = a.dirPath.toLowerCase()
@@ -493,13 +658,24 @@ export function buildHostProjectTree(
         collapsed: dirCollapsed,
         needsCount: db.needsCount,
         outcomeCount: db.outcomeCount,
+        runningCount: db.runningCount,
         totalCount: db.totalCount,
       })
       if (dirCollapsed) continue
 
+      const parentTitleCounts = new Map<string, number>()
+      for (const pm of db.active) {
+        const k = pm.item.title.trim().toLowerCase()
+        parentTitleCounts.set(k, (parentTitleCounts.get(k) ?? 0) + 1)
+      }
+      for (const pm of db.idle) {
+        const k = pm.item.title.trim().toLowerCase()
+        parentTitleCounts.set(k, (parentTitleCounts.get(k) ?? 0) + 1)
+      }
+
       db.active.sort((a, b) => compareStableSessions(a.item, b.item))
       for (const pm of db.active) {
-        pushParent(pm, db.dirPath)
+        pushParent(pm, db.dirPath, parentTitleCounts)
       }
 
       if (db.idle.length > 0) {
@@ -517,7 +693,7 @@ export function buildHostProjectTree(
         })
         if (!idleCollapsed) {
           for (const pm of db.idle) {
-            pushParent(pm, db.dirPath)
+            pushParent(pm, db.dirPath, parentTitleCounts)
           }
         }
       }
@@ -526,6 +702,7 @@ export function buildHostProjectTree(
 
   return {
     nodes,
+    singleHostMode,
     counts: {
       all: totalParents,
       needs: needsParents,

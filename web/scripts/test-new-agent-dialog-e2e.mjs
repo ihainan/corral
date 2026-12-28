@@ -1972,15 +1972,29 @@ try {
     'focus returned to folder browse button after closing dir picker',
   )
 
-  // 10c. Worktree link button opens WorktreePickerDialog; closing returns focus to worktree button
-  await evalJson(`document.querySelector('.new-agent-label-link').click()`)
-  await waitFor(`Boolean(document.querySelector('.wt-picker-dialog'))`, 'WorktreePickerDialog opened')
-  await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-  await waitFor(`!document.querySelector('.wt-picker-dialog')`, 'WorktreePickerDialog closed')
-  await waitFor(
-    `document.activeElement?.classList?.contains('new-agent-label-link')`,
-    'focus returned to worktree button after closing worktree picker',
-  )
+  // 10c. Worktree control opens WorktreePickerDialog; closing returns focus to worktree trigger
+  const hasInlineWtTrigger = await evalJson(`Boolean(document.getElementById('new-agent-worktree-trigger'))`)
+  if (hasInlineWtTrigger) {
+    await evalJson(`document.getElementById('new-agent-worktree-trigger').click()`)
+    await waitFor(`Boolean(document.getElementById('new-agent-wt-manage-btn'))`, 'worktree inline popover opened')
+    await evalJson(`document.getElementById('new-agent-wt-manage-btn').click()`)
+    await waitFor(`Boolean(document.querySelector('.wt-picker-dialog'))`, 'WorktreePickerDialog opened')
+    await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+    await waitFor(`!document.querySelector('.wt-picker-dialog')`, 'WorktreePickerDialog closed')
+    await waitFor(
+      `document.activeElement?.id === 'new-agent-worktree-trigger'`,
+      'focus returned to worktree trigger after closing worktree picker',
+    )
+  } else {
+    await evalJson(`document.querySelector('.new-agent-label-link').click()`)
+    await waitFor(`Boolean(document.querySelector('.wt-picker-dialog'))`, 'WorktreePickerDialog opened')
+    await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+    await waitFor(`!document.querySelector('.wt-picker-dialog')`, 'WorktreePickerDialog closed')
+    await waitFor(
+      `document.activeElement?.classList?.contains('new-agent-label-link')`,
+      'focus returned to worktree button after closing worktree picker',
+    )
+  }
 
   // 10d. When a host has NO recent dirs (sessions have no cwd and storage empty), chevron is hidden
   await openAgentsPage({
@@ -2401,24 +2415,43 @@ try {
     {
       name: 'worktree',
       setup: async () => {
-        await evalJson(`document.querySelector('.new-agent-more-toggle')?.click()`)
-        await waitFor(`Boolean(document.getElementById('new-agent-worktree-check')) && (!document.getElementById('new-agent-more-panel') || !document.getElementById('new-agent-more-panel').hidden)`, 'R3-3 worktree checkbox ready')
+        const hasInline = await evalJson(`Boolean(document.getElementById('new-agent-worktree-trigger'))`)
+        if (hasInline) {
+          await evalJson(`document.getElementById('new-agent-worktree-trigger').click()`)
+          await waitFor(`Boolean(document.getElementById('new-agent-wt-opt-new'))`, 'R3-3 worktree inline option ready')
+        } else {
+          await evalJson(`document.querySelector('.new-agent-more-toggle')?.click()`)
+          await waitFor(`Boolean(document.getElementById('new-agent-worktree-check')) && (!document.getElementById('new-agent-more-panel') || !document.getElementById('new-agent-more-panel').hidden)`, 'R3-3 worktree checkbox ready')
+        }
       },
       edit: async () => {
-        await evalJson(`document.getElementById('new-agent-worktree-check').click()`)
+        const hasInlineOpt = await evalJson(`Boolean(document.getElementById('new-agent-wt-opt-new'))`)
+        if (hasInlineOpt) {
+          await evalJson(`document.getElementById('new-agent-wt-opt-new').click()`)
+        } else {
+          await evalJson(`document.getElementById('new-agent-worktree-check').click()`)
+        }
       },
     },
     {
       name: 'worktreeBranch',
       setup: async () => {
-        await evalJson(`document.querySelector('.new-agent-more-toggle')?.click()`)
-        await waitFor(`Boolean(document.getElementById('new-agent-worktree-check')) && (!document.getElementById('new-agent-more-panel') || !document.getElementById('new-agent-more-panel').hidden)`, 'R3-3 worktree checkbox ready for branch')
-        await evalJson(`document.getElementById('new-agent-worktree-check').click()`)
-        await waitFor(`Boolean(document.querySelector('.new-agent-wt-branch input'))`, 'R3-3 worktreeBranch input ready')
+        const hasInline = await evalJson(`Boolean(document.getElementById('new-agent-worktree-trigger'))`)
+        if (hasInline) {
+          await evalJson(`document.getElementById('new-agent-worktree-trigger').click()`)
+          await waitFor(`Boolean(document.getElementById('new-agent-wt-opt-new'))`, 'R3-3 worktree inline option ready for branch')
+          await evalJson(`document.getElementById('new-agent-wt-opt-new').click()`)
+          await waitFor(`Boolean(document.getElementById('new-agent-wt-branch-input'))`, 'R3-3 inline worktreeBranch input ready')
+        } else {
+          await evalJson(`document.querySelector('.new-agent-more-toggle')?.click()`)
+          await waitFor(`Boolean(document.getElementById('new-agent-worktree-check')) && (!document.getElementById('new-agent-more-panel') || !document.getElementById('new-agent-more-panel').hidden)`, 'R3-3 worktree checkbox ready for branch')
+          await evalJson(`document.getElementById('new-agent-worktree-check').click()`)
+          await waitFor(`Boolean(document.querySelector('.new-agent-wt-branch input'))`, 'R3-3 worktreeBranch input ready')
+        }
       },
       edit: async () => {
         await evalJson(`(() => {
-          const inp = document.querySelector('.new-agent-wt-branch input');
+          const inp = document.getElementById('new-agent-wt-branch-input') || document.querySelector('.new-agent-wt-branch input');
           Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'feat/x');
           inp.dispatchEvent(new Event('input', { bubbles: true }));
         })()`)
@@ -2723,7 +2756,7 @@ try {
         '.seg [role="tab"]',
         '#new-agent-session-select',
         '.new-agent-dir-box',
-        '.new-agent-label-link',
+        dlg.classList.contains('new-agent-dialog') ? '.new-agent-label-link' : '#new-agent-worktree-trigger',
         '.new-agent-dir-recent',
         '.new-agent-dir-browse',
         '.new-agent-kinds [role="radio"]',
