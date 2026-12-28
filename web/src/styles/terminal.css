@@ -11555,13 +11555,16 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 
 /* Change 07: Decoupled parent/child status pill & collapsible subagent receipts */
 .convo-lineage-decoupled {
-  flex: 0 1 auto; min-width: 0; max-width: 280px;
+  flex: 0 1 auto; min-width: 0; max-width: min(240px, 100%);
   display: inline-flex; align-items: center; gap: 6px;
   height: 22px; padding: 0 8px;
   border: 1px solid var(--term-line); border-radius: 999px;
   background: var(--term-surface); color: var(--term-fg-2);
   font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
   white-space: nowrap; overflow: clip;
+}
+.convo-lineage-bar .convo-lineage-decoupled {
+  flex: 0 0 auto; max-width: min(220px, 100%);
 }
 .convo-lineage-decoupled.is-working {
   border-color: color-mix(in srgb, var(--term-accent-text) 38%, transparent);
@@ -11571,7 +11574,14 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   border-color: color-mix(in srgb, var(--term-warn-text) 45%, transparent);
   color: var(--term-warn-text);
 }
-.convo-lineage-decoupled-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.convo-lineage-decoupled-text {
+  display: block; min-width: 0; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+@media (max-width: 520px) {
+  .convo-lineage-decoupled,
+  .convo-lineage-bar .convo-lineage-decoupled { max-width: 180px; }
+}
 
 .convo-child-receipts {
   margin: 0 12px 6px;
@@ -11595,9 +11605,8 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   background: var(--term-surface); border: 1px solid var(--term-line);
   color: var(--term-fg-2); font-variant-numeric: tabular-nums;
 }
-.convo-child-receipts-meta {
-  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  margin-left: auto; color: var(--term-fg-3); font-weight: 400;
+.convo-child-receipts-action {
+  flex: none; margin-left: auto; color: var(--term-fg-3); font-weight: 400; white-space: nowrap;
 }
 .convo-child-receipts-list {
   display: flex; flex-direction: column;

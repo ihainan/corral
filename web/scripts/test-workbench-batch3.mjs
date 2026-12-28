@@ -143,6 +143,41 @@ const diffViewed = await import(transpileDataUrl(diffViewedSrc))
   assert.equal(receipts[2].fallbackKind, 'done')
   assert.equal(receipts[3].summary, 'All green.')
   assert.equal(receipts[3].fromCache, true)
+
+  // Hostname / directory / brand-name noise stripping in child.where fallback
+  assert.equal(
+    childReceipts.cleanChildWhereFallback('gpu-node-01', { hostName: 'gpu-node-01', cwd: '/srv/Corral', title: '视觉检查' }),
+    '',
+    'pure hostname in where is stripped completely',
+  )
+  assert.equal(
+    childReceipts.cleanChildWhereFallback('gpu-node-01 · Corral · Claude Code', {
+      hostName: 'gpu-node-01',
+      cwd: '/srv/Corral',
+      title: '视觉检查',
+      program: 'claude',
+    }),
+    '',
+    'hostname + dir basename + agent brand are all stripped',
+  )
+  assert.equal(
+    childReceipts.cleanChildWhereFallback('gpu-node-01 · Running API schema migration · Codex', {
+      hostName: 'gpu-node-01',
+      cwd: '/srv/Corral',
+      title: '接口单测',
+      program: 'codex',
+    }),
+    'Running API schema migration',
+    'real task detail survives noise stripping',
+  )
+  const denoisedReceipts = childReceipts.buildChildReceipts([
+    { key: 'w-host', title: '视觉检查', status: 'working', where: 'gpu-node-01', hostName: 'gpu-node-01', cwd: '/srv/Corral', program: 'claude', lineageSource: 'herdr' },
+    { key: 'd-host', title: '接口单测', status: 'done', where: 'gpu-node-01 · Corral · Codex', hostName: 'gpu-node-01', cwd: '/srv/Corral', program: 'codex', lineageSource: 'herdr' },
+  ])
+  assert.equal(denoisedReceipts[0].summary, '', 'working child with only hostname falls back cleanly')
+  assert.equal(denoisedReceipts[0].fallbackKind, 'working')
+  assert.equal(denoisedReceipts[1].summary, '', 'done child with only hostname/dir/brand falls back cleanly')
+  assert.equal(denoisedReceipts[1].fallbackKind, 'done')
 }
 
 // ============================================================================

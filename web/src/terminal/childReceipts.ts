@@ -20,6 +20,9 @@ export interface ChildReceiptInput {
   title: string
   status: string
   where?: string
+  hostName?: string
+  cwd?: string
+  program?: string
   lost?: boolean
   waitKind?: string
   waitSummary?: string
@@ -150,6 +153,64 @@ const RECEIPT_STATUS_RANK: Record<string, number> = {
   idle: 3,
 }
 
+const AGENT_BRAND_NOISE = new Set([
+  'claude',
+  'claude code',
+  'codex',
+  'antigravity',
+  'agy',
+  'opencode',
+  'open code',
+  'devin',
+  'pi',
+])
+
+function basenameOfDir(dir: string | undefined): string {
+  const cleaned = (dir ?? '').trim().replace(/\/+$/, '')
+  if (!cleaned || cleaned === '~' || cleaned === '/') return ''
+  const idx = cleaned.lastIndexOf('/')
+  return idx >= 0 ? cleaned.slice(idx + 1) : cleaned
+}
+
+// Strips metadata noise (host name, directory / basename, agent brand name, or
+// duplicate child title) from `child.where` so raw hostnames like `gpu-node-01`
+// are never printed as if they were a subagent conclusion.
+export function cleanChildWhereFallback(
+  where: string | undefined,
+  ctx?: { hostName?: string; cwd?: string; title?: string; program?: string },
+): string {
+  const raw = (where ?? '').trim()
+  if (!raw) return ''
+  const noise = new Set<string>(AGENT_BRAND_NOISE)
+  const addNoise = (val: string | undefined) => {
+    const s = (val ?? '').trim().toLowerCase()
+    if (s) noise.add(s)
+  }
+  addNoise(ctx?.hostName)
+  addNoise(ctx?.title)
+  addNoise(ctx?.program)
+  const normCwd = (ctx?.cwd ?? '').trim().replace(/\/+$/, '')
+  if (normCwd) {
+    addNoise(normCwd)
+    addNoise(basenameOfDir(normCwd))
+    const tildeTail = normCwd.replace(/^\/(?:home|Users)\/[^/]+/, '~')
+    if (tildeTail !== normCwd) addNoise(tildeTail)
+  }
+
+  const kept: string[] = []
+  for (const part of raw.split(/\s*(?:·|—|\|)\s*/)) {
+    const seg = part.trim()
+    if (!seg) continue
+    const lower = seg.toLowerCase()
+    if (noise.has(lower)) continue
+    if (normCwd && (lower === normCwd.toLowerCase() || lower.replace(/\/+$/, '') === normCwd.toLowerCase())) {
+      continue
+    }
+    kept.push(seg)
+  }
+  return kept.join(' · ')
+}
+
 export function buildChildReceipts(
   children: readonly ChildReceiptInput[],
   maxLen = 140,
@@ -158,7 +219,13 @@ export function buildChildReceipts(
   if (!eligible.length) return []
   const mapped = eligible.map((c, idx) => {
     const cached = c.cachedSummary ? clipReceiptText(c.cachedSummary, maxLen) : ''
-    const where = c.where ? clipReceiptText(c.where, maxLen) : ''
+    const cleanedWhere = cleanChildWhereFallback(c.where, {
+      hostName: c.hostName,
+      cwd: c.cwd,
+      title: c.title,
+      program: c.program,
+    })
+    const where = cleanedWhere ? clipReceiptText(cleanedWhere, maxLen) : ''
     const waitSum = c.waitSummary ? clipReceiptText(c.waitSummary, maxLen) : ''
 
     let summary = ''

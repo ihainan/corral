@@ -637,6 +637,9 @@ export interface ConvoLineageBar {
     key: string
     title: string
     where?: string
+    hostName?: string
+    cwd?: string
+    program?: string
     status: ConvoListRow['status']
     lost?: boolean
     waitKind?: string
@@ -4867,7 +4870,7 @@ export function ConversationView({
             )}
           </DockStripsStack>
         )}
-        {!termShown && childReceipts.length > 0 && (
+        {!termShown && convo.status === 'ready' && childReceipts.length > 0 && (
           <section className={'convo-child-receipts' + (receiptsCollapsed ? ' is-collapsed' : '')} aria-label={t('convo.receipts.title')}>
             <div className="convo-child-receipts-head">
               <button
@@ -4880,9 +4883,9 @@ export function ConversationView({
                 <GitFork size={13} aria-hidden="true" />
                 <span className="convo-child-receipts-title">{t('convo.receipts.title')}</span>
                 <span className="convo-child-receipts-count">{childReceipts.length}</span>
-                {decoupledParentChildLabel && (
-                  <span className="convo-child-receipts-meta">{decoupledParentChildLabel}</span>
-                )}
+                <span className="convo-child-receipts-action">
+                  {t(receiptsCollapsed ? 'convo.receipts.show' : 'convo.receipts.hide')}
+                </span>
               </button>
             </div>
             {!receiptsCollapsed && (
