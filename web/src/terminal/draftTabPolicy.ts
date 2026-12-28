@@ -3,6 +3,8 @@
 // honest first-message launch button copy, and launch_intent recovery UX (M3).
 // Zero runtime imports so pure-Node transpileModule tests can import it directly.
 
+import type { SessionInfo } from '../api'
+
 export type DraftAgentKind = 'claude' | 'codex' | 'devin' | 'opencode' | 'agy'
 export type DraftPermissionMode = 'default' | 'accept-edits' | 'plan' | 'auto'
 export type FirstMessageDeliveryMode = 'composer_draft' | 'direct_send'
@@ -181,8 +183,11 @@ export interface DraftTabSnapshot {
   tabMode: 'new' | 'resume'
   hostId?: number
   sessionId?: string
+  newSessionName?: string
+  userPickedSession?: boolean
   discoveredShellTarget?: PendingDiscoveredShellSnapshot | null
   inSessionTargetIds?: string[]
+  createdSessions?: SessionInfo[]
   dir: string
   kind?: DraftAgentKind
   modelChoice: string
@@ -213,8 +218,11 @@ export function createFreshDraftState(seed?: Partial<DraftTabSnapshot>): DraftTa
     tabMode: seed?.tabMode === 'resume' ? 'resume' : 'new',
     hostId: seed?.hostId,
     sessionId: seed?.sessionId,
+    newSessionName: seed?.newSessionName ?? '',
+    userPickedSession: seed?.userPickedSession,
     discoveredShellTarget: seed?.discoveredShellTarget ?? null,
     inSessionTargetIds: seed?.inSessionTargetIds ? [...seed.inSessionTargetIds] : undefined,
+    createdSessions: seed?.createdSessions ? [...seed.createdSessions] : undefined,
     dir: seed?.dir ?? '',
     kind,
     modelChoice: seed?.modelChoice ?? '',

@@ -413,7 +413,9 @@ export function NewAgentDialog({
   onInstallHerdr?: (host: Host) => void
   onClose: () => void
 }) {
-  const [createdSessions, setCreatedSessions] = useState<SessionInfo[]>([])
+  const [createdSessions, setCreatedSessions] = useState<SessionInfo[]>(() =>
+    initialDraft?.createdSessions ? [...initialDraft.createdSessions] : [],
+  )
   const allSessions = useMemo(() => {
     if (!createdSessions.length) return sessions
     const ids = new Set(sessions.map((s) => s.id))
@@ -421,9 +423,16 @@ export function NewAgentDialog({
   }, [sessions, createdSessions])
   const allSessionsRef = useRef(allSessions)
   allSessionsRef.current = allSessions
-  const draftHostId = initialHostId ?? initialDraft?.hostId
-  const draftSessionId = initialSessionId ?? initialDraft?.sessionId
-  const draftKind = initialKind ?? initialDraft?.kind
+  const hasDraftSessionOverride = Boolean(
+    initialDraft?.userPickedSession ||
+      (initialDraft?.sessionId && initialDraft.sessionId !== initialSessionId) ||
+      initialDraft?.discoveredShellTarget,
+  )
+  const draftHostId = hasDraftSessionOverride
+    ? (initialDraft?.hostId ?? initialHostId)
+    : (initialHostId ?? initialDraft?.hostId)
+  const draftSessionId = initialDraft?.sessionId || initialSessionId
+  const draftKind = initialDraft?.kind ?? initialKind
   // (Where one may be started: herdr's sessions, and tmux's — locked to parent's herdr session for subagents.)
   const { ready: classifiedHerdrs, pendingState: sessionPendingState } = classifyNewAgentSessions(allSessions, {
     parentSessionId: parent?.sessionId,
@@ -464,11 +473,12 @@ export function NewAgentDialog({
   const [attachingShell, setAttachingShell] = useState(false)
   const attachShellSeqRef = useRef(0)
   const attachShellInFlightRef = useRef<{ key: string; promise: Promise<SessionInfo>; notified: boolean } | null>(null)
+  const attachedShellByOptRef = useRef(new Map<string, SessionInfo>())
   const [waitingPreflight, setWaitingPreflight] = useState(false)
   const waitingPreflightRef = useRef<number | null>(null)
   const preflightWaitSeqRef = useRef(0)
   const [preflightBlockedKind, setPreflightBlockedKind] = useState<Kind | null>(null)
-  const [terminalUserPicked, setTerminalUserPicked] = useState(false)
+  const [terminalUserPicked, setTerminalUserPicked] = useState(() => hasDraftSessionOverride)
   const [installHostId, setInstallHostId] = useState<number>(0)
   const [inlineInstallHost, setInlineInstallHost] = useState<Host | null>(null)
   const refreshDiscoveredShells = () => {
@@ -569,23 +579,28 @@ export function NewAgentDialog({
     [terminalTargetHostObj, allSessions],
   )
   const [sid, setSid] = useState(() => {
-    if (resolvingTerminalSession || terminalSessionNotFound) return ''
+    if (!hasDraftSessionOverride && (resolvingTerminalSession || terminalSessionNotFound)) return ''
     if (!parent && initialDraft?.discoveredShellTarget) {
       const matched = findExistingSessionForDiscoveredShell(herdrs, initialDraft.discoveredShellTarget)
       if (matched) return matched.id
     }
+    if (!parent && hasDraftSessionOverride && initialDraft?.sessionId) {
+      return initialDraft.sessionId
+    }
     const res = resolveInitialAgentSession({
       herdrs,
       parentSessionId: parent?.sessionId,
-      initialHostId: resolvedTerminalHostId ?? draftHostId,
-      initialSessionId: resolvedTerminalSessionId ?? draftSessionId,
+      initialHostId: hasDraftSessionOverride ? draftHostId : (resolvedTerminalHostId ?? draftHostId),
+      initialSessionId: hasDraftSessionOverride ? draftSessionId : (resolvedTerminalSessionId ?? draftSessionId),
       currentSessionId,
       lastUsedSessionId: readLastSession(),
     })
     return res.sid
   })
-  const [newHostId, setNewHostId] = useState<number>(() => resolvedTerminalHostId ?? draftHostId ?? 0)
-  const [newSessionName, setNewSessionName] = useState('')
+  const [newHostId, setNewHostId] = useState<number>(() =>
+    hasDraftSessionOverride ? (draftHostId ?? 0) : (resolvedTerminalHostId ?? draftHostId ?? 0),
+  )
+  const [newSessionName, setNewSessionName] = useState(() => initialDraft?.newSessionName ?? '')
   const [newSessionNameErr, setNewSessionNameErr] = useState('')
   const [creatingSession, setCreatingSession] = useState(false)
   const submittingRef = useRef(false)
@@ -647,6 +662,15 @@ export function NewAgentDialog({
   })
   const attachDiscoveredShellSession = (sh: DiscoveredShell): Promise<SessionInfo> => {
     const optVal = discoveredShellOptionValue(sh)
+    const cachedAttached = attachedShellByOptRef.current.get(optVal)
+    if (cachedAttached) {
+      return Promise.resolve(cachedAttached)
+    }
+    const alreadyLive = findExistingSessionForDiscoveredShell(allSessionsRef.current, sh)
+    if (alreadyLive) {
+      attachedShellByOptRef.current.set(optVal, alreadyLive)
+      return Promise.resolve(alreadyLive)
+    }
     const existingFlight = attachShellInFlightRef.current
     if (existingFlight && existingFlight.key === optVal) {
       return existingFlight.promise
@@ -665,6 +689,7 @@ export function NewAgentDialog({
       if ('choose' in res) {
         throw new ApiError(0, 'start_failed', 'unexpected session picker response')
       }
+      attachedShellByOptRef.current.set(optVal, res)
       if (!flight.notified) {
         flight.notified = true
         onSessionCreated?.(res)
@@ -1508,6 +1533,8 @@ export function NewAgentDialog({
       tabMode: tab,
       hostId: activeHostId > 0 ? activeHostId : undefined,
       sessionId: sid || undefined,
+      newSessionName: newSessionName || undefined,
+      userPickedSession: terminalUserPicked || undefined,
       discoveredShellTarget: pendingShell
         ? {
             host_id: pendingShell.host_id,
@@ -1519,6 +1546,7 @@ export function NewAgentDialog({
           }
         : null,
       inSessionTargetIds: inSessionTargetIds.length > 0 ? inSessionTargetIds : undefined,
+      createdSessions: createdSessions.length > 0 ? createdSessions : undefined,
       dir,
       kind,
       modelChoice,
@@ -1542,9 +1570,12 @@ export function NewAgentDialog({
     tab,
     activeHostId,
     sid,
+    newSessionName,
+    terminalUserPicked,
     selectedDiscoveredShell,
     savedDiscoveredTarget,
     inSessionTargetIds,
+    createdSessions,
     dir,
     kind,
     modelChoice,

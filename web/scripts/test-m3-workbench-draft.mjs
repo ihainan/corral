@@ -509,11 +509,12 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
   }
 
   // R3-04: Remounting a Draft Tab hydrates hostId/sessionId/kind from initialDraft
+  // (preferring saved user-picked draft overrides over initial ask props)
   // and immediately resets high-risk permission if resolved host/dir/kind differs from saved draft
   {
-    assert.match(newAgentSrc, /const draftHostId = initialHostId \?\? initialDraft\?\.hostId/, 'R3-04: hydrate hostId from initialDraft')
-    assert.match(newAgentSrc, /const draftSessionId = initialSessionId \?\? initialDraft\?\.sessionId/, 'R3-04: hydrate sessionId from initialDraft')
-    assert.match(newAgentSrc, /const draftKind = initialKind \?\? initialDraft\?\.kind/, 'R3-04: hydrate kind from initialDraft')
+    assert.match(newAgentSrc, /const draftHostId = hasDraftSessionOverride[\s\S]*?initialDraft\?\.hostId/, 'R3-04: hydrate hostId from initialDraft')
+    assert.match(newAgentSrc, /const draftSessionId = initialDraft\?\.sessionId \|\| initialSessionId/, 'R3-04: hydrate sessionId from initialDraft first')
+    assert.match(newAgentSrc, /const draftKind = initialDraft\?\.kind \?\? initialKind/, 'R3-04: hydrate kind from initialDraft first')
     assert.match(
       newAgentSrc,
       /const prevPermCtxRef = useRef\(\{\s*hostId:\s*initialDraft\?\.hostId \?\? activeHostId,\s*dir:\s*initialDraft\?\.dir \?\? dir,\s*worktree:\s*initialDraft\?\.worktree \?\? worktree,\s*kind:\s*initialDraft\?\.kind \?\? kind,\s*\}\)/,
@@ -891,6 +892,125 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
       listedSocket: '/tmp/tmux-1000/other',
     })
     assert.equal(missOtherCustom, undefined, 'P2-01: unmatched custom socket must not match default or another custom socket')
+  }
+
+  // ============================================================================
+  // 7. codex-review r2 polish (P1-04, P1-02 sub-cases A/B, P1-01 residual P2)
+  // ============================================================================
+  {
+    // P1-04: Exact tmux session_id disambiguation — when both sides have tmux
+    // session_id ($2 vs $3), unequal IDs MUST NOT match even with same session_name!
+    const oldTmuxSess = {
+      id: 's-old',
+      host_id: 1,
+      persistence: 'tmux',
+      mux_session: 'work',
+      tmux_session_id: '$2',
+      tmux_socket: '/tmp/tmux-1000/default',
+    }
+    const recreatedShell = {
+      host_id: 1,
+      host_name: 'box',
+      mux_kind: 'tmux',
+      session_name: 'work',
+      session_id: '$3',
+      socket_path: '/tmp/tmux-1000/default',
+    }
+    assert.equal(
+      newAgentPol.findExistingSessionForDiscoveredShell([oldTmuxSess], recreatedShell),
+      undefined,
+      'P1-04: tmux $2 vs $3 with identical session_name must NOT cross-match',
+    )
+    const keptRecreated = newAgentPol.filterAttachableDiscoveredShells([recreatedShell], [oldTmuxSess])
+    assert.equal(keptRecreated.length, 1, 'P1-04: recreated tmux $3 must remain listed as attachable')
+    // When one side lacks session_id, fallback to session_name still works:
+    const namelessIdSess = { id: 's-noid', host_id: 1, persistence: 'tmux', mux_session: 'work', tmux_socket: '' }
+    assert.equal(
+      newAgentPol.findExistingSessionForDiscoveredShell([namelessIdSess], recreatedShell)?.id,
+      's-noid',
+      'P1-04: fallback to session_name still applies when one side lacks session_id',
+    )
+
+    // P1-02 Sub-case A: Terminal-origin draft where user switched session A -> B
+    // prioritizes initialDraft.sessionId / userPickedSession over stale ask props.
+    const snapWithOverride = draftPolicy.createFreshDraftState({
+      hostId: 2,
+      sessionId: 's-B',
+      userPickedSession: true,
+      createdSessions: [{ id: 's-B', host_id: 2, host_name: 'h2', state: 'running', created_at: 1, viewers: 0, cols: 120, rows: 36, title: '', persistence: 'tmux', mux_session: 'work' }],
+    })
+    assert.equal(snapWithOverride.userPickedSession, true)
+    assert.equal(snapWithOverride.createdSessions?.length, 1)
+    assert.match(
+      newAgentSrc,
+      /const hasDraftSessionOverride = Boolean\(\s*initialDraft\?\.userPickedSession \|\|\s*\(initialDraft\?\.sessionId && initialDraft\.sessionId !== initialSessionId\) \|\|\s*initialDraft\?\.discoveredShellTarget,\s*\)/,
+      'P1-02 Sub-case A: hasDraftSessionOverride must detect user-changed draft session over terminal ask props',
+    )
+    assert.match(
+      newAgentSrc,
+      /const \[terminalUserPicked, setTerminalUserPicked\] = useState\(\(\) => hasDraftSessionOverride\)/,
+      'P1-02 Sub-case A: terminalUserPicked must initialize from hasDraftSessionOverride so terminal effect does not revert sid',
+    )
+    // P1-02 Sub-case B: createdSessions persists in DraftTabSnapshot and hydrates on remount
+    assert.match(
+      newAgentSrc,
+      /const \[createdSessions, setCreatedSessions\] = useState<SessionInfo\[\]>\(\(\) =>\s*initialDraft\?\.createdSessions \? \[\.\.\.initialDraft\.createdSessions\] : \[\],\s*\)/,
+      'P1-02 Sub-case B: createdSessions must hydrate from initialDraft.createdSessions on remount',
+    )
+    assert.match(
+      newAgentSrc,
+      /createdSessions: createdSessions\.length > 0 \? createdSessions : undefined/,
+      'P1-02 Sub-case B: onDraftChange must persist createdSessions',
+    )
+
+    // P1-01 Residual P2: attachDiscoveredShellSession caches resolved SessionInfo
+    // in attachedShellByOptRef and checks allSessionsRef so a completed eager attach
+    // during preflight/launch-intents never triggers a second POST /api/sessions.
+    assert.match(
+      newAgentSrc,
+      /const attachedShellByOptRef = useRef\(new Map<string, SessionInfo>\(\)\)/,
+      'P1-01 P2: attachDiscoveredShellSession must cache resolved SessionInfo by optVal',
+    )
+    assert.match(
+      newAgentSrc,
+      /const cachedAttached = attachedShellByOptRef\.current\.get\(optVal\)\s*if \(cachedAttached\) \{\s*return Promise\.resolve\(cachedAttached\)\s*\}\s*const alreadyLive = findExistingSessionForDiscoveredShell\(allSessionsRef\.current, sh\)/,
+      'P1-01 P2: attachDiscoveredShellSession must reuse cached or live attached session before issuing POST /api/sessions',
+    )
+
+    // r3 P1-02 refinement: __corral_new_herdr__ / __corral_new_tmux__ + newSessionName
+    // and temporarily unavailable user-picked sessionId survive draft remount
+    // without falling back to resolveInitialAgentSession (A/C).
+    const newHerdrDraft = draftPolicy.createFreshDraftState({
+      hostId: 2,
+      sessionId: '__corral_new_herdr__',
+      newSessionName: 'feature-x',
+      userPickedSession: true,
+    })
+    assert.equal(newHerdrDraft.sessionId, '__corral_new_herdr__')
+    assert.equal(newHerdrDraft.newSessionName, 'feature-x')
+    assert.equal(newHerdrDraft.userPickedSession, true)
+    const reconnectingDraft = draftPolicy.createFreshDraftState({
+      hostId: 2,
+      sessionId: 's-reconnecting-B',
+      userPickedSession: true,
+    })
+    assert.equal(reconnectingDraft.sessionId, 's-reconnecting-B')
+    assert.equal(draftPolicy.createFreshDraftState().newSessionName, '')
+    assert.match(
+      newAgentSrc,
+      /if \(!parent && hasDraftSessionOverride && initialDraft\?\.sessionId\) \{\s*return initialDraft\.sessionId\s*\}/,
+      'r3 P1-02: sid useState must directly preserve user-overridden initialDraft.sessionId (including __corral_new_* and temporarily reconnecting sessions)',
+    )
+    assert.match(
+      newAgentSrc,
+      /const \[newSessionName, setNewSessionName\] = useState\(\(\) => initialDraft\?\.newSessionName \?\? ''\)/,
+      'r3 P1-02: newSessionName must hydrate from initialDraft.newSessionName on remount',
+    )
+    assert.match(
+      newAgentSrc,
+      /newSessionName: newSessionName \|\| undefined/,
+      'r3 P1-02: onDraftChange must persist newSessionName',
+    )
   }
 }
 

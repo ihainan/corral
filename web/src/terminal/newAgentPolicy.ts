@@ -2533,7 +2533,7 @@ function existingSessionMatchesDiscoveredShell(
   if (sSock !== shSock) return false
   const sTmuxId = (s.tmux_session_id || metaTmux?.session_id || '').trim()
   const shTmuxId = (sh.session_id || '').trim()
-  if (shTmuxId && sTmuxId && shTmuxId === sTmuxId) return true
+  if (shTmuxId && sTmuxId) return shTmuxId === sTmuxId
   return !!sh.session_name && (s.mux_session ?? '') === sh.session_name
 }
 
