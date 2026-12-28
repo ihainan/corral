@@ -3958,17 +3958,19 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       {plainBanner.show && plainBanner.item && info && (
         <div className={'term-plain-hint' + (plainInstallOpen && plainBanner.item.action === 'install_mux' ? ' is-open' : '')} role="region" aria-label={t('term.plainHint.region')}>
           <div className="term-plain-hint-row">
-            <p className="term-plain-hint-text">{t(plainBanner.item.descKey)}</p>
+            <p className="term-plain-hint-text" title={t(plainBanner.item.descKey)}>{t(plainBanner.item.descKey)}</p>
             <div className="term-plain-hint-acts">
               {plainBanner.item.action === 'install_mux' && (
                 <>
-                  <button
-                    type="button"
-                    className="term-plain-hint-toggle"
-                    onClick={() => setHerdrInstallOpen(true)}
-                  >
-                    <span>{t('herdrInstall.btn')}</span>
-                  </button>
+                  {!plainInstallOpen && (
+                    <button
+                      type="button"
+                      className="term-plain-hint-toggle"
+                      onClick={() => setHerdrInstallOpen(true)}
+                    >
+                      <span>{t('herdrInstall.btn')}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="term-plain-hint-toggle"

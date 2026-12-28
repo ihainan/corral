@@ -86,10 +86,8 @@ export function ColdStartHostCard({
   const [passFocused, setPassFocused] = useState(false)
   const [credentialId, setCredentialId] = useState<number | null>(null)
   const [keys, setKeys] = useState<KeyCred[]>([])
-  const [keysLoaded, setKeysLoaded] = useState(false)
 
   // Inline local private key import & Ed25519 generation state
-  const [importOpen, setImportOpen] = useState(false)
   const [importName, setImportName] = useState('')
   const [importFileName, setImportFileName] = useState('')
   const [importPem, setImportPem] = useState('')
@@ -156,8 +154,8 @@ export function ColdStartHostCard({
   }, [auth])
 
   useEffect(() => {
-    if (!(auth === 'key' && importOpen && importPem)) setImportPassFocused(false)
-  }, [auth, importOpen, importPem])
+    if (!(auth === 'key' && importPem)) setImportPassFocused(false)
+  }, [auth, importPem])
 
   useEffect(() => {
     if (busy) {
@@ -200,7 +198,6 @@ export function ColdStartHostCard({
               merged.push(k)
             }
           }
-          if (merged.length === 0) setImportOpen(true)
           return merged
         })
         if (list.length > 0) {
@@ -208,9 +205,6 @@ export function ColdStartHostCard({
         }
       })
       .catch(() => {})
-      .finally(() => {
-        if (alive) setKeysLoaded(true)
-      })
     return () => {
       alive = false
     }
@@ -359,7 +353,6 @@ export function ColdStartHostCard({
 
   const handleGenerateKey = async () => {
     if (busy || generatingKey) return
-    setImportOpen(false)
     clearImportState()
     setGeneratingKey(true)
     setErrors((prev) => ({ ...prev, credential_id: '', '': '' }))
@@ -513,7 +506,7 @@ export function ColdStartHostCard({
     e.preventDefault()
     if (busy || generatingKey || readingKeyFile) return
     const a = applySmartParse(address)
-    const hasPendingImport = auth === 'key' && importOpen && !readingKeyFile && importPem.trim().length > 0
+    const hasPendingImport = auth === 'key' && !readingKeyFile && importPem.trim().length > 0
     const found = hostFormErrors({
       name: a.address,
       address: a.address,
@@ -549,7 +542,6 @@ export function ColdStartHostCard({
         resolvedCredId = created.id
         setKeys((prev) => [created, ...prev.filter((k) => k.id !== created.id)])
         setCredentialId(created.id)
-        setImportOpen(false)
         clearImportState()
       } catch (err) {
         setBusy(false)
@@ -570,13 +562,13 @@ export function ColdStartHostCard({
     await runCheckAndSave(body)
   }
 
-  const showImportZone = auth === 'key' && importOpen
+  const hasPendingImportFile = auth === 'key' && Boolean(readingKeyFile || importPem || importErr)
   const coldMascotMood: MascotMood =
     auth === 'password' && passFocused
       ? showPassword
         ? 'peek'
         : 'cover'
-      : showImportZone && importPassFocused
+      : auth === 'key' && importPem && importPassFocused
         ? showImportPass
           ? 'peek'
           : 'cover'
@@ -588,42 +580,16 @@ export function ColdStartHostCard({
         <CorralMascot variant="perch" mood={coldMascotMood} height={54} />
       </div>
       <section className="cold-start-card" aria-label={t('workbench.coldStart.title')}>
-        <div className="cold-start-shell">
-          <aside className="cold-start-rail" aria-label={t('workbench.coldStart.guideTitle')}>
-            <div className="cold-start-rail-head">
-              <Server size={16} aria-hidden="true" />
-              <span>{t('workbench.coldStart.guideTitle')}</span>
-            </div>
-            <ol className="cold-start-steps">
-              <li className="cold-start-step">
-                <span className="cold-start-step-num" aria-hidden="true">1</span>
-                <div className="cold-start-step-body">
-                  <div className="cold-start-step-title">{t('workbench.coldStart.step1')}</div>
-                  <div className="cold-start-step-desc">{t('workbench.coldStart.step1Desc')}</div>
-                </div>
-              </li>
-              <li className="cold-start-step">
-                <span className="cold-start-step-num" aria-hidden="true">2</span>
-                <div className="cold-start-step-body">
-                  <div className="cold-start-step-title">{t('workbench.coldStart.step2')}</div>
-                  <div className="cold-start-step-desc">{t('workbench.coldStart.step2Desc')}</div>
-                </div>
-              </li>
-              <li className="cold-start-step">
-                <span className="cold-start-step-num" aria-hidden="true">3</span>
-                <div className="cold-start-step-body">
-                  <div className="cold-start-step-title">{t('workbench.coldStart.step3')}</div>
-                  <div className="cold-start-step-desc">{t('workbench.coldStart.step3Desc')}</div>
-                </div>
-              </li>
-            </ol>
-          </aside>
-
         <div className="cold-start-main">
           <div className="cold-start-head">
-            <h2>{t('workbench.coldStart.title')}</h2>
+            <div className="cold-start-head-icon">
+              <Server size={16} aria-hidden="true" />
+            </div>
+            <div className="cold-start-head-copy">
+              <h2>{t('workbench.coldStart.title')}</h2>
+              <p className="hint cold-start-sub">{t('workbench.coldStart.sub')}</p>
+            </div>
           </div>
-          <p className="hint cold-start-sub">{t('workbench.coldStart.sub')}</p>
 
           <form className="form cold-start-form" onSubmit={handleSubmit} noValidate>
             <div className="cold-start-addr-row">
@@ -715,7 +681,6 @@ export function ColdStartHostCard({
                   onClick={() => {
                     setMethod('auto_key')
                     setShowPassword(false)
-                    setImportOpen(false)
                     clearImportState()
                     setErrors({})
                   }}
@@ -731,7 +696,6 @@ export function ColdStartHostCard({
                   onClick={() => {
                     setMethod('key')
                     setShowPassword(false)
-                    if (keysLoaded && keys.length === 0) setImportOpen(true)
                     setErrors({})
                   }}
                 >
@@ -747,7 +711,6 @@ export function ColdStartHostCard({
                   onClick={() => {
                     setMethod('save_password')
                     setShowPassword(false)
-                    setImportOpen(false)
                     clearImportState()
                     setErrors({})
                   }}
@@ -799,176 +762,233 @@ export function ColdStartHostCard({
                 </div>
               </Field>
             ) : (
-              <div className="field cold-start-key-block">
-                <div className="cold-start-key-head">
-                  <label htmlFor="cs-key">{t('host.key')}</label>
-                  <div className="cold-start-key-acts">
-                    <button
-                      type="button"
-                      className={'btn btn-sm' + (importOpen ? ' is-active' : '')}
-                      disabled={busy || generatingKey}
-                      onClick={() => {
-                        if (importOpen) {
-                          setImportOpen(false)
-                          clearImportState()
-                        } else {
-                          setImportOpen(true)
-                          setImportErr('')
-                        }
-                      }}
-                    >
-                      <Upload size={13} aria-hidden="true" />
-                      <span>{t('host.keyImportFile')}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={busy || generatingKey}
-                      onClick={() => void handleGenerateKey()}
-                    >
-                      <KeyRound size={13} aria-hidden="true" />
-                      <span>{t('host.keyGenerateNew')}</span>
-                    </button>
-                  </div>
-                </div>
+              <div
+                className={'field cold-start-key-block' + (importOver ? ' is-over' : '')}
+                onDragOver={(e) => {
+                  if (![...e.dataTransfer.types].includes('Files')) return
+                  e.preventDefault()
+                  setImportOver(true)
+                }}
+                onDragLeave={(e) => {
+                  if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+                  setImportOver(false)
+                }}
+                onDrop={handleDropKey}
+              >
+                <input
+                  ref={keyFileInputRef}
+                  type="file"
+                  hidden
+                  onChange={(e) => {
+                    readPrivateKeyFile(e.target.files?.[0])
+                    e.target.value = ''
+                  }}
+                />
 
-                {keys.length > 0 && (
-                  <select
-                    id="cs-key"
-                    className="select"
-                    value={credentialId ?? ''}
-                    disabled={busy}
-                    onChange={(e) => {
-                      const nextId = e.target.value ? Number(e.target.value) : null
-                      setCredentialId(nextId)
-                      if (nextId !== null && importOpen) {
-                        setImportOpen(false)
-                        clearImportState()
-                      }
-                      setErrors((prev) => ({ ...prev, credential_id: '', '': '' }))
-                    }}
-                  >
-                    <option value="">—</option>
-                    {keys.map((k) => (
-                      <option key={k.id} value={k.id}>
-                        {formatKeyOptionLabel(k, keys)}
-                      </option>
-                    ))}
-                  </select>
-                )}
-
-                {generatedKey && (
-                  <div className="cold-start-pubkey-box" role="status">
-                    <div className="cold-start-pubkey-top">
-                      <span>{t('host.keyGeneratedHint')}</span>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => {
-                          void copyText(generatedKey.public_key).then((ok) => {
-                            if (ok) {
-                              setCopiedPubKey(true)
-                              toast(t('common.copied'))
-                              window.setTimeout(() => setCopiedPubKey(false), 1600)
-                            }
-                          })
-                        }}
-                      >
-                        {copiedPubKey ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-                        <span>{t('host.copyPubKey')}</span>
-                      </button>
-                    </div>
-                    <code className="cold-start-pubkey-code">{generatedKey.public_key}</code>
-                  </div>
-                )}
-
-                {showImportZone && (
-                  <div
-                    className={'cold-start-import-box' + (importOver ? ' is-over' : '')}
-                    onDragOver={(e) => {
-                      if (![...e.dataTransfer.types].includes('Files')) return
-                      e.preventDefault()
-                      setImportOver(true)
-                    }}
-                    onDragLeave={() => setImportOver(false)}
-                    onDrop={handleDropKey}
-                  >
-                    <div className="cold-start-import-row">
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={busy}
-                        onClick={() => keyFileInputRef.current?.click()}
-                      >
-                        <FileUp size={13} aria-hidden="true" />
-                        <span>{t('host.keyImportFile')}</span>
-                      </button>
-                      <span className="cold-start-import-hint">
-                        {readingKeyFile
-                          ? t('common.loading')
-                          : importFileName
-                            ? t('host.keyFileLoaded', { name: importFileName })
-                            : t('host.keyDropHint')}
-                      </span>
-                      {(importPem || readingKeyFile) && (
+                {keys.length === 0 && !hasPendingImportFile ? (
+                  <>
+                    <span className="field-label">{t('host.key')}</span>
+                    <div className={'cold-start-import-box' + (importOver ? ' is-over' : '')}>
+                      <div className="cold-start-import-actions">
                         <button
                           type="button"
-                          className="icon-btn cold-start-import-clear"
-                          aria-label={t('common.close')}
-                          onClick={clearImportState}
+                          className="btn btn-sm"
+                          disabled={busy || generatingKey}
+                          onClick={() => keyFileInputRef.current?.click()}
                         >
-                          <X size={13} aria-hidden="true" />
+                          <Upload size={13} aria-hidden="true" />
+                          <span>{t('host.keyImportFile')}</span>
                         </button>
-                      )}
-                      <input
-                        ref={keyFileInputRef}
-                        type="file"
-                        hidden
-                        onChange={(e) => {
-                          readPrivateKeyFile(e.target.files?.[0])
-                          e.target.value = ''
-                        }}
-                      />
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy || generatingKey}
+                          onClick={() => void handleGenerateKey()}
+                        >
+                          <KeyRound size={13} aria-hidden="true" />
+                          <span>{t('host.keyGenerateNew')}</span>
+                        </button>
+                      </div>
+                      <span className="cold-start-import-hint">{t('host.keyDropHint')}</span>
                     </div>
-                    {importPem && (
-                      <div className="cold-start-import-fields">
-                        <input
-                          type="text"
-                          className="input"
-                          value={importName}
-                          placeholder={t('keys.namePlaceholder')}
-                          disabled={busy}
-                          onChange={(e) => setImportName(e.target.value)}
-                        />
-                        <div className="cold-start-pass-wrap">
-                          <input
-                            id="cs-key-pass"
-                            type={showImportPass ? 'text' : 'password'}
-                            className="input cold-start-pass-input"
-                            autoComplete="off"
-                            value={importPassphrase}
-                            placeholder={t('keys.passphrase')}
-                            disabled={busy}
-                            onFocus={() => setImportPassFocused(true)}
-                            onBlur={() => setImportPassFocused(false)}
-                            onChange={(e) => setImportPassphrase(e.target.value)}
-                          />
+                  </>
+                ) : !hasPendingImportFile ? (
+                  <>
+                    <div className="cold-start-key-head">
+                      <label htmlFor="cs-key">{t('host.key')}</label>
+                      <div className="cold-start-key-acts">
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy || generatingKey}
+                          onClick={() => keyFileInputRef.current?.click()}
+                        >
+                          <Upload size={13} aria-hidden="true" />
+                          <span>{t('host.keyImportFile')}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy || generatingKey}
+                          onClick={() => void handleGenerateKey()}
+                        >
+                          <KeyRound size={13} aria-hidden="true" />
+                          <span>{t('host.keyGenerateNew')}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <select
+                      id="cs-key"
+                      className="select"
+                      value={credentialId ?? ''}
+                      disabled={busy}
+                      onChange={(e) => {
+                        const nextId = e.target.value ? Number(e.target.value) : null
+                        setCredentialId(nextId)
+                        setErrors((prev) => ({ ...prev, credential_id: '', '': '' }))
+                      }}
+                    >
+                      <option value="">—</option>
+                      {keys.map((k) => (
+                        <option key={k.id} value={k.id}>
+                          {formatKeyOptionLabel(k, keys)}
+                        </option>
+                      ))}
+                    </select>
+
+                    {generatedKey && generatedKey.id === credentialId && (
+                      <div className="cold-start-pubkey-box" role="status">
+                        <div className="cold-start-pubkey-top">
+                          <span>{t('host.keyGeneratedHint')}</span>
                           <button
                             type="button"
-                            className="icon-btn cold-start-pass-eye"
-                            aria-label={t('keys.passphrase')}
-                            aria-pressed={showImportPass}
-                            disabled={busy}
-                            onMouseDown={(e) => e.preventDefault()}
-                            onClick={() => setShowImportPass((v) => !v)}
+                            className="btn btn-sm"
+                            onClick={() => {
+                              void copyText(generatedKey.public_key).then((ok) => {
+                                if (ok) {
+                                  setCopiedPubKey(true)
+                                  toast(t('common.copied'))
+                                  window.setTimeout(() => setCopiedPubKey(false), 1600)
+                                }
+                              })
+                            }}
                           >
-                            {showImportPass ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+                            {copiedPubKey ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                            <span>{t('host.copyPubKey')}</span>
                           </button>
                         </div>
+                        <code className="cold-start-pubkey-code">{generatedKey.public_key}</code>
                       </div>
                     )}
-                    {importErr && <p className="err" role="alert">{importErr}</p>}
-                  </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="cold-start-key-head">
+                      <span className="field-label">{t('host.key')}</span>
+                      <div className="cold-start-key-acts">
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy || generatingKey}
+                          onClick={() => void handleGenerateKey()}
+                        >
+                          <KeyRound size={13} aria-hidden="true" />
+                          <span>{t('host.keyGenerateNew')}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className={'cold-start-import-box' + (importOver ? ' is-over' : '')}>
+                      {importPem ? (
+                        <>
+                          <div className="cold-start-import-row">
+                            <div className="cold-start-file-meta">
+                              <FileUp size={14} aria-hidden="true" />
+                              <span className="cold-start-file-name" title={importFileName}>{importFileName}</span>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={busy}
+                              onClick={() => keyFileInputRef.current?.click()}
+                            >
+                              {t('keys.replaceFile')}
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn cold-start-import-clear"
+                              aria-label={t('common.close')}
+                              disabled={busy}
+                              onClick={clearImportState}
+                            >
+                              <X size={13} aria-hidden="true" />
+                            </button>
+                          </div>
+                          <div className="cold-start-import-fields">
+                            <input
+                              type="text"
+                              className="input"
+                              value={importName}
+                              placeholder={t('keys.namePlaceholder')}
+                              disabled={busy}
+                              onChange={(e) => setImportName(e.target.value)}
+                            />
+                            <div className="cold-start-pass-wrap">
+                              <input
+                                id="cs-key-pass"
+                                type={showImportPass ? 'text' : 'password'}
+                                className="input cold-start-pass-input"
+                                autoComplete="off"
+                                value={importPassphrase}
+                                placeholder={t('keys.passphrase')}
+                                disabled={busy}
+                                onFocus={() => setImportPassFocused(true)}
+                                onBlur={() => setImportPassFocused(false)}
+                                onChange={(e) => setImportPassphrase(e.target.value)}
+                              />
+                              <button
+                                type="button"
+                                className="icon-btn cold-start-pass-eye"
+                                aria-label={t('keys.passphrase')}
+                                aria-pressed={showImportPass}
+                                disabled={busy}
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => setShowImportPass((v) => !v)}
+                              >
+                                {showImportPass ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+                              </button>
+                            </div>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="cold-start-import-row">
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={busy || readingKeyFile}
+                            onClick={() => keyFileInputRef.current?.click()}
+                          >
+                            <FileUp size={13} aria-hidden="true" />
+                            <span>{t('host.keyImportFile')}</span>
+                          </button>
+                          <span className="cold-start-import-hint">
+                            {readingKeyFile ? t('common.loading') : t('host.keyDropHint')}
+                          </span>
+                          <button
+                            type="button"
+                            className="icon-btn cold-start-import-clear"
+                            aria-label={t('common.close')}
+                            disabled={busy}
+                            onClick={clearImportState}
+                          >
+                            <X size={13} aria-hidden="true" />
+                          </button>
+                        </div>
+                      )}
+                      {importErr && <p className="err" role="alert">{importErr}</p>}
+                    </div>
+                  </>
                 )}
 
                 {errors.credential_id && <p className="err" role="alert">{errors.credential_id}</p>}
@@ -984,7 +1004,6 @@ export function ColdStartHostCard({
             </div>
           </form>
         </div>
-      </div>
 
       {hostKeyPrompt && (
         <HostKeyDialog

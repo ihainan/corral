@@ -363,6 +363,7 @@ export function OpenPicker(props: {
               onClick={toggleNameInput}
             >
               {t('picker.setName')}
+              <ChevronDown size={13} className={'pick-name-chev' + (showNameInput ? ' is-open' : '')} aria-hidden="true" />
             </button>
           )}
         </div>

@@ -153,7 +153,7 @@ export function GettingStartedCard({
                 <span className="onboarding-step-num" aria-hidden="true">
                   {step.state === 'done' ? <Check size={13} strokeWidth={2.25} /> : idx + 1}
                 </span>
-                <span className="onboarding-step-title">{t(`onboarding.step.${step.id}.title`)}</span>
+                <span className="onboarding-step-title" title={t(`onboarding.step.${step.id}.title`)}>{t(`onboarding.step.${step.id}.title`)}</span>
               </div>
               <p className="onboarding-step-sub">{t(`onboarding.step.${step.id}.sub`)}</p>
             </li>

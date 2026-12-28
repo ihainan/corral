@@ -8417,7 +8417,7 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 }
 
 /* ==========================================================================
-   02: Cold-Start Dual-Column Workspace & Inline Key Import/Generation
+   02: Cold-Start Single-Column Desktop Card & Inline Key Import/Generation
    ========================================================================== */
 .wb-agent-layout.is-cold-start-root .wb-agent-main {
   background: var(--term-bg);
@@ -8434,7 +8434,7 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 }
 .cold-start-stage {
   position: relative;
-  width: min(780px, 100%);
+  width: min(560px, 100%);
   margin: auto;
 }
 .cold-start-perch {
@@ -8445,6 +8445,9 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   pointer-events: auto;
 }
 @media (min-width: 700px) {
+  .wb-agent-layout.is-cold-start-root .wb-agent-main {
+    background: var(--term-chrome);
+  }
   .cold-start-stage {
     padding-top: 40px;
   }
@@ -8493,74 +8496,9 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   gap: 12px;
   background: var(--term-chrome);
 }
-.cold-start-shell {
-  display: flex;
-  align-items: stretch;
-  min-width: 0;
-}
-.cold-start-rail {
-  width: 220px;
-  flex: none;
-  padding: 20px 16px;
-  background: var(--term-chrome);
-  border-right: 1px solid var(--term-line);
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-.cold-start-rail-head {
-  display: flex;
+.cold-start-card.is-repair .cold-start-head {
   align-items: center;
   gap: 8px;
-  font-size: var(--fs-sub);
-  line-height: var(--lh-sub);
-  font-weight: 600;
-  color: var(--term-fg);
-}
-.cold-start-rail-head svg { flex: none; color: var(--term-accent-text); }
-.cold-start-steps {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-.cold-start-step {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-}
-.cold-start-step-num {
-  flex: none;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: var(--term-seg-track);
-  color: var(--term-fg-2);
-  font-size: var(--fs-note);
-  line-height: var(--lh-note);
-  font-weight: 600;
-  display: grid;
-  place-items: center;
-  font-variant-numeric: tabular-nums;
-}
-.cold-start-step-body {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.cold-start-step-title {
-  font-size: var(--fs-sub);
-  line-height: var(--lh-sub);
-  font-weight: 600;
-  color: var(--term-fg);
-}
-.cold-start-step-desc {
-  font-size: var(--fs-note);
-  line-height: var(--lh-note);
-  color: var(--term-fg-3);
 }
 .cold-start-main {
   flex: 1 1 auto;
@@ -8568,13 +8506,30 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   padding: 20px 24px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 14px;
 }
 .cold-start-head {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  align-items: flex-start;
+  gap: 12px;
   color: var(--term-fg);
+}
+.cold-start-head-icon {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r);
+  border: 1px solid var(--term-line);
+  background: var(--term-chrome);
+  color: var(--term-accent-text);
+}
+.cold-start-head-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
 .cold-start-head h2 {
   margin: 0;
@@ -8583,7 +8538,7 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   font-weight: 600;
 }
 .cold-start-sub {
-  margin: 0 0 4px;
+  margin: 0;
 }
 .cold-start-form {
   display: flex;
@@ -8702,6 +8657,10 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   flex-direction: column;
   gap: 8px;
 }
+.cold-start-key-block.is-over .select {
+  border-color: var(--term-accent-text);
+  background: var(--term-accent-soft);
+}
 .cold-start-key-head {
   display: flex;
   flex-wrap: wrap;
@@ -8759,11 +8718,39 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   border-color: var(--term-accent-text);
   background: var(--term-accent-soft);
 }
+.cold-start-import-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
 .cold-start-import-row {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+.cold-start-file-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--term-fg);
+}
+.cold-start-file-meta svg {
+  flex: none;
+  color: var(--term-accent-text);
+}
+.cold-start-file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--term-fg);
 }
 .cold-start-import-hint {
   flex: 1 1 auto;
@@ -8771,9 +8758,6 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   font-size: var(--fs-note);
   line-height: var(--lh-note);
   color: var(--term-fg-2);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .cold-start-import-clear {
   flex: none;
@@ -8789,6 +8773,7 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 10px;
   padding-top: 4px;
 }
@@ -8839,21 +8824,6 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
     justify-content: flex-start;
     padding: 12px 12px 24px;
   }
-  .cold-start-shell {
-    flex-direction: column;
-  }
-  .cold-start-rail {
-    width: 100%;
-    border-right: 0;
-    border-bottom: 1px solid var(--term-line);
-    padding: 12px 16px;
-    gap: 10px;
-  }
-  .cold-start-steps {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
-  }
   .cold-start-main {
     padding: 16px;
   }
@@ -8877,15 +8847,18 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
     border-radius: 0;
     box-shadow: none;
   }
-  .cold-start-steps {
-    display: none;
-  }
   .cold-start-import-fields {
     grid-template-columns: minmax(0, 1fr);
   }
   .cold-start-auth-seg {
     display: flex;
     align-items: stretch;
+  }
+}
+@media (max-width: 599.98px) {
+  .cold-start-actions .btn-primary {
+    width: 100%;
+    justify-content: center;
   }
 }
 

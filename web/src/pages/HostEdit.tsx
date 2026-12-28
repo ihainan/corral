@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react'
-import { CheckCircle2, ChevronRight, FileUp, KeyRound, PlugZap, TriangleAlert, Upload } from 'lucide-react'
+import { CheckCircle2, ChevronRight, Import, KeyRound, PlugZap, TriangleAlert, Upload } from 'lucide-react'
 import { api, ApiError, authGen, errorText, isActiveSessionState, onAuthChange, type Host, type HostCapabilities, type HostDiagnostics, type KeyCred, type SessionInfo } from '../api'
 import { registerDraftCheck } from '../leaveGuard'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
@@ -1250,8 +1250,8 @@ export function HostEditPage({ id }: { id?: number }) {
                   setImporting(true)
                 }}
               >
-                <FileUp size={15} />
-                {t('host.keyImportFile')}
+                <Import size={15} />
+                {t('keys.import')}
               </button>
             </div>
             {selectedKey && (
