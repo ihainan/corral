@@ -5495,6 +5495,34 @@ export function NewAgentDialog({
       )}
     </>
   )
+  const draftModeTabs = (
+    <div className="seg new-agent-draft-seg" role="tablist" aria-label={t('newAgent.title')}>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={tab === 'new'}
+        aria-pressed={tab === 'new'}
+        onClick={() => {
+          cancelPendingStart()
+          setTab('new')
+        }}
+      >
+        {t('newAgent.tab.new')}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={tab === 'resume'}
+        aria-pressed={tab === 'resume'}
+        onClick={() => {
+          cancelPendingStart()
+          setTab('resume')
+        }}
+      >
+        {t('newAgent.tab.resume')}
+      </button>
+    </div>
+  )
   const formNode = (
       <form ref={formRef} className={'new-agent' + (isHistoryTab ? ' is-history' : '') + (mode === 'tab' ? ' is-draft-tab' : '')} data-hosts-loaded={hostsLoaded ? '1' : '0'} onSubmit={submit} onKeyDown={onFormKeyDown}>
         {parent && (
@@ -5504,8 +5532,8 @@ export function NewAgentDialog({
           </p>
         )}
         {mode === 'tab' && !parent ? (
-          <div className="new-agent-draft-subbar">
-            <div className="new-agent-draft-subbar-inner">
+          isHistoryTab ? (
+            <div className="new-agent-draft-subbar">
               {showNarrowPreview ? (
                 <div className="new-agent-draft-back-row">
                   <button
@@ -5519,35 +5547,10 @@ export function NewAgentDialog({
                   <span className="new-agent-draft-back-title">{t('newAgent.history.previewTitle')}</span>
                 </div>
               ) : (
-                <div className="seg new-agent-draft-seg" role="tablist" aria-label={t('newAgent.title')}>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === 'new'}
-                    aria-pressed={tab === 'new'}
-                    onClick={() => {
-                      cancelPendingStart()
-                      setTab('new')
-                    }}
-                  >
-                    {t('newAgent.tab.new')}
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === 'resume'}
-                    aria-pressed={tab === 'resume'}
-                    onClick={() => {
-                      cancelPendingStart()
-                      setTab('resume')
-                    }}
-                  >
-                    {t('newAgent.tab.resume')}
-                  </button>
-                </div>
+                draftModeTabs
               )}
             </div>
-          </div>
+          ) : null
         ) : isHistoryTab ? (
           <div className={'hist-head' + (showNarrowPreview ? ' is-preview' : '')}>
             {showNarrowPreview ? (
@@ -5661,6 +5664,7 @@ export function NewAgentDialog({
           mode === 'tab' && !parent ? (
             <div className="new-agent-draft-body">
               <div className="new-agent-draft-center">
+                <div className="new-agent-draft-head">{draftModeTabs}</div>
                 <div className="new-agent-draft-ctx">
                   <div className="new-agent-draft-ctx-host">{sessionTargetField}</div>
                   <div className="new-agent-draft-ctx-dir">{dirField}</div>
