@@ -12,6 +12,19 @@ export const LONG_IDLE_AGE_MS = 30 * 60 * 1000 // 30m
 
 export type HostTreeFilter = 'all' | 'needs' | 'outcomes'
 
+export interface HostTreeWorktreeInfo {
+  isLinked: boolean
+  branch?: string
+  mainDir?: string
+  label?: string
+}
+
+export interface TreeBgIndicator {
+  kind: 'running' | 'stale'
+  count: number
+  note: string
+}
+
 export interface HostTreeAgentInput {
   key: string
   hostId: number
@@ -41,6 +54,9 @@ export interface HostTreeAgentInput {
   isOutcomeUnread?: boolean
   bg?: 'running' | 'stale'
   cmdsCount?: number
+  bgCmdCount?: number
+  bgNote?: string
+  worktreeInfo?: HostTreeWorktreeInfo
   now?: string
   waitKind?: string
 }
@@ -65,6 +81,9 @@ export type HostTreeFlatNode =
       hostName: string
       dirPath: string
       dirLabel: string
+      isLinkedWorktree: boolean
+      worktreeBranch?: string
+      worktreeMainDir?: string
       depth: 1
       collapsed: boolean
       needsCount: number
@@ -89,6 +108,7 @@ export type HostTreeFlatNode =
       isHardAsk: boolean
       isOutcome: boolean
       isRunning: boolean
+      bgIndicator: TreeBgIndicator | null
       isSnoozed: boolean
       canSnooze: boolean
       displayTitle: string
@@ -105,6 +125,17 @@ export type HostTreeFlatNode =
       collapsed: boolean
       count: number
     }
+  | {
+      kind: 'child_idle_group'
+      id: string
+      parentKey: string
+      hostId: number
+      dirPath: string
+      depth: 3
+      collapsed: boolean
+      count: number
+      isLastChild: boolean
+    }
 
 export interface BuildHostTreeOptions {
   filter: HostTreeFilter
@@ -115,6 +146,7 @@ export interface BuildHostTreeOptions {
   collapsedDirs?: ReadonlySet<string>
   collapsedParents?: ReadonlySet<string>
   expandedIdleGroups?: ReadonlySet<string>
+  expandedChildIdleGroups?: ReadonlySet<string>
   longIdleAgeMs?: number
 }
 
@@ -297,6 +329,8 @@ function resolveSessionDisplayTitle(
   }
   addTip(displayTitle)
   if (cleanedWhere && cleanedWhere !== displayTitle) addTip(cleanedWhere)
+  const bgInd = resolveTreeBgIndicator(item)
+  if (bgInd?.note) addTip(bgInd.note)
   addTip(dirPath)
   return { displayTitle, inlineDetail, tooltipText: tipParts.join(' — ') }
 }
@@ -311,10 +345,29 @@ function isTreeHardAsk(item: HostTreeAgentInput): boolean {
   return st === 'blocked' || !!item.exitAbnormal || !!(item.failed && item.failed.trim())
 }
 
-function isTreeRunning(item: HostTreeAgentInput): boolean {
+export function isTreeRunning(item: HostTreeAgentInput): boolean {
   if (item.lost || item.exited) return false
-  const st = effectiveStatus(item)
-  return st === 'working' || item.bg === 'running' || item.bg === 'stale' || (item.cmdsCount ?? 0) > 0
+  return effectiveStatus(item) === 'working'
+}
+
+export function resolveTreeBgIndicator(item: HostTreeAgentInput): TreeBgIndicator | null {
+  if (item.lost || item.exited || isTreeRunning(item)) return null
+  const totalCount = Math.max(item.bgCmdCount ?? 0, item.cmdsCount ?? 0)
+  if (item.bg === 'running' || (item.cmdsCount ?? 0) > 0 || (item.bg !== 'stale' && (item.bgCmdCount ?? 0) > 0)) {
+    return {
+      kind: 'running',
+      count: Math.max(1, totalCount),
+      note: (item.bgNote ?? '').trim(),
+    }
+  }
+  if (item.bg === 'stale') {
+    return {
+      kind: 'stale',
+      count: Math.max(1, totalCount),
+      note: (item.bgNote ?? '').trim(),
+    }
+  }
+  return null
 }
 
 function isTreeOutcome(item: HostTreeAgentInput): boolean {
@@ -327,6 +380,7 @@ function isTreeOutcome(item: HostTreeAgentInput): boolean {
 function isLongIdleOrExited(item: HostTreeAgentInput, nowMs: number, longIdleAgeMs: number): boolean {
   if (item.current || item.inSplit || item.pinned !== undefined) return false
   if (isTreeHardAsk(item) || isTreeOutcome(item) || isTreeRunning(item)) return false
+  if (resolveTreeBgIndicator(item)?.kind === 'running') return false
   if (item.exited) return true
   const st = effectiveStatus(item)
   if (st === 'idle' && item.since && item.since > 0 && nowMs - item.since >= longIdleAgeMs) {
@@ -364,6 +418,7 @@ export function buildHostProjectTree(
   const collapsedDirs = opts.collapsedDirs ?? new Set<string>()
   const collapsedParents = opts.collapsedParents ?? new Set<string>()
   const expandedIdleGroups = opts.expandedIdleGroups ?? new Set<string>()
+  const expandedChildIdleGroups = opts.expandedChildIdleGroups ?? new Set<string>()
 
   const byKey = new Map<string, HostTreeAgentInput>()
   for (const it of items) byKey.set(it.key, it)
@@ -466,6 +521,9 @@ export function buildHostProjectTree(
   interface DirBucket {
     dirPath: string
     dirLabel: string
+    isLinkedWorktree: boolean
+    worktreeBranch?: string
+    worktreeMainDir?: string
     active: ParentMeta[]
     idle: ParentMeta[]
     needsCount: number
@@ -505,6 +563,7 @@ export function buildHostProjectTree(
       db = {
         dirPath,
         dirLabel: treeDirBaseName(dirPath),
+        isLinkedWorktree: false,
         active: [],
         idle: [],
         needsCount: 0,
@@ -514,6 +573,17 @@ export function buildHostProjectTree(
       }
       hb.dirs.set(dirPath, db)
     }
+
+    const noteWorktree = (wt?: HostTreeWorktreeInfo) => {
+      if (!wt?.isLinked) return
+      db.isLinkedWorktree = true
+      const br = wt.branch?.trim()
+      if (br && !db.worktreeBranch) db.worktreeBranch = br
+      const md = wt.mainDir?.trim()
+      if (md && !db.worktreeMainDir) db.worktreeMainDir = normalizeTreeDirPath(md)
+    }
+    noteWorktree(pm.item.worktreeInfo)
+    for (const c of pm.children) noteWorktree(c.worktreeInfo)
 
     const rowTotal = 1 + pm.children.length
     hb.totalCount += rowTotal
@@ -583,6 +653,7 @@ export function buildHostProjectTree(
     const titleKey = pm.item.title.trim().toLowerCase()
     const pTitleCount = Math.max(parentTitleCounts.get(titleKey) ?? 1, hostTitleCounts.get(titleKey) ?? 1)
     const { displayTitle, inlineDetail, tooltipText } = resolveSessionDisplayTitle(pm.item, dirPath, pTitleCount)
+    const parentBgIndicator = pm.effectiveRunning ? null : resolveTreeBgIndicator(pm.item)
     nodes.push({
       kind: 'session',
       id: `sess:${pm.item.key}`,
@@ -599,6 +670,7 @@ export function buildHostProjectTree(
       isHardAsk: pm.effectiveNeeds,
       isOutcome: pm.effectiveOutcome,
       isRunning: pm.effectiveRunning,
+      bgIndicator: parentBgIndicator,
       isSnoozed,
       canSnooze,
       displayTitle,
@@ -612,10 +684,11 @@ export function buildHostProjectTree(
         const k = child.title.trim().toLowerCase()
         childTitleCounts.set(k, (childTitleCounts.get(k) ?? 0) + 1)
       }
-      pm.children.forEach((child, idx) => {
+      const pushChildNode = (child: HostTreeAgentInput, isLastChild: boolean) => {
         const cAsk = isTreeHardAsk(child)
         const cRun = !cAsk && isTreeRunning(child)
         const cOut = !cAsk && isTreeOutcome(child)
+        const cBg = !cAsk && !cRun ? resolveTreeBgIndicator(child) : null
         const cTitleCount = childTitleCounts.get(child.title.trim().toLowerCase()) ?? 1
         const childResolved = resolveSessionDisplayTitle(child, dirPath, cTitleCount)
         nodes.push({
@@ -626,7 +699,7 @@ export function buildHostProjectTree(
           dirPath,
           depth: 3,
           isChild: true,
-          isLastChild: idx === pm.children.length - 1,
+          isLastChild,
           parentKey: pm.item.key,
           hasChildren: false,
           childrenCollapsed: false,
@@ -635,6 +708,7 @@ export function buildHostProjectTree(
           isHardAsk: cAsk,
           isOutcome: cOut,
           isRunning: cRun,
+          bgIndicator: cBg,
           isSnoozed: false,
           canSnooze: false,
           displayTitle: childResolved.displayTitle,
@@ -642,7 +716,51 @@ export function buildHostProjectTree(
           tooltipText: childResolved.tooltipText,
           item: child,
         })
-      })
+      }
+
+      const activeChildren: HostTreeAgentInput[] = []
+      const idleChildren: HostTreeAgentInput[] = []
+      if (!searching) {
+        for (const child of pm.children) {
+          const cAsk = isTreeHardAsk(child)
+          const cRun = isTreeRunning(child)
+          const cOut = isTreeOutcome(child)
+          const cBg = resolveTreeBgIndicator(child)
+          if (cAsk || cRun || cOut || cBg?.kind === 'running' || child.current || child.inSplit) {
+            activeChildren.push(child)
+          } else {
+            idleChildren.push(child)
+          }
+        }
+      }
+
+      if (!searching && idleChildren.length >= 2) {
+        const childIdleGroupId = `child-idle:${pm.item.key}`
+        const childIdleCollapsed = !expandedChildIdleGroups.has(childIdleGroupId)
+        for (const child of activeChildren) {
+          pushChildNode(child, false)
+        }
+        nodes.push({
+          kind: 'child_idle_group',
+          id: childIdleGroupId,
+          parentKey: pm.item.key,
+          hostId: pm.item.hostId,
+          dirPath,
+          depth: 3,
+          collapsed: childIdleCollapsed,
+          count: idleChildren.length,
+          isLastChild: childIdleCollapsed,
+        })
+        if (!childIdleCollapsed) {
+          idleChildren.forEach((child, idx) => {
+            pushChildNode(child, idx === idleChildren.length - 1)
+          })
+        }
+      } else {
+        pm.children.forEach((child, idx) => {
+          pushChildNode(child, idx === pm.children.length - 1)
+        })
+      }
     }
   }
 
@@ -677,7 +795,21 @@ export function buildHostProjectTree(
       }
     }
 
+    const dirSortKey = (db: DirBucket): { anchor: string; rank: number } => {
+      if (db.isLinkedWorktree && db.worktreeMainDir && db.worktreeMainDir !== db.dirPath && hb.dirs.has(db.worktreeMainDir)) {
+        return { anchor: db.worktreeMainDir, rank: 1 }
+      }
+      return { anchor: db.dirPath, rank: 0 }
+    }
+
     const sortedDirs = [...hb.dirs.values()].sort((a, b) => {
+      const ka = dirSortKey(a)
+      const kb = dirSortKey(b)
+      const aa = ka.anchor.toLowerCase()
+      const ab = kb.anchor.toLowerCase()
+      if (aa !== ab) return aa.localeCompare(ab)
+      if (ka.anchor !== kb.anchor) return ka.anchor.localeCompare(kb.anchor)
+      if (ka.rank !== kb.rank) return ka.rank - kb.rank
       const da = a.dirPath.toLowerCase()
       const db = b.dirPath.toLowerCase()
       if (da !== db) return da.localeCompare(db)
@@ -694,6 +826,9 @@ export function buildHostProjectTree(
         hostName: hb.hostName,
         dirPath: db.dirPath,
         dirLabel: db.dirLabel,
+        isLinkedWorktree: db.isLinkedWorktree,
+        worktreeBranch: db.worktreeBranch,
+        worktreeMainDir: db.worktreeMainDir,
         depth: 1,
         collapsed: dirCollapsed,
         needsCount: db.needsCount,

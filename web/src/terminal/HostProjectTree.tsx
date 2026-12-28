@@ -1,4 +1,4 @@
-import { Check, ChevronDown, ChevronRight, Folder, GitBranch, MoreHorizontal, Pause, Play, Plus, Search, Server, SlidersHorizontal, X } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Folder, GitBranch, GitFork, MoreHorizontal, Pause, Play, Plus, Search, Server, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Menu, type MenuItem } from '../components/ui'
 import { t } from '../i18n'
@@ -58,6 +58,7 @@ export const HostProjectTree = memo(function HostProjectTree({
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set())
   const [collapsedParents, setCollapsedParents] = useState<Set<string>>(() => new Set())
   const [expandedIdleGroups, setExpandedIdleGroups] = useState<Set<string>>(() => new Set())
+  const [expandedChildIdleGroups, setExpandedChildIdleGroups] = useState<Set<string>>(() => new Set())
   const [scrollTop, setScrollTop] = useState(0)
   const [viewportHeight, setViewportHeight] = useState(600)
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -104,8 +105,9 @@ export const HostProjectTree = memo(function HostProjectTree({
         collapsedDirs,
         collapsedParents,
         expandedIdleGroups,
+        expandedChildIdleGroups,
       }),
-    [items, filter, query, nowMs, totalHostCount, collapsedHosts, collapsedDirs, collapsedParents, expandedIdleGroups],
+    [items, filter, query, nowMs, totalHostCount, collapsedHosts, collapsedDirs, collapsedParents, expandedIdleGroups, expandedChildIdleGroups],
   )
 
   const rowHeights = useMemo(() => {
@@ -117,8 +119,8 @@ export const HostProjectTree = memo(function HostProjectTree({
         if (!prev) return headerH
         return headerH + (prev.kind === 'host' ? 2 : 6)
       }
-      if (node.kind !== 'session') return headerH
-      return sessH
+      if (node.kind === 'session' || node.kind === 'child_idle_group') return sessH
+      return headerH
     })
   }, [tree.nodes, coarsePointer])
 
@@ -295,24 +297,42 @@ export const HostProjectTree = memo(function HostProjectTree({
                 const prevNode = globalIdx > 0 ? tree.nodes[globalIdx - 1] : null
                 const dirMarginCls =
                   globalIdx === 0 ? ' is-top-row' : prevNode?.kind === 'host' ? ' is-after-host' : ''
+                const showBranchPill =
+                  !!node.worktreeBranch && node.worktreeBranch !== node.dirLabel
+                const dirTooltip = node.isLinkedWorktree
+                  ? [
+                      node.dirPath,
+                      node.worktreeBranch ? t('tree.worktreeBranchTip', { branch: node.worktreeBranch }) : '',
+                      node.worktreeMainDir ? t('tree.worktreeMainTip', { main: node.worktreeMainDir }) : '',
+                    ]
+                      .filter(Boolean)
+                      .join('\n')
+                  : node.dirPath
                 return (
                   <div
                     key={node.id}
                     role="treeitem"
                     aria-expanded={!node.collapsed}
-                    className={'wb-tree-row wb-tree-dir' + dirMarginCls + (node.collapsed ? ' is-collapsed' : '')}
+                    className={'wb-tree-row wb-tree-dir' + dirMarginCls + (node.collapsed ? ' is-collapsed' : '') + (node.isLinkedWorktree ? ' is-worktree' : '')}
                   >
                     <button
                       type="button"
                       className="wb-tree-dir-main"
-                      title={node.dirPath}
+                      title={dirTooltip}
                       onClick={() => toggleSet(setCollapsedDirs, node.id)}
                     >
                       <span className="wb-tree-chev" aria-hidden="true">
                         {node.collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
                       </span>
-                      <Folder size={13} aria-hidden="true" className="wb-tree-dir-ico" />
+                      {node.isLinkedWorktree ? (
+                        <GitFork size={13} aria-hidden="true" className="wb-tree-dir-ico is-worktree" />
+                      ) : (
+                        <Folder size={13} aria-hidden="true" className="wb-tree-dir-ico" />
+                      )}
                       <span className="wb-tree-label">{node.dirLabel}</span>
+                      {showBranchPill && (
+                        <span className="wb-tree-dir-branch">{node.worktreeBranch}</span>
+                      )}
                     </button>
                     <span className="wb-tree-dir-trail">
                       {node.collapsed && (
@@ -365,10 +385,41 @@ export const HostProjectTree = memo(function HostProjectTree({
                   </button>
                 )
               }
+              if (node.kind === 'child_idle_group') {
+                return (
+                  <button
+                    key={node.id}
+                    type="button"
+                    role="treeitem"
+                    aria-expanded={!node.collapsed}
+                    className={'wb-tree-row wb-tree-child-idle-group' + (node.isLastChild ? ' is-last-child' : '')}
+                    onClick={() => toggleSet(setExpandedChildIdleGroups, node.id)}
+                  >
+                    <span className="wb-tree-child-idle-pill">
+                      <span className="wb-tree-chev" aria-hidden="true">
+                        {node.collapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
+                      </span>
+                      <span className="wb-tree-label">{t('tree.childIdleGroup', { n: node.count })}</span>
+                    </span>
+                  </button>
+                )
+              }
               const it = node.item
               const gitBadge = node.isOutcome ? formatGitLandedBadge(it.gitLanded) : null
+              const bgInd = !node.isHardAsk && !node.isRunning && !node.isOutcome ? node.bgIndicator : null
+              const bgTooltip = bgInd
+                ? bgInd.kind === 'stale'
+                  ? bgInd.note
+                    ? `${t('tree.bgStaleTip')} · ${bgInd.note}`
+                    : t('tree.bgStaleTip')
+                  : bgInd.note || t('tree.bgRunningTip', { n: bgInd.count })
+                : ''
+              const sessionTooltip =
+                bgTooltip && !node.tooltipText.includes(bgTooltip)
+                  ? `${node.tooltipText} — ${bgTooltip}`
+                  : node.tooltipText
               const ageText =
-                !node.isHardAsk && !node.isRunning && !node.isOutcome
+                !node.isHardAsk && !node.isRunning && !node.isOutcome && !bgInd
                   ? formatTreeShortAgo(it.since || it.createdAt, nowMs)
                   : ''
               const rowMenu = buildRowMenu(node)
@@ -407,7 +458,7 @@ export const HostProjectTree = memo(function HostProjectTree({
                   <button
                     type="button"
                     className="wb-tree-session-main"
-                    title={node.tooltipText}
+                    title={sessionTooltip}
                     onClick={(e) => {
                       const how = e.metaKey || e.ctrlKey ? 'tab' : e.altKey ? 'split' : undefined
                       onSelect(node.key, how)
@@ -443,6 +494,15 @@ export const HostProjectTree = memo(function HostProjectTree({
                       <span className="wb-tree-spinner" aria-hidden="true" />
                     ) : node.isOutcome ? (
                       <span className="wb-tree-dot is-outcome" aria-hidden="true" />
+                    ) : bgInd ? (
+                      <span
+                        className={'wb-tree-bg-ind is-' + bgInd.kind}
+                        title={bgTooltip}
+                        aria-label={bgTooltip}
+                      >
+                        <SquareTerminal size={12} aria-hidden="true" />
+                        {bgInd.count > 1 ? <span>{bgInd.count}</span> : null}
+                      </span>
                     ) : ageText ? (
                       <span className="wb-tree-age">{ageText}</span>
                     ) : null}

@@ -1,4 +1,4 @@
-import { Check, CheckCheck, ChevronDown, ChevronRight, GitBranch, Inbox, Pause, Play, Sparkles } from 'lucide-react'
+import { Check, CheckCheck, ChevronDown, ChevronRight, GitBranch, GitFork, Inbox, Pause, Play, Sparkles } from 'lucide-react'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { t } from '../i18n'
 import { AgentIcon } from './agentIcons'
@@ -19,7 +19,7 @@ export interface FocusInboxViewProps {
   activeKey: string | null
   busyKeys?: ReadonlySet<string>
   markingAllOutcomes?: boolean
-  onSelectCard: (card: InboxCard) => void
+  onSelectCard: (card: InboxCard, targetKey?: string) => void
   onArchiveOutcome: (card: InboxCard) => void
   onMarkAllOutcomesRead: () => void
   onSnooze: (card: InboxCard) => void
@@ -111,12 +111,12 @@ export const FocusInboxView = memo(function FocusInboxView({
   }, [])
 
   const handleCardClick = useCallback(
-    (card: InboxCard) => {
+    (card: InboxCard, targetKey?: string) => {
       if (shouldBlockShiftedClick(shiftGuardRef.current, card.key, Date.now())) {
         return
       }
       voluntaryMutationRef.current = true
-      onSelectCard(card)
+      onSelectCard(card, targetKey)
     },
     [onSelectCard],
   )
@@ -259,8 +259,11 @@ export const FocusInboxView = memo(function FocusInboxView({
                   {projection.asks.map((card) => {
                     const isSelected =
                       activeKey === card.key ||
-                      (!!card.aggregatedChild && activeKey === card.aggregatedChild.key)
+                      (!!card.aggregatedChild && activeKey === card.aggregatedChild.key) ||
+                      !!card.askTargets?.some((tgt) => tgt.key === activeKey)
                     const dirShort = formatShortDir(card.cwd)
+                    const primaryTargetKey = card.askTargets?.[0]?.key ?? card.key
+                    const multiTargets = card.askTargets && card.askTargets.length > 1 ? card.askTargets : null
                     return (
                       <div
                         key={card.key}
@@ -272,7 +275,7 @@ export const FocusInboxView = memo(function FocusInboxView({
                         <button
                           type="button"
                           className="wb-inbox-card-main"
-                          onClick={() => handleCardClick(card)}
+                          onClick={() => handleCardClick(card, primaryTargetKey)}
                         >
                           <span className="wb-inbox-card-top">
                             <span className="wb-inbox-dot is-ask" aria-hidden="true" />
@@ -294,8 +297,27 @@ export const FocusInboxView = memo(function FocusInboxView({
                                 </span>
                               </>
                             )}
+                            {card.worktreeInfo?.isLinked && (
+                              <>
+                                <span aria-hidden="true"> · </span>
+                                <span
+                                  className="wb-inbox-card-wt"
+                                  title={
+                                    [
+                                      card.worktreeInfo.branch ? t('tree.worktreeBranchTip', { branch: card.worktreeInfo.branch }) : '',
+                                      card.worktreeInfo.mainDir ? t('tree.worktreeMainTip', { main: card.worktreeInfo.mainDir }) : '',
+                                    ]
+                                      .filter(Boolean)
+                                      .join('\n') || card.cwd
+                                  }
+                                >
+                                  <GitFork size={11} aria-hidden="true" />
+                                  {card.worktreeInfo.branch ? <span>{card.worktreeInfo.branch}</span> : null}
+                                </span>
+                              </>
+                            )}
                           </span>
-                          {card.aggregatedChild && (
+                          {card.aggregatedChild && !multiTargets && (
                             <span className="wb-inbox-child-pill">
                               <Sparkles size={11} aria-hidden="true" />
                               <span>
@@ -307,6 +329,35 @@ export const FocusInboxView = memo(function FocusInboxView({
                           )}
                           {card.askSummary && <span className="wb-inbox-card-summary">{card.askSummary}</span>}
                         </button>
+                        {multiTargets && (
+                          <div
+                            className="wb-inbox-ask-targets"
+                            role="group"
+                            aria-label={t('inbox.askTargetsGroup', { n: multiTargets.length })}
+                          >
+                            {multiTargets.map((tgt, idx) => {
+                              const tgtSelected = activeKey === tgt.key
+                              const roleLabel = tgt.role === 'parent' ? t('inbox.targetRoleParent') : tgt.title
+                              const showSummary = !!tgt.summary && tgt.summary !== roleLabel && tgt.summary !== tgt.title
+                              return (
+                                <button
+                                  key={tgt.key}
+                                  type="button"
+                                  className={'wb-inbox-ask-target' + (tgtSelected ? ' is-active' : '')}
+                                  aria-current={tgtSelected ? 'true' : undefined}
+                                  title={showSummary ? `${roleLabel} — ${tgt.summary}` : roleLabel}
+                                  onClick={() => handleCardClick(card, tgt.key)}
+                                >
+                                  <span className="wb-inbox-ask-target-idx">{idx + 1}</span>
+                                  <span className="wb-inbox-ask-target-role">{roleLabel}</span>
+                                  {showSummary && (
+                                    <span className="wb-inbox-ask-target-sum">{tgt.summary}</span>
+                                  )}
+                                </button>
+                              )
+                            })}
+                          </div>
+                        )}
                       </div>
                     )
                   })}
@@ -364,6 +415,25 @@ export const FocusInboxView = memo(function FocusInboxView({
                                   <span aria-hidden="true"> · </span>
                                   <span className="wb-inbox-card-dir" title={card.cwd}>
                                     {dirShort}
+                                  </span>
+                                </>
+                              )}
+                              {card.worktreeInfo?.isLinked && (
+                                <>
+                                  <span aria-hidden="true"> · </span>
+                                  <span
+                                    className="wb-inbox-card-wt"
+                                    title={
+                                      [
+                                        card.worktreeInfo.branch ? t('tree.worktreeBranchTip', { branch: card.worktreeInfo.branch }) : '',
+                                        card.worktreeInfo.mainDir ? t('tree.worktreeMainTip', { main: card.worktreeInfo.mainDir }) : '',
+                                      ]
+                                        .filter(Boolean)
+                                        .join('\n') || card.cwd
+                                    }
+                                  >
+                                    <GitFork size={11} aria-hidden="true" />
+                                    {card.worktreeInfo.branch ? <span>{card.worktreeInfo.branch}</span> : null}
                                   </span>
                                 </>
                               )}

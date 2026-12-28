@@ -75,7 +75,7 @@ import type { CodexRewind, LinkPane, RenameTarget, RewindTarget } from '../termi
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
 import { agentWho, ChimeCounter, chime, countsOf } from '../terminal/chime'
-import { AgentList, AgentSidePane, BROADCAST_AGENTS, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerHiddenCtx, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, showConvoSidebar, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
+import { AgentList, AgentSidePane, BROADCAST_AGENTS, GlobalQuotaOverviewChip, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerHiddenCtx, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, showConvoSidebar, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
 import type { BroadcastTargetOption } from '../terminal/BroadcastDialog'
 import {
   broadcastIdentityFromBind,
@@ -114,7 +114,7 @@ import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled
 import { buildStatusFilterChips, isUnseenDoneRow, isWaitingForUserRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type PhoneStatusFilter, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { applyActivePaneLiveStatus, canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, reconcileHerdrBgWithEndedNative, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type ActivePaneLiveStatus, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesFromSessions, subscribeWorktreeCache } from '../terminal/worktreeCache'
-import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
+import { detectWorktreeFromPath, resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { isCommand, matchMergedSent, queueRows, recentUserEntrySlice, sameMessage, sameSubmissionMessage } from '../terminal/sentSeen'
@@ -3386,12 +3386,120 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return undefined
   }, [])
 
+  const resolveRowWorktreeInfo = useCallback(
+    (row: ConvoListRow, e: Entry | undefined) => {
+      void wtCacheVer
+      const hostId = row.hostId ?? e?.s.host_id ?? 0
+      const cwd = e?.row?.a.cwd ?? row.projectKey ?? ''
+      const serverWt = e?.row?.a.worktree
+      const gitLanded = e ? gitLandedOf(e) : undefined
+      const fallbackBranch = gitLanded?.branch?.trim() || undefined
+      if (serverWt?.path?.trim()) {
+        return {
+          isLinked: true,
+          branch: serverWt.branch?.trim() || fallbackBranch,
+          mainDir: serverWt.main?.trim() || undefined,
+          label: row.worktree?.label,
+        }
+      }
+      const cached = hostId && cwd ? getCachedWorktreeForDir(hostId, cwd) : null
+      if (cached) {
+        if (!cached.worktree) return undefined
+        return {
+          isLinked: true,
+          branch: cached.branch?.trim() || fallbackBranch,
+          mainDir: cached.mainPath?.trim() || undefined,
+          label: row.worktree?.label,
+        }
+      }
+      const detected = cwd ? detectWorktreeFromPath(cwd) : null
+      if (detected) {
+        return {
+          isLinked: true,
+          branch: fallbackBranch || detected.name,
+          mainDir: detected.mainPath,
+          label: row.worktree?.label,
+        }
+      }
+      if (row.worktree) {
+        return {
+          isLinked: true,
+          branch: fallbackBranch,
+          label: row.worktree.label,
+        }
+      }
+      return undefined
+    },
+    [wtCacheVer, gitLandedOf],
+  )
+
+  // Map each parent key to the set of pane/session IDs already materialized as
+  // independent herdr-child panes so row.tasks background counts never double-count them.
+  const childPaneIdsByParent = useMemo(() => {
+    const map = new Map<string, Set<string>>()
+    for (const r of sidebarRows) {
+      if (!r.parentKey) continue
+      const ce = entryByKey.get(r.key)
+      let ids = map.get(r.parentKey)
+      if (!ids) {
+        ids = new Set<string>()
+        map.set(r.parentKey, ids)
+      }
+      const addId = (v?: string) => {
+        const s = v?.trim().toLowerCase()
+        if (s) ids!.add(s)
+      }
+      addId(ce?.pane)
+      addId(ce?.row?.a.pane_id)
+      addId(ce?.row?.a.session)
+    }
+    return map
+  }, [sidebarRows, entryByKey])
+
+  const resolveRowBgSummary = useCallback(
+    (row: ConvoListRow) => {
+      const childIds = childPaneIdsByParent.get(row.key)
+      let removedAgents = 0
+      const filteredTasks = row.tasks?.filter((x) => {
+        if (x.kind === 'agent' && childIds && childIds.size > 0) {
+          const idLow = x.id?.trim().toLowerCase()
+          const taskLow = x.task?.trim().toLowerCase()
+          if ((idLow && childIds.has(idLow)) || (taskLow && childIds.has(taskLow))) {
+            if (x.live !== false) removedAgents++
+            return false
+          }
+        }
+        return true
+      })
+      const adjBgN = row.bgN !== undefined ? Math.max(0, row.bgN - removedAgents) : undefined
+      const counts = countBgWork({
+        bgN: adjBgN,
+        cmds: row.cmds,
+        tasks: filteredTasks,
+        bgOverflow: row.bgOverflow,
+      })
+      const liveCmd = filteredTasks?.find((x) => x.live !== false && x.kind === 'cmd')
+      const liveCmdLabel = (liveCmd?.name || liveCmd?.cmd || row.cmds?.list?.[0]?.desc || row.cmds?.list?.[0]?.title || '').trim()
+      let bgNote = ''
+      if (counts.total > 0) {
+        const base = formatBgRunningNote(counts, t)
+        bgNote = liveCmdLabel ? `${base} · ${liveCmdLabel}` : base
+      }
+      return {
+        bgCmdCount: counts.total,
+        bgNote,
+      }
+    },
+    [childPaneIdsByParent],
+  )
+
   const inboxInputs = useMemo((): InboxAgentInput[] => {
     return sidebarRows.map((row) => {
       const e = entryByKey.get(row.key)
       const server = e ? inboxServerOf(e) : ''
       const pane = e?.pane ?? e?.row?.a.pane_id ?? ''
       const sourceLabel = e ? observedSourceLabel(e.s) : ''
+      const bgSummary = resolveRowBgSummary(row)
       return {
         key: row.key,
         hostId: row.hostId ?? e?.s.host_id ?? 0,
@@ -3425,10 +3533,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         bg: row.bg,
         bgN: row.bgN,
         cmdsCount: row.cmds?.n ?? 0,
+        bgCmdCount: bgSummary.bgCmdCount,
+        bgNote: bgSummary.bgNote,
+        worktreeInfo: resolveRowWorktreeInfo(row, e),
         gitLanded: e ? gitLandedOf(e) : undefined,
       }
     })
-  }, [sidebarRows, entryByKey, inboxServerOf, gitLandedOf])
+  }, [sidebarRows, entryByKey, inboxServerOf, gitLandedOf, resolveRowBgSummary, resolveRowWorktreeInfo])
 
   const rawInboxProjection = useMemo(
     () => buildInboxProjection(inboxInputs, inboxPersisted, inboxClockMs),
@@ -3464,6 +3575,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const server = e ? inboxServerOf(e) : ''
       const pane = e?.pane ?? e?.row?.a.pane_id ?? ''
       const persisted = lookupInboxPersistedState(inboxPersisted, row.hostId ?? e?.s.host_id ?? 0, server, pane)
+      const bgSummary = resolveRowBgSummary(row)
       return {
         key: row.key,
         hostId: row.hostId ?? e?.s.host_id ?? 0,
@@ -3493,15 +3605,18 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         isOutcomeUnread: outcomeKeySet.has(row.key),
         bg: row.bg,
         cmdsCount: row.cmds?.n ?? 0,
+        bgCmdCount: bgSummary.bgCmdCount,
+        bgNote: bgSummary.bgNote,
+        worktreeInfo: resolveRowWorktreeInfo(row, e),
         now: row.now,
         waitKind: row.waitKind,
       }
     })
-  }, [sidebarRows, entryByKey, inboxServerOf, inboxPersisted, gitLandedOf, outcomeKeySet])
+  }, [sidebarRows, entryByKey, inboxServerOf, inboxPersisted, gitLandedOf, outcomeKeySet, resolveRowBgSummary, resolveRowWorktreeInfo])
 
   const selectEntryByInboxCard = useCallback(
-    (card: InboxCard) => {
-      const targetKey = card.aggregatedChild ? card.aggregatedChild.key : card.key
+    (card: InboxCard, explicitTargetKey?: string) => {
+      const targetKey = explicitTargetKey ?? card.askTargets?.[0]?.key ?? (card.aggregatedChild ? card.aggregatedChild.key : card.key)
       const target = entryByKey.get(targetKey) ?? entryByKey.get(card.key)
       if (!target) return
       chooseFromListRef.current(target)
@@ -3515,10 +3630,18 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (sidebarView !== 'inbox') return
       const nextKey = resolveInboxActiveSelection(resolvedKey, nextAsks, nextOutcomes, 'user_resolved_current')
       if (!nextKey) return
-      const nextCard = nextAsks.find((c) => c.key === nextKey) ?? nextOutcomes.find((c) => c.key === nextKey)
-      if (nextCard) selectEntryByInboxCard(nextCard)
+      const directTarget = entryByKey.get(nextKey)
+      if (directTarget) {
+        chooseFromListRef.current(directTarget)
+        if (stack) setScreen('chat')
+        return
+      }
+      const nextCard =
+        nextAsks.find((c) => c.key === nextKey || c.askTargets?.some((tgt) => tgt.key === nextKey)) ??
+        nextOutcomes.find((c) => c.key === nextKey)
+      if (nextCard) selectEntryByInboxCard(nextCard, nextKey)
     },
-    [sidebarView, selectEntryByInboxCard],
+    [sidebarView, entryByKey, stack, selectEntryByInboxCard],
   )
 
   const handleArchiveInboxOutcome = useCallback(
@@ -3656,12 +3779,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     (resolvedKey: string) => {
       settleBypassRef.current.add(resolvedKey)
       const matchedAsk = inboxProjection.asks.find(
-        (c) => c.key === resolvedKey || c.aggregatedChild?.key === resolvedKey,
+        (c) =>
+          c.key === resolvedKey ||
+          c.aggregatedChild?.key === resolvedKey ||
+          c.askTargets?.some((tgt) => tgt.key === resolvedKey),
       )
       if (matchedAsk) settleBypassRef.current.add(matchedAsk.key)
       if (sidebarView !== 'inbox' || !matchedAsk) return
-      const remainingAsks = inboxProjection.asks.filter((c) => c.key !== matchedAsk.key)
-      advanceInboxAfterUserResolve(matchedAsk.key, remainingAsks, inboxProjection.outcomes)
+      // Pass current asks intact so resolveInboxActiveSelection can first advance
+      // to any remaining unresolved target in the same parent group, then move on.
+      advanceInboxAfterUserResolve(resolvedKey, inboxProjection.asks, inboxProjection.outcomes)
     },
     [inboxProjection.asks, inboxProjection.outcomes, sidebarView, advanceInboxAfterUserResolve],
   )
@@ -5314,13 +5441,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       {wbOn && (
         <StatusBar>
           {sidebarView === 'inbox' && wbStatusSummary.isGlobalReady ? (
-            <StatusItem className="wb-status-session is-inbox-ready" mark={failed ? 'trouble' : 'on'} title={t('inbox.statusReady')}>
-              <span className="wb-status-session-main">
-                {wbStatusSummary.runningCount > 0
-                  ? t('inbox.statusReadyRunning', { n: wbStatusSummary.runningCount })
-                  : t('inbox.statusReady')}
-              </span>
-            </StatusItem>
+            <>
+              <StatusItem className="wb-status-session is-inbox-ready" mark={failed ? 'trouble' : 'on'} title={t('inbox.statusReady')}>
+                <span className="wb-status-session-main">
+                  {wbStatusSummary.runningCount > 0
+                    ? t('inbox.statusReadyRunning', { n: wbStatusSummary.runningCount })
+                    : t('inbox.statusReady')}
+                </span>
+              </StatusItem>
+              <GlobalQuotaOverviewChip />
+            </>
           ) : (
             <>
               {cur && (() => {
@@ -5354,6 +5484,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                 )
               })()}
               {cur && <CorraldStatusBarItem hostId={cur.s.host_id} hostName={cur.s.host_name} />}
+              {!cur && <GlobalQuotaOverviewChip />}
               {/* (The focused conversation fills this: its branch, the quota.) */}
               <span className="wb-status-slot" />
             </>

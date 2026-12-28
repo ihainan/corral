@@ -804,6 +804,251 @@ function makeInput(overrides = {}) {
   assert.match(agentsChatSrc, /applyInboxSettleGrace\(/, 'AgentsChat must apply 2000ms settle grace')
   assert.match(agentsChatSrc, /resolveInboxActiveSelection\(/, 'AgentsChat must wire auto-advance selection')
   assert.match(agentsChatSrc, /canonicalInboxServerKey\(/, 'AgentsChat must use collision-free canonicalInboxServerKey')
+  assert.match(agentsChatSrc, /GlobalQuotaOverviewChip/, 'AgentsChat must wire GlobalQuotaOverviewChip in status bar')
+  assert.match(treeSrc, /GitFork/, 'HostProjectTree must render GitFork for linked worktree dirs')
+  assert.match(treeSrc, /SquareTerminal/, 'HostProjectTree must render SquareTerminal for bg process indicator')
+  assert.match(treeSrc, /wb-tree-child-idle-group/, 'HostProjectTree must render single-line child_idle_group')
+  assert.match(inboxSrc, /wb-inbox-ask-targets/, 'FocusInboxView must render multi-target ask chips')
+}
+
+// ============================================================================
+// 10. Batch 1 / Change 01: Worktree dir ordering, bg process separation & stale,
+//     running shelf main-turn-only, and >=2 idle herdr-child auto-folding
+// ============================================================================
+{
+  const mkTreeItem = (key, hostId, hostName, cwd, title, status, extra = {}) => ({
+    key,
+    hostId,
+    hostName,
+    cwd,
+    title,
+    status,
+    createdAt: NOW - 100_000,
+    since: NOW - 5_000,
+    ...extra,
+  })
+
+  // 10a. Linked worktrees sort immediately after their main repo (even when path precedes alphabetically)
+  const wtItems = [
+    mkTreeItem('s-other', 1, 'dev', '/work/alpha-app', 'Alpha', 'idle', { createdAt: 100 }),
+    mkTreeItem('s-wt-a', 1, 'dev', '/tmp/wt-feature-a', 'WT A', 'idle', {
+      createdAt: 200,
+      worktreeInfo: { isLinked: true, branch: 'feat/a', mainDir: '/work/corral' },
+    }),
+    mkTreeItem('s-main', 1, 'dev', '/work/corral', 'Main Repo', 'working', { createdAt: 300 }),
+    mkTreeItem('s-wt-b', 1, 'dev', '/work/corral-wb', 'WT B', 'idle', {
+      createdAt: 400,
+      worktreeInfo: { isLinked: true, branch: 'feat/workbench', mainDir: '/work/corral' },
+    }),
+    mkTreeItem('s-zeta', 1, 'dev', '/work/zeta-app', 'Zeta', 'idle', { createdAt: 500 }),
+  ]
+  const wtTree = tree.buildHostProjectTree(wtItems, { filter: 'all', nowMs: NOW, totalHosts: 1 })
+  const dirNodes = wtTree.nodes.filter((n) => n.kind === 'dir')
+  assert.deepEqual(
+    dirNodes.map((d) => d.dirPath),
+    ['/work/alpha-app', '/work/corral', '/tmp/wt-feature-a', '/work/corral-wb', '/work/zeta-app'],
+    'linked worktrees must immediately follow their main repo in deterministic alphabetical order',
+  )
+  const wtANode = dirNodes.find((d) => d.dirPath === '/tmp/wt-feature-a')
+  assert.equal(wtANode.isLinkedWorktree, true)
+  assert.equal(wtANode.worktreeBranch, 'feat/a')
+  assert.equal(wtANode.worktreeMainDir, '/work/corral')
+  assert.equal(dirNodes.find((d) => d.dirPath === '/work/corral').isLinkedWorktree, false)
+
+  // 10b. isTreeRunning vs resolveTreeBgIndicator (running vs stale) + idle_group protection
+  const itemWorking = mkTreeItem('bg-work', 1, 'dev', '/work/corral', 'Working AI', 'working', { cmdsCount: 2 })
+  const itemBgCmd = mkTreeItem('bg-cmd', 1, 'dev', '/work/corral', 'Vite Server', 'idle', {
+    cmdsCount: 2,
+    bgCmdCount: 2,
+    bgNote: '2 个后台命令运行中 · vite dev',
+    since: NOW - 2 * 3600_000, // older than 30m LONG_IDLE_AGE_MS
+  })
+  const itemBgStale = mkTreeItem('bg-stale', 1, 'dev', '/work/corral', 'Long Bg Task', 'idle', {
+    bg: 'stale',
+    bgCmdCount: 1,
+    cmdsCount: 0,
+    bgNote: '1 个后台子任务运行中',
+    since: NOW - 5_000,
+  })
+  assert.equal(tree.isTreeRunning(itemWorking), true, 'main turn working => isTreeRunning true')
+  assert.equal(tree.resolveTreeBgIndicator(itemWorking), null, 'main turn working suppresses bg indicator')
+  assert.equal(tree.isTreeRunning(itemBgCmd), false, 'idle + bg cmds must NOT spin as main turn running')
+  assert.deepEqual(tree.resolveTreeBgIndicator(itemBgCmd), {
+    kind: 'running',
+    count: 2,
+    note: '2 个后台命令运行中 · vite dev',
+  })
+  assert.equal(tree.isTreeRunning(itemBgStale), false, 'stale bg must NOT spin as main turn running')
+  assert.deepEqual(tree.resolveTreeBgIndicator(itemBgStale), {
+    kind: 'stale',
+    count: 1,
+    note: '1 个后台子任务运行中',
+  })
+
+  const bgTree = tree.buildHostProjectTree([itemWorking, itemBgCmd, itemBgStale], { filter: 'all', nowMs: NOW, totalHosts: 1 })
+  // itemBgCmd must NOT be folded into idle_group despite 2h old since!
+  assert.equal(bgTree.nodes.some((n) => n.kind === 'idle_group'), false, 'running bg indicator must not fold into idle_group')
+  const bgCmdNode = bgTree.nodes.find((n) => n.kind === 'session' && n.key === 'bg-cmd')
+  const bgStaleNode = bgTree.nodes.find((n) => n.kind === 'session' && n.key === 'bg-stale')
+  assert.equal(bgCmdNode.isRunning, false)
+  assert.equal(bgCmdNode.bgIndicator?.kind, 'running')
+  assert.ok(bgCmdNode.tooltipText.includes('vite dev'), 'bg note must be included in session tooltipText')
+  assert.equal(bgStaleNode.isRunning, false)
+  assert.equal(bgStaleNode.bgIndicator?.kind, 'stale')
+
+  // Inbox running shelf ignores idle sessions with only bg cmds or bg === 'stale',
+  // while keeping main-turn working parents AND parents with a working child worker.
+  const inboxBgProj = inbox.buildInboxProjection(
+    [
+      makeInput({ key: 's1:p-vite', pane: 'p-vite', status: 'idle', cmdsCount: 1, bgCmdCount: 1 }),
+      makeInput({ key: 's1:p-stale', pane: 'p-stale', status: 'idle', bg: 'stale' }),
+      makeInput({ key: 's1:p-real', pane: 'p-real', status: 'working' }),
+      makeInput({ key: 's1:p-child-owner', pane: 'p-child-owner', status: 'idle' }),
+      makeInput({ key: 's1:p-child-work', pane: 'p-child-work', parentKey: 's1:p-child-owner', status: 'working' }),
+    ],
+    undefined,
+    NOW,
+  )
+  assert.deepEqual(
+    inboxBgProj.runningActive.map((c) => c.key).sort(),
+    ['s1:p-child-owner', 's1:p-real'],
+    'inbox running shelf must include only main-turn working parents or parents with a working child',
+  )
+
+  // 10c. Auto-collapse >=2 finished/idle herdr-child panes into single child_idle_group row
+  const childFoldItems = [
+    mkTreeItem('p-main', 1, 'dev', '/work/corral', 'Coordinator', 'working', { createdAt: 1000 }),
+    mkTreeItem('c-active', 1, 'dev', '/work/corral', 'Worker Active', 'working', { parentKey: 'p-main', createdAt: 1100 }),
+    mkTreeItem('c-idle-1', 1, 'dev', '/work/corral', 'Worker Done 1', 'idle', { parentKey: 'p-main', createdAt: 1200 }),
+    mkTreeItem('c-idle-2', 1, 'dev', '/work/corral', 'Worker Done 2', 'idle', { parentKey: 'p-main', createdAt: 1300 }),
+    mkTreeItem('c-idle-3', 1, 'dev', '/work/corral', 'Worker Exited', 'idle', { parentKey: 'p-main', exited: true, createdAt: 1400 }),
+  ]
+  const foldedChildTree = tree.buildHostProjectTree(childFoldItems, { filter: 'all', nowMs: NOW, totalHosts: 1 })
+  const childGroup = foldedChildTree.nodes.find((n) => n.kind === 'child_idle_group')
+  assert.ok(childGroup, '>=2 idle children must collapse into a child_idle_group row')
+  assert.equal(childGroup.collapsed, true)
+  assert.equal(childGroup.count, 3)
+  assert.equal(childGroup.isLastChild, true)
+  const visibleChildKeys = foldedChildTree.nodes.filter((n) => n.kind === 'session' && n.isChild).map((n) => n.key)
+  assert.deepEqual(visibleChildKeys, ['c-active'], 'only active child visible while child_idle_group collapsed')
+  assert.equal(
+    foldedChildTree.nodes.find((n) => n.kind === 'session' && n.key === 'c-active').isLastChild,
+    false,
+    'active child before child_idle_group must have isLastChild === false',
+  )
+
+  // Expanding child_idle_group reveals all 3 idle children with accurate isLastChild
+  const expandedChildTree = tree.buildHostProjectTree(childFoldItems, {
+    filter: 'all',
+    nowMs: NOW,
+    totalHosts: 1,
+    expandedChildIdleGroups: new Set([childGroup.id]),
+  })
+  const expandedChildGroup = expandedChildTree.nodes.find((n) => n.kind === 'child_idle_group')
+  assert.equal(expandedChildGroup.collapsed, false)
+  assert.equal(expandedChildGroup.isLastChild, false)
+  const expandedVisibleChildKeys = expandedChildTree.nodes.filter((n) => n.kind === 'session' && n.isChild).map((n) => n.key)
+  assert.deepEqual(expandedVisibleChildKeys, ['c-active', 'c-idle-1', 'c-idle-2', 'c-idle-3'])
+  assert.equal(expandedChildTree.nodes.find((n) => n.kind === 'session' && n.key === 'c-idle-3').isLastChild, true)
+
+  // With only 1 idle child, no child_idle_group is created
+  const oneIdleChildTree = tree.buildHostProjectTree(childFoldItems.slice(0, 3), { filter: 'all', nowMs: NOW, totalHosts: 1 })
+  assert.equal(oneIdleChildTree.nodes.some((n) => n.kind === 'child_idle_group'), false)
+}
+
+// ============================================================================
+// 11. Batch 1 / Change 02: Parent+child concurrent asks target alignment &
+//     same-group consecutive resolution advance
+// ============================================================================
+{
+  const items = [
+    makeInput({
+      key: 's1:p-both',
+      pane: 'p-both',
+      title: 'Deploy Release',
+      status: 'blocked',
+      now: 'Approve parent deploy?',
+      waitKind: 'approve',
+      waitingSince: NOW - 10_000,
+    }),
+    makeInput({
+      key: 's1:c-newer',
+      pane: 'c-newer',
+      parentKey: 's1:p-both',
+      title: 'Worker DB',
+      status: 'blocked',
+      now: 'Run prisma migrate?',
+      waitKind: 'approve',
+      waitingSince: NOW - 1_000,
+    }),
+    makeInput({
+      key: 's1:c-older',
+      pane: 'c-older',
+      parentKey: 's1:p-both',
+      title: 'Worker CDN',
+      status: 'blocked',
+      now: 'Purge cache?',
+      waitKind: 'approve',
+      waitingSince: NOW - 5_000,
+    }),
+    makeInput({
+      key: 's1:p-other',
+      pane: 'p-other',
+      title: 'Other Urgent',
+      status: 'blocked',
+      now: 'Allow git push?',
+      waitKind: 'approve',
+      waitingSince: NOW - 500, // newer than p-both so sits ABOVE p-both in asks!
+    }),
+  ]
+
+  const proj = inbox.buildInboxProjection(items, undefined, NOW)
+  assert.equal(proj.asks.length, 2)
+  assert.equal(proj.asks[0].key, 's1:p-other')
+  const bothCard = proj.asks[1]
+  assert.equal(bothCard.key, 's1:p-both')
+  assert.equal(bothCard.askSummary, 'Approve parent deploy?', 'parent+child askSummary must match parent')
+  assert.equal(bothCard.askTargets.length, 3)
+  assert.deepEqual(
+    bothCard.askTargets.map((t) => [t.key, t.role, t.summary]),
+    [
+      ['s1:p-both', 'parent', 'Approve parent deploy?'],
+      ['s1:c-newer', 'child', 'Run prisma migrate?'],
+      ['s1:c-older', 'child', 'Purge cache?'],
+    ],
+    'askTargets must put parent first followed by sorted children so askTargets[0] aligns 100% with askSummary',
+  )
+  assert.equal(bothCard.aggregatedChild.key, 's1:c-newer', 'aggregatedChild preserved for compatibility')
+
+  // Consecutive same-group resolution: resolving parent 's1:p-both' advances to sibling 's1:c-newer'
+  // (NOT jumping away to s1:p-other before finishing the group!)
+  assert.equal(
+    inbox.resolveInboxActiveSelection('s1:p-both', proj.asks, proj.outcomes, 'user_resolved_current'),
+    's1:c-newer',
+    'resolving parent ask must advance to next pending child in the same group',
+  )
+
+  // Resolving 's1:c-newer' when only children [c-newer, c-older] remain on p-both advances to 's1:c-older'
+  const asksChildrenOnly = [
+    proj.asks[0],
+    { ...bothCard, askTargets: bothCard.askTargets.slice(1) },
+  ]
+  assert.equal(
+    inbox.resolveInboxActiveSelection('s1:c-newer', asksChildrenOnly, proj.outcomes, 'user_resolved_current'),
+    's1:c-older',
+    'resolving first child ask must advance to second child in the same group even when another card is above',
+  )
+
+  // Resolving last remaining target 's1:c-older' advances to next ask card 's1:p-other'
+  const asksLastChild = [
+    proj.asks[0],
+    { ...bothCard, askTargets: [bothCard.askTargets[2]] },
+  ]
+  assert.equal(
+    inbox.resolveInboxActiveSelection('s1:c-older', asksLastChild, proj.outcomes, 'user_resolved_current'),
+    's1:p-other',
+    'resolving last target in group must advance to next ask card',
+  )
 }
 
 console.log('m4-inbox-tree: all assertions passed')

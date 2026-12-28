@@ -8,7 +8,7 @@ import { api, authGen, errorText, onAuthChange, type Forward } from '../api'
 import { useSession } from '../app'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/settingsModal'
-import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind } from './subscriptions'
+import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind, type SubscriptionItem, type SubscriptionsListResponse, type SubQuotaWindow } from './subscriptions'
 import { dropPickInTab, OPEN_PICKER, type OpenPickerDetail } from '../pages/agentTabs'
 import { openPalette, PALETTE_CMD_KEY, PALETTE_KEY } from '../palette'
 import { NEW_AGENT_KEY } from './newAgentPolicy'
@@ -7910,6 +7910,20 @@ const quotaTone = (used: number) => (used >= 95 ? ' is-danger' : used >= 80 ? ' 
 // behind another tab. (A Codex's: as its log said it, nothing read; an agy's:
 // reads gateway cache first, then triggers a watched live refresh at most once
 // per 15 min per host only while visible and window-focused.)
+const QUOTA_POP_WIDTH = 280
+const QUOTA_POP_EDGE = 12
+
+function computeQuotaPopPos(anchor: HTMLElement | null): { left: number; bottom: number } | null {
+  if (!anchor || typeof window === 'undefined') return null
+  const rect = anchor.getBoundingClientRect()
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  const popW = Math.min(QUOTA_POP_WIDTH, Math.max(200, vw - QUOTA_POP_EDGE * 2))
+  const left = Math.max(QUOTA_POP_EDGE, Math.min(vw - popW - QUOTA_POP_EDGE, rect.right - popW))
+  const bottom = Math.max(QUOTA_POP_EDGE, Math.round(vh - rect.top + 8))
+  return { left: Math.round(left), bottom }
+}
+
 const QUOTA_BAR_EVERY = 5 * 60000
 export function QuotaChip({ of }: { of: QuotaOf }) {
   useRedraw(30000)
@@ -7918,21 +7932,35 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
   const hostId = codex ? undefined : of.hostId
   const [seen, setSeen] = useState(() => (key ? quotaSeen.get(key) : undefined))
   const [popOpen, setPopOpen] = useState(false)
+  const [popPos, setPopPos] = useState<{ left: number; bottom: number } | null>(null)
   const [refreshing, setRefreshing] = useState(false)
+  const wrapRef = useRef<HTMLSpanElement>(null)
+  const popRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (!popOpen) {
+      setPopPos(null)
+      return
+    }
+    setPopPos(computeQuotaPopPos(wrapRef.current))
+  }, [popOpen])
   useEffect(() => {
     if (!popOpen) return
     const onDown = (e: PointerEvent) => {
-      const tgt = e.target instanceof Element ? e.target : null
-      if (!tgt?.closest('.wb-quota-wrap')) setPopOpen(false)
+      const tgt = e.target instanceof Node ? e.target : null
+      if (tgt && (wrapRef.current?.contains(tgt) || popRef.current?.contains(tgt))) return
+      setPopOpen(false)
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setPopOpen(false)
     }
+    const onResize = () => setPopOpen(false)
     document.addEventListener('pointerdown', onDown, true)
     window.addEventListener('keydown', onKey)
+    window.addEventListener('resize', onResize)
     return () => {
       document.removeEventListener('pointerdown', onDown, true)
       window.removeEventListener('keydown', onKey)
+      window.removeEventListener('resize', onResize)
     }
   }, [popOpen])
   useEffect(() => {
@@ -8125,54 +8153,441 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
       .finally(() => setRefreshing(false))
   }
   return (
-    <span className="wb-quota-wrap">
+    <span className="wb-quota-wrap" ref={wrapRef}>
       <StatusItem title={title} ariaLabel={ariaSummary} onClick={() => setPopOpen((v) => !v)}>
         <span className={'wb-quota' + (failed ? ' is-stale' : '') + (primaryWin.tone ? ' is-' + primaryWin.tone : '')}>
           <span className="wb-quota-win-quiet">{primaryWin.remainingText}</span>
         </span>
       </StatusItem>
-      {popOpen && (
-        <div className="wb-quota-pop" role="dialog" aria-label={quotaTitleText(t('quota.title'), shown?.plan)}>
-          <div className="wb-quota-pop-head">
-            <span className="wb-quota-pop-title">{quotaTitleText(agentName, shown?.plan)}</span>
-            <div className="wb-quota-pop-acts">
-              {!codex && (
-                <button type="button" className="link-btn" disabled={refreshing} onClick={refreshNow}>
-                  {refreshing ? t('common.loading') : t('preview.reload')}
+      {popOpen &&
+        popPos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={popRef}
+            className="wb-quota-pop"
+            role="dialog"
+            aria-label={quotaTitleText(t('quota.title'), shown?.plan)}
+            style={{ left: `${popPos.left}px`, bottom: `${popPos.bottom}px` }}
+          >
+            <div className="wb-quota-pop-head">
+              <span className="wb-quota-pop-title">{quotaTitleText(agentName, shown?.plan)}</span>
+              <div className="wb-quota-pop-acts">
+                {!codex && (
+                  <button type="button" className="link-btn" disabled={refreshing} onClick={refreshNow}>
+                    {refreshing ? t('common.loading') : t('preview.reload')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => {
+                    setPopOpen(false)
+                    openSettingsModal('subscriptions')
+                  }}
+                >
+                  {t('nav.subscriptions')}
                 </button>
-              )}
-              <button
-                type="button"
-                className="link-btn"
-                onClick={() => {
-                  setPopOpen(false)
-                  openSettingsModal('subscriptions')
-                }}
-              >
-                {t('nav.subscriptions')}
-              </button>
-            </div>
-          </div>
-          <div className="wb-quota-pop-rows">
-            {winViews.map(({ name, pct, remainingText, usedText, resetText, tone, fcText, groupName }) => (
-              <div key={name} className={'wb-quota-pop-row' + (tone ? ' is-' + tone : '')}>
-                <div className="wb-quota-pop-row-top">
-                  <span className="wb-quota-pop-name">{groupName ? `${t(name)} (${groupName})` : t(name)}</span>
-                  <span className="wb-quota-pop-pct">{remainingText}</span>
-                </div>
-                <div className="wb-quota-pop-track" aria-hidden="true">
-                  <div className="wb-quota-pop-fill" style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} />
-                </div>
-                <div className="wb-quota-pop-meta">
-                  <span>{usedText}</span>
-                  {resetText && <span>{resetText}</span>}
-                </div>
-                {fcText && <div className="wb-quota-pop-fc">{fcText}</div>}
               </div>
-            ))}
-          </div>
-        </div>
-      )}
+            </div>
+            <div className="wb-quota-pop-rows">
+              {winViews.map(({ name, pct, remainingText, usedText, resetText, tone, fcText, groupName }) => (
+                <div key={name} className={'wb-quota-pop-row' + (tone ? ' is-' + tone : '')}>
+                  <div className="wb-quota-pop-row-top">
+                    <span className="wb-quota-pop-name">{groupName ? `${t(name)} (${groupName})` : t(name)}</span>
+                    <span className="wb-quota-pop-pct">{remainingText}</span>
+                  </div>
+                  <div className="wb-quota-pop-track" aria-hidden="true">
+                    <div className="wb-quota-pop-fill" style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} />
+                  </div>
+                  <div className="wb-quota-pop-meta">
+                    <span>{usedText}</span>
+                    {resetText && <span>{resetText}</span>}
+                  </div>
+                  {fcText && <div className="wb-quota-pop-fc">{fcText}</div>}
+                </div>
+              ))}
+            </div>
+          </div>,
+          document.body,
+        )}
+    </span>
+  )
+}
+
+// Low-frequency module cache for global multi-platform subscription overview
+// shown in the workbench status bar when no single conversation is focused.
+// Performs at most one GET /api/subscriptions on first mount (TTL 5m) and
+// listens to onSubscriptionQuotaSync — never runs background polling timers.
+const GLOBAL_SUBS_CACHE_TTL_MS = 5 * 60_000
+let globalSubsCache: SubscriptionItem[] | null = null
+let globalSubsFetchedAt = 0
+let globalSubsVersion = 0
+let globalSubsInFlight: Promise<void> | null = null
+const globalSubsListeners = new Set<() => void>()
+
+function notifyGlobalSubs() {
+  globalSubsVersion++
+  for (const fn of globalSubsListeners) fn()
+}
+
+function subscribeGlobalSubs(fn: () => void): () => void {
+  globalSubsListeners.add(fn)
+  return () => {
+    globalSubsListeners.delete(fn)
+  }
+}
+
+function getGlobalSubsVersion(): number {
+  return globalSubsVersion
+}
+
+onAuthChange(() => {
+  globalSubsCache = null
+  globalSubsFetchedAt = 0
+  globalSubsInFlight = null
+  notifyGlobalSubs()
+})
+
+onSubscriptionQuotaSync((ev) => {
+  if (!globalSubsCache || globalSubsCache.length === 0) return
+  let changed = false
+  const next = globalSubsCache.map((item) => {
+    if (item.provider !== ev.provider) return item
+    if (ev.host_id > 0 && item.host_id !== ev.host_id && !item.hosts?.some((h) => h.host_id === ev.host_id)) {
+      return item
+    }
+    if (ev.updated_at > 0 && item.updated_at > ev.updated_at) return item
+    changed = true
+    return {
+      ...item,
+      updated_at: Math.max(item.updated_at || 0, ev.updated_at || 0),
+      quota: {
+        ...item.quota,
+        known: ev.quota.known,
+        plan: ev.quota.plan ?? item.quota.plan,
+        five_hour: ev.quota.five_hour ?? item.quota.five_hour,
+        weekly: ev.quota.weekly ?? item.quota.weekly,
+        groups: ev.quota.groups ?? item.quota.groups,
+        updated_at: ev.quota.updated_at ?? ev.updated_at ?? item.quota.updated_at,
+      },
+    }
+  })
+  if (changed) {
+    globalSubsCache = next
+    notifyGlobalSubs()
+  }
+})
+
+function ensureGlobalSubsFetched() {
+  if (globalSubsInFlight) return
+  if (globalSubsCache !== null && Date.now() - globalSubsFetchedAt < GLOBAL_SUBS_CACHE_TTL_MS) return
+  const p = api<SubscriptionsListResponse>('GET', '/api/subscriptions', undefined, { timeoutMs: 10000 })
+    .then(
+      (res) => {
+        globalSubsCache = Array.isArray(res.items) ? res.items : []
+        globalSubsFetchedAt = Date.now()
+        notifyGlobalSubs()
+      },
+      () => {
+        globalSubsFetchedAt = Date.now()
+      },
+    )
+    .finally(() => {
+      if (globalSubsInFlight === p) globalSubsInFlight = null
+    })
+  globalSubsInFlight = p
+}
+
+const PROVIDER_ORDER = ['claude', 'codex', 'agy', 'devin']
+
+function globalProviderName(provider: string): string {
+  switch (provider) {
+    case 'claude':
+      return 'Claude'
+    case 'codex':
+      return 'Codex'
+    case 'agy':
+      return 'Antigravity'
+    case 'devin':
+      return 'Devin'
+    default:
+      return provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : ''
+  }
+}
+
+type GlobalWinKind = 'five_hour' | 'daily' | 'weekly' | 'monthly'
+
+interface GlobalWinSummary {
+  kind: GlobalWinKind
+  nameKey: I18nKey
+  used: number
+  pct: number
+  remainingPct: number
+  isExpired: boolean
+  end: number
+  tone: '' | 'warn' | 'danger'
+  usedText: string
+  remainingText: string
+  resetText: string
+  groupName?: string
+}
+
+interface GlobalPlatformSummary {
+  provider: string
+  label: string
+  plan?: string
+  primary: GlobalWinSummary
+  windows: GlobalWinSummary[]
+  tone: '' | 'warn' | 'danger'
+}
+
+function pickSubItemWindows(item: SubscriptionItem, nowSec: number): GlobalWinSummary[] {
+  const q = item.quota
+  if (!q?.known) return []
+  const groups = q.groups
+  const multiGroup = (groups?.length ?? 0) > 1
+  const pickFromGroups = (pick: (g: NonNullable<typeof groups>[number]) => SubQuotaWindow | undefined) => {
+    const win = pickMostUsedQuotaWindow(groups, pick, nowSec)
+    if (!win) return undefined
+    const gName = groups?.find((g) => pick(g) === win)?.name
+    return { window: win, groupName: multiGroup ? gName : undefined }
+  }
+  const five = q.five_hour ? { window: q.five_hour, groupName: undefined } : pickFromGroups((g) => g.five_hour)
+  const daily = q.daily ? { window: q.daily, groupName: undefined } : undefined
+  const weekly = q.weekly ? { window: q.weekly, groupName: undefined } : pickFromGroups((g) => g.weekly)
+  const monthly = q.monthly ? { window: q.monthly, groupName: undefined } : undefined
+
+  const specs: readonly [GlobalWinKind, I18nKey, I18nKey, I18nKey, I18nKey, { window: SubQuotaWindow; groupName?: string } | undefined][] = [
+    ['five_hour', 'quota.fiveHour', 'wb.quotaUsedFiveHour', 'wb.quotaRemainingFiveHour', 'wb.quotaResetFiveHour', five],
+    ['daily', 'quota.daily', 'wb.quotaUsedDaily', 'wb.quotaRemainingDaily', 'wb.quotaResetDaily', daily],
+    ['weekly', 'quota.weekly', 'wb.quotaUsedWeekly', 'wb.quotaRemainingWeekly', 'wb.quotaResetWeekly', weekly],
+    ['monthly', 'quota.monthly', 'wb.quotaUsedMonthly', 'wb.quotaRemainingMonthly', 'wb.quotaResetMonthly', monthly],
+  ]
+
+  const out: GlobalWinSummary[] = []
+  for (const [kind, nameKey, usedKey, remKey, resetKey, picked] of specs) {
+    if (!picked) continue
+    const w = picked.window
+    const isExpired = w.resets_at > 0 && w.resets_at <= nowSec
+    const used = isExpired ? 0 : Math.max(0, Math.min(100, w.used))
+    const pct = Math.round(used)
+    const remainingPct = isExpired ? 100 : Math.max(0, Math.min(100, 100 - pct))
+    const tone: '' | 'warn' | 'danger' = isExpired ? '' : used >= 95 ? 'danger' : used >= 80 ? 'warn' : ''
+    const usedText = isExpired ? t(resetKey) : t(usedKey, { n: pct })
+    const remainingText = t(remKey, { n: remainingPct })
+    const resetText = !isExpired && w.resets_at > nowSec ? t('wb.quotaResetsIn', { d: untilShort(w.resets_at - nowSec) }) : ''
+    out.push({
+      kind,
+      nameKey,
+      used,
+      pct,
+      remainingPct,
+      isExpired,
+      end: w.resets_at,
+      tone,
+      usedText,
+      remainingText,
+      resetText,
+      groupName: picked.groupName,
+    })
+  }
+  return out
+}
+
+export function GlobalQuotaOverviewChip() {
+  useRedraw(60000)
+  const ver = useSyncExternalStore(subscribeGlobalSubs, getGlobalSubsVersion, getGlobalSubsVersion)
+  const [popOpen, setPopOpen] = useState(false)
+  const [popPos, setPopPos] = useState<{ left: number; bottom: number } | null>(null)
+  const wrapRef = useRef<HTMLSpanElement>(null)
+  const popRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    ensureGlobalSubsFetched()
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!popOpen) {
+      setPopPos(null)
+      return
+    }
+    setPopPos(computeQuotaPopPos(wrapRef.current))
+  }, [popOpen])
+
+  useEffect(() => {
+    if (!popOpen) return
+    const onDown = (e: PointerEvent) => {
+      const tgt = e.target instanceof Node ? e.target : null
+      if (tgt && (wrapRef.current?.contains(tgt) || popRef.current?.contains(tgt))) return
+      setPopOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPopOpen(false)
+    }
+    const onResize = () => setPopOpen(false)
+    document.addEventListener('pointerdown', onDown, true)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('resize', onResize)
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true)
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('resize', onResize)
+    }
+  }, [popOpen])
+
+  const nowSec = Date.now() / 1000
+  const platforms = useMemo((): GlobalPlatformSummary[] => {
+    void ver
+    const items = globalSubsCache
+    if (!items || items.length === 0) return []
+    const byProvider = new Map<string, { plan?: string; winsByKind: Map<GlobalWinKind, GlobalWinSummary> }>()
+    for (const item of items) {
+      if (item.hidden || !item.quota?.known) continue
+      const wins = pickSubItemWindows(item, nowSec)
+      if (wins.length === 0) continue
+      let bucket = byProvider.get(item.provider)
+      if (!bucket) {
+        bucket = { plan: item.plan || item.quota.plan, winsByKind: new Map() }
+        byProvider.set(item.provider, bucket)
+      } else if (!bucket.plan && (item.plan || item.quota.plan)) {
+        bucket.plan = item.plan || item.quota.plan
+      }
+      for (const w of wins) {
+        const prev = bucket.winsByKind.get(w.kind)
+        if (!prev || w.used > prev.used || (w.used === prev.used && !w.isExpired && prev.isExpired)) {
+          bucket.winsByKind.set(w.kind, w)
+        }
+      }
+    }
+
+    const order: GlobalWinKind[] = ['five_hour', 'daily', 'weekly', 'monthly']
+    const list: GlobalPlatformSummary[] = []
+    for (const [provider, bucket] of byProvider) {
+      const windows = order.map((k) => bucket.winsByKind.get(k)).filter((w): w is GlobalWinSummary => !!w)
+      if (windows.length === 0) continue
+      const primary = windows.reduce((worst, cur) => (cur.used > worst.used ? cur : worst), windows[0])
+      const tone: '' | 'warn' | 'danger' = windows.some((w) => w.tone === 'danger')
+        ? 'danger'
+        : windows.some((w) => w.tone === 'warn')
+          ? 'warn'
+          : ''
+      list.push({
+        provider,
+        label: globalProviderName(provider),
+        plan: bucket.plan,
+        primary,
+        windows,
+        tone,
+      })
+    }
+
+    list.sort((a, b) => {
+      const ia = PROVIDER_ORDER.indexOf(a.provider)
+      const ib = PROVIDER_ORDER.indexOf(b.provider)
+      if (ia !== -1 && ib !== -1) return ia - ib
+      if (ia !== -1) return -1
+      if (ib !== -1) return 1
+      return a.provider.localeCompare(b.provider)
+    })
+    return list
+  }, [ver, nowSec])
+
+  if (platforms.length === 0) return null
+
+  const overallTone: '' | 'warn' | 'danger' = platforms.some((p) => p.tone === 'danger')
+    ? 'danger'
+    : platforms.some((p) => p.tone === 'warn')
+      ? 'warn'
+      : ''
+
+  const ariaSummary = platforms
+    .map((p) => {
+      const tail = p.primary.resetText ? `${p.primary.usedText} · ${p.primary.resetText}` : p.primary.usedText
+      return `${p.label} · ${p.primary.remainingText} (${tail})`
+    })
+    .join(' · ')
+
+  const title = [
+    t('wb.quotaOverviewTitle'),
+    ...platforms.map((p) => {
+      const parts = p.windows.map((w) =>
+        w.resetText ? `${t(w.nameKey)} ${w.usedText} · ${w.resetText}` : `${t(w.nameKey)} ${w.usedText}`,
+      )
+      return `${p.label}${t('wb.quotaSep')}${parts.join(' / ')}`
+    }),
+  ].join('\n')
+
+  return (
+    <span className="wb-quota-wrap" ref={wrapRef}>
+      <StatusItem title={title} ariaLabel={ariaSummary} onClick={() => setPopOpen((v) => !v)}>
+        <span className={'wb-quota wb-quota-overview' + (overallTone ? ' is-' + overallTone : '')}>
+          {platforms.map((p, idx) => (
+            <Fragment key={p.provider}>
+              {idx > 0 && <span className="wb-quota-win-sep" aria-hidden="true">·</span>}
+              <span className={'wb-quota-ov-item' + (p.tone ? ' is-' + p.tone : '')}>
+                <span className="wb-quota-ov-name">{p.label}</span>
+                <span className="wb-quota-ov-pct">{t('wb.quotaOverviewRemaining', { n: p.primary.remainingPct })}</span>
+              </span>
+            </Fragment>
+          ))}
+        </span>
+      </StatusItem>
+      {popOpen &&
+        popPos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={popRef}
+            className="wb-quota-pop wb-quota-pop-global"
+            role="dialog"
+            aria-label={t('wb.quotaOverviewTitle')}
+            style={{ left: `${popPos.left}px`, bottom: `${popPos.bottom}px` }}
+          >
+            <div className="wb-quota-pop-head">
+              <span className="wb-quota-pop-title">{t('wb.quotaOverviewTitle')}</span>
+              <div className="wb-quota-pop-acts">
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => {
+                    setPopOpen(false)
+                    openSettingsModal('subscriptions')
+                  }}
+                >
+                  {t('nav.subscriptions')}
+                </button>
+              </div>
+            </div>
+            <div className="wb-quota-pop-groups">
+              {platforms.map((p) => (
+                <div key={p.provider} className="wb-quota-pop-group">
+                  <div className="wb-quota-pop-group-title">{quotaTitleText(p.label, p.plan)}</div>
+                  <div className="wb-quota-pop-rows">
+                    {p.windows.map((w) => (
+                      <div key={w.kind} className={'wb-quota-pop-row' + (w.tone ? ' is-' + w.tone : '')}>
+                        <div className="wb-quota-pop-row-top">
+                          <span className="wb-quota-pop-name">
+                            {w.groupName ? `${t(w.nameKey)} (${w.groupName})` : t(w.nameKey)}
+                          </span>
+                          <span className="wb-quota-pop-pct">{w.remainingText}</span>
+                        </div>
+                        <div className="wb-quota-pop-track" aria-hidden="true">
+                          <div className="wb-quota-pop-fill" style={{ width: `${Math.max(0, Math.min(100, w.pct))}%` }} />
+                        </div>
+                        <div className="wb-quota-pop-meta">
+                          <span>{w.usedText}</span>
+                          {w.resetText && <span>{w.resetText}</span>}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>,
+          document.body,
+        )}
     </span>
   )
 }

@@ -31,6 +31,23 @@ export interface InboxTurnStats {
   removed?: number
 }
 
+export interface InboxWorktreeInfo {
+  isLinked: boolean
+  branch?: string
+  mainDir?: string
+  label?: string
+}
+
+export interface InboxAskTarget {
+  key: string
+  role: 'parent' | 'child'
+  title: string
+  summary: string
+  waitKind?: string
+  pane: string
+  sessionId: string
+}
+
 export interface InboxAgentInput {
   key: string
   hostId: number
@@ -64,6 +81,9 @@ export interface InboxAgentInput {
   bg?: 'running' | 'stale'
   bgN?: number
   cmdsCount?: number
+  bgCmdCount?: number
+  bgNote?: string
+  worktreeInfo?: InboxWorktreeInfo
   gitLanded?: GitLandedInfo
   turnStats?: InboxTurnStats
 }
@@ -104,8 +124,10 @@ export interface InboxCard {
   snoozedUntil: number
   isSnoozed: boolean
   aggregatedChild?: AggregatedChildAsk
+  askTargets?: readonly InboxAskTarget[]
   askSummary: string
   waitKind?: string
+  worktreeInfo?: InboxWorktreeInfo
   gitLanded?: GitLandedInfo
   gitLandedBadge: GitLandedBadge | null
   readCursor: string
@@ -283,20 +305,26 @@ export function buildInboxProjection(
     byKey.set(it.key, it)
   }
 
-  // Group hard-ask child Workers onto their root parent Agent.
+  // Group hard-ask child Workers onto their root parent Agent, and track
+  // child Workers actively running a main AI turn so the running shelf counts
+  // only real model turns (not idle parents keeping a dev server alive).
   // Internal child Workers NEVER occupy standalone top-level rows in Focus Inbox.
   const childAsksByParent = new Map<string, InboxAgentInput[]>()
+  const childWorkingByParent = new Set<string>()
   for (const it of items) {
     if (!isChildWorkerInput(it)) continue
-    if (!isHardAskInput(it)) continue
     const rootKey = resolveRootParentKey(it, byKey)
     if (!rootKey) continue
-    let list = childAsksByParent.get(rootKey)
-    if (!list) {
-      list = []
-      childAsksByParent.set(rootKey, list)
+    if (isHardAskInput(it)) {
+      let list = childAsksByParent.get(rootKey)
+      if (!list) {
+        list = []
+        childAsksByParent.set(rootKey, list)
+      }
+      list.push(it)
+    } else if (!it.lost && !it.exited && effectiveInboxStatus(it) === 'working') {
+      childWorkingByParent.add(rootKey)
     }
-    list.push(it)
   }
 
   const asks: InboxCard[] = []
@@ -314,14 +342,16 @@ export function buildInboxProjection(
     const cursor = computeOutcomeReadCursor(it)
 
     if (parentHardAsk || hasChildAsk) {
+      const sortedChildren = hasChildAsk
+        ? [...childAsks].sort((a, b) => {
+            const wa = a.waitingSince ?? a.since ?? 0
+            const wb = b.waitingSince ?? b.since ?? 0
+            if (wa !== wb) return wb - wa
+            return a.key.localeCompare(b.key)
+          })
+        : []
       let aggregatedChild: AggregatedChildAsk | undefined
-      if (hasChildAsk) {
-        const sortedChildren = [...childAsks].sort((a, b) => {
-          const wa = a.waitingSince ?? a.since ?? 0
-          const wb = b.waitingSince ?? b.since ?? 0
-          if (wa !== wb) return wb - wa
-          return a.key.localeCompare(b.key)
-        })
+      if (sortedChildren.length > 0) {
         const lead = sortedChildren[0]
         aggregatedChild = {
           key: lead.key,
@@ -332,6 +362,29 @@ export function buildInboxProjection(
           waitKind: lead.waitKind,
           count: sortedChildren.length,
         }
+      }
+      const askTargets: InboxAskTarget[] = []
+      if (parentHardAsk) {
+        askTargets.push({
+          key: it.key,
+          role: 'parent',
+          title: it.title,
+          summary: buildAskSummary(it) || it.title,
+          waitKind: it.waitKind,
+          pane: it.pane,
+          sessionId: it.sessionId,
+        })
+      }
+      for (const child of sortedChildren) {
+        askTargets.push({
+          key: child.key,
+          role: 'child',
+          title: child.title,
+          summary: buildAskSummary(child) || child.title,
+          waitKind: child.waitKind,
+          pane: child.pane,
+          sessionId: child.sessionId,
+        })
       }
       const askSummary = parentHardAsk
         ? buildAskSummary(it)
@@ -362,8 +415,10 @@ export function buildInboxProjection(
         snoozedUntil: 0,
         isSnoozed: false,
         aggregatedChild,
+        askTargets,
         askSummary,
         waitKind: parentHardAsk ? it.waitKind : aggregatedChild?.waitKind,
+        worktreeInfo: it.worktreeInfo,
         gitLanded: it.gitLanded,
         gitLandedBadge: formatGitLandedBadge(it.gitLanded),
         readCursor: cursor,
@@ -406,6 +461,7 @@ export function buildInboxProjection(
         snoozedUntil: 0,
         isSnoozed: false,
         askSummary: '',
+        worktreeInfo: it.worktreeInfo,
         gitLanded: it.gitLanded,
         gitLandedBadge: formatGitLandedBadge(it.gitLanded),
         readCursor: cursor,
@@ -417,10 +473,7 @@ export function buildInboxProjection(
       continue
     }
 
-    const isRunning =
-      !it.lost &&
-      !it.exited &&
-      (st === 'working' || it.bg === 'running' || it.bg === 'stale' || (it.cmdsCount ?? 0) > 0)
+    const isRunning = !it.lost && !it.exited && (st === 'working' || childWorkingByParent.has(it.key))
 
     if (isRunning) {
       const snoozedUntil = persisted?.snoozedUntil && persisted.snoozedUntil > nowMs ? persisted.snoozedUntil : 0
@@ -444,6 +497,7 @@ export function buildInboxProjection(
         snoozedUntil,
         isSnoozed,
         askSummary: '',
+        worktreeInfo: it.worktreeInfo,
         gitLanded: it.gitLanded,
         gitLandedBadge: formatGitLandedBadge(it.gitLanded),
         readCursor: cursor,
@@ -641,11 +695,14 @@ export type InboxSelectionReason = 'external_wake' | 'user_resolved_current' | '
 
 export function resolveInboxActiveSelection(
   prevFocusedKey: string | null,
-  asks: readonly Pick<InboxCard, 'key'>[],
+  asks: readonly Pick<InboxCard, 'key' | 'askTargets'>[],
   outcomes: readonly Pick<InboxCard, 'key'>[],
   reason: InboxSelectionReason,
   explicitKey?: string | null,
 ): string | null {
+  const firstTargetKey = (card?: Pick<InboxCard, 'key' | 'askTargets'>): string | null =>
+    card ? card.askTargets?.[0]?.key ?? card.key : null
+
   if (reason === 'manual_select') {
     return explicitKey ?? null
   }
@@ -653,23 +710,47 @@ export function resolveInboxActiveSelection(
     // Never hijack the user's current right-pane review focus when an external
     // background or snoozed parent wakes into 'ask' at the top of the queue.
     if (prevFocusedKey !== null) return prevFocusedKey
-    return asks[0]?.key ?? outcomes[0]?.key ?? null
+    return firstTargetKey(asks[0]) ?? outcomes[0]?.key ?? null
   }
   if (reason === 'user_resolved_current') {
-    // User just approved / answered / archived the currently focused card:
-    // advance cleanly to the next pending ask, or next outcome if asks empty.
-    const nextAsk = asks.find((c) => c.key !== prevFocusedKey)
-    if (nextAsk) return nextAsk.key
+    // If the resolved key belongs to a parent ask card that still has another
+    // pending target in the same group (e.g. parent + blocked child or multiple
+    // blocked children), advance directly to that next sibling target first.
+    if (prevFocusedKey) {
+      const currentCard = asks.find(
+        (c) => c.key === prevFocusedKey || c.askTargets?.some((t) => t.key === prevFocusedKey),
+      )
+      if (currentCard?.askTargets && currentCard.askTargets.length > 0) {
+        const nextSibling = currentCard.askTargets.find((t) => t.key !== prevFocusedKey)
+        if (nextSibling) return nextSibling.key
+      }
+      const nextAsk = asks.find(
+        (c) =>
+          c.key !== prevFocusedKey &&
+          c.key !== currentCard?.key &&
+          !c.askTargets?.every((t) => t.key === prevFocusedKey),
+      )
+      if (nextAsk) {
+        const nextAskTarget = nextAsk.askTargets?.find((t) => t.key !== prevFocusedKey)
+        return nextAskTarget?.key ?? nextAsk.key
+      }
+    } else if (asks[0]) {
+      return firstTargetKey(asks[0])
+    }
     const nextOutcome = outcomes.find((c) => c.key !== prevFocusedKey)
     if (nextOutcome) return nextOutcome.key
     return null
   }
   // 'sync': keep current selection if still in inbox; clear when inbox is empty.
   if (asks.length === 0 && outcomes.length === 0) return null
-  if (prevFocusedKey && (asks.some((c) => c.key === prevFocusedKey) || outcomes.some((c) => c.key === prevFocusedKey))) {
+  if (
+    prevFocusedKey &&
+    (asks.some((c) => c.key === prevFocusedKey || c.askTargets?.some((t) => t.key === prevFocusedKey)) ||
+      outcomes.some((c) => c.key === prevFocusedKey))
+  ) {
     return prevFocusedKey
   }
-  return asks[0]?.key ?? outcomes[0]?.key ?? null
+  return firstTargetKey(asks[0]) ?? outcomes[0]?.key ?? null
 }
 
 // ---------------------------------------------------------------------------
@@ -794,8 +875,12 @@ export function resolveWorkbenchStatusBarSummary(opts: {
     }
     const card =
       (activeInboxKey
-        ? inboxProjection.asks.find((c) => c.key === activeInboxKey || c.aggregatedChild?.key === activeInboxKey) ??
-          inboxProjection.outcomes.find((c) => c.key === activeInboxKey)
+        ? inboxProjection.asks.find(
+            (c) =>
+              c.key === activeInboxKey ||
+              c.aggregatedChild?.key === activeInboxKey ||
+              c.askTargets?.some((t) => t.key === activeInboxKey),
+          ) ?? inboxProjection.outcomes.find((c) => c.key === activeInboxKey)
         : undefined) ??
       inboxProjection.asks[0] ??
       inboxProjection.outcomes[0]
@@ -811,13 +896,20 @@ export function resolveWorkbenchStatusBarSummary(opts: {
         runningCount,
       }
     }
+    const activeTarget = activeInboxKey ? card.askTargets?.find((t) => t.key === activeInboxKey) : undefined
+    const activeChildTitle =
+      activeTarget?.role === 'child'
+        ? activeTarget.title
+        : activeTarget?.role === 'parent'
+          ? undefined
+          : card.aggregatedChild?.title
     return {
       isGlobalReady: false,
       hostName: card.hostName,
       sessionLabel: card.sourceLabel || card.sessionId,
       sourceLabel: card.sourceLabel,
       agentTitle: card.title,
-      aggregatedChildTitle: card.aggregatedChild?.title,
+      aggregatedChildTitle: activeChildTitle,
       aggregatedChildCount: card.aggregatedChild?.count,
       pendingAsks,
       pendingOutcomes,
