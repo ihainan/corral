@@ -525,6 +525,21 @@ const entry = (seq, role, parts, extra = {}) => ({
   const curlBasicMasked = shellCard.maskFailureSecrets('curl -u admin:s3cr3tPass https://api.example.com/v1')
   assert.ok(!curlBasicMasked.includes('s3cr3tPass') && curlBasicMasked.includes('-u admin:***'), 'masks curl -u basic auth password')
 
+  const curlQuotedDq = shellCard.maskFailureSecrets('curl -u "admin:s3cr3t" https://api.example.com/v1')
+  assert.ok(!curlQuotedDq.includes('s3cr3t') && curlQuotedDq.includes('-u "admin:***"'), 'masks double-quoted curl -u basic auth')
+
+  const curlQuotedSq = shellCard.maskFailureSecrets("curl -u 'admin:s3cr3t' https://api.example.com/v1")
+  assert.ok(!curlQuotedSq.includes('s3cr3t') && curlQuotedSq.includes("-u 'admin:***'"), 'masks single-quoted curl -u basic auth')
+
+  const curlUserEq = shellCard.maskFailureSecrets('curl --user="admin:s3cr3t" https://api.example.com/v1')
+  assert.ok(!curlUserEq.includes('s3cr3t') && curlUserEq.includes('--user="admin:***"'), 'masks curl --user="user:pass"')
+
+  const curlUserEsc = shellCard.maskFailureSecrets('curl -u \\"admin:s3cr3t\\" https://api.example.com/v1')
+  assert.ok(!curlUserEsc.includes('s3cr3t') && curlUserEsc.includes('-u \\"admin:***\\"'), 'masks escaped-quoted curl -u basic auth')
+
+  const curlUserNoPass = shellCard.maskFailureSecrets('curl -u admin https://api.example.com/v1')
+  assert.equal(curlUserNoPass, 'curl -u admin https://api.example.com/v1', 'leaves curl -u without password untouched')
+
   const escapedJsonCmd = shellCard.maskFailureSecrets('curl -d "{\\"access_token\\":\\"tok_live_12345\\"}" https://api.example.com')
   assert.ok(!escapedJsonCmd.includes('tok_live_12345'), 'masks backslash-escaped JSON access_token in shell command')
   assert.ok(escapedJsonCmd.includes('\\"access_token\\":\\"***\\"'), 'preserves escaped JSON quote wrapper')

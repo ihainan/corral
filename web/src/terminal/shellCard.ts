@@ -327,7 +327,16 @@ export function maskFailureSecrets(text: string): string {
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, 'AKIA***')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, 'eyJ***')
     .replace(/\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***')
-    .replace(/((?:^|\s)(?:-u|--user)\s+[^:\s"'`]+:)([^\s"'`]+)/g, '$1***')
+    .replace(
+      /((?:^|\s)(?:-u\s+|--user(?:\s+|=)))(?:(\\"[^:"\\]*:)(?:\\.|[^"\\])*(\\")|("[^:"\\]*:)(?:\\.|[^"\\])*(")|('[^:'\\]*:)(?:\\.|[^'\\])*(')|([^:\s"'`]+:)([^\s"'`]+))/g,
+      (full, flag: string, eUser?: string, eEnd?: string, dqUser?: string, dqEnd?: string, sqUser?: string, sqEnd?: string, bareUser?: string) => {
+        if (eUser && eEnd) return `${flag}${eUser}***${eEnd}`
+        if (dqUser && dqEnd) return `${flag}${dqUser}***${dqEnd}`
+        if (sqUser && sqEnd) return `${flag}${sqUser}***${sqEnd}`
+        if (bareUser) return `${flag}${bareUser}***`
+        return full
+      },
+    )
     .replace(
       /([?&](?:access_token|refresh_token|id_token|token|api_key|apikey|secret|password|client_secret|sig|signature)=)[^&\s"'`<>]+/gi,
       '$1***',
