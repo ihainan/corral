@@ -1241,6 +1241,23 @@ try {
     await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, `${ctx}: dialog closed`)
   }
 
+  const waitForOption = async (selector, predicateExpr, label) => {
+    await waitFor(
+      `[...document.querySelectorAll(${JSON.stringify(selector)})].some((el) => (${predicateExpr}))`,
+      label,
+    )
+  }
+
+  const pickOption = async (selector, predicateExpr, label) => {
+    await waitForOption(selector, predicateExpr, label)
+    await evalJson(`(() => {
+      const opts = [...document.querySelectorAll(${JSON.stringify(selector)})];
+      const opt = opts.find((el) => (${predicateExpr}));
+      if (!opt) throw new Error(${JSON.stringify(label)} + ': option not found in ' + JSON.stringify(opts.map((o) => o.textContent.trim())));
+      opt.click();
+    })()`)
+  }
+
   const shot = async (name) => {
     if (!shotsDirArg) return
     await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
@@ -1289,14 +1306,11 @@ try {
     setter.call(inp, 'beta-host');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
   })()`)
-  await waitFor(
-    `[...document.querySelectorAll('.palette [role="option"]')].some((el) => el.textContent.includes('beta-host') && el.textContent.toLowerCase().includes('new agent'))`,
+  await pickOption(
+    '.palette [role="option"]',
+    `el.textContent.includes('beta-host') && el.textContent.toLowerCase().includes('new agent')`,
     'palette shows New agent on beta-host option',
   )
-  await evalJson(`(() => {
-    const opt = [...document.querySelectorAll('.palette [role="option"]')].find((el) => el.textContent.includes('beta-host') && el.textContent.toLowerCase().includes('new agent'));
-    opt.click();
-  })()`)
   await waitForDialogOpen('command palette host-targeted')
   const betaState = await evalJson(`({
     sessionText: document.getElementById('new-agent-session-select')?.textContent || document.querySelector('.new-agent-session-static')?.textContent || '',
@@ -2076,12 +2090,7 @@ try {
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-1b: Enter must not launch on another host')
   // User can manually pick Host 1 Main from the session dropdown
   await evalJson(`document.getElementById('new-agent-session-select').click()`)
-  await waitFor(`document.querySelectorAll('[role="listbox"] [role="option"]').length >= 1`, 'R3-1b: session listbox opened')
-  await evalJson(`(() => {
-    const opt = [...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('Main'));
-    if (!opt) throw new Error('Main option not found');
-    opt.click();
-  })()`)
+  await pickOption('[role="listbox"] [role="option"]', `el.textContent.includes('Main')`, 'R3-1b: session listbox Main option')
   await waitFor(
     `!document.querySelector('.new-agent-field-err') && !document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled`,
     'R3-1b: manually picking another host clears error and enables Start',
@@ -2108,8 +2117,7 @@ try {
   assert.equal(r3Reconn.disabled, true, 'R3-1c: Start stays disabled while the host is away')
   assert.ok(!/starting/i.test(r3Reconn.submit), `R3-1c: Enter must not be kept for a host that is away (${JSON.stringify(r3Reconn)})`)
   await evalJson(`document.getElementById('new-agent-session-select').click()`)
-  await waitFor(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].some((el) => el.textContent.includes('Main'))`, 'R3-1c: other sessions offered')
-  await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('Main')).click()`)
+  await pickOption('[role="listbox"] [role="option"]', `el.textContent.includes('Main')`, 'R3-1c: other sessions offered')
   await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').disabled`, 'R3-1c: picking another session enables Start')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-1c: nothing was started')
   await closeDialogViaEsc('R3-1c')
@@ -2125,8 +2133,7 @@ try {
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 })
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-1d: nothing started elsewhere')
   await evalJson(`document.getElementById('new-agent-session-select').click()`)
-  await waitFor(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].some((el) => el.textContent.includes('Main'))`, 'R3-1d: sessions offered')
-  await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('Main')).click()`)
+  await pickOption('[role="listbox"] [role="option"]', `el.textContent.includes('Main')`, 'R3-1d: sessions offered')
   await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').disabled`, 'R3-1d: a pick enables Start')
   await closeDialogViaEsc('R3-1d')
 
@@ -2209,13 +2216,12 @@ try {
   await waitForDialogOpen('R3-2b: dialog opened for new-session helper refresh')
   // Wait for initial hosts so "New herdr session" option is available
   await evalJson(`document.getElementById('new-agent-session-select').click()`)
-  await waitFor(
-    `[...document.querySelectorAll('[role="listbox"] [role="option"]')].some((el) => el.textContent.includes('New herdr'))`,
-    'R3-2b: New herdr session option available',
-  )
+  await waitForOption('[role="listbox"] [role="option"]', `el.textContent.includes('New herdr')`, 'R3-2b: New herdr session option available')
   await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
   await evalJson(`(() => {
-    const opt = [...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('New herdr'));
+    const opts = [...document.querySelectorAll('[role="listbox"] [role="option"]')];
+    const opt = opts.find((el) => el.textContent.includes('New herdr'));
+    if (!opt) throw new Error('R3-2b: New herdr option not found in ' + JSON.stringify(opts.map((o) => o.textContent.trim())));
     opt.click();
   })()`)
   await waitFor(`Boolean(document.getElementById('new-agent-new-session-name'))`, 'R3-2b: new session name input rendered')
@@ -2296,9 +2302,14 @@ try {
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('R3-3: dialog opened for newSessionName edit cancel')
   await evalJson(`document.getElementById('new-agent-session-select').click()`)
-  await waitFor(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].some((el) => el.textContent.includes('New herdr'))`, 'R3-3: New herdr option')
+  await waitForOption('[role="listbox"] [role="option"]', `el.textContent.includes('New herdr')`, 'R3-3: New herdr option')
   await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
-  await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('New herdr')).click()`)
+  await evalJson(`(() => {
+    const opts = [...document.querySelectorAll('[role="listbox"] [role="option"]')];
+    const opt = opts.find((el) => el.textContent.includes('New herdr'));
+    if (!opt) throw new Error('R3-3: New herdr option not found in ' + JSON.stringify(opts.map((o) => o.textContent.trim())));
+    opt.click();
+  })()`)
   await waitFor(`Boolean(document.getElementById('new-agent-new-session-name'))`, 'R3-3: new session name input ready')
   await evalJson(`(() => {
     const inp = document.getElementById('new-agent-new-session-name');
@@ -2352,16 +2363,14 @@ try {
       name: 'model',
       edit: async () => {
         await evalJson(`document.getElementById('new-agent-model-select').click()`)
-        await waitFor(`document.querySelectorAll('.listbox-select-pop [role="option"]').length >= 2`, 'R3-3 model listbox')
-        await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => /other model|输入其他模型/i.test(el.textContent || '')).click()`)
+        await pickOption('.listbox-select-pop [role="option"]', `/other model|输入其他模型/i.test(el.textContent || '')`, 'R3-3 model listbox other model')
       },
     },
     {
       name: 'customModel',
       setup: async () => {
         await evalJson(`document.getElementById('new-agent-model-select').click()`)
-        await waitFor(`document.querySelectorAll('.listbox-select-pop [role="option"]').length >= 2`, 'R3-3 customModel setup listbox')
-        await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => /other model|输入其他模型/i.test(el.textContent || '')).click()`)
+        await pickOption('.listbox-select-pop [role="option"]', `/other model|输入其他模型/i.test(el.textContent || '')`, 'R3-3 customModel setup listbox other model')
         await waitFor(`Boolean(document.querySelector('.new-agent-model-custom'))`, 'R3-3 customModel input')
       },
       edit: async () => {
@@ -2430,22 +2439,19 @@ try {
       name: 'session',
       edit: async () => {
         await evalJson(`document.getElementById('new-agent-session-select').click()`)
-        await waitFor(`document.querySelectorAll('[role="listbox"] [role="option"]').length >= 2`, 'R3-3 session listbox')
-        await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('Main')).click()`)
+        await pickOption('[role="listbox"] [role="option"]', `el.textContent.includes('Main')`, 'R3-3 session listbox Main')
       },
     },
     {
       name: 'newSessionHost',
       setup: async () => {
         await evalJson(`document.getElementById('new-agent-session-select').click()`)
-        await waitFor(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].some((el) => el.textContent.includes('New herdr'))`, 'R3-3 New herdr for host test')
-        await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('New herdr')).click()`)
+        await pickOption('[role="listbox"] [role="option"]', `el.textContent.includes('New herdr')`, 'R3-3 New herdr for host test')
         await waitFor(`Boolean(document.getElementById('new-agent-new-host-select'))`, 'R3-3 new host select ready')
       },
       edit: async () => {
         await evalJson(`document.getElementById('new-agent-new-host-select').click()`)
-        await waitFor(`document.querySelectorAll('[role="listbox"] [role="option"]').length >= 2`, 'R3-3 new host listbox')
-        await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('beta-host')).click()`)
+        await pickOption('[role="listbox"] [role="option"]', `el.textContent.includes('beta-host')`, 'R3-3 new host listbox beta-host')
       },
     },
     {
@@ -2862,6 +2868,12 @@ try {
                 `(() => {
                   const el = document.querySelector('.listbox-select-pop, .listbox-select-sheet');
                   if (!el) return false;
+                  const opts = [...el.querySelectorAll('[role="option"]')];
+                  if (${JSON.stringify(trigId)} === 'new-agent-model-select') {
+                    if (!opts.some((o) => o.textContent.includes('Opus 5.5'))) return false;
+                  } else if (opts.length === 0) {
+                    return false;
+                  }
                   const anims = el.getAnimations ? el.getAnimations() : [];
                   return anims.every((a) => a.playState !== 'running');
                 })()`,
@@ -2928,9 +2940,9 @@ try {
     const pickAgent = async (idx) => {
       await evalJson(`document.querySelectorAll('.new-agent-kinds [role="radio"]')[${idx}].click()`)
     }
-    const openModelMenu = async () => {
+    const openModelMenu = async (expectedPredicateExpr = 'true', label = 'model menu opened') => {
       await evalJson(`document.getElementById('new-agent-model-select').click()`)
-      await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'model menu opened')
+      await waitForOption('.listbox-select-pop [role="option"]', expectedPredicateExpr, label)
     }
     const closePop = async () => {
       if (await evalJson(`Boolean(document.querySelector('.listbox-select-pop, .listbox-select-sheet'))`)) {
@@ -2958,19 +2970,18 @@ try {
     // 1) Claude: Claude icon on all Claude rows, Haiku disables effort, submit Opus + Max -> { model: 'opus', effort: 'max' }
     await pickAgent(0)
     await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('Sonnet 5.5')`, 'claude host default resolved to Sonnet 5.5')
-    await openModelMenu()
+    await openModelMenu(`el.textContent.includes('Haiku 4.5')`, 'claude model menu loaded')
     const claudeRows = await auditModelIcons('claude')
     assert.ok(claudeRows.some((r) => r.text.includes('Opus 5.5') && r.family === 'claude'), 'Claude Opus must use Claude icon')
     // Select Haiku 4.5 (explicitly empty efforts: []) -> effort disabled
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.includes('Haiku 4.5')).click()`)
+    await pickOption('.listbox-select-pop [role="option"]', `el.textContent.includes('Haiku 4.5')`, 'claude pick Haiku 4.5')
     await waitFor(`document.getElementById('new-agent-effort-select').disabled === true`, 'Haiku disables effort')
     // Select Opus 5.5 + Max -> submit
-    await openModelMenu()
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.includes('Opus 5.5')).click()`)
+    await openModelMenu(`el.textContent.includes('Opus 5.5')`, 'claude model menu for Opus 5.5')
+    await pickOption('.listbox-select-pop [role="option"]', `el.textContent.includes('Opus 5.5')`, 'claude pick Opus 5.5')
     await waitFor(`document.getElementById('new-agent-effort-select').disabled === false`, 'Opus enables effort')
     await evalJson(`document.getElementById('new-agent-effort-select').click()`)
-    await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'claude effort menu opened')
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === '最高').click()`)
+    await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === '最高'`, 'claude effort menu 最高')
     await setState({ clearRequests: true })
     await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
     await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'claude dialog closed after submit')
@@ -2985,15 +2996,15 @@ try {
     await waitForDialogOpen('codex audit')
     await pickAgent(1)
     await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('GPT-6.3-Astra')`, 'codex loaded')
-    await openModelMenu()
+    await openModelMenu(`el.textContent.includes('GPT-6.2-Sol')`, 'codex model menu loaded')
     const codexRows = await auditModelIcons('codex')
     assert.equal(codexRows.length, 9 + 2, `Codex expected 9 models + default + custom, got ${codexRows.length}`)
     await closePop()
     await evalJson(`document.getElementById('new-agent-effort-select').click()`)
-    await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'codex effort menu opened')
+    await waitForOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === 'Ultra'`, 'codex effort menu opened')
     const codexEffLabels = await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].map((el) => el.textContent.trim())`)
     assert.ok(codexEffLabels.includes('Ultra') && codexEffLabels.includes('Persistent'), `Codex unknown levels must be capitalized: ${JSON.stringify(codexEffLabels)}`)
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'Ultra').click()`)
+    await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === 'Ultra'`, 'codex pick effort Ultra')
     await setState({ clearRequests: true })
     await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
     await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'codex dialog closed after submit')
@@ -3008,14 +3019,13 @@ try {
     await waitForDialogOpen('devin audit')
     await pickAgent(2)
     await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('SWE-2.1')`, 'devin loaded')
-    await openModelMenu()
+    await openModelMenu(`el.textContent.trim() === 'SWE-2.1'`, 'devin model menu loaded')
     assert.equal(await evalJson(`Boolean(document.querySelector('.listbox-select-search input'))`), true, 'Devin (>10 models) must show search box')
     const devinRows = await auditModelIcons('devin')
     assert.equal(devinRows.length, 12 + 2, `Devin model rows must equal group count (12) + default + custom, got ${devinRows.length}`)
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'SWE-2.1').click()`)
+    await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === 'SWE-2.1'`, 'devin pick SWE-2.1')
     await evalJson(`document.getElementById('new-agent-effort-select').click()`)
-    await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'devin effort menu opened')
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === '高').click()`)
+    await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === '高'`, 'devin effort menu 高')
     await setState({ clearRequests: true })
     await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
     await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'devin dialog closed after submit')
@@ -3031,7 +3041,7 @@ try {
     await pickAgent(3)
     await waitFor(`document.getElementById('new-agent-effort-select') === null`, 'OpenCode hides effort box')
     await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('deepseek-r1')`, 'OpenCode host default resolved')
-    await openModelMenu()
+    await openModelMenu(`el.textContent.trim() === 'kimi-k2.5'`, 'opencode model menu loaded')
     const ocGroups = await evalJson(`[...document.querySelectorAll('.listbox-select-group')].map((el) => el.textContent.trim())`)
     assert.deepEqual(ocGroups, ['OpenCode Go', 'OpenCode Zen'], `OpenCode group headers mismatch: ${JSON.stringify(ocGroups)}`)
     const ocRows = await auditModelIcons('opencode')
@@ -3045,7 +3055,7 @@ try {
       inp.dispatchEvent(new Event('input', { bubbles: true }));
     })()`)
     await waitFor(`document.querySelectorAll('.listbox-select-pop [role="option"]').length === 9`, 'OpenCode prefix search keeps the host default row and the 8 OpenCode Go models')
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'kimi-k2.5').click()`)
+    await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === 'kimi-k2.5'`, 'opencode pick kimi-k2.5')
     await setState({ clearRequests: true })
     await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
     await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'opencode dialog closed after submit')
@@ -3060,13 +3070,12 @@ try {
     await waitForDialogOpen('agy audit')
     await pickAgent(4)
     await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('Gemini 4 Neon')`, 'agy loaded')
-    await openModelMenu()
+    await openModelMenu(`el.textContent.trim() === 'Gemini 4 Neon'`, 'agy model menu loaded')
     const agyRows = await auditModelIcons('agy')
     assert.equal(agyRows.length, 5 + 2, `Agy expected 5 grouped models + default + custom, got ${agyRows.length}`)
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'Gemini 4 Neon').click()`)
+    await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === 'Gemini 4 Neon'`, 'agy pick Gemini 4 Neon')
     await evalJson(`document.getElementById('new-agent-effort-select').click()`)
-    await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'agy effort menu opened')
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === '低').click()`)
+    await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === '低'`, 'agy effort menu 低')
     await setState({ clearRequests: true })
     await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
     await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'agy dialog closed after submit')
@@ -3148,7 +3157,7 @@ try {
     assert.ok(unmappedState.mText.includes('来自主机配置'), `unmapped model must say 来自主机配置: ${unmappedState.mText}`)
     assert.ok(unmappedState.eText.includes('中') && unmappedState.eText.includes('模型默认'), `unmapped Fable 5.2 effort must say 中 + 模型默认: ${unmappedState.eText}`)
     await evalJson(`document.getElementById('new-agent-model-select').click()`)
-    await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'unmapped model menu opened')
+    await waitForOption('.listbox-select-pop [role="option"]', `el.textContent.includes('Opus 5.5')`, 'unmapped model menu opened')
     const unmappedHasRuns = await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].some((el) => el.textContent.includes('实际为'))`)
     assert.equal(unmappedHasRuns, false, 'unmapped dropdown must not show 实际为')
     await assertNoOverflow('unmapped-zh-1440')
@@ -3184,7 +3193,11 @@ try {
 
         // Open model dropdown and verify Fable (OpenAI icon + runs gpt-6.3-astra) and Opus (Claude icon + runs long model)
         await evalJson(`document.getElementById('new-agent-model-select').click()`)
-        await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]'))`, `mapped menu open ${langCase.lang} ${vp.width}`)
+        await waitForOption(
+          '.listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]',
+          `el.textContent.includes('Fable 5.2')`,
+          `mapped menu open ${langCase.lang} ${vp.width}`,
+        )
         const menuRows = await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]')].map((el) => ({
           text: el.textContent.trim(),
           title: el.getAttribute('title') || '',
@@ -3200,7 +3213,11 @@ try {
         await assertNoOverflow(`mapped-menu-${langCase.lang}-${vp.width}`)
 
         // Select Fable -> collapsed trigger shows mapping + OpenAI icon even on 390px!
-        await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]')].find((el) => el.textContent.includes('Fable 5.2')).click()`)
+        await pickOption(
+          '.listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]',
+          `el.textContent.includes('Fable 5.2')`,
+          `pick Fable 5.2 (${langCase.lang} ${vp.width})`,
+        )
         await waitFor(`!document.querySelector('.listbox-select-pop, .listbox-select-sheet')`, 'menu closed after picking Fable')
         const afterFable = await evalJson(`({
           mText: document.getElementById('new-agent-model-select').textContent.trim(),
@@ -3226,13 +3243,12 @@ try {
           // Also verify picking Sonnet uses modelSettings.sonnet = low, and picking Opus uses Rule 4 medium (model default)
           await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
           await waitForDialogOpen('claude picked effort check')
+          await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('gpt-6.3-astra')`, 'claude picked effort check launch preview gpt-6.3-astra')
           await evalJson(`document.getElementById('new-agent-model-select').click()`)
-          await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'open menu for sonnet')
-          await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'Sonnet 5.5').click()`)
+          await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === 'Sonnet 5.5'`, 'open menu for sonnet')
           await waitFor(`document.getElementById('new-agent-effort-select').textContent.includes(${JSON.stringify(langCase.lowLbl)})`, 'Sonnet picks modelSettings effort low')
           await evalJson(`document.getElementById('new-agent-model-select').click()`)
-          await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'open menu for opus')
-          await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.includes('Opus 5.5') && !el.textContent.includes('1M')).click()`)
+          await pickOption('.listbox-select-pop [role="option"]', `el.textContent.includes('Opus 5.5') && !el.textContent.includes('1M')`, 'open menu for opus')
           await waitFor(`document.getElementById('new-agent-effort-select').textContent.includes(${JSON.stringify(langCase.medLbl)}) && document.getElementById('new-agent-effort-select').textContent.includes(${JSON.stringify(langCase.modelDefLbl)})`, 'Opus mapped to devin/claude-opus-5-5 picks model default medium')
           await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
           await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane') || Boolean(document.querySelector('[role="dialog"] .btn-danger'))`, 'close or confirm picked effort dialog')
@@ -3261,11 +3277,11 @@ try {
   // =========================================================================
   if (shotsDirArg) {
     const agentSpecs = [
-      { idx: 0, slug: 'claude', waitText: 'Sonnet 5.5', hasEffort: true },
-      { idx: 1, slug: 'codex', waitText: 'GPT-6.3-Astra', hasEffort: true },
-      { idx: 2, slug: 'devin', waitText: 'SWE-2.1', hasEffort: true },
-      { idx: 3, slug: 'opencode', waitText: 'deepseek-r1', hasEffort: false },
-      { idx: 4, slug: 'agy', waitText: 'Gemini 4 Neon', hasEffort: true },
+      { idx: 0, slug: 'claude', waitText: 'Sonnet 5.5', menuOptText: 'Opus 5.5', hasEffort: true },
+      { idx: 1, slug: 'codex', waitText: 'GPT-6.3-Astra', menuOptText: 'GPT-6.2-Sol', hasEffort: true },
+      { idx: 2, slug: 'devin', waitText: 'SWE-2.1', menuOptText: 'Adaptive', hasEffort: true },
+      { idx: 3, slug: 'opencode', waitText: 'deepseek-r1', menuOptText: 'kimi-k2.5', hasEffort: false },
+      { idx: 4, slug: 'agy', waitText: 'Gemini 4 Neon', menuOptText: 'Nemotron 3 Super', hasEffort: true },
     ]
     const captureSet = async (lang, theme, widths) => {
       for (const vp of widths) {
@@ -3295,6 +3311,8 @@ try {
             `(() => {
               const el = document.querySelector('.listbox-select-pop, .listbox-select-sheet');
               if (!el) return false;
+              const opts = [...el.querySelectorAll('[role="option"]')];
+              if (!opts.some((o) => o.textContent.includes(${JSON.stringify(ag.menuOptText)}))) return false;
               const anims = el.getAnimations ? el.getAnimations() : [];
               return anims.every((a) => a.playState !== 'running');
             })()`,
@@ -3310,7 +3328,7 @@ try {
             await waitFor(
               `(() => {
                 const el = document.querySelector('.listbox-select-pop, .listbox-select-sheet');
-                if (!el) return false;
+                if (!el || el.querySelectorAll('[role="option"]').length === 0) return false;
                 const anims = el.getAnimations ? el.getAnimations() : [];
                 return anims.every((a) => a.playState !== 'running');
               })()`,
@@ -3368,6 +3386,9 @@ try {
             `(() => {
               const el = document.querySelector('.listbox-select-pop, .listbox-select-sheet');
               if (!el) return false;
+              const opts = [...el.querySelectorAll('[role="option"]')];
+              if (!opts.some((o) => o.textContent.includes('Opus 5.5'))) return false;
+              if (${JSON.stringify(modeSlug)} === 'mapped' && !opts.some((o) => o.textContent.includes('Fable 5.2'))) return false;
               const anims = el.getAnimations ? el.getAnimations() : [];
               return anims.every((a) => a.playState !== 'running');
             })()`,
@@ -3375,7 +3396,11 @@ try {
           )
           await shot(`claude-${modeSlug}-${lang}-${vp.width}-dropdown`)
           if (modeSlug === 'mapped') {
-            await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]')].find((el) => el.textContent.includes('Fable 5.2')).click()`)
+            await pickOption(
+              '.listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]',
+              `el.textContent.includes('Fable 5.2')`,
+              `shot claude mapped pick Fable 5.2 (${lang} ${vp.width})`,
+            )
             await waitFor(`!document.querySelector('.listbox-select-pop, .listbox-select-sheet')`, 'shot picked mapped closed')
             await shot(`claude-${modeSlug}-${lang}-${vp.width}-picked`)
           } else {
