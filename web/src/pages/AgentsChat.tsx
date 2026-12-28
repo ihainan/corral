@@ -7754,6 +7754,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         return next
       })
       if (resolvedBy === 'corral' || resolvedBy === 'terminal') {
+        setSendErr((cur) => (cur && interruptOfThisNow.current(cur.bind) ? null : cur))
         const remaining = structuredPerms.filter((r) => r.id !== requestId)
         if (remaining.length === 0) {
           setAnswered(true)
@@ -9056,6 +9057,9 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             reportSendError(sentBind, msg)
             return { ok: false, status: 'rejected', error: msg }
           }
+          if (e instanceof ApiError && e.code === 'agent_waiting') {
+            convo.refresh()
+          }
           const msg = refusal(e, false)
           reportSendError(sentBind, msg, liveHint)
           return { ok: false, status: 'rejected', error: msg }
@@ -10198,6 +10202,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           onRefreshConvo={() => convo.refresh()}
           postAnswerGraceActive={postAnswerGraceActive}
           onNotWaiting={() => {
+            setSendErr((cur) => (cur && ofThis(cur.bind) ? null : cur))
             setAnswered(true)
             const pane = cur.pane
             if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
@@ -10210,6 +10215,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             // (Answered: not waiting in the list and the title either, at once — not at its next read. 11-14.)
             const pane = cur.pane
             if (yes) {
+              setSendErr((cur) => (cur && ofThis(cur.bind) ? null : cur))
               onAskResolved?.(cur.key)
               setAnsweredGrace({
                 bind: bindKey,

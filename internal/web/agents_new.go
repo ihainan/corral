@@ -228,12 +228,22 @@ type cachedHome struct {
 	retryAfter time.Time
 }
 
+type cachedSpawnPath struct {
+	val        string
+	retryAfter time.Time
+}
+
+const herdrSpawnPathMarker = "__CORRAL_SPAWN_PATH__="
+
+var herdrSpawnPathCommand = "/bin/sh -c " + sshx.QuoteShell(agentExtraPathSh+"\nprintf '"+herdrSpawnPathMarker+"%s\\n' \"$PATH\"")
+
 type newAgents struct {
-	mu        sync.Mutex
-	runs      map[string]*newAgentRun     // by person, session, key
-	busy      map[string]bool             // by person and session
-	uncertain map[string]*uncertainLaunch // by person, session, normalized dir, kind
-	homes     map[string]cachedHome       // cached remote home dir (or failure backoff) by session ID
+	mu         sync.Mutex
+	runs       map[string]*newAgentRun     // by person, session, key
+	busy       map[string]bool             // by person and session
+	uncertain  map[string]*uncertainLaunch // by person, session, normalized dir, kind
+	homes      map[string]cachedHome       // cached remote home dir (or failure backoff) by session ID
+	spawnPaths map[string]cachedSpawnPath  // cached supplemental PATH (or failure backoff) by session ID
 }
 
 // POST /api/sessions/{id}/agents {"dir", "kind", "label", "resume", "fork", "at", "worktree", "key"}
@@ -1316,6 +1326,14 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		keep = false
 		writeError(w, http.StatusNotFound, "not_found", "parent pane was not found in this herdr session")
 		return
+	}
+	if kind != "terminal" {
+		if sp := s.resolveHerdrSpawnPath(ctx, sess); sp != "" {
+			if spawnEnv == nil {
+				spawnEnv = map[string]string{}
+			}
+			spawnEnv["PATH"] = sp
+		}
 	}
 	c := herdrDialWait(w, ctx, sess, socket, 2*time.Second)
 	if c == nil {
@@ -2581,6 +2599,11 @@ func (a *newAgents) pruneLocked(now time.Time) {
 			delete(a.homes, sid)
 		}
 	}
+	for sid, sp := range a.spawnPaths {
+		if sp.val == "" && !now.Before(sp.retryAfter) {
+			delete(a.spawnPaths, sid)
+		}
+	}
 }
 
 func uncertainMapKey(who, dir, kind string) string {
@@ -2741,6 +2764,80 @@ func (a *newAgents) rememberHomeFailure(sessionID string) {
 	a.homes[sessionID] = cachedHome{retryAfter: time.Now().Add(newAgentHomeFailTTL)}
 }
 
+func (a *newAgents) spawnPathLookup(sessionID string) (val string, skipResolve bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	p, ok := a.spawnPaths[sessionID]
+	if !ok {
+		return "", false
+	}
+	if p.val != "" {
+		return p.val, true
+	}
+	if time.Now().Before(p.retryAfter) {
+		return "", true
+	}
+	delete(a.spawnPaths, sessionID)
+	return "", false
+}
+
+func (a *newAgents) rememberSpawnPath(sessionID, val string) {
+	if sessionID == "" || val == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.spawnPaths == nil {
+		a.spawnPaths = map[string]cachedSpawnPath{}
+	}
+	a.spawnPaths[sessionID] = cachedSpawnPath{val: val}
+}
+
+func (a *newAgents) rememberSpawnPathFailure(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.spawnPaths == nil {
+		a.spawnPaths = map[string]cachedSpawnPath{}
+	}
+	if cur, ok := a.spawnPaths[sessionID]; ok && cur.val != "" {
+		return
+	}
+	a.spawnPaths[sessionID] = cachedSpawnPath{retryAfter: time.Now().Add(newAgentHomeFailTTL)}
+}
+
+// resolveHerdrSpawnPath evaluates agentExtraPathSh once per session so herdr's
+// spawned shell inherits non-default nvm/fnm and user-local tool directories
+// matching capability probing and tmux launches.
+func (s *Server) resolveHerdrSpawnPath(ctx context.Context, sess *term.Session) string {
+	if sess == nil || sess.Client() == nil {
+		return ""
+	}
+	if cached, skip := s.newAgents.spawnPathLookup(sess.ID); skip {
+		return cached
+	}
+	pctx, pcancel := context.WithTimeout(ctx, 5*time.Second)
+	defer pcancel()
+	res, err := sshx.Exec(pctx, sess.Client(), herdrSpawnPathCommand, 32<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	if err == nil {
+		var found string
+		for _, raw := range strings.Split(string(res.Out), "\n") {
+			line := strings.TrimSuffix(raw, "\r")
+			if p, ok := strings.CutPrefix(line, herdrSpawnPathMarker); ok {
+				found = p
+			}
+		}
+		if found != "" && len(found) <= 16384 && !strings.ContainsAny(found, "\x00\n\r") {
+			s.newAgents.rememberSpawnPath(sess.ID, found)
+			return found
+		}
+	}
+	s.newAgents.rememberSpawnPathFailure(sess.ID)
+	return ""
+}
+
 // needsHomeForUncertain reports whether sessionID has an active uncertain
 // launch for who whose directory comparison against dir requires resolving the
 // remote home directory (and no cached home or active failure backoff exists).
@@ -2783,6 +2880,7 @@ func (a *newAgents) forgetSession(sessionID string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	delete(a.homes, sessionID)
+	delete(a.spawnPaths, sessionID)
 	prefix := sessionID + "\x00"
 	for k := range a.uncertain {
 		if strings.HasPrefix(k, prefix) {

@@ -2863,3 +2863,91 @@ exit 0
 		t.Fatalf("unexpected inSession output: %q", outStr)
 	}
 }
+
+func TestHerdrSpawnPathInjectedAndCached(t *testing.T) {
+	t.Run("injected_and_cached", func(t *testing.T) {
+		h := newHarness(t)
+		adm := h.admin()
+		hd := newFakeHerdr(t)
+		const wantPath = "/home/user/.nvm/versions/node/v24.21.0/bin:/usr/bin"
+		var pathCalls atomic.Int32
+		sessID := herdrExecEnv(t, h, adm, hd, t.TempDir(), func(cmd string) func(ssh.Channel) {
+			if cmd == herdrSpawnPathCommand {
+				pathCalls.Add(1)
+				return sshExecReply(herdrSpawnPathMarker+wantPath+"\n", 0)
+			}
+			if strings.Contains(cmd, "herdr agent start") {
+				return sshExecReply(`{"result":{"ok":true}}`+"\n", 0)
+			}
+			return nil
+		})
+
+		r1 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  "/tmp",
+			"kind": "opencode",
+			"key":  "herdr-path-1111",
+		})
+		mustStatus(t, r1, http.StatusOK, "first herdr opencode launch")
+
+		r2 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  "/tmp",
+			"kind": "opencode",
+			"key":  "herdr-path-2222",
+		})
+		mustStatus(t, r2, http.StatusOK, "second herdr opencode launch")
+
+		if got := pathCalls.Load(); got != 1 {
+			t.Fatalf("herdrSpawnPathCommand exec count = %d, want 1 (cached across launches)", got)
+		}
+
+		var creates []map[string]any
+		for _, ev := range hd.typed() {
+			if ev["method"] == "workspace.create" {
+				creates = append(creates, ev)
+			}
+		}
+		if len(creates) != 2 {
+			t.Fatalf("workspace.create count = %d, want 2", len(creates))
+		}
+		for i, c := range creates {
+			envMap, _ := c["env"].(map[string]any)
+			if envMap == nil || envMap["PATH"] != wantPath {
+				t.Fatalf("workspace.create[%d] env = %+v, want PATH=%q", i, c["env"], wantPath)
+			}
+		}
+	})
+
+	t.Run("unhandled_exec_gracefully_omits_path", func(t *testing.T) {
+		h := newHarness(t)
+		adm := h.admin()
+		hd := newFakeHerdr(t)
+		sessID := herdrExecEnv(t, h, adm, hd, t.TempDir(), func(cmd string) func(ssh.Channel) {
+			if strings.Contains(cmd, "herdr agent start") {
+				return sshExecReply(`{"result":{"ok":true}}`+"\n", 0)
+			}
+			return nil
+		})
+
+		r := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  "/tmp",
+			"kind": "opencode",
+			"key":  "herdr-path-3333",
+		})
+		mustStatus(t, r, http.StatusOK, "herdr launch when spawn path exec is unhandled")
+
+		var creates []map[string]any
+		for _, ev := range hd.typed() {
+			if ev["method"] == "workspace.create" {
+				creates = append(creates, ev)
+			}
+		}
+		if len(creates) != 1 {
+			t.Fatalf("workspace.create count = %d, want 1", len(creates))
+		}
+		if envMap, ok := creates[0]["env"].(map[string]any); ok {
+			if _, hasPath := envMap["PATH"]; hasPath {
+				t.Fatalf("expected no PATH in workspace.create env when exec unhandled, got %+v", envMap)
+			}
+		}
+	})
+}

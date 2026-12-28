@@ -654,3 +654,127 @@ func TestTmuxCodexNoLogStartupTrustAndUpdateEndToEnd(t *testing.T) {
 		[]string{"Down", "Enter"},
 	)
 }
+
+func TestCodexStartupMenusAreAgentWaitingNotDraft(t *testing.T) {
+	folderAccessScreen := strings.Join([]string{
+		"Folder access",
+		"/home/user/tmp/corral-v2-real-e2e-repo",
+		"",
+		"Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings can run code automatically, even without a model request. Continue only if you trust these files. Your trust decision will be saved.",
+		"",
+		"› 1. Trust and continue",
+		"  2. Back to Agent Command Center",
+		"",
+		"  enter continue · esc back · ^c quit",
+	}, "\n")
+	updateAvailScreen := strings.Join([]string{
+		"Update available! 0.163.0 -> 0.180.0",
+		"",
+		"› 1. Update now (runs `npm install -g @openai/codex`)",
+		"  2. Skip",
+		"  3. Skip until next version",
+		"",
+		"  enter continue · esc skip",
+	}, "\n")
+
+	if got := inspectScreenBlocker("codex", folderAccessScreen, false); got.Code != "agent_waiting" {
+		t.Fatalf("inspectScreenBlocker(codex, folderAccess) = %+v, want Code=\"agent_waiting\"", got)
+	}
+	if got := inspectScreenBlocker("codex", updateAvailScreen, false); got.Code != "agent_waiting" {
+		t.Fatalf("inspectScreenBlocker(codex, updateAvail) = %+v, want Code=\"agent_waiting\"", got)
+	}
+
+	// HTTP-level check: POST /api/sessions/{id}/conversation/send against a Codex
+	// pane showing Folder access (`› 1. Trust and continue`) returns 409 agent_waiting,
+	// NOT 409 draft.
+	for _, tc := range []struct {
+		name   string
+		screen string
+	}{
+		{name: "folder_access", screen: folderAccessScreen},
+		{name: "update_available", screen: updateAvailScreen},
+	} {
+		t.Run("send_"+tc.name, func(t *testing.T) {
+			nowSec := time.Now().Unix()
+			procRec := convoRec(
+				"pid=7001", "start=66001", "fg=1", "procstart=66001",
+				"sid="+convoNoSession, "log=", "tty=/dev/pts/1",
+				"cwd=/home/user/tmp/corral-v2-real-e2e-repo",
+				"anc=50:zsh,", "agent=codex",
+				"TMUX=/tmp/tmux-1000/default,99,0", "TMUX_PANE=%0",
+			)
+			locateOut := "tmux=%0 99 /dev/pts/1 codex\x00" +
+				"panetty=/dev/pts/1\x00" +
+				"panetitle=codex\x00" +
+				"hostnow=" + strconv.FormatInt(nowSec, 10) + "\x00" +
+				procRec
+			tmuxAllOut := "tmuxpanes=" + tmuxPaneLine("/tmp/tmux-1000/default", "99", "$0", "main", 1, "@0", 0, "main", 1, "%0", 0, 50, "/dev/pts/1", "codex", "/home/user/tmp/corral-v2-real-e2e-repo", 1, 0, 0, "codex") + "\x00" +
+				"hostnow=" + strconv.FormatInt(nowSec, 10) + "\x00" +
+				procRec
+
+			codexFreshRec := strings.Join([]string{
+				"%0", "7001", "66001", "1000", "/home/user/tmp/corral-v2-real-e2e-repo",
+				"", "", "", "", "", "1", "1", "", "0", "", "0", "\x02",
+			}, "\x1f")
+
+			h := newHarness(t)
+			admin := h.admin()
+			srv := h.sshServer(t.TempDir())
+			srv.HandleExec(func(cmd string) func(ssh.Channel) {
+				switch {
+				case strings.Contains(cmd, "capture-pane -p"):
+					return sshExecReply(tc.screen, 0)
+				case strings.Contains(cmd, ` corral 'tmux_all' `) || strings.Contains(cmd, ` corral 'host_observe' `):
+					return sshExecReply(tmuxAllOut, 0)
+				case strings.Contains(cmd, ` corral 'tmux' 'main'`):
+					return sshExecReply(locateOut, 0)
+				case cmd == tmuxResolveSessionIDCommand("main"):
+					return sshExecReply("$0 99 /tmp/tmux-1000/default\n", 0)
+				case strings.Contains(cmd, "exec python3 -I -c") && strings.Contains(cmd, "HERDR_SOCKET_PATH"):
+					return sshExecReply(codexFreshRec+"\x00", 0)
+				case strings.Contains(cmd, "OPENAI_RE"):
+					return sshExecReply("", 0)
+				}
+				return nil
+			})
+
+			hostRes := admin.do("POST", "/api/hosts", map[string]any{
+				"name": "tmux-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+				"username": "alice", "auth": "password", "password": "alice-pass",
+				"persistence": "tmux", "tmux_session": "main",
+			})
+			mustStatus(t, hostRes, http.StatusCreated, "create host")
+			hostID := int64(hostRes.json()["id"].(float64))
+
+			sessRes := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+			mustStatus(t, sessRes, http.StatusCreated, "open session")
+			id := sessRes.json()["id"].(string)
+
+			me := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+			sess, err := h.srv.terms.Get(me, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sess.SetTmuxIdentity("$0", "99", "/tmp/tmux-1000/default")
+
+			convRes := admin.do("GET", "/api/sessions/"+id+"/conversation?pane=%250", nil)
+			mustStatus(t, convRes, http.StatusOK, "GET conversation before send")
+			bind, _ := convRes.json()["bind"].(map[string]any)
+			if bind == nil {
+				t.Fatalf("missing bind from GET /conversation: %+v", convRes.json())
+			}
+
+			sendRes := admin.do("POST", "/api/sessions/"+id+"/conversation/send", map[string]any{
+				"pane":    "%0",
+				"pid":     bind["pid"],
+				"start":   bind["start"],
+				"session": bind["session"],
+				"text":    "hello codex",
+			})
+			mustStatus(t, sendRes, http.StatusConflict, "send on codex startup menu")
+			if sendRes.code() != "agent_waiting" {
+				t.Fatalf("POST /conversation/send error code = %q, want \"agent_waiting\" (body=%s)", sendRes.code(), string(sendRes.Body))
+			}
+		})
+	}
+}

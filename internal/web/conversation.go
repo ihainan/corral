@@ -11509,6 +11509,18 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		if err == nil {
 			norm := strings.ReplaceAll(string(res.Out), "\r", "")
 			plain := sgr.ReplaceAllString(norm, "")
+			if _, ok := convo.ParseWorkspaceTrust("codex", norm); ok {
+				ended.Done()
+				reason = "agent_waiting"
+				writeError(w, http.StatusConflict, "agent_waiting", "it asks for confirmation before continuing: answer it first")
+				return
+			}
+			if _, ok := convo.ParseStartupUpdatePrompt("codex", norm); ok {
+				ended.Done()
+				reason = "agent_waiting"
+				writeError(w, http.StatusConflict, "agent_waiting", "it asks for confirmation before continuing: answer it first")
+				return
+			}
 			if codexAnyDialogOpen(plain) {
 				ended.Done()
 				reason = "dialog_open"
@@ -11622,6 +11634,14 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			return
 		}
 		shown, digest, _ := screenOf(res.Out)
+		if _, ok := convo.ParseWorkspaceTrust("codex", shown); ok {
+			refuse(http.StatusConflict, "agent_waiting", "it asks for confirmation before continuing: answer it first")
+			return
+		}
+		if _, ok := convo.ParseStartupUpdatePrompt("codex", shown); ok {
+			refuse(http.StatusConflict, "agent_waiting", "it asks for confirmation before continuing: answer it first")
+			return
+		}
 		if codexAnyDialogOpen(shown) {
 			refuse(http.StatusConflict, "dialog_open", "a picker or dialog is open in the terminal: close it first")
 			return
