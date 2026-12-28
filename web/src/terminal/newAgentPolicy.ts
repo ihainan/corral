@@ -2585,3 +2585,181 @@ export function findMatchingDiscoveredShellForName<T extends DiscoveredShellLike
   })
 }
 
+// --- Change 08: Cross-host same-name repo path recommendation & startup stages ---
+
+export function extractRepoBasename(dir: string | null | undefined): string {
+  const raw = (dir ?? '').trim().replace(/\/+$/, '')
+  if (!raw || raw === '~' || raw === '/' || raw === '.') return ''
+  const idx = raw.lastIndexOf('/')
+  const seg = idx >= 0 ? raw.slice(idx + 1) : raw
+  if (!seg || seg === '~' || seg === '.' || seg === '..') return ''
+  return seg
+}
+
+// Strips common linked-worktree folder suffixes (e.g. "-wt-fix", ".wt-1",
+// "_worktree_abc") to yield a canonical secondary match key while never
+// conflating unrelated directories.
+export function stripWorktreeRepoSuffix(name: string): string {
+  const trimmed = name.trim()
+  if (!trimmed) return ''
+  const stripped = trimmed.replace(/(?:[-._](?:wt|worktree)(?:[-._][A-Za-z0-9._-]+)?)$/i, '')
+  return stripped || trimmed
+}
+
+function normalizeCrossHostDirKey(dir: string): string {
+  const trimmed = dir.trim()
+  if (trimmed === '/' || trimmed === '~/' || trimmed === '~') return trimmed
+  return trimmed.replace(/\/+$/, '')
+}
+
+// Finds candidate directories on a newly switched host whose repo basename
+// matches `prevDir` (exact basename first, then canonical worktree-stripped
+// basename). Returns `[]` if `targetDefaultDir` already matches `prevDir` so
+// we never nag redundantly and never silently overwrite single-host memory.
+export function findCrossHostMatchingDirs(
+  prevDir: string,
+  targetHostDirs: readonly string[],
+  targetDefaultDir: string,
+  limit = 4,
+): string[] {
+  const prevBase = extractRepoBasename(prevDir)
+  if (!prevBase) return []
+  const prevExact = prevBase.toLowerCase()
+  const prevCanon = stripWorktreeRepoSuffix(prevBase).toLowerCase()
+
+  const defBase = extractRepoBasename(targetDefaultDir)
+  if (defBase) {
+    const defExact = defBase.toLowerCase()
+    const defCanon = stripWorktreeRepoSuffix(defBase).toLowerCase()
+    if (defExact === prevExact || (prevCanon && defCanon === prevCanon)) {
+      return []
+    }
+  }
+
+  const defKey = normalizeCrossHostDirKey(targetDefaultDir)
+  const seen = new Set<string>()
+  const exactMatches: string[] = []
+  const canonRootMatches: string[] = []
+  const canonWtMatches: string[] = []
+
+  for (const cand of targetHostDirs) {
+    const trimmed = cand.trim()
+    if (!trimmed) continue
+    const normKey = normalizeCrossHostDirKey(trimmed)
+    if (!normKey || normKey === defKey || seen.has(normKey)) continue
+    const candBase = extractRepoBasename(trimmed)
+    if (!candBase) continue
+    const candExact = candBase.toLowerCase()
+    const candCanon = stripWorktreeRepoSuffix(candBase).toLowerCase()
+    if (candExact === prevExact) {
+      seen.add(normKey)
+      exactMatches.push(trimmed)
+    } else if (prevCanon && candExact === prevCanon) {
+      seen.add(normKey)
+      canonRootMatches.push(trimmed)
+    } else if (prevCanon && candCanon === prevCanon) {
+      seen.add(normKey)
+      canonWtMatches.push(trimmed)
+    }
+  }
+
+  return [...exactMatches, ...canonRootMatches, ...canonWtMatches].slice(0, Math.max(1, limit))
+}
+
+// Resolves a quiet target-path hint for each host option inside the host/session
+// selector using strictly local cached directories (zero extra SSH calls).
+export function resolveHostOptionDirHint(
+  currentDir: string,
+  hostDirs: readonly string[],
+  hostDefaultDir: string,
+): { path: string; matched: boolean } {
+  const curBase = extractRepoBasename(currentDir)
+  if (curBase) {
+    const curExact = curBase.toLowerCase()
+    const curCanon = stripWorktreeRepoSuffix(curBase).toLowerCase()
+    let canonRootHit = ''
+    let canonWtHit = ''
+    for (const d of hostDirs) {
+      const trimmed = d.trim()
+      if (!trimmed) continue
+      const b = extractRepoBasename(trimmed)
+      if (!b) continue
+      const be = b.toLowerCase()
+      if (be === curExact) return { path: trimmed, matched: true }
+      if (!canonRootHit && curCanon && be === curCanon) {
+        canonRootHit = trimmed
+      } else if (!canonWtHit && curCanon && stripWorktreeRepoSuffix(b).toLowerCase() === curCanon) {
+        canonWtHit = trimmed
+      }
+    }
+    if (canonRootHit) return { path: canonRootHit, matched: true }
+    if (canonWtHit) return { path: canonWtHit, matched: true }
+  }
+  const def = hostDefaultDir.trim()
+  return { path: def || '~/', matched: false }
+}
+
+export type NewAgentLaunchPhase = 'idle' | 'preflight' | 'worktree' | 'launch'
+
+export type NewAgentStageLabelKey =
+  | 'newAgent.stage.checkDir'
+  | 'newAgent.stage.createWorktree'
+  | 'newAgent.stage.startProcess'
+  | 'newAgent.stage.checkingResult'
+
+export interface NewAgentLaunchStageItem {
+  id: 'preflight' | 'worktree' | 'launch'
+  labelKey: NewAgentStageLabelKey
+  state: 'done' | 'active' | 'pending'
+}
+
+// Derives the honest multi-stage progress steps while launching an agent.
+// Stage 2 ("createWorktree") is shown ONLY when `worktree === true`.
+// When `checkingUncertain === true`, the final stage accurately switches to
+// "checkingResult" without falsely claiming delivery.
+export function resolveNewAgentLaunchStages(opts: {
+  busy: boolean
+  waitingPreflight?: boolean
+  checkingUncertain?: boolean
+  worktree: boolean
+  phase: NewAgentLaunchPhase
+}): NewAgentLaunchStageItem[] {
+  if (!opts.busy && !opts.waitingPreflight && !opts.checkingUncertain) {
+    return []
+  }
+  const activePhase: 'preflight' | 'worktree' | 'launch' = opts.checkingUncertain
+    ? 'launch'
+    : opts.waitingPreflight || opts.phase === 'preflight'
+      ? 'preflight'
+      : opts.phase === 'worktree' && opts.worktree
+        ? 'worktree'
+        : 'launch'
+
+  const stages: NewAgentLaunchStageItem[] = [
+    {
+      id: 'preflight',
+      labelKey: 'newAgent.stage.checkDir',
+      state: activePhase === 'preflight' ? 'active' : 'done',
+    },
+  ]
+  if (opts.worktree) {
+    stages.push({
+      id: 'worktree',
+      labelKey: 'newAgent.stage.createWorktree',
+      state:
+        activePhase === 'preflight'
+          ? 'pending'
+          : activePhase === 'worktree'
+            ? 'active'
+            : 'done',
+    })
+  }
+  stages.push({
+    id: 'launch',
+    labelKey: opts.checkingUncertain ? 'newAgent.stage.checkingResult' : 'newAgent.stage.startProcess',
+    state: activePhase === 'launch' ? 'active' : 'pending',
+  })
+  return stages
+}
+
+

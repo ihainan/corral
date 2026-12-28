@@ -104,7 +104,8 @@ const RewindDialog = lazy(() => import('../terminal/agentOps').then((m) => ({ de
 import { isLogPic, logPic, lookAt, PictureDialog, useDownload } from '../terminal/picture'
 import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
 import { attach, ATTACH_LABEL, attachHostImages, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
-import { answerable, asking, callOut, fetchConversationBind, keptConvoState, keptEndedCmds, keptScreen, noteOptimisticConvoTitle, onForgetConversations, useConversation, useKeptConvoVersion, type ConvoBind, type ConvoEntry, type ConvoPermissionRequest } from '../terminal/conversation'
+import { answerable, asking, callOut, fetchConversationBind, keptConvoState, keptEndedCmds, keptEntries, keptScreen, noteOptimisticConvoTitle, onForgetConversations, useConversation, useKeptConvoVersion, type ConvoBind, type ConvoEntry, type ConvoPermissionRequest } from '../terminal/conversation'
+import { extractChildReceiptSummary } from '../terminal/childReceipts'
 import { questionText, waitKindLabel } from '../terminal/askText'
 import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
@@ -10011,6 +10012,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
                 }
               }
             }
+            const cachedEntries = entry ? keptEntries(entry.s.id, entry.pane)?.entries : undefined
+            const cachedSummary = extractChildReceiptSummary(cachedEntries)
             return {
               key: c.key,
               title: c.title,
@@ -10019,6 +10022,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
               lost: c.lost,
               waitKind: c.waitKind,
               lineageSource: c.lineageSource,
+              cachedSummary,
               alertTargets,
               onPick: c.onPick,
             }

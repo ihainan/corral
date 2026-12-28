@@ -16,6 +16,7 @@ import {
   FolderOpen,
   Film,
   Gauge,
+  GitBranch,
   Globe,
   History,
   Import,
@@ -60,6 +61,7 @@ import { rowFailedOf } from './terminal/agentOrder'
 import { countBgWork, formatBgRunningNote } from './terminal/sideState'
 import { dedupeRowSubtitle, tmuxSingleSubtitle } from './terminal/tmuxRow'
 import { useKeptConvoVersion } from './terminal/conversation'
+import { getCachedWorktreeForDir, getWorktreeCacheVersion, subscribeWorktreeCache } from './terminal/worktreeCache'
 import { AgentIcon } from './terminal/agentIcons'
 import { askNewAgent } from './terminal/newAgent'
 import { buildTerminalNewAgentAsk, NEW_AGENT_KEY } from './terminal/newAgentPolicy'
@@ -89,6 +91,7 @@ import {
   capGroupItems,
   clearRecentCommands,
   dispatchPaletteAction,
+  filterPaletteAgents,
   highlightMatches,
   initialPaletteSelection,
   isPaletteCommandShortcut,
@@ -113,6 +116,7 @@ import {
   sortPaletteCommands,
   splitShortcutCaps,
   stepPaletteSelection,
+  type PaletteAgentFilter,
   type PaletteContext,
   type PaletteGroup,
   type PalettePrefix,
@@ -144,6 +148,7 @@ type Item = {
   icon: ReactNode
   title: string
   sub?: string
+  branch?: string
   badge?: 'current' | 'open'
   recent?: boolean
   statusLabel?: string
@@ -308,6 +313,9 @@ function Palette({
   const { sessions } = useRunningSessions(true, 5000)
   const keptConvoVer = useKeptConvoVersion()
   const [hosts, setHosts] = useState<Host[] | null>(null)
+  const [agentFilters, setAgentFilters] = useState<Set<PaletteAgentFilter>>(() => new Set())
+  const [wtVer, setWtVer] = useState(() => getWorktreeCacheVersion())
+  useEffect(() => subscribeWorktreeCache(() => setWtVer(getWorktreeCacheVersion())), [])
   useEffect(() => {
     let live = true
     api<Host[]>('GET', '/api/hosts').then(
@@ -368,6 +376,27 @@ function Palette({
 
   const currentItemKey = currentAgentKey ? 'a ' + currentAgentKey : null
   const currentRow = useMemo(() => (currentAgentKey ? rows.find((r) => r.key === currentAgentKey) ?? null : null), [rows, currentAgentKey])
+  const currentWtInfo = useMemo(() => {
+    if (!currentRow) return null
+    const cached = currentRow.a.cwd ? getCachedWorktreeForDir(currentRow.s.host_id, currentRow.a.cwd) : null
+    return {
+      mainDir: currentRow.a.worktree?.main || cached?.mainPath || '',
+      branch: currentRow.a.worktree?.branch || cached?.branch || '',
+    }
+  }, [currentRow, wtVer])
+  const toggleAgentFilter = (filter: PaletteAgentFilter) => {
+    setAgentFilters((prev) => {
+      const next = new Set(prev)
+      if (next.has(filter)) next.delete(filter)
+      else next.add(filter)
+      return next
+    })
+    setUserMoved(false)
+    setPickedKey(null)
+    inputRef.current?.focus()
+  }
+  const hasActiveAgentFilters = agentFilters.size > 0 && parsed.mode !== 'commands'
+  const showFilterChips = (parsed.mode === 'all' || parsed.mode === 'agents') && rows.length > 0
   const isAgentsPage = isAgentsWorkbenchPath(path, prefs.defaultHome)
   const inAgentConvo = isAgentsPage && (!!currentAgentKey || (wide700 && !!activeTab))
   const context = useMemo(() => resolvePaletteContext({ path, inAgentConvo }), [path, inAgentConvo])
@@ -397,25 +426,53 @@ function Palette({
       f()
     }
     const showAgents = parsed.mode === 'all' || parsed.mode === 'agents'
-    const showHosts = parsed.mode === 'all' || parsed.mode === 'hosts'
-    const showCommands = parsed.mode === 'all' || parsed.mode === 'commands'
-    const caps = parsed.mode === 'all' ? PALETTE_CAPS.all : PALETTE_CAPS.single
+    const showHosts = !hasActiveAgentFilters && (parsed.mode === 'all' || parsed.mode === 'hosts')
+    const showCommands = !hasActiveAgentFilters && (parsed.mode === 'all' || parsed.mode === 'commands')
+    const caps = parsed.mode === 'all' && !hasActiveAgentFilters ? PALETTE_CAPS.all : PALETTE_CAPS.single
 
     const allAgents: Item[] = showAgents
-      ? sortPaletteAgents(
-          rows.map((r) => ({
-            row: r,
-            key: r.key,
-            status: r.status,
-            lost: r.lost,
-            since: r.a.since,
-            recentAt: recentMap[r.key],
-            hostName: r.s.host_name,
-            ws: r.ws,
-          })),
+      ? filterPaletteAgents(
+          sortPaletteAgents(
+            rows.map((r) => {
+              const cachedWt = r.a.cwd ? getCachedWorktreeForDir(r.s.host_id, r.a.cwd) : null
+              const wtBranch = r.a.worktree?.branch || cachedWt?.branch || ''
+              const wtMainDir = r.a.worktree?.main || cachedWt?.mainPath || ''
+              const isCur = r.key === currentAgentKey
+              const isOpen = !isCur && openTabKeys.has(r.key)
+              const failedText = rowFailedOf(r, r.status)
+              return {
+                row: r,
+                key: r.key,
+                hostId: r.s.host_id,
+                cwd: r.a.cwd,
+                worktreeMainDir: wtMainDir || undefined,
+                wtBranch,
+                status: r.status,
+                lost: r.lost,
+                exitAbnormal: r.a.exit_abnormal,
+                failed: failedText,
+                unreadDone: r.status === 'done' && !isCur,
+                isCurrent: isCur,
+                isOpen,
+                since: r.a.since,
+                recentAt: recentMap[r.key],
+                hostName: r.s.host_name,
+                ws: r.ws,
+              }
+            }),
+          ),
+          hasActiveAgentFilters ? agentFilters : [],
+          {
+            currentHostId: currentRow?.s.host_id ?? null,
+            currentCwd: currentRow?.a.cwd,
+            currentWorktreeMainDir: currentWtInfo?.mainDir || undefined,
+            openTabKeys,
+          },
         )
-          .filter(({ row: r }) => matchQuery(search, rowTitle(r), r.s.host_name, r.ws, r.a.cwd, r.a.agent, sessionMuxKind(r.s)))
-          .map(({ row: r }): Item => {
+          .filter(({ row: r, wtBranch, worktreeMainDir }) =>
+            matchQuery(search, rowTitle(r), r.s.host_name, r.ws, r.a.cwd, r.a.agent, sessionMuxKind(r.s), wtBranch, worktreeMainDir),
+          )
+          .map(({ row: r, wtBranch, failed: failedText, isCurrent: isCur, isOpen }): Item => {
             const bgTasks = r.a.bg_agent_list?.map((x) => ({ kind: 'agent', id: x.id, agent: x.agent, task: x.task, live: true }))
             const bgCmds = r.a.bg_cmds ? { n: r.a.bg_cmds, list: r.a.bg_cmd_list, tasks: r.a.bg_cmd_tasks } : undefined
             const st = agentPaletteStatus({
@@ -425,13 +482,11 @@ function Palette({
               bg: r.bg,
               cmds: bgCmds,
               tasks: bgTasks,
-              failed: rowFailedOf(r, r.status),
+              failed: typeof failedText === 'string' ? failedText : undefined,
             })
             const statusSub = st.hasBg
               ? formatBgRunningNote(countBgWork({ bgN: r.a.bg_n, cmds: bgCmds, tasks: bgTasks }), t, 'convo.status.bg')
               : undefined
-            const isCur = r.key === currentAgentKey
-            const isOpen = !isCur && openTabKeys.has(r.key)
             const title = rowTitle(r)
             const sub =
               r.s.persistence === 'tmux'
@@ -450,6 +505,7 @@ function Palette({
               icon: <AgentIcon program={r.a.agent} size={15} bare />,
               title,
               sub,
+              branch: wtBranch || undefined,
               badge: isCur ? 'current' : isOpen ? 'open' : undefined,
               statusLabel: st.labelKey ? t(st.labelKey as I18nKey) : undefined,
               statusSub,
@@ -1349,6 +1405,10 @@ function Palette({
     recentCmds,
     currentAgentKey,
     currentRow,
+    currentWtInfo,
+    agentFilters,
+    hasActiveAgentFilters,
+    wtVer,
     openTabKeys,
     inAgentConvo,
     wide700,
@@ -1432,6 +1492,24 @@ function Palette({
       return (
         <div className="palette-empty">
           <p className="palette-empty-title">{t('common.loading')}</p>
+        </div>
+      )
+    }
+    if (hasActiveAgentFilters) {
+      return (
+        <div className="palette-empty">
+          <p className="palette-empty-title">{t('palette.noneFiltered')}</p>
+          <p className="palette-empty-hint">{t('palette.noneFilteredHint')}</p>
+          <button
+            type="button"
+            className="btn palette-filter-reset"
+            onClick={() => {
+              setAgentFilters(new Set())
+              inputRef.current?.focus()
+            }}
+          >
+            {t('palette.filterClear')}
+          </button>
         </div>
       )
     }
@@ -1538,6 +1616,46 @@ function Palette({
         </div>
         {contextLabelKey && <span className="palette-ctx">{t(contextLabelKey)}</span>}
       </div>
+      {showFilterChips && (
+        <div className="palette-filter-chips" role="group" aria-label={t('palette.filterAria')}>
+          {(
+            [
+              { id: 'host', label: t('palette.filterHost'), disabled: !(currentRow && currentRow.s.host_id > 0) },
+              { id: 'project', label: t('palette.filterProject'), disabled: !currentRow?.a.cwd },
+              { id: 'needs', label: t('palette.filterNeeds'), disabled: false },
+              { id: 'open', label: t('palette.filterOpen'), disabled: false },
+            ] as const
+          ).map((chip) => {
+            const active = agentFilters.has(chip.id)
+            return (
+              <button
+                key={chip.id}
+                type="button"
+                tabIndex={-1}
+                disabled={chip.disabled && !active}
+                className={'palette-filter-chip' + (active ? ' is-active' : '')}
+                aria-pressed={active}
+                onClick={() => toggleAgentFilter(chip.id)}
+              >
+                {chip.label}
+              </button>
+            )
+          })}
+          {agentFilters.size > 0 && (
+            <button
+              type="button"
+              tabIndex={-1}
+              className="palette-filter-clear"
+              onClick={() => {
+                setAgentFilters(new Set())
+                inputRef.current?.focus()
+              }}
+            >
+              {t('palette.filterClear')}
+            </button>
+          )}
+        </div>
+      )}
       <div className="palette-list" id="palette-list" role="listbox" ref={listRef} aria-label={t('palette.title')}>
         {!items.length && emptyBlock}
         {items.map((it, i) => {
@@ -1594,6 +1712,14 @@ function Palette({
                     {it.sub && (
                       <span className="palette-sub">
                         <Highlight text={it.sub} query={search} />
+                      </span>
+                    )}
+                    {it.branch && (
+                      <span className="palette-branch-pill" title={it.branch}>
+                        <GitBranch size={11} aria-hidden="true" />
+                        <span>
+                          <Highlight text={it.branch} query={search} />
+                        </span>
                       </span>
                     )}
                   </span>

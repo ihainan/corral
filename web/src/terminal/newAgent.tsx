@@ -59,7 +59,9 @@ import {
   decideHistoryEnterAction,
   dedupeHostDirs,
   discoveredShellOptionValue,
+  extractRepoBasename,
   filterAttachableDiscoveredShells,
+  findCrossHostMatchingDirs,
   findExistingSessionForDiscoveredShell,
   findMatchingDiscoveredShellForName,
   formatClaudeModelDisplay,
@@ -95,8 +97,10 @@ import {
   resolveHistorySearchRow,
   resolveHistorySelection,
   resolveHostAgentKinds,
+  resolveHostOptionDirHint,
   resolveNewAgentDraft,
   resolveNewAgentLaunchParams,
+  resolveNewAgentLaunchStages,
   shouldAutoFetchAgentModels,
   shouldPreserveNewAgentKey,
   splitHighlightSegments,
@@ -112,6 +116,7 @@ import {
   type HistorySessionItem,
   type HistoryTimePreset,
   type NewAgentCheckResult,
+  type NewAgentLaunchPhase,
   type NewAgentStartMeta,
   type StartableAgentKind,
   type UncertainNewAgentRef,
@@ -1034,6 +1039,16 @@ export function NewAgentDialog({
   )
   const [dir, setDir] = useState(() => initialDraft?.dir || defaultDir)
   const [dirFocused, setDirFocused] = useState(false)
+  const [crossHostDirSuggest, setCrossHostDirSuggest] = useState<{ repoName: string; candidates: string[] } | null>(null)
+  const [launchPhase, setLaunchPhase] = useState<NewAgentLaunchPhase>('idle')
+  const launchPhaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const clearLaunchPhaseTimer = () => {
+    if (launchPhaseTimerRef.current !== null) {
+      clearTimeout(launchPhaseTimerRef.current)
+      launchPhaseTimerRef.current = null
+    }
+  }
+  useEffect(() => () => clearLaunchPhaseTimer(), [])
   const lastDirHostId = useRef<number | null>(
     activeHostId > 0 ? activeHostId : initialHostId && initialHostId > 0 ? initialHostId : null,
   )
@@ -1042,6 +1057,7 @@ export function NewAgentDialog({
   const pickDir = (d: string) => {
     cancelPendingStart()
     dirTouchedRef.current = true
+    setCrossHostDirSuggest(null)
     setDir(d)
   }
   useEffect(() => {
@@ -1049,6 +1065,7 @@ export function NewAgentDialog({
     const hostId = activeHostId > 0 ? activeHostId : null
     if (hostId === null || hostId <= 0) return
     if (lastDirHostId.current !== null && lastDirHostId.current !== hostId) {
+      const prevDir = dir
       const nextDefault = computeHostDefaultDir(dirHostRef, local)
       setDefaultDir(nextDefault)
       // (The window opens on the hosts known from before; the fresh list can then settle on
@@ -1056,6 +1073,17 @@ export function NewAgentDialog({
       const userPicked = hostPickedRef.current
       hostPickedRef.current = false
       if (!dirTouchedRef.current || userPicked) setDir(nextDefault)
+      if (userPicked) {
+        const targetDirs = dedupeHostDirs(computeHostDirs(dirHostRef, local))
+        const matches = findCrossHostMatchingDirs(prevDir, targetDirs, nextDefault)
+        if (matches.length > 0) {
+          setCrossHostDirSuggest({ repoName: extractRepoBasename(prevDir), candidates: matches })
+        } else {
+          setCrossHostDirSuggest(null)
+        }
+      } else {
+        setCrossHostDirSuggest(null)
+      }
       setFork(false)
       setWorktree(false)
       setWorktreeBranch('')
@@ -1290,6 +1318,8 @@ export function NewAgentDialog({
   }
   const cancelPendingStart = () => {
     cancelPreflightWait()
+    clearLaunchPhaseTimer()
+    setLaunchPhase('idle')
     setPreflightBlockedKind((prev) => (prev === null ? prev : null))
   }
   const launchSigFor = (targetSessId: string, checkDir: string, refreshTick: number) =>
@@ -1879,6 +1909,12 @@ export function NewAgentDialog({
   const toast = useToast()
   const [busy, setBusy] = useState(false)
   const [checkingUncertain, setCheckingUncertain] = useState(false)
+  useEffect(() => {
+    if (!busy && !waitingPreflight && !checkingUncertain) {
+      clearLaunchPhaseTimer()
+      setLaunchPhase('idle')
+    }
+  }, [busy, waitingPreflight, checkingUncertain])
   const [uncertainRec, setUncertainRec] = useState<UncertainNewAgentRef | null>(null)
   const [dupConfirmRec, setDupConfirmRec] = useState<UncertainNewAgentRef | null>(null)
   const [error, setError] = useState('')
@@ -2906,6 +2942,8 @@ export function NewAgentDialog({
         })
       }
       setError(t('newAgent.unknown') + (r.tmux ? ' ' + t('newAgent.which', { w: r.tmux }) : ''))
+      clearLaunchPhaseTimer()
+      setLaunchPhase('idle')
       setBusy(false)
       setCheckingUncertain(false)
       submittingRef.current = false
@@ -3184,6 +3222,7 @@ export function NewAgentDialog({
         const waitToken = ++preflightWaitSeqRef.current
         waitingPreflightRef.current = waitToken
         setWaitingPreflight(true)
+        setLaunchPhase('preflight')
         if (launchInfoTimerRef.current !== null) {
           clearTimeout(launchInfoTimerRef.current)
           launchInfoTimerRef.current = null
@@ -3252,6 +3291,8 @@ export function NewAgentDialog({
     setWtMenuOpen(false)
     setDupConfirmRec(null)
     setUncertainRec(null)
+    clearLaunchPhaseTimer()
+    setLaunchPhase('preflight')
     setBusy(true)
     setError('')
     setNewSessionNameErr('')
@@ -3539,6 +3580,15 @@ export function NewAgentDialog({
       ...(snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim() ? { prompt: snap.useFirst.trim() } : {}),
       ...(useInSession ? { in_session: true } : {}),
       ...(confirmDuplicate ? { confirm_duplicate: true } : {}),
+    }
+    clearLaunchPhaseTimer()
+    if (snap.useWorktree) {
+      setLaunchPhase('worktree')
+      launchPhaseTimerRef.current = setTimeout(() => {
+        if (!isStale()) setLaunchPhase('launch')
+      }, 1800)
+    } else {
+      setLaunchPhase('launch')
     }
     try {
       const r = await api<{
@@ -4181,6 +4231,58 @@ export function NewAgentDialog({
           </div>
         )}
       </div>
+      {crossHostDirSuggest && crossHostDirSuggest.candidates.length > 0 && !busy && (
+        <div className="new-agent-dir-suggest" role="status">
+          <span className="new-agent-dir-suggest-label">
+            <Folder size={13} aria-hidden="true" />
+            <span>{t('newAgent.dirSuggest.label')}</span>
+          </span>
+          {crossHostDirSuggest.candidates.length === 1 ? (
+            <>
+              <code className="new-agent-dir-suggest-path" title={crossHostDirSuggest.candidates[0]}>
+                <bdi dir="ltr">{formatShortDir(crossHostDirSuggest.candidates[0])}</bdi>
+              </code>
+              <span className="new-agent-dir-suggest-acts">
+                <button
+                  type="button"
+                  className="btn new-agent-dir-suggest-btn is-adopt"
+                  onClick={() => pickDir(crossHostDirSuggest.candidates[0])}
+                >
+                  {t('newAgent.dirSuggest.adopt')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost new-agent-dir-suggest-btn"
+                  onClick={() => setCrossHostDirSuggest(null)}
+                >
+                  {t('newAgent.dirSuggest.dismiss')}
+                </button>
+              </span>
+            </>
+          ) : (
+            <div className="new-agent-dir-suggest-chips">
+              {crossHostDirSuggest.candidates.map((cand) => (
+                <button
+                  key={cand}
+                  type="button"
+                  className="new-agent-dir-suggest-chip"
+                  title={cand}
+                  onClick={() => pickDir(cand)}
+                >
+                  <bdi dir="ltr">{formatShortDir(cand)}</bdi>
+                </button>
+              ))}
+              <button
+                type="button"
+                className="btn btn-ghost new-agent-dir-suggest-btn"
+                onClick={() => setCrossHostDirSuggest(null)}
+              >
+                {t('newAgent.dirSuggest.dismiss')}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       {preflightDirWarn && (
         <p className="err new-agent-field-err" role="status">
           {preflightDirWarn}
@@ -5553,6 +5655,28 @@ export function NewAgentDialog({
           ? 'newAgent.starting'
           : launchActionKey,
   )
+  const launchStages = resolveNewAgentLaunchStages({
+    busy,
+    waitingPreflight,
+    checkingUncertain,
+    worktree: inWorktree,
+    phase: launchPhase,
+  })
+  const launchStageBarNode =
+    launchStages.length > 0 ? (
+      <div className="new-agent-stage-bar" role="status" aria-live="polite" aria-label={t('newAgent.stage.aria')}>
+        <ol className="new-agent-stage-list">
+          {launchStages.map((st, idx) => (
+            <li key={st.id} className={'new-agent-stage-step is-' + st.state}>
+              <span className="new-agent-stage-ind" aria-hidden="true">
+                {st.state === 'done' ? <Check size={11} /> : <span>{idx + 1}</span>}
+              </span>
+              <span className="new-agent-stage-text">{t(st.labelKey)}</span>
+            </li>
+          ))}
+        </ol>
+      </div>
+    ) : null
   const sessionTargetField = (
     <>
       {!parent && !isHistoryTab && terminalPending && !terminalPickable && (
@@ -5578,17 +5702,27 @@ export function NewAgentDialog({
           </div>
         ) : (() => {
           const existingOptions: ListboxOption<string>[] = [
-            ...hostScopedExisting.map((s) => ({
-              value: s.id,
-              text: sessionOptionLabel(s),
-              render: <SessionOptionRow session={s} />,
-            })),
+            ...hostScopedExisting.map((s) => {
+              const hDirs = dedupeHostDirs(computeHostDirs(s, local))
+              const hDef = computeHostDefaultDir(s, local)
+              const hint = resolveHostOptionDirHint(dir, hDirs, hDef)
+              const hintText = hint.path && hint.path !== '~/' ? formatShortDir(hint.path) : undefined
+              return {
+                value: s.id,
+                text: sessionOptionLabel(s),
+                render: <SessionOptionRow session={s} dirHint={hintText} dirHintMatched={hint.matched} />,
+              }
+            }),
             ...attachableDiscoveredShells.map((sh) => {
               const labelInput = discoveredShellLabelInput(sh)
+              const hDirs = dedupeHostDirs(computeHostDirs({ id: '', host_id: sh.host_id }, local))
+              const hDef = computeHostDefaultDir({ id: '', host_id: sh.host_id }, local)
+              const hint = resolveHostOptionDirHint(dir, hDirs, hDef)
+              const hintText = hint.path && hint.path !== '~/' ? formatShortDir(hint.path) : undefined
               return {
                 value: discoveredShellOptionValue(sh),
                 text: sessionOptionLabel(labelInput),
-                render: <SessionOptionRow session={labelInput} />,
+                render: <SessionOptionRow session={labelInput} dirHint={hintText} dirHintMatched={hint.matched} />,
               }
             }),
           ]
@@ -5693,20 +5827,34 @@ export function NewAgentDialog({
                         labelledBy="new-agent-new-host-label"
                         value={String(selectedNewHost.id)}
                         disabled={busy}
-                        options={eligibleNewHosts.map((h) => ({
-                          value: String(h.id),
-                          text: `${h.name} (${h.username}@${h.address})`,
-                          render: (
-                            <span className="session-opt">
-                              <span className="session-opt-main mux-name">
-                                <span className="session-opt-host">{h.name}</span>
-                                <span className="session-opt-sep" aria-hidden="true"> · </span>
-                                <span className="sr-only">, </span>
-                                <span className="session-opt-name">{h.username}@{h.address}</span>
+                        options={eligibleNewHosts.map((h) => {
+                          const hDirs = dedupeHostDirs(computeHostDirs({ id: '', host_id: h.id }, local))
+                          const hDef = computeHostDefaultDir({ id: '', host_id: h.id }, local)
+                          const hint = resolveHostOptionDirHint(dir, hDirs, hDef)
+                          const hintText = hint.path && hint.path !== '~/' ? formatShortDir(hint.path) : undefined
+                          return {
+                            value: String(h.id),
+                            text: `${h.name} (${h.username}@${h.address})`,
+                            render: (
+                              <span className="session-opt">
+                                <span className="session-opt-main mux-name">
+                                  <span className="session-opt-host">{h.name}</span>
+                                  <span className="session-opt-sep" aria-hidden="true"> · </span>
+                                  <span className="sr-only">, </span>
+                                  <span className="session-opt-name">{h.username}@{h.address}</span>
+                                </span>
+                                {hintText && (
+                                  <span
+                                    className={'session-opt-dir' + (hint.matched ? ' is-match' : '')}
+                                    title={hint.path}
+                                  >
+                                    <bdi dir="ltr">{hintText}</bdi>
+                                  </span>
+                                )}
                               </span>
-                            </span>
-                          ),
-                        }))}
+                            ),
+                          }
+                        })}
                         onChange={(val) => {
                           cancelPendingStart()
                           setTerminalUserPicked(true)
@@ -6035,6 +6183,7 @@ export function NewAgentDialog({
                   </div>
                 </div>
 
+                {launchStageBarNode}
                 {!noneInstalled && agentSupportsStartupModel(kind) && modelRefreshNoticeNode}
                 {isDevinNew && <p className="hint">{t('newAgent.firstHintDevin')}</p>}
                 {permissionResetBanner}
@@ -6657,7 +6806,9 @@ export function NewAgentDialog({
             </div>
           )
         ) : mode !== 'tab' || parent ? (
-          <div className="dialog-actions">
+          <>
+            {launchStageBarNode}
+            <div className="dialog-actions">
             {mode !== 'tab' && (
               <button type="button" className="btn" onClick={close} disabled={busy}>
                 {t('common.cancel')}
@@ -6675,6 +6826,7 @@ export function NewAgentDialog({
               )}
             </button>
           </div>
+          </>
         ) : null}
       </form>
   )

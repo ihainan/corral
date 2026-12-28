@@ -48,6 +48,7 @@ export const USER_DATA_LOCAL_PREFIXES: readonly string[] = [
   'corral.lastOpen.',
   'corral.chime.',
   'corral.reviewComments.',
+  'corral.diffViewed.',
 ]
 
 export const USER_DATA_SESSION_SCOPED_KEYS: readonly string[] = [

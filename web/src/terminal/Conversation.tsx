@@ -63,6 +63,7 @@ import { shouldRenderPendingStreamForConvoNone, shouldTriggerReturnFromTerminal 
 import { shouldShowConvoQueue } from './uxQueueProvisional'
 import { diagIssueKey, diagReasonKey, hostDiagnosticsHref, type ConvoDiagHint } from './hostDiagnostics'
 import { collectWaitingAlertTargets, selectWaitingConfirmedChildren } from './waitingSubagents'
+import { buildChildReceipts, summarizeParentChildStatus } from './childReceipts'
 import { WaitingSubagentsBar } from './WaitingSubagentsBar'
 import { computeCompactStripsBudget, hasVisibleTasks, shouldCompactDockStrips } from './dockStripsPolicy'
 import { ShowTerminal } from './showTerminal'
@@ -639,7 +640,9 @@ export interface ConvoLineageBar {
     status: ConvoListRow['status']
     lost?: boolean
     waitKind?: string
+    waitSummary?: string
     lineageSource?: string
+    cachedSummary?: string | null
     alertTargets?: string[]
     onPick: () => void
   }[]
@@ -4026,6 +4029,26 @@ export function ConversationView({
       : []
   const canSplitNow = !!lineageBar?.canSplit && (viewW === 0 || viewW >= SPLIT_MIN_W)
   const waitingChildren = selectWaitingConfirmedChildren(lineageChildren)
+  const parentChildSummary = summarizeParentChildStatus(effectiveStatus, lineageChildren)
+  const childReceipts = useMemo(() => buildChildReceipts(lineageChildren), [lineageChildren])
+  const [receiptsCollapsed, setReceiptsCollapsed] = useState(false)
+  useEffect(() => {
+    setReceiptsCollapsed(false)
+  }, [convo.of])
+  const decoupledParentChildLabel = (() => {
+    if (!parentChildSummary) return ''
+    const head = t(parentChildSummary.parentState === 'done' ? 'convo.lineage.parentDone' : 'convo.lineage.parentIdle')
+    const tail =
+      parentChildSummary.workingCount > 0 && parentChildSummary.blockedCount > 0
+        ? t('convo.lineage.subWorkingAndBlocked', {
+            w: parentChildSummary.workingCount,
+            b: parentChildSummary.blockedCount,
+          })
+        : parentChildSummary.blockedCount > 0
+          ? t('convo.lineage.subBlocked', { n: parentChildSummary.blockedCount })
+          : t('convo.lineage.subWorking', { n: parentChildSummary.workingCount })
+    return `${head} · ${tail}`
+  })()
   const subSummaryCtx = useMemo(
     () => ({ running: runningItems, scanOf: active && supportsSubScan(convo.bind?.agent) ? convo.of : undefined, scope: convo.of }),
     [runningItems, active, convo.bind?.agent, convo.of],
@@ -4334,6 +4357,24 @@ export function ConversationView({
               <SquareTerminal size={16} strokeWidth={1.75} aria-hidden="true" />
             </button>
           )}
+          {hideDesktopLineage && decoupledParentChildLabel && (
+            <span
+              className={
+                'convo-lineage-decoupled' +
+                (parentChildSummary?.blockedCount ? ' is-blocked' : ' is-working')
+              }
+              title={decoupledParentChildLabel}
+            >
+              <span
+                className={
+                  'convo-lineage-dot' +
+                  (parentChildSummary?.blockedCount ? ' is-blocked' : ' is-working')
+                }
+                aria-hidden="true"
+              />
+              <span className="convo-lineage-decoupled-text">{decoupledParentChildLabel}</span>
+            </span>
+          )}
           {hideDesktopLineage && canSplitNow && !splitShown && ((lineageChildren.length > 0 && preferredChild && lineageBar?.onSplitChild) || (!lineageChildren.length && lineageParent && lineageBar?.onSplitWithParent)) && (
             <button
               type="button"
@@ -4487,6 +4528,24 @@ export function ConversationView({
                   )
                 })}
               </>
+            )}
+            {decoupledParentChildLabel && (
+              <span
+                className={
+                  'convo-lineage-decoupled' +
+                  (parentChildSummary?.blockedCount ? ' is-blocked' : ' is-working')
+                }
+                title={decoupledParentChildLabel}
+              >
+                <span
+                  className={
+                    'convo-lineage-dot' +
+                    (parentChildSummary?.blockedCount ? ' is-blocked' : ' is-working')
+                  }
+                  aria-hidden="true"
+                />
+                <span className="convo-lineage-decoupled-text">{decoupledParentChildLabel}</span>
+              </span>
             )}
             {(canSplitNow || lineageBar?.onNewSubagent) && (
               <span className="convo-lineage-actions">
@@ -4807,6 +4866,76 @@ export function ConversationView({
               </PeerCtx.Provider>
             )}
           </DockStripsStack>
+        )}
+        {!termShown && childReceipts.length > 0 && (
+          <section className={'convo-child-receipts' + (receiptsCollapsed ? ' is-collapsed' : '')} aria-label={t('convo.receipts.title')}>
+            <div className="convo-child-receipts-head">
+              <button
+                type="button"
+                className="convo-child-receipts-toggle"
+                aria-expanded={!receiptsCollapsed}
+                onClick={() => setReceiptsCollapsed((v) => !v)}
+              >
+                <ChevronRight size={13} className={'convo-child-receipts-chev' + (receiptsCollapsed ? '' : ' is-open')} aria-hidden="true" />
+                <GitFork size={13} aria-hidden="true" />
+                <span className="convo-child-receipts-title">{t('convo.receipts.title')}</span>
+                <span className="convo-child-receipts-count">{childReceipts.length}</span>
+                {decoupledParentChildLabel && (
+                  <span className="convo-child-receipts-meta">{decoupledParentChildLabel}</span>
+                )}
+              </button>
+            </div>
+            {!receiptsCollapsed && (
+              <div className="convo-child-receipts-list">
+                {childReceipts.map((rc) => {
+                  const childObj = lineageChildren.find((c) => c.key === rc.key)
+                  const text =
+                    rc.summary ||
+                    t(
+                      rc.fallbackKind === 'blocked'
+                        ? 'convo.receipts.fallbackBlocked'
+                        : rc.fallbackKind === 'working'
+                          ? 'convo.receipts.fallbackWorking'
+                          : rc.fallbackKind === 'done'
+                            ? 'convo.receipts.fallbackDone'
+                            : 'convo.receipts.fallbackStarted',
+                    )
+                  return (
+                    <div key={rc.key} className={'convo-child-receipt-row is-' + rc.status}>
+                      <span className={'convo-lineage-dot is-' + rc.status} aria-hidden="true" />
+                      <span className="convo-child-receipt-main">
+                        <span className="convo-child-receipt-name" title={rc.title}>{rc.title}</span>
+                        <span className="convo-child-receipt-summary" title={text}>{text}</span>
+                      </span>
+                      <span className="convo-child-receipt-acts">
+                        {canSplitNow && lineageBar?.onSplitChild && (
+                          <button
+                            type="button"
+                            className="convo-child-receipt-btn is-icon"
+                            title={t('convo.receipts.split')}
+                            aria-label={t('convo.receipts.split')}
+                            onClick={() => lineageBar.onSplitChild?.(rc.key)}
+                          >
+                            <Columns2 size={12} aria-hidden="true" />
+                          </button>
+                        )}
+                        {childObj && (
+                          <button
+                            type="button"
+                            className="convo-child-receipt-btn"
+                            onClick={() => childObj.onPick()}
+                          >
+                            <span>{t('convo.receipts.open')}</span>
+                            <ExternalLink size={11} aria-hidden="true" />
+                          </button>
+                        )}
+                      </span>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </section>
         )}
         {/* Urgent strips needing user action stay pinned directly above the composer (highest priority). */}
         {showWaiting && (

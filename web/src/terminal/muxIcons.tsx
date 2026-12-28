@@ -79,9 +79,13 @@ export function MuxBadge({
 export function SessionOptionRow({
   session,
   hostOnly,
+  dirHint,
+  dirHintMatched,
 }: {
   session: SessionLabelInput
   hostOnly?: boolean
+  dirHint?: string
+  dirHintMatched?: boolean
 }) {
   const parts = sessionOptionParts(session, { hostOnly })
   return (
@@ -96,6 +100,14 @@ export function SessionOptionRow({
           </>
         )}
       </span>
+      {dirHint && (
+        <span
+          className={'session-opt-dir' + (dirHintMatched ? ' is-match' : '')}
+          title={dirHint}
+        >
+          <bdi dir="ltr">{dirHint}</bdi>
+        </span>
+      )}
       {parts.mux && (
         <>
           <span className="sr-only">, </span>

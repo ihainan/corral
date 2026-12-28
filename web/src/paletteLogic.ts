@@ -683,3 +683,90 @@ export function splitShortcutCaps(label: string): string[] {
   if (rest) caps.push(rest)
   return caps
 }
+
+// --- Change 09: Global palette multi-select local agent filter chips ---
+
+export type PaletteAgentFilter = 'host' | 'project' | 'needs' | 'open'
+
+export interface PaletteAgentFilterItem {
+  key: string
+  hostId: number
+  cwd?: string
+  worktreeMainDir?: string
+  status?: string
+  lost?: boolean
+  exitAbnormal?: boolean
+  failed?: boolean | string
+  unreadDone?: boolean
+  isCurrent?: boolean
+  isOpen?: boolean
+}
+
+export interface PaletteAgentFilterContext {
+  currentHostId?: number | null
+  currentCwd?: string
+  currentWorktreeMainDir?: string
+  openTabKeys?: ReadonlySet<string>
+}
+
+export function normalizePaletteDir(dir?: string | null): string {
+  const trimmed = (dir ?? '').trim()
+  if (!trimmed) return ''
+  if (trimmed === '/' || trimmed === '~' || trimmed === '~/') return trimmed === '~/' ? '~' : trimmed
+  return trimmed.replace(/\/+$/, '')
+}
+
+function toFilterArray(
+  filters: ReadonlySet<PaletteAgentFilter> | readonly PaletteAgentFilter[],
+): readonly PaletteAgentFilter[] {
+  return Array.isArray(filters) ? filters : [...filters]
+}
+
+export function matchesPaletteAgentFilters(
+  item: PaletteAgentFilterItem,
+  filters: ReadonlySet<PaletteAgentFilter> | readonly PaletteAgentFilter[],
+  ctx: PaletteAgentFilterContext,
+): boolean {
+  const list = toFilterArray(filters)
+  if (list.length === 0) return true
+
+  for (const f of list) {
+    if (f === 'host') {
+      if (ctx.currentHostId == null || ctx.currentHostId <= 0) return false
+      if (item.hostId !== ctx.currentHostId) return false
+    } else if (f === 'project') {
+      const curCwd = normalizePaletteDir(ctx.currentCwd)
+      const curMain = normalizePaletteDir(ctx.currentWorktreeMainDir)
+      const curCluster = curMain || curCwd
+      if (!curCluster) return false
+      const itemCwd = normalizePaletteDir(item.cwd)
+      const itemMain = normalizePaletteDir(item.worktreeMainDir)
+      const itemCluster = itemMain || itemCwd
+      if (!itemCluster) return false
+      if (itemCwd !== curCwd && itemCluster !== curCluster) return false
+    } else if (f === 'needs') {
+      const needsAttention =
+        !item.lost &&
+        (item.status === 'blocked' ||
+          Boolean(item.exitAbnormal) ||
+          Boolean(item.failed) ||
+          Boolean(item.unreadDone))
+      if (!needsAttention) return false
+    } else if (f === 'open') {
+      const opened = Boolean(item.isCurrent || item.isOpen || ctx.openTabKeys?.has(item.key))
+      if (!opened) return false
+    }
+  }
+  return true
+}
+
+export function filterPaletteAgents<T extends PaletteAgentFilterItem>(
+  items: readonly T[],
+  filters: ReadonlySet<PaletteAgentFilter> | readonly PaletteAgentFilter[],
+  ctx: PaletteAgentFilterContext,
+): T[] {
+  const list = toFilterArray(filters)
+  if (list.length === 0) return [...items]
+  return items.filter((item) => matchesPaletteAgentFilters(item, list, ctx))
+}
+

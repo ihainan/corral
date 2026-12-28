@@ -9,7 +9,7 @@
 // the host's cap left out is read alone on asking.
 import { useEffectOnChange } from '../shown'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, ChevronRight, Eye, FolderOpen, GitCompareArrows, MessageSquare, MessageSquarePlus, Pencil, Plus, RotateCw, Send, TextCursorInput, Trash2, Users } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Eye, FolderOpen, GitCompareArrows, MessageSquare, MessageSquarePlus, Pencil, Plus, RotateCw, Send, TextCursorInput, Trash2, Users } from 'lucide-react'
 import { api, ApiError } from '../api'
 import { t, type I18nKey, getLang } from '../i18n'
 import { Dialog, DialogHead, HeadTool, Menu, useMedia, type MenuItem } from '../components/ui'
@@ -18,6 +18,13 @@ import type { ConvoHunk } from './conversation'
 import type { ConversationSendOutcome } from './conversationSend'
 import { Hunks, type HunkLineInfo } from './hunks'
 import { MAX_SEND_TEXT, utf8ByteLength } from './sendText'
+import {
+  canMarkDiffFileViewed,
+  computeDiffFileFingerprint,
+  diffViewedScopeKey,
+  diffViewedStore,
+  type DiffFileViewedState,
+} from './diffViewed'
 import {
   collectDiffLines,
   formatReviewCommentsMessage,
@@ -407,6 +414,10 @@ export function ChangesBody({
 
   const scope = useMemo(() => ({ sid, pane, against }), [sid, pane, against])
   const scopeKey = reviewCommentScopeKey(scope)
+  const viewedScopeKey = diffViewedScopeKey(sid, pane, against)
+  const [viewedMap, setViewedMap] = useState<Record<string, string>>(() => diffViewedStore.load(viewedScopeKey))
+  const autoUnfoldedModRef = useRef<Set<string>>(new Set())
+  const lastNextUnviewedIdxRef = useRef<number>(-1)
   const [comments, setComments] = useState<ReviewComment[]>(() => reviewCommentStore.load(scope))
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null)
   const [editing, setEditing] = useState<EditingLine | null>(null)
@@ -418,16 +429,19 @@ export function ChangesBody({
   const [sendingReview, setSendingReview] = useState(false)
   const previewSentIdsRef = useRef<Set<string>>(new Set())
 
-  // Reload persisted comments when session, pane, or work/base scope changes.
+  // Reload persisted comments & viewed state when session, pane, or work/base scope changes.
   useEffect(() => {
     setComments(reviewCommentStore.load(scope))
+    setViewedMap(diffViewedStore.load(viewedScopeKey))
+    autoUnfoldedModRef.current = new Set()
+    lastNextUnviewedIdxRef.current = -1
     setSelectedLineId(null)
     setEditing(null)
     setDraftText('')
     setPreviewOpen(false)
     setPreviewError('')
     setInlineError('')
-  }, [scope])
+  }, [scope, viewedScopeKey])
 
   // Auto-expand and scroll to requested file path (exact or suffix match against repo-relative path).
   useEffect(() => {
@@ -502,6 +516,87 @@ export function ChangesBody({
   }, [comments])
 
   const filePathSet = useMemo(() => new Set(files.map((f) => f.path)), [files])
+
+  const viewedStates = useMemo(() => {
+    const states = new Map<string, DiffFileViewedState>()
+    const fingerprints = new Map<string, string>()
+    let viewedCount = 0
+    let modifiedCount = 0
+    for (const f of files) {
+      const fp = computeDiffFileFingerprint(f)
+      fingerprints.set(f.path, fp)
+      const saved = viewedMap[f.path]
+      const st: DiffFileViewedState = !saved ? 'unviewed' : saved === fp ? 'viewed' : 'modified'
+      states.set(f.path, st)
+      if (st === 'viewed') viewedCount++
+      else if (st === 'modified') modifiedCount++
+    }
+    return { states, fingerprints, viewedCount, modifiedCount }
+  }, [files, viewedMap])
+
+  // Auto-unfold files that changed after being marked viewed (only once per new fingerprint,
+  // so the user can still manually collapse them again without fighting the UI).
+  useEffect(() => {
+    if (!read?.repo || !files.length) return
+    const toUnfold: string[] = []
+    for (const f of files) {
+      if (viewedStates.states.get(f.path) !== 'modified') continue
+      const token = `${f.path}\0${viewedStates.fingerprints.get(f.path) ?? ''}`
+      if (autoUnfoldedModRef.current.has(token)) continue
+      autoUnfoldedModRef.current.add(token)
+      toUnfold.push(f.path)
+    }
+    if (toUnfold.length > 0) {
+      setFolded((prev) => {
+        const next = new Map(prev)
+        for (const p of toUnfold) next.set(p, false)
+        return next
+      })
+    }
+  }, [read?.repo, files, viewedStates, setFolded])
+
+  const toggleFileViewed = (f: ChangedFile, curState: DiffFileViewedState) => {
+    if (curState === 'viewed') {
+      const next = diffViewedStore.unmarkViewed(viewedScopeKey, f.path)
+      setViewedMap(next)
+      put(setFolded, f.path, false)
+      return
+    }
+    if (!canMarkDiffFileViewed(f)) return
+    const next = diffViewedStore.markViewed(viewedScopeKey, f)
+    setViewedMap(next)
+    put(setFolded, f.path, true)
+  }
+
+  const jumpToNextUnviewed = () => {
+    if (!files.length) return
+    const pendingIndices: number[] = []
+    files.forEach((f, idx) => {
+      const st = viewedStates.states.get(f.path) ?? 'unviewed'
+      if (st === 'modified' || st === 'unviewed') pendingIndices.push(idx)
+    })
+    if (!pendingIndices.length) return
+    const nextIdx =
+      pendingIndices.find((idx) => idx > lastNextUnviewedIdxRef.current) ?? pendingIndices[0]
+    lastNextUnviewedIdxRef.current = nextIdx
+    const target = files[nextIdx]
+    put(setFolded, target.path, false)
+    setFocusedFilePath(target.path)
+    requestAnimationFrame(() => {
+      const container = rootRef.current
+      if (!container) return
+      const sections = container.querySelectorAll<HTMLElement>('[data-diff-path]')
+      for (const sec of sections) {
+        if (sec.dataset.diffPath === target.path) {
+          sec.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+          break
+        }
+      }
+    })
+    window.setTimeout(() => {
+      setFocusedFilePath((cur) => (cur === target.path ? null : cur))
+    }, 2400)
+  }
   const orphanFileComments = useMemo(
     () => (read?.repo ? sortReviewComments(comments.filter((item) => !filePathSet.has(item.path))) : []),
     [read?.repo, comments, filePathSet],
@@ -760,6 +855,34 @@ export function ChangesBody({
         )}
         {read?.repo && files.length > 0 && <Counts add={add} del={del} />}
       </div>
+      {read?.repo && files.length > 0 && (files.length >= 2 || viewedStates.viewedCount > 0 || viewedStates.modifiedCount > 0) && (
+        <div className="gch-viewed-bar" role="region" aria-label={t('gch.viewed.progress', { viewed: viewedStates.viewedCount, total: files.length })}>
+          <div className="gch-viewed-meta">
+            <span className="gch-viewed-text">
+              {t('gch.viewed.progress', { viewed: viewedStates.viewedCount, total: files.length })}
+            </span>
+            <span className="gch-viewed-track" aria-hidden="true">
+              <span
+                className="gch-viewed-fill"
+                style={{ width: `${Math.round((viewedStates.viewedCount / Math.max(1, files.length)) * 100)}%` }}
+              />
+            </span>
+            {viewedStates.modifiedCount > 0 && (
+              <span className="gch-viewed-mod-tag">
+                {t('gch.viewed.modifiedCount', { n: viewedStates.modifiedCount })}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn gch-viewed-next-btn"
+            disabled={viewedStates.viewedCount >= files.length && viewedStates.modifiedCount === 0}
+            onClick={jumpToNextUnviewed}
+          >
+            {t('gch.viewed.nextUnviewed')}
+          </button>
+        </div>
+      )}
       {comments.length > 0 && (
         <div className="gch-review-bar" role="region" aria-label={t('gch.review.send')}>
           <div className="gch-review-bar-row">
@@ -825,7 +948,9 @@ export function ChangesBody({
           {files.length === 0 && !read.untracked?.length && !read.untracked_more && <p className="gch-note">{against === 'work' ? t('gch.none') : t('gch.noneBase', { base: read.base ?? base ?? '' })}</p>}
           {files.map((f) => {
             const st = alone.get(f.path)
-            const open = !(folded.get(f.path) ?? foldAtFirst.get(f.path))
+            const viewedState = viewedStates.states.get(f.path) ?? 'unviewed'
+            const canMarkViewed = canMarkDiffFileViewed(f)
+            const open = !(folded.get(f.path) ?? (viewedState === 'viewed' ? true : foldAtFirst.get(f.path)))
             const n = lineCount(f)
             const slash = f.path.lastIndexOf('/')
             const stKey = ('gch.st.' + (STATUS.has(f.status) ? f.status : 'M')) as I18nKey
@@ -840,9 +965,14 @@ export function ChangesBody({
             return (
               <section
                 key={f.path}
-                className={'gch-file' + (focusedFilePath === f.path ? ' is-focused-file' : '')}
+                className={
+                  'gch-file' +
+                  (focusedFilePath === f.path ? ' is-focused-file' : '') +
+                  (viewedState === 'viewed' ? ' is-viewed' : viewedState === 'modified' ? ' is-modified' : '')
+                }
                 data-diff-path={f.path}
                 data-status={f.status}
+                data-viewed-state={viewedState}
               >
                 <div className="gch-file-head">
                   <button type="button" className="gch-file-btn" aria-expanded={open} onClick={() => put(setFolded, f.path, open)} title={f.from ? f.from + ' → ' + f.path : f.path}>
@@ -860,6 +990,30 @@ export function ChangesBody({
                       </span>
                     )}
                     {f.binary ? <span className="gch-bin">{t('gch.binaryTag')}</span> : <Counts add={f.add} del={f.del} />}
+                  </button>
+                  {viewedState === 'modified' && (
+                    <span className="gch-file-mod-tag" title={t('gch.viewed.modifiedTitle')}>
+                      {t('gch.viewed.modifiedTag')}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className={'gch-file-viewed-btn' + (viewedState === 'viewed' ? ' is-viewed' : '')}
+                    aria-pressed={viewedState === 'viewed'}
+                    disabled={!canMarkViewed && viewedState !== 'viewed'}
+                    title={
+                      !canMarkViewed && viewedState !== 'viewed'
+                        ? t('gch.viewed.truncatedDisabled')
+                        : viewedState === 'viewed'
+                          ? t('gch.viewed.unmarkTitle')
+                          : viewedState === 'modified'
+                            ? t('gch.viewed.modifiedTitle')
+                            : t('gch.viewed.markTitle')
+                    }
+                    onClick={() => toggleFileViewed(f, viewedState)}
+                  >
+                    <Check size={12} aria-hidden="true" />
+                    <span>{t(viewedState === 'viewed' ? 'gch.viewed.marked' : 'gch.viewed.mark')}</span>
                   </button>
                   {acts?.view && f.status !== 'D' && (
                     <button type="button" className="icon-btn gch-file-tool" onClick={() => acts.view!(full(f.path))} aria-label={t('gch.open')} title={t('gch.open')}>
