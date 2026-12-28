@@ -1169,9 +1169,9 @@ export function NewAgentDialog({
   const [dirPickerOpen, setDirPickerOpen] = useState(false)
   const [wtPickerOpen, setWtPickerOpen] = useState(false)
   const [wtMenuOpen, setWtMenuOpen] = useState(false)
-  const [wtPopData, setWtPopData] = useState<GitWorktreesResponse | null>(null)
-  const [wtPopLoading, setWtPopLoading] = useState(false)
-  const [wtPopErr, setWtPopErr] = useState('')
+  const [wtPopRec, setWtPopRec] = useState<{ key: string; data: GitWorktreesResponse } | null>(null)
+  const [wtPopLoadingKey, setWtPopLoadingKey] = useState('')
+  const [wtPopErrRec, setWtPopErrRec] = useState<{ key: string; err: string } | null>(null)
   const [wtCacheVer, setWtCacheVer] = useState(getWorktreeCacheVersion)
   const [confirmDiscard, setConfirmDiscard] = useState(false)
   const browseDirBtn = useRef<HTMLButtonElement>(null)
@@ -1184,53 +1184,58 @@ export function NewAgentDialog({
   const modelReqSeq = useRef(0)
   const prevModelTargetRef = useRef('')
   const mountedRef = useRef(true)
+  const wtTargetKey = `${activeHostId}\0${normalizeLaunchDir(dir.trim() || '~/').replace(/\/+/g, '/').replace(/^~\/$/, '~') || '~'}`
+  const activeWtPopData = wtPopRec?.key === wtTargetKey ? wtPopRec.data : null
+  const activeWtPopErr = wtPopErrRec?.key === wtTargetKey ? wtPopErrRec.err : ''
+  const activeWtPopLoading = wtPopLoadingKey === wtTargetKey
   useEffect(() => subscribeWorktreeCache(() => setWtCacheVer(getWorktreeCacheVersion())), [])
   useEffect(() => {
     setWtMenuOpen(false)
-    setWtPopData(null)
-    setWtPopErr('')
-    setWtPopLoading(false)
+    setWtPopRec(null)
+    setWtPopErrRec(null)
+    setWtPopLoadingKey('')
   }, [activeHostId, tab])
   useEffect(() => {
     if (!wtMenuOpen) return
     const checkDir = dir.trim() || '~/'
+    const reqKey = wtTargetKey
     const cached = activeHostId > 0 ? peekCachedWorktrees(activeHostId, checkDir) : null
     if (cached) {
-      setWtPopData(cached)
-      setWtPopErr('')
-      setWtPopLoading(false)
+      setWtPopRec({ key: reqKey, data: cached })
+      setWtPopErrRec(null)
+      setWtPopLoadingKey('')
       return
     }
     if (!hostHelperSess || activeHostId <= 0 || !isValidAgentDir(checkDir)) {
-      setWtPopData(null)
-      setWtPopLoading(false)
-      setWtPopErr('')
+      setWtPopRec(null)
+      setWtPopLoadingKey('')
+      setWtPopErrRec(null)
       return
     }
     const seq = ++wtPopReqSeqRef.current
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
-    setWtPopLoading(true)
-    setWtPopErr('')
+    setWtPopLoadingKey(reqKey)
+    setWtPopErrRec(null)
     void fetchHostWorktrees(hostHelperSess.id, activeHostId, checkDir, ctl ? { signal: ctl.signal } : undefined)
       .then((res) => {
         if (!mountedRef.current || wtPopReqSeqRef.current !== seq) return
-        setWtPopData(res)
-        setWtPopErr('')
+        setWtPopRec({ key: reqKey, data: res })
+        setWtPopErrRec(null)
       })
       .catch((err) => {
         if (!mountedRef.current || wtPopReqSeqRef.current !== seq) return
         if (err instanceof ApiError && err.code === 'aborted') return
-        setWtPopErr(errorText(err))
+        setWtPopErrRec({ key: reqKey, err: errorText(err) })
       })
       .finally(() => {
         if (mountedRef.current && wtPopReqSeqRef.current === seq) {
-          setWtPopLoading(false)
+          setWtPopLoadingKey((cur) => (cur === reqKey ? '' : cur))
         }
       })
     return () => {
       ctl?.abort()
     }
-  }, [wtMenuOpen, hostHelperSess, activeHostId, dir])
+  }, [wtMenuOpen, hostHelperSess, activeHostId, dir, wtTargetKey])
   useEffect(() => {
     if (!wtMenuOpen) return
     const onKey = (e: globalThis.KeyboardEvent) => {
@@ -3872,15 +3877,16 @@ export function NewAgentDialog({
         icon: <Folder size={15} aria-hidden="true" />,
         trail: isCurrent ? <Check size={15} /> : undefined,
         onSelect: () => {
+          setWtMenuOpen(false)
           pickDir(d)
         },
       }
     })
   }
   const isDraftComposer = mode === 'tab' && !parent
-  const wtListSource = wtPopData?.repo ? wtPopData : cachedWtList
+  const wtListSource = activeWtPopData?.repo ? activeWtPopData : cachedWtList
   const mainWtEntry = wtListSource?.repo ? wtListSource.worktrees?.find((w) => w.main) : undefined
-  const mainCheckoutPath = (wtPopData?.main_path || cachedWtList?.main_path || linkedWtInfo?.mainPath || mainWtEntry?.path || '').trim()
+  const mainCheckoutPath = (activeWtPopData?.main_path || cachedWtList?.main_path || linkedWtInfo?.mainPath || mainWtEntry?.path || '').trim()
   const isLinkedWt = !inWorktree && linkedWtInfo?.worktree === true
   const isWtActive = inWorktree || isLinkedWt
   const wtTriggerLabel = inWorktree
@@ -3890,8 +3896,8 @@ export function NewAgentDialog({
     : isLinkedWt
       ? linkedWtInfo?.branch?.trim() || formatShortDir(linkedWtInfo?.path || dir)
       : mainWtEntry?.branch?.trim() || t('newAgent.wtInline.localShort')
-  const linkedWorktrees = wtPopData?.repo
-    ? (wtPopData.worktrees ?? []).filter((w) => !w.main && !w.bare && !w.prunable)
+  const linkedWorktrees = activeWtPopData?.repo
+    ? (activeWtPopData.worktrees ?? []).filter((w) => !w.main && !w.bare && !w.prunable)
     : []
   const curDirNorm = normalizeLaunchDir(dir)
   const dirField = (
@@ -3932,6 +3938,7 @@ export function NewAgentDialog({
               onFocus={() => setDirFocused(true)}
               onBlur={() => setDirFocused(false)}
               onChange={(e) => {
+                setWtMenuOpen(false)
                 pickDir(e.target.value)
               }}
             />
@@ -4101,15 +4108,15 @@ export function NewAgentDialog({
               )}
             </div>
 
-            {wtPopLoading ? (
+            {activeWtPopLoading ? (
               <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
                 <p className="new-agent-wt-pop-note">{t('common.loading')}</p>
               </div>
-            ) : wtPopErr ? (
+            ) : activeWtPopErr ? (
               <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
-                <p className="new-agent-wt-pop-note">{wtPopErr}</p>
+                <p className="new-agent-wt-pop-note">{activeWtPopErr}</p>
               </div>
-            ) : wtPopData && !wtPopData.repo ? (
+            ) : activeWtPopData && !activeWtPopData.repo ? (
               <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
                 <p className="new-agent-wt-pop-note">{t('worktree.err.norepo')}</p>
               </div>
@@ -6696,6 +6703,7 @@ export function NewAgentDialog({
           sessionId={hostHelperSess.id}
           initialPath={dir}
           onSelect={(pickedDir) => {
+            setWtMenuOpen(false)
             pickDir(pickedDir)
           }}
           onClose={() => setDirPickerOpen(false)}
@@ -6709,6 +6717,7 @@ export function NewAgentDialog({
           initialDir={dir}
           runningAgents={hostRunningAgents}
           onSelect={(pickedDir) => {
+            setWtMenuOpen(false)
             setWorktree(false)
             setWorktreeBranch('')
             pickDir(pickedDir)

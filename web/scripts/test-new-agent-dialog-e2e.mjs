@@ -122,6 +122,7 @@ function createMockServerState() {
   let plainShellHost3 = false
   let betaReconnecting = false
   let extraSessionOnHost1 = false
+  let repoBWorktreeAgent = false
   let claudeLaunchPreview = null // null -> default unmapped sonnet config; object -> custom override
   let seq = 1
   const requests = []
@@ -134,6 +135,7 @@ function createMockServerState() {
     sessions: { held: false, arrivals: 0, waiters: [] },
     hosts: { held: false, arrivals: 0, waiters: [] },
     probe: { held: false, arrivals: 0, waiters: [] },
+    worktrees: { held: false, arrivals: 0, waiters: [] },
   }
   const passGate = (name, run) => {
     const g = gates[name]
@@ -267,6 +269,24 @@ function createMockServerState() {
                   cwd: host1RecentDirs[1] ?? '/home/dev/projects/corral-api',
                   session: 'c-a1',
                 },
+                ...(repoBWorktreeAgent
+                  ? [
+                      {
+                        pane_id: 'w1:p2',
+                        agent: 'codex',
+                        status: 'idle',
+                        title: 'Repo B Linked WT',
+                        since: nowMs - 30_000,
+                        cwd: '/home/dev/projects/repo-b-wt',
+                        worktree: {
+                          path: '/home/dev/projects/repo-b-wt',
+                          main: '/home/dev/projects/repo-b',
+                          branch: 'feat/repo-b',
+                        },
+                        session: 'c-a1-wt',
+                      },
+                    ]
+                  : []),
               ],
             },
           ],
@@ -494,6 +514,7 @@ function createMockServerState() {
         if (body.plainShellHost3 !== undefined) plainShellHost3 = body.plainShellHost3
         if (body.betaReconnecting !== undefined) betaReconnecting = body.betaReconnecting
         if (body.extraSessionOnHost1 !== undefined) extraSessionOnHost1 = body.extraSessionOnHost1
+        if (body.repoBWorktreeAgent !== undefined) repoBWorktreeAgent = body.repoBWorktreeAgent
         if (body.claudeLaunchPreview !== undefined) claudeLaunchPreview = body.claudeLaunchPreview
         if (body.resetGates) resetAllGates()
         if (body.clearRequests) requests.length = 0
@@ -846,16 +867,33 @@ function createMockServerState() {
       }
 
       if (rest === 'git/worktrees') {
-        return sendJson(res, {
-          repo: true,
-          dir: CUR_CONVO_DIR,
-          main_path: CUR_CONVO_DIR,
-          current_path: CUR_CONVO_DIR,
-          worktrees: [
-            { path: CUR_CONVO_DIR, branch: 'main', main: true },
-            { path: '/home/dev/projects/corral-wt-dialog', branch: 'feat/new-agent-dialog' },
-          ],
+        const reqDir = (url.searchParams.get('dir') || CUR_CONVO_DIR).trim()
+        passGate('worktrees', () => {
+          if (reqDir.startsWith('/home/dev/projects/repo-b')) {
+            sendJson(res, {
+              repo: true,
+              dir: reqDir,
+              main_path: '/home/dev/projects/repo-b',
+              current_path: reqDir,
+              worktrees: [
+                { path: '/home/dev/projects/repo-b', branch: 'release-b', main: true },
+                { path: '/home/dev/projects/repo-b-wt', branch: 'feat/repo-b' },
+              ],
+            })
+            return
+          }
+          sendJson(res, {
+            repo: true,
+            dir: CUR_CONVO_DIR,
+            main_path: CUR_CONVO_DIR,
+            current_path: CUR_CONVO_DIR,
+            worktrees: [
+              { path: CUR_CONVO_DIR, branch: 'feat-a-main', main: true },
+              { path: '/home/dev/projects/corral-wt-dialog', branch: 'feat/new-agent-dialog' },
+            ],
+          })
         })
+        return
       }
 
       if (rest === 'agents' && req.method === 'POST') {
@@ -1162,6 +1200,7 @@ try {
     plainShellHost3 = false,
     betaReconnecting = false,
     extraSessionOnHost1 = false,
+    repoBWorktreeAgent = false,
     route = '/agents?s=sess-a2&pane=w2%3Ap1',
     seedStorage = null,
     resetGates = true,
@@ -1179,6 +1218,7 @@ try {
       plainShellHost3,
       betaReconnecting,
       extraSessionOnHost1,
+      repoBWorktreeAgent,
       resetGates,
       clearRequests: true,
     })
@@ -1994,6 +2034,92 @@ try {
       `document.activeElement?.classList?.contains('new-agent-label-link')`,
       'focus returned to worktree button after closing worktree picker',
     )
+  }
+
+  // 10c-2. Cross-repo worktree isolation: opening inline worktree popover on Repo A, then switching
+  //        Folder to a linked worktree of Repo B while Repo B's /git/worktrees is held in-flight must
+  //        NEVER leak Repo A's branch onto the trigger pill or jump back to Repo A's main_path!
+  {
+    await openAgentsPage({
+      lang: 'en',
+      theme: 'light',
+      width: 1440,
+      height: 900,
+      mobile: false,
+      repoBWorktreeAgent: true,
+    })
+    await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+    await waitForDialogOpen('10c-2 cross-repo worktree isolation')
+    const hasInline = await evalJson(`Boolean(document.getElementById('new-agent-worktree-trigger'))`)
+    if (hasInline) {
+      // Load Repo A worktree list so Repo A's main_path and 'feat-a-main' are populated.
+      await evalJson(`document.getElementById('new-agent-worktree-trigger').click()`)
+      await waitFor(
+        `Boolean(document.querySelector('.new-agent-wt-pop')) && (document.querySelector('.new-agent-wt-pop')?.textContent || '').includes('feat/new-agent-dialog')`,
+        '10c-2 Repo A worktree list loaded',
+      )
+      await waitFor(
+        `(document.getElementById('new-agent-worktree-trigger')?.textContent || '').includes('feat-a-main')`,
+        '10c-2 trigger shows Repo A main branch',
+      )
+      await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+      await waitFor(`!document.querySelector('.new-agent-wt-pop')`, '10c-2 Repo A popover closed')
+
+      // Hold /git/worktrees for Repo B and switch Folder to Repo B's cached linked worktree.
+      await setGate({ name: 'worktrees', hold: true, resetArrivals: true })
+      await evalJson(`(() => {
+        const inp = document.getElementById('new-agent-dir-input');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, '/home/dev/projects/repo-b-wt');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      await waitFor(
+        `document.getElementById('new-agent-dir-input')?.value === '/home/dev/projects/repo-b-wt'`,
+        '10c-2 dir switched to Repo B linked worktree',
+      )
+      const trigAfterSwitch = await evalJson(`(document.getElementById('new-agent-worktree-trigger')?.textContent || '').trim()`)
+      assert.equal(
+        trigAfterSwitch.includes('feat-a-main'),
+        false,
+        `10c-2 trigger must NOT show stale Repo A branch after switching to Repo B (got: ${trigAfterSwitch})`,
+      )
+      assert.ok(
+        trigAfterSwitch.includes('feat/repo-b'),
+        `10c-2 trigger must show Repo B cached linked worktree branch (got: ${trigAfterSwitch})`,
+      )
+
+      // Reopen popover while Repo B's /git/worktrees request is held in-flight: must not show Repo A entries
+      // and clicking Current folder must resolve to Repo B's mainPath (never Repo A!).
+      await evalJson(`document.getElementById('new-agent-worktree-trigger').click()`)
+      await waitFor(`Boolean(document.querySelector('.new-agent-wt-pop'))`, '10c-2 Repo B popover opened while held')
+      await waitForFn(async () => (await getGates()).worktrees.pending >= 1, '10c-2 Repo B /git/worktrees held in-flight')
+      const popTextHeld = await evalJson(`(document.querySelector('.new-agent-wt-pop')?.textContent || '')`)
+      assert.equal(
+        popTextHeld.includes('feat/new-agent-dialog') || popTextHeld.includes('feat-a-main'),
+        false,
+        `10c-2 held Repo B popover must NEVER display stale Repo A branch/worktree (got: ${popTextHeld})`,
+      )
+      await evalJson(`document.getElementById('new-agent-wt-opt-local').click()`)
+      await waitFor(
+        `document.getElementById('new-agent-dir-input')?.value === '/home/dev/projects/repo-b'`,
+        '10c-2 Current folder resolved to Repo B main checkout (never Repo A)',
+      )
+
+      // Also verify New git worktree from Repo B linked worktree while held resolves to Repo B main checkout.
+      await evalJson(`(() => {
+        const inp = document.getElementById('new-agent-dir-input');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, '/home/dev/projects/repo-b-wt');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      await evalJson(`document.getElementById('new-agent-worktree-trigger').click()`)
+      await waitFor(`Boolean(document.getElementById('new-agent-wt-opt-new'))`, '10c-2 Repo B popover opened for new wt')
+      await evalJson(`document.getElementById('new-agent-wt-opt-new').click()`)
+      await waitFor(
+        `document.getElementById('new-agent-dir-input')?.value === '/home/dev/projects/repo-b'`,
+        '10c-2 New git worktree resolved to Repo B main checkout (never Repo A)',
+      )
+      await setGate({ name: 'worktrees', hold: false })
+      await waitForFn(async () => (await getGates()).worktrees.pending === 0, '10c-2 worktrees gate drained')
+    }
   }
 
   // 10d. When a host has NO recent dirs (sessions have no cwd and storage empty), chevron is hidden
