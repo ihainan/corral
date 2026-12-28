@@ -3006,7 +3006,10 @@ details.adv > .form { margin-top: 16px; }
 .sm-profile-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .sm-profile-name { font-size: var(--fs-ui); line-height: var(--lh-ui); font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sm-empty { margin: 0; padding: 12px 10px; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--fg-3); }
-@media (pointer: coarse) { .key-file-btn { height: 36px; top: -8px; } }
+@media (pointer: coarse) {
+  .key-file-btn { height: 36px; top: -8px; }
+  .key-file-btn::after { content: ''; position: absolute; inset: -4px 0; }
+}
 
 /* The pages as a desktop app's (UI 12, 11-25; workbench.tsx useDeskPages, the same 900): a 40px toolbar as the
    conversation's bar — the page's name and count, its search, its main button at the right —, the content from the

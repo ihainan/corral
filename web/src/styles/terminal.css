@@ -8861,6 +8861,41 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
     justify-content: center;
   }
 }
+@media (pointer: coarse) {
+  .cold-start-preset-chips {
+    gap: 6px;
+  }
+  .cold-start-preset-chip {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 10px;
+  }
+  .cold-start-auth-btn {
+    min-height: 44px;
+  }
+  .cold-start-pass-input {
+    padding-right: 40px;
+  }
+  .cold-start-pass-eye {
+    width: 36px;
+    height: 36px;
+  }
+  .cold-start-pass-eye::after {
+    content: '';
+    position: absolute;
+    inset: -4px;
+  }
+  .cold-start-import-clear {
+    position: relative;
+    width: 36px;
+    height: 36px;
+  }
+  .cold-start-import-clear::after {
+    content: '';
+    position: absolute;
+    inset: -4px;
+  }
+}
 
 /* ==========================================================================
    04: Inline Draft Tab (Zero-Jitter Subbar, Composer-First, 5-Agent Strip, Circular Launch)

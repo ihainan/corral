@@ -390,6 +390,41 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
     false,
     'AdHocTerminalDialog.tsx must be removed',
   )
+  // ColdStartHostCard single-column card & key import state-machine regressions:
+  assert.equal(coldStartSrc.includes('importOpen'), false, 'ColdStartHostCard must not use importOpen pseudo-toggle')
+  assert.equal(coldStartSrc.includes('cold-start-rail'), false, 'ColdStartHostCard must remove marketing cold-start-rail')
+  assert.match(
+    coldStartSrc,
+    /if\s*\(\s*auth === 'key' && importErr && !importPem\.trim\(\)\s*\)\s*\{\s*retryImportBtnRef\.current\?\.focus\(\)\s*return\s*\}/,
+    'ColdStartHostCard handleSubmit must block submission on importErr without falling back to hidden credentialId',
+  )
+  assert.match(
+    coldStartSrc,
+    /key="retry-import-file"[\s\S]*?onClick=\{clearImportState\}/,
+    'ColdStartHostCard importErr state must expose clearImportState button to return to existing key selector',
+  )
+  assert.ok(
+    coldStartSrc.includes('key="import-file"') &&
+      coldStartSrc.includes('key="generate-key"') &&
+      coldStartSrc.includes('key="replace-file"') &&
+      coldStartSrc.includes('key="retry-import-file"'),
+    'ColdStartHostCard key action buttons must carry distinct React keys to prevent focus hijack on state transitions',
+  )
+  assert.match(
+    coldStartSrc,
+    /importNameEditedRef\.current && cur\.trim\(\) \? cur : nextStem/,
+    'ColdStartHostCard must update auto-filled key name on replace unless user edited it',
+  )
+  assert.match(
+    coldStartSrc,
+    /const readPrivateKeyFile = \(file: File \| undefined\) => \{\s*if \(!file \|\| busy \|\| generatingKey\) return/,
+    'ColdStartHostCard readPrivateKeyFile must ignore files while busy or generatingKey',
+  )
+  assert.match(
+    coldStartSrc,
+    /const handleDropKey = \(e: DragEvent<HTMLDivElement>\) => \{\s*setImportOver\(false\)\s*if \(!e\.dataTransfer\.files\.length\) return\s*e\.preventDefault\(\)\s*if \(busy \|\| generatingKey\) return/,
+    'ColdStartHostCard handleDropKey must preventDefault and block drops while busy or generatingKey',
+  )
 
   // newAgent.tsx write-ahead launch_intent ordering (P1-02) & remount reconciliation (P2-01) & honest permission copy (P2-02) & R2 fixes:
   const newAgentSrc = readSrc('../src/terminal/newAgent.tsx')

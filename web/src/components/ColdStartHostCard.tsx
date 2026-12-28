@@ -115,6 +115,9 @@ export function ColdStartHostCard({
 
   const autoKeyOpRef = useRef<{ opId: string; password: string } | null>(null)
   const keyFileInputRef = useRef<HTMLInputElement>(null)
+  const importNameInputRef = useRef<HTMLInputElement>(null)
+  const retryImportBtnRef = useRef<HTMLButtonElement>(null)
+  const importNameEditedRef = useRef(false)
   const keyReadSeqRef = useRef(0)
   const activeReaderRef = useRef<FileReader | null>(null)
 
@@ -131,6 +134,7 @@ export function ColdStartHostCard({
       }
       activeReaderRef.current = null
     }
+    importNameEditedRef.current = false
     setReadingKeyFile(false)
     setImportPem('')
     setImportName('')
@@ -277,7 +281,7 @@ export function ColdStartHostCard({
   }
 
   const readPrivateKeyFile = (file: File | undefined) => {
-    if (!file) return
+    if (!file || busy || generatingKey) return
     if (activeReaderRef.current) {
       try {
         activeReaderRef.current.abort()
@@ -285,6 +289,9 @@ export function ColdStartHostCard({
         /* ignore */
       }
       activeReaderRef.current = null
+    }
+    const focusRetryImport = () => {
+      window.requestAnimationFrame(() => retryImportBtnRef.current?.focus())
     }
     const seq = ++keyReadSeqRef.current
     setImportErr('')
@@ -295,11 +302,13 @@ export function ColdStartHostCard({
     if (/\.pub$/i.test(file.name)) {
       setReadingKeyFile(false)
       setImportErr(t('host.keyPubRejected'))
+      focusRetryImport()
       return
     }
     if (file.size > KEY_FILE_MAX) {
       setReadingKeyFile(false)
       setImportErr(t('keys.fileTooBig'))
+      focusRetryImport()
       return
     }
     setReadingKeyFile(true)
@@ -317,6 +326,7 @@ export function ColdStartHostCard({
       setImportPem('')
       setImportFileName('')
       setImportErr(t('host.keyFileReadErr'))
+      focusRetryImport()
     }
     reader.onload = () => {
       if (seq !== keyReadSeqRef.current) return
@@ -327,19 +337,23 @@ export function ColdStartHostCard({
         setImportPem('')
         setImportFileName('')
         setImportErr(t('host.keyFileReadErr'))
+        focusRetryImport()
         return
       }
       if (/^(ssh-|ecdsa-|sk-)[A-Za-z0-9@.-]+ [A-Za-z0-9+/=]+/.test(text.trim())) {
         setImportPem('')
         setImportFileName('')
         setImportErr(t('host.keyPubRejected'))
+        focusRetryImport()
         return
       }
+      const nextStem = file.name.replace(/\.(pem|key|ppk)$/i, '')
       setImportErr('')
       setImportPem(text)
       setImportFileName(file.name)
-      setImportName((cur) => cur.trim() || file.name.replace(/\.(pem|key|ppk)$/i, ''))
+      setImportName((cur) => (importNameEditedRef.current && cur.trim() ? cur : nextStem))
       setErrors((prev) => ({ ...prev, credential_id: '', '': '' }))
+      window.requestAnimationFrame(() => importNameInputRef.current?.focus())
     }
     reader.readAsText(file)
   }
@@ -348,6 +362,7 @@ export function ColdStartHostCard({
     setImportOver(false)
     if (!e.dataTransfer.files.length) return
     e.preventDefault()
+    if (busy || generatingKey) return
     readPrivateKeyFile(e.dataTransfer.files[0])
   }
 
@@ -505,6 +520,10 @@ export function ColdStartHostCard({
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
     if (busy || generatingKey || readingKeyFile) return
+    if (auth === 'key' && importErr && !importPem.trim()) {
+      retryImportBtnRef.current?.focus()
+      return
+    }
     const a = applySmartParse(address)
     const hasPendingImport = auth === 'key' && !readingKeyFile && importPem.trim().length > 0
     const found = hostFormErrors({
@@ -767,6 +786,7 @@ export function ColdStartHostCard({
                 onDragOver={(e) => {
                   if (![...e.dataTransfer.types].includes('Files')) return
                   e.preventDefault()
+                  if (busy || generatingKey) return
                   setImportOver(true)
                 }}
                 onDragLeave={(e) => {
@@ -791,6 +811,7 @@ export function ColdStartHostCard({
                     <div className={'cold-start-import-box' + (importOver ? ' is-over' : '')}>
                       <div className="cold-start-import-actions">
                         <button
+                          key="import-file"
                           type="button"
                           className="btn btn-sm"
                           disabled={busy || generatingKey}
@@ -800,6 +821,7 @@ export function ColdStartHostCard({
                           <span>{t('host.keyImportFile')}</span>
                         </button>
                         <button
+                          key="generate-key"
                           type="button"
                           className="btn btn-sm"
                           disabled={busy || generatingKey}
@@ -818,6 +840,7 @@ export function ColdStartHostCard({
                       <label htmlFor="cs-key">{t('host.key')}</label>
                       <div className="cold-start-key-acts">
                         <button
+                          key="import-file"
                           type="button"
                           className="btn btn-sm"
                           disabled={busy || generatingKey}
@@ -827,6 +850,7 @@ export function ColdStartHostCard({
                           <span>{t('host.keyImportFile')}</span>
                         </button>
                         <button
+                          key="generate-key"
                           type="button"
                           className="btn btn-sm"
                           disabled={busy || generatingKey}
@@ -862,6 +886,7 @@ export function ColdStartHostCard({
                         <div className="cold-start-pubkey-top">
                           <span>{t('host.keyGeneratedHint')}</span>
                           <button
+                            key="copy-pubkey"
                             type="button"
                             className="btn btn-sm"
                             onClick={() => {
@@ -888,6 +913,7 @@ export function ColdStartHostCard({
                       <span className="field-label">{t('host.key')}</span>
                       <div className="cold-start-key-acts">
                         <button
+                          key="generate-key"
                           type="button"
                           className="btn btn-sm"
                           disabled={busy || generatingKey}
@@ -908,6 +934,7 @@ export function ColdStartHostCard({
                               <span className="cold-start-file-name" title={importFileName}>{importFileName}</span>
                             </div>
                             <button
+                              key="replace-file"
                               type="button"
                               className="btn btn-sm"
                               disabled={busy}
@@ -916,6 +943,7 @@ export function ColdStartHostCard({
                               {t('keys.replaceFile')}
                             </button>
                             <button
+                              key="clear-import"
                               type="button"
                               className="icon-btn cold-start-import-clear"
                               aria-label={t('common.close')}
@@ -927,12 +955,16 @@ export function ColdStartHostCard({
                           </div>
                           <div className="cold-start-import-fields">
                             <input
+                              ref={importNameInputRef}
                               type="text"
                               className="input"
                               value={importName}
                               placeholder={t('keys.namePlaceholder')}
                               disabled={busy}
-                              onChange={(e) => setImportName(e.target.value)}
+                              onChange={(e) => {
+                                importNameEditedRef.current = true
+                                setImportName(e.target.value)
+                              }}
                             />
                             <div className="cold-start-pass-wrap">
                               <input
@@ -948,6 +980,7 @@ export function ColdStartHostCard({
                                 onChange={(e) => setImportPassphrase(e.target.value)}
                               />
                               <button
+                                key="toggle-import-pass"
                                 type="button"
                                 className="icon-btn cold-start-pass-eye"
                                 aria-label={t('keys.passphrase')}
@@ -964,6 +997,8 @@ export function ColdStartHostCard({
                       ) : (
                         <div className="cold-start-import-row">
                           <button
+                            key="retry-import-file"
+                            ref={retryImportBtnRef}
                             type="button"
                             className="btn btn-sm"
                             disabled={busy || readingKeyFile}
@@ -976,6 +1011,7 @@ export function ColdStartHostCard({
                             {readingKeyFile ? t('common.loading') : t('host.keyDropHint')}
                           </span>
                           <button
+                            key="clear-import"
                             type="button"
                             className="icon-btn cold-start-import-clear"
                             aria-label={t('common.close')}
