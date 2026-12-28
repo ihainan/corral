@@ -321,6 +321,7 @@ func quotaRefreshCommand(pid int64) string {
 		pid = 0
 	}
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+` + agentSupplementPathBody + `
 command -v claude >/dev/null 2>&1 || exit 127
 _proc=${CORRAL_TEST_PROC_ROOT:-/proc}
 _noness_on() { case "$1" in ''|0|false|FALSE|False) return 1;; *) return 0;; esac; }
@@ -428,6 +429,7 @@ const (
 // reading credential tokens or starting a model turn. Fixed script.
 func claudeAuthStatusCommand() string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+` + agentSupplementPathBody + `
 command -v claude >/dev/null 2>&1 || exit 127
 cd "$HOME" || exit 1
 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 exec claude auth status </dev/null 2>/dev/null`
@@ -440,6 +442,7 @@ DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_
 // Fixed script.
 func claudeLogoutCheckCommand() string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+` + agentSupplementPathBody + `
 [ -f "$HOME/.claude.json" ] || [ -d "$HOME/.claude" ] || exit 0
 command -v claude >/dev/null 2>&1 || exit 0
 cd "$HOME" || exit 0
@@ -991,6 +994,7 @@ func (c *agyQuotaCache) getOrFetch(
 // run. Fixed script.
 func agyQuotaCommand() string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+` + agentSupplementPathBody + `
 command -v agy >/dev/null 2>&1 || exit 127
 [ -d "$HOME/.gemini/antigravity-cli" ] || exit 0
 if [ -d "$HOME/.gemini/antigravity-cli/conversations" ] || [ -f "$HOME/.gemini/antigravity-cli/installation_id" ] || [ -d "$HOME/.gemini/antigravity-cli/brain" ]; then

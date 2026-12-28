@@ -396,6 +396,38 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 			resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
 			s.recordV2ScreenFallback(sess.OwnerID, sess.HostID, sess.HostName, agent, roReason, string(shown))
 		}
+		if pid > 0 && start > 0 {
+			if trustInfo, ok := convo.ParseWorkspaceTrust(agent, string(shown)); ok {
+				if agent == "codex" {
+					s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+				}
+				resp["waiting"] = true
+				resp["prompt_kind"] = "agy_workspace_trust"
+				resp["workspace_path"] = trustInfo.WorkspacePath
+				resp["trust_digest"] = trustInfo.Digest
+				resp["pid"] = pid
+				resp["start"] = start
+				resp["approval_readonly"] = false
+				w.Header().Set("Cache-Control", "no-store")
+				writeJSON(w, http.StatusOK, resp)
+				return
+			}
+			if updInfo, ok := convo.ParseStartupUpdatePrompt(agent, string(shown)); ok {
+				if agent == "codex" {
+					s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+				}
+				resp["waiting"] = true
+				resp["prompt_kind"] = "startup_update"
+				resp["update_title"] = updInfo.Title
+				resp["update_digest"] = updInfo.Digest
+				resp["pid"] = pid
+				resp["start"] = start
+				resp["approval_readonly"] = false
+				w.Header().Set("Cache-Control", "no-store")
+				writeJSON(w, http.StatusOK, resp)
+				return
+			}
+		}
 		if normalizeRealSID(sid) == "" || strings.TrimSpace(logPath) == "" {
 			if agent == "codex" {
 				s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))

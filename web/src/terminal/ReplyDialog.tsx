@@ -30,7 +30,7 @@ import { trimPlainLines } from './ansi'
 import { foldCommandLines, formatReceiptText, receiptMatchesActivePrompt, resolveAuthoritativeCommand } from './approvalReceiptLogic'
 import { ReadonlyApprovalCard } from './ReadonlyApprovalCard'
 import { shouldShowReadonlyApproval, type ReadonlyApprovalSummary } from './readonlyApprovalLogic'
-import { AgyProactiveFeedbackCard, AgyWorkspaceTrustCard } from './AgyNativeCards'
+import { AgyProactiveFeedbackCard, AgyWorkspaceTrustCard, StartupUpdateSkipCard } from './AgyNativeCards'
 import { extractAgySecurityWarning, isAgyIntermediateReply, isAgySteerChoice, isAgyWriteInOpen } from './agySlash'
 import type { PushApprovalReceipt } from './pushEventsLogic'
 import { relTime } from '../i18n'
@@ -179,6 +179,8 @@ interface Screen {
   prompt_kind?: string
   workspace_path?: string
   trust_digest?: string
+  update_title?: string
+  update_digest?: string
   proactive_feedback?: boolean
   survey_digest?: string
   screen_digest?: string
@@ -260,6 +262,7 @@ export interface ReplyTarget {
   agyTrust?: (body: { workspace_path: string; trust_digest: string; action: 'trust' | 'exit'; pid?: number; start?: number }) => Promise<{ ok?: boolean; action?: 'trust' | 'exit' }>
   agyDismissSurvey?: (body: { survey_digest: string; pid?: number; start?: number }) => Promise<{ ok?: boolean }>
   agyCloseDialog?: (body: { screen_digest: string; pid?: number; start?: number }) => Promise<unknown>
+  skipUpdate?: (body: { update_digest: string; pid?: number; start?: number }) => Promise<{ ok?: boolean }>
   host?: { id: number; name: string } // (the host it runs on, where known: for AskHookHint)
   live?: { sid: string; allowPty?: boolean; press: () => Record<string, unknown> } // (Claude Code's / OpenCode's in the conversation: its terminal can be shown here: PanelWindow)
 }
@@ -305,6 +308,7 @@ export function herdrTarget(sessionId: string, agent: HerdrAgent): ReplyTarget {
     agyTrust: (b) => api<{ ok?: boolean; action?: 'trust' | 'exit' }>('POST', convoBase + '/agy-trust', withProc(b)),
     agyDismissSurvey: (b) => api<{ ok?: boolean }>('POST', convoBase + '/agy-dismiss-survey', withProc(b)),
     agyCloseDialog: (b) => api('POST', convoBase + '/close-dialog', withProc(b)),
+    skipUpdate: (b) => api<{ ok?: boolean }>('POST', convoBase + '/skip-update', withProc(b)),
   }
 }
 
@@ -345,6 +349,7 @@ export function convoTarget(sessionId: string, bind: { pane: string; pid: number
     agyTrust: (b) => api<{ ok?: boolean; action?: 'trust' | 'exit' }>('POST', base + '/agy-trust', withWho(b)),
     agyDismissSurvey: (b) => api<{ ok?: boolean }>('POST', base + '/agy-dismiss-survey', withWho(b)),
     agyCloseDialog: (b) => api('POST', base + '/close-dialog', withWho(b)),
+    skipUpdate: (b) => api<{ ok?: boolean }>('POST', base + '/skip-update', withWho(b)),
     live: (bind.agent ?? 'claude') === 'claude' ? { sid: sessionId, press: () => who } : undefined,
   }
 }
@@ -748,7 +753,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
     typeof screen.survey_digest === 'string' &&
     screen.survey_digest.trim().length > 0
   const agyWorkspaceTrustReady =
-    agent.agent === 'agy' &&
+    (agent.agent === 'agy' || agent.agent === 'claude' || agent.agent === 'codex') &&
     !!screen &&
     screen.prompt_kind === 'agy_workspace_trust' &&
     !screen.approval_readonly &&
@@ -756,6 +761,12 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
     screen.workspace_path.trim().length > 0 &&
     typeof screen.trust_digest === 'string' &&
     screen.trust_digest.trim().length > 0
+  const startupUpdateReady =
+    !!screen &&
+    screen.prompt_kind === 'startup_update' &&
+    !screen.approval_readonly &&
+    typeof screen.update_digest === 'string' &&
+    screen.update_digest.trim().length > 0
   const readonlyReason = screen?.approval_readonly_reason
   const agySpecialReadonlyReason =
     readonlyReason === 'subagent_view' || readonlyReason === 'workspace_trust'
@@ -766,11 +777,19 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   const readonlyApproval =
     !agyProactiveSurvey &&
     !agyWorkspaceTrustReady &&
+    !startupUpdateReady &&
     (forcedReadonly ||
       refusalCode === 'approval_terminal_only' ||
       agySpecialReadonlyReason !== null ||
       shouldShowReadonlyApproval(agent.agent, screen))
-  const serverScreenNotReady = !agyProactiveSurvey && !agyWorkspaceTrustReady && !readonlyApproval && !!screen && screen.screen_not_ready === true && !failed
+  const serverScreenNotReady =
+    !agyProactiveSurvey &&
+    !agyWorkspaceTrustReady &&
+    !startupUpdateReady &&
+    !readonlyApproval &&
+    !!screen &&
+    screen.screen_not_ready === true &&
+    !failed
   const loadModalNow = useRef(load)
   loadModalNow.current = load
   useEffect(() => {
@@ -897,6 +916,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
         />
       ) : agyWorkspaceTrustReady && screen?.workspace_path && screen?.trust_digest ? (
         <AgyWorkspaceTrustCard
+          agent={agent.agent}
           workspacePath={screen.workspace_path}
           trustDigest={screen.trust_digest}
           onSubmit={async (action) => {
@@ -904,6 +924,27 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
               workspace_path: screen.workspace_path!,
               trust_digest: screen.trust_digest!,
               action,
+              ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
+              ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
+            })
+            readSessionsNow()
+            onClose()
+          }}
+          onOpenTerminal={openTerminal}
+          onRefresh={() => {
+            readSessionsNow()
+            void load()
+          }}
+          inDialog
+        />
+      ) : startupUpdateReady && screen?.update_digest ? (
+        <StartupUpdateSkipCard
+          agent={agent.agent}
+          updateTitle={screen.update_title}
+          updateDigest={screen.update_digest}
+          onSkip={async () => {
+            await target.skipUpdate?.({
+              update_digest: screen.update_digest!,
               ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
               ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
             })
@@ -1929,7 +1970,7 @@ export function InlineReply({
     typeof screen.survey_digest === 'string' &&
     screen.survey_digest.trim().length > 0
   const agyWorkspaceTrustReady =
-    target.agent === 'agy' &&
+    (target.agent === 'agy' || target.agent === 'claude' || target.agent === 'codex') &&
     !!screen &&
     screen.prompt_kind === 'agy_workspace_trust' &&
     !screen.approval_readonly &&
@@ -1937,6 +1978,12 @@ export function InlineReply({
     screen.workspace_path.trim().length > 0 &&
     typeof screen.trust_digest === 'string' &&
     screen.trust_digest.trim().length > 0
+  const startupUpdateReady =
+    !!screen &&
+    screen.prompt_kind === 'startup_update' &&
+    !screen.approval_readonly &&
+    typeof screen.update_digest === 'string' &&
+    screen.update_digest.trim().length > 0
   const inlineReadonlyReason = screen?.approval_readonly_reason
   const inlineAgySpecialReadonlyReason =
     inlineReadonlyReason === 'subagent_view' || inlineReadonlyReason === 'workspace_trust'
@@ -1947,6 +1994,7 @@ export function InlineReply({
   const readonlyApproval =
     !agyProactiveSurvey &&
     !agyWorkspaceTrustReady &&
+    !startupUpdateReady &&
     (Boolean(forcedReadonly) ||
       sendRefusalCode === 'approval_terminal_only' ||
       driven.refusalCode === 'approval_terminal_only' ||
@@ -1955,6 +2003,7 @@ export function InlineReply({
   const serverScreenNotReady =
     !agyProactiveSurvey &&
     !agyWorkspaceTrustReady &&
+    !startupUpdateReady &&
     !readonlyApproval &&
     !!screen &&
     screen.screen_not_ready === true &&
@@ -2116,6 +2165,7 @@ export function InlineReply({
     !!screen &&
     !agyProactiveSurvey &&
     !agyWorkspaceTrustReady &&
+    !startupUpdateReady &&
     !readonlyApproval &&
     !serverScreenNotReady &&
     opts.length === 0 &&
@@ -2247,6 +2297,7 @@ export function InlineReply({
   const waitingPaint =
     !agyProactiveSurvey &&
     !agyWorkspaceTrustReady &&
+    !startupUpdateReady &&
     !readonlyApproval &&
     !!screen &&
     !failed &&
@@ -2264,7 +2315,7 @@ export function InlineReply({
   useEffect(() => {
     setPaintGaveUp(false)
   }, [paintKey])
-  const settlingAsk = !agyProactiveSurvey && !agyWorkspaceTrustReady && !readonlyApproval && waitingPaint && !paintGaveUp
+  const settlingAsk = !agyProactiveSurvey && !agyWorkspaceTrustReady && !startupUpdateReady && !readonlyApproval && waitingPaint && !paintGaveUp
   const loadNow = useRef(load)
   loadNow.current = load
   useEffect(() => {
@@ -2288,6 +2339,7 @@ export function InlineReply({
   const liveNow =
     !agyProactiveSurvey &&
     !agyWorkspaceTrustReady &&
+    !startupUpdateReady &&
     !readonlyApproval &&
     !ocV2BoundReady &&
     !agyV2BoundReady &&
@@ -2333,7 +2385,7 @@ export function InlineReply({
   const cardRef = useRef<HTMLDivElement>(null)
   // (Not while the terminal itself is shown for it: its keys are the terminal's
   // — taken here first, a digit or Esc pressed there went nowhere.)
-  const shownLive = !agyProactiveSurvey && !agyWorkspaceTrustReady && !readonlyApproval && !serverScreenNotReady && !ocV2BoundReady && !agyV2BoundReady && !agyMovedOn && needScreen && !!target.live && !failed && !structured && !settlingAsk
+  const shownLive = !agyProactiveSurvey && !agyWorkspaceTrustReady && !startupUpdateReady && !readonlyApproval && !serverScreenNotReady && !ocV2BoundReady && !agyV2BoundReady && !agyMovedOn && needScreen && !!target.live && !failed && !structured && !settlingAsk
   // Record structural shape telemetry (never raw text) when falling back to the
   // live terminal view (`panel.waiting`) for an unrecognized waiting screen.
   useEffect(() => {
@@ -2348,7 +2400,7 @@ export function InlineReply({
     refreshStatusRef.current?.()
   }, [agyMovedOn, active, screen?.digest])
   useAnswerKeys(
-    active && !agyProactiveSurvey && !agyWorkspaceTrustReady && !readonlyApproval && !serverScreenNotReady && !structured && !shownLive && !settlingAsk,
+    active && !agyProactiveSurvey && !agyWorkspaceTrustReady && !startupUpdateReady && !readonlyApproval && !serverScreenNotReady && !structured && !shownLive && !settlingAsk,
     ready,
     opts.filter((o) => !o.truncated).map((o) => o.key),
     held,
@@ -2413,6 +2465,7 @@ export function InlineReply({
   if (agyWorkspaceTrustReady && screen?.workspace_path && screen?.trust_digest) {
     return (
       <AgyWorkspaceTrustCard
+        agent={target.agent}
         workspacePath={screen.workspace_path}
         trustDigest={screen.trust_digest}
         onSubmit={async (action) => {
@@ -2421,6 +2474,34 @@ export function InlineReply({
             workspace_path: screen.workspace_path!,
             trust_digest: screen.trust_digest!,
             action,
+            ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
+            ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
+          })
+          onRefreshStatus?.()
+          onRefreshConvo?.()
+          onNotWaiting?.()
+          void load()
+        }}
+        onOpenTerminal={showTerminal}
+        onRefresh={() => {
+          onRefreshStatus?.()
+          onRefreshConvo?.()
+          void load()
+        }}
+        fresh={fresh}
+      />
+    )
+  }
+  if (startupUpdateReady && screen?.update_digest) {
+    return (
+      <StartupUpdateSkipCard
+        agent={target.agent}
+        updateTitle={screen.update_title}
+        updateDigest={screen.update_digest}
+        onSkip={async () => {
+          act?.()
+          await target.skipUpdate?.({
+            update_digest: screen.update_digest!,
             ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
             ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
           })

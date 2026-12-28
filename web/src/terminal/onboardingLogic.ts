@@ -545,3 +545,27 @@ export function classifyWorkbenchColdStart(opts: {
   }
   return { kind: 'ready_other' }
 }
+
+export type ColdStartErrorField = 'address' | 'port' | 'username' | 'password' | 'credential_id' | ''
+
+// Maps a backend HostCheck or ApiError `field` name to the matching visible
+// field key on ColdStartHostCard so validation/network errors render directly
+// under the offending input instead of falling down underneath the SSH key selector.
+export function coldStartErrorField(
+  field: string | undefined,
+  auth: 'password' | 'key',
+): ColdStartErrorField {
+  switch (field) {
+    case 'address':
+    case 'port':
+    case 'username':
+      return field
+    case 'password':
+    case 'install_password':
+      return auth === 'password' ? 'password' : ''
+    case 'credential_id':
+      return auth === 'key' ? 'credential_id' : ''
+    default:
+      return ''
+  }
+}

@@ -75,6 +75,12 @@ func (s *Server) probeHerdrV2AgentKind(ctx context.Context, sess *term.Session, 
 		if probe.fgClaude != nil && probe.fgClaude.pid > 0 && probe.fgClaude.start > 0 {
 			return "claude"
 		}
+		if probe.fgClaudeNoSess != nil && probe.fgClaudeNoSess.pid > 0 && probe.fgClaudeNoSess.start > 0 {
+			return "claude"
+		}
+		if canonicalAgentKind(probe.otherFGAgent) == "codex" && probe.otherFGPID > 0 && probe.otherFGStart > 0 {
+			return "codex"
+		}
 		if canonicalAgentKind(probe.otherFGAgent) == "opencode" && probe.otherFGPID > 0 && probe.otherFGStart > 0 {
 			return "opencode"
 		}
@@ -772,6 +778,45 @@ func (s *Server) populateHerdrScreenV2(
 		} else {
 			cxProc = s.codexFrontForHerdrPane(ctx, sess, socket, pane)
 		}
+		trustInfo, isTrust := convo.ParseWorkspaceTrust("codex", full)
+		updInfo, isUpd := convo.ParseStartupUpdatePrompt("codex", full)
+		if isTrust || isUpd {
+			var fgPID, fgStart int64
+			var fgSID string
+			if cxProc != nil && cxProc.fg && cxProc.pid > 0 && cxProc.start > 0 {
+				fgPID, fgStart, fgSID = cxProc.pid, cxProc.start, normalizeRealSID(cxProc.sid)
+			} else if sess != nil && socket != "" {
+				if probe, probed := s.runHerdrClaudeProbe(ctx, sess, socket, pane, "", 64); probed && !probe.noProc &&
+					probe.fgClaude == nil && probe.fgClaudeNoSess == nil &&
+					canonicalAgentKind(probe.otherFGAgent) == "codex" && probe.otherFGPID > 0 && probe.otherFGStart > 0 {
+					fgPID, fgStart = probe.otherFGPID, probe.otherFGStart
+				}
+			}
+			s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+			if fgPID > 0 && fgStart > 0 {
+				resp["waiting"] = true
+				resp["pid"] = fgPID
+				resp["start"] = fgStart
+				if fgSID != "" {
+					resp["session"] = fgSID
+				} else {
+					resp["session"] = convoNoSession
+				}
+				resp["approval_readonly"] = false
+				if isTrust {
+					resp["prompt_kind"] = "agy_workspace_trust"
+					resp["workspace_path"] = trustInfo.WorkspacePath
+					resp["trust_digest"] = trustInfo.Digest
+				} else {
+					resp["prompt_kind"] = "startup_update"
+					resp["update_title"] = updInfo.Title
+					resp["update_digest"] = updInfo.Digest
+				}
+				return
+			}
+			degradeReadonly("missing_call_id")
+			return
+		}
 		cxLog := ""
 		cxSID := ""
 		if !hasHook || hasFrontHook {
@@ -832,6 +877,58 @@ func (s *Server) populateHerdrScreenV2(
 	}
 
 	// Claude Code on herdr.
+	if trustInfo, isTrust := convo.ParseWorkspaceTrust("claude", full); isTrust {
+		herdrSID := normalizeSessionID(agentSession(hp))
+		if probe, probed := s.runHerdrClaudeProbe(ctx, sess, socket, pane, herdrSID, 64); probed && !probe.noProc && probe.fgClaudeCount <= 1 && probe.otherFGAgent == "" {
+			fgProc := probe.fgClaude
+			if fgProc == nil {
+				fgProc = probe.fgClaudeNoSess
+			}
+			if fgProc != nil && fgProc.fg && fgProc.pid > 0 && fgProc.start > 0 {
+				resp["waiting"] = true
+				resp["prompt_kind"] = "agy_workspace_trust"
+				resp["workspace_path"] = trustInfo.WorkspacePath
+				resp["trust_digest"] = trustInfo.Digest
+				resp["pid"] = fgProc.pid
+				resp["start"] = fgProc.start
+				if realSID := normalizeRealSID(fgProc.sid); realSID != "" {
+					resp["session"] = realSID
+				} else {
+					resp["session"] = convoNoSession
+				}
+				resp["approval_readonly"] = false
+				return
+			}
+		}
+		degradeReadonly("missing_call_id")
+		return
+	}
+	if updInfo, isUpd := convo.ParseStartupUpdatePrompt("claude", full); isUpd {
+		herdrSID := normalizeSessionID(agentSession(hp))
+		if probe, probed := s.runHerdrClaudeProbe(ctx, sess, socket, pane, herdrSID, 64); probed && !probe.noProc && probe.fgClaudeCount <= 1 && probe.otherFGAgent == "" {
+			fgProc := probe.fgClaude
+			if fgProc == nil {
+				fgProc = probe.fgClaudeNoSess
+			}
+			if fgProc != nil && fgProc.fg && fgProc.pid > 0 && fgProc.start > 0 {
+				resp["waiting"] = true
+				resp["prompt_kind"] = "startup_update"
+				resp["update_title"] = updInfo.Title
+				resp["update_digest"] = updInfo.Digest
+				resp["pid"] = fgProc.pid
+				resp["start"] = fgProc.start
+				if realSID := normalizeRealSID(fgProc.sid); realSID != "" {
+					resp["session"] = realSID
+				} else {
+					resp["session"] = convoNoSession
+				}
+				resp["approval_readonly"] = false
+				return
+			}
+		}
+		degradeReadonly("missing_call_id")
+		return
+	}
 	if rd.Semantic == nil || rd.Semantic.TopClipped || strings.TrimSpace(rd.Semantic.AgentType) != "" {
 		// Released subagent dialog ("· from the <type> agent") or top-clipped
 		// prompt: never bind to a main-session tool_use call; fail closed.

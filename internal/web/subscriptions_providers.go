@@ -464,6 +464,7 @@ func quotaOfDevinStatus(raw []byte, now time.Time) (q quotaInfo, accountKey stri
 // env var to forbid auto-start while using `service.json` auth. Fixed script.
 func opencodeQuotaCommand() string {
 	script := `PATH="$HOME/.opencode/bin:$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+` + agentSupplementPathBody + `
 command -v timeout >/dev/null 2>&1 && timeout -k 1 1 true >/dev/null 2>&1 || exit 76
 command -v opencode >/dev/null 2>&1 || exit 75
 st=$(timeout -k 5 30 opencode service status </dev/null 2>/dev/null) || exit 75
@@ -675,6 +676,7 @@ func isOpenCodeSignedOut(raw []byte) bool {
 // output so they never trigger pruning. Fixed script.
 func codexLogoutCheckCommand() string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+` + agentSupplementPathBody + `
 command -v codex >/dev/null 2>&1 || exit 0
 cd "$HOME" || exit 0
 nl=$(printf '\nx'); nl=${nl%x}

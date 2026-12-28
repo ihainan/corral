@@ -861,6 +861,7 @@ function findEls(node, pred, out = []) {
       ShieldAlert: () => null,
       AgyProactiveFeedbackCard: agyCards.AgyProactiveFeedbackCard,
       AgyWorkspaceTrustCard: agyCards.AgyWorkspaceTrustCard,
+      StartupUpdateSkipCard: agyCards.StartupUpdateSkipCard,
       ReadonlyApprovalCard: () => React.createElement('div', { 'data-readonly-generic': '1' }),
       shouldShowReadonlyApproval: () => true,
       extractAgySecurityWarning: () => '',

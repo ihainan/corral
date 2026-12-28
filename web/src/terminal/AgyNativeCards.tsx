@@ -3,6 +3,7 @@ import { ApiError, errorText } from '../api'
 import { t } from '../i18n'
 
 export interface AgyWorkspaceTrustCardProps {
+  agent?: string
   workspacePath: string
   trustDigest: string
   onSubmit: (action: 'trust' | 'exit') => Promise<void>
@@ -13,10 +14,18 @@ export interface AgyWorkspaceTrustCardProps {
   aboveComposer?: boolean
 }
 
-// Native interactive workspace trust confirmation card for Antigravity CLI
-// (`WorkspaceTrustModel`). Calls POST /api/sessions/{id}/conversation/agy-trust
+function startupCardAgentDisplayName(agent?: string): string | null {
+  const kind = (agent ?? '').trim().toLowerCase()
+  if (kind === 'claude') return 'Claude Code'
+  if (kind === 'codex') return 'Codex'
+  return null
+}
+
+// Native interactive workspace trust confirmation card for Antigravity CLI,
+// Claude Code, and Codex. Calls POST /api/sessions/{id}/conversation/agy-trust
 // with action "trust" or "exit", keeping a secondary "Open terminal" escape hatch.
 export function AgyWorkspaceTrustCard({
+  agent,
   workspacePath,
   trustDigest,
   onSubmit,
@@ -45,6 +54,9 @@ export function AgyWorkspaceTrustCard({
 
   const busy = sendingAction !== ''
   const heading = t('agy.trust.title')
+  const agentLabel = startupCardAgentDisplayName(agent)
+  const trustDesc = agentLabel ? t('agy.trust.descForAgent', { agent: agentLabel }) : t('agy.trust.desc')
+  const exitDesc = agentLabel ? t('agy.trust.exitDescForAgent', { agent: agentLabel }) : t('agy.trust.exitDesc')
 
   const handleAction = async (action: 'trust' | 'exit') => {
     if (inFlightRef.current || busy) return
@@ -92,7 +104,7 @@ export function AgyWorkspaceTrustCard({
       )}
       <div className="convo-agy-card-head">
         <div className="convo-ask-q">{heading}</div>
-        <p className="convo-ask-ro-desc">{t('agy.trust.desc')}</p>
+        <p className="convo-ask-ro-desc">{trustDesc}</p>
       </div>
       <div className="convo-agy-trust-path-wrap">
         <span className="convo-agy-trust-path-label">{t('agy.trust.pathLabel')}</span>
@@ -126,7 +138,7 @@ export function AgyWorkspaceTrustCard({
             <span className="convo-ask-label">
               {sendingAction === 'exit' ? t('agy.trust.exiting') : t('agy.trust.exit')}
             </span>
-            <span className="convo-ask-desc">{t('agy.trust.exitDesc')}</span>
+            <span className="convo-ask-desc">{exitDesc}</span>
           </span>
         </button>
       </div>
@@ -307,6 +319,145 @@ export function AgyProactiveFeedbackCard({
       aria-busy={busy}
       data-card-kind="agy_proactive_feedback"
       data-survey-digest={surveyDigest}
+    >
+      {inner}
+    </div>
+  )
+}
+
+export interface StartupUpdateSkipCardProps {
+  agent?: string
+  updateTitle?: string
+  updateDigest: string
+  onSkip: () => Promise<void>
+  onOpenTerminal?: () => void
+  onRefresh?: () => void
+  fresh?: boolean
+  inDialog?: boolean
+  aboveComposer?: boolean
+}
+
+// Native one-click skip card for startup "Update available" prompts (e.g. Codex,
+// Claude Code). Calls POST /api/sessions/{id}/conversation/skip-update with the
+// current update_digest and keeps a secondary "Open terminal" escape hatch.
+export function StartupUpdateSkipCard({
+  agent,
+  updateTitle,
+  updateDigest,
+  onSkip,
+  onOpenTerminal,
+  onRefresh,
+  fresh = false,
+  inDialog = false,
+  aboveComposer = false,
+}: StartupUpdateSkipCardProps) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const inFlightRef = useRef(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    setError('')
+  }, [updateDigest, updateTitle])
+
+  const heading = updateTitle?.trim() || t('startup.update.title')
+  const agentLabel = startupCardAgentDisplayName(agent)
+  const desc = agentLabel ? t('startup.update.descForAgent', { agent: agentLabel }) : t('startup.update.desc')
+
+  const handleSkip = async () => {
+    if (inFlightRef.current || busy) return
+    inFlightRef.current = true
+    setBusy(true)
+    setError('')
+    try {
+      await onSkip()
+    } catch (e) {
+      if (!mountedRef.current) return
+      if (e instanceof ApiError && e.code === 'screen_changed') {
+        setError(t('startup.update.screenChanged'))
+      } else if (e instanceof ApiError && e.code === 'not_waiting') {
+        setError(t('startup.update.notWaiting'))
+      } else if (e instanceof ApiError && e.code === 'agent_changed') {
+        setError(t('agents.changedRefresh'))
+      } else {
+        setError(errorText(e))
+      }
+      onRefresh?.()
+    } finally {
+      inFlightRef.current = false
+      if (mountedRef.current) setBusy(false)
+    }
+  }
+
+  const inner = (
+    <>
+      {error && (
+        <p className="convo-agy-survey-err" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="convo-agy-card-head">
+        <div className="convo-ask-q">{heading}</div>
+        <p className="convo-ask-ro-desc">{desc}</p>
+      </div>
+      <div className="convo-agy-survey-acts">
+        <button
+          type="button"
+          className="btn btn-primary convo-agy-survey-btn"
+          disabled={busy}
+          data-update-action="skip"
+          onClick={() => void handleSkip()}
+        >
+          {busy ? t('startup.update.skipping') : t('startup.update.skip')}
+        </button>
+        {onOpenTerminal && (
+          <button
+            type="button"
+            className="btn btn-ghost convo-agy-survey-btn"
+            disabled={busy}
+            data-update-action="terminal"
+            onClick={() => onOpenTerminal()}
+          >
+            {t('convo.openTerminal')}
+          </button>
+        )}
+      </div>
+    </>
+  )
+
+  if (inDialog) {
+    return (
+      <div
+        className="convo-agy-survey is-dialog"
+        role="group"
+        aria-label={heading}
+        aria-busy={busy}
+        data-card-kind="startup_update"
+        data-update-digest={updateDigest}
+      >
+        {inner}
+      </div>
+    )
+  }
+
+  return (
+    <div
+      className={
+        (aboveComposer ? 'convo-agy-survey is-above-composer' : 'convo-ask convo-agy-survey') +
+        (fresh ? ' is-new' : '')
+      }
+      role="group"
+      aria-label={heading}
+      aria-busy={busy}
+      data-card-kind="startup_update"
+      data-update-digest={updateDigest}
     >
       {inner}
     </div>

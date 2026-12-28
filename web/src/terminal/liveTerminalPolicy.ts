@@ -387,7 +387,7 @@ export function canUseTrustCard(input: {
   trustDigest?: string
 }): boolean {
   if (input.code !== 'workspace_trust') return false
-  if (input.agent !== 'agy') return false
+  if (input.agent !== 'agy' && input.agent !== 'claude' && input.agent !== 'codex') return false
   return !!input.workspacePath?.trim() && !!input.trustDigest?.trim()
 }
 

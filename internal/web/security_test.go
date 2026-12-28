@@ -86,8 +86,9 @@ func TestRouteTableIsExplicit(t *testing.T) {
 		"GET /api/subscriptions":                          false,
 		"POST /api/subscriptions/refresh":                 false,
 		"POST /api/subscriptions/hidden":                  false,
-		"POST /api/sessions/{id}/conversation/permission": false,
-		"GET /api/sessions/{id}/git/worktrees":            false,
+		"POST /api/sessions/{id}/conversation/permission":  false,
+		"POST /api/sessions/{id}/conversation/skip-update": false,
+		"GET /api/sessions/{id}/git/worktrees":             false,
 	}
 	for _, r := range h.srv.Routes() {
 		if _, ok := signedIn[r.Method+" "+r.Pattern]; ok {
@@ -165,6 +166,7 @@ func TestCrossUserAccessIsNotFound(t *testing.T) {
 		{"GET", "/api/sessions/" + sessID + "/ws", nil},
 		{"POST", "/api/sessions/" + sessID + "/herdr/panes/%250/seen", map[string]any{"round": 1, "session": "s1"}},
 		{"POST", "/api/sessions/" + sessID + "/conversation/permission", map[string]any{"request_id": "req-1", "behavior": "allow"}},
+		{"POST", "/api/sessions/" + sessID + "/conversation/skip-update", map[string]any{"pane": "w1:p1", "pid": 1, "start": 1, "update_digest": "0123456789abcdef"}},
 		{"GET", "/api/sessions/" + sessID + "/git/worktrees?dir=/tmp", nil},
 		{"POST", "/api/subscriptions/hidden", map[string]any{"provider": "claude", "account_key": "alice-sub-1", "hidden": true}},
 	}
@@ -535,7 +537,8 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 		"web/convo_quota.go: res, err := sshx.Exec(ctx, sess.Client(), claudeAuthStatusCommand(), claudeAuthStatusMax, sshx.ExecOptions{})":                                                                                                                                                      true, // fixed read-only command running Claude Code's public `claude auth status`; prints non-secret subscription status JSON, nothing of the request in it
 		"web/convo_quota.go: res, err := sshx.Exec(ctx, sess.Client(), claudeLogoutCheckCommand(), claudeAuthStatusMax, sshx.ExecOptions{})":                                                                                                                                                     true, // fixed read-only command running Claude Code's public `claude auth status` only when ~/.claude.json or ~/.claude exists; prints non-secret subscription status JSON to prune explicitly logged-out hosts, nothing of the request in it
 		"web/convo_agy_input.go: res, serr := sshx.Exec(ctx, sess.Client(), agyColorScreenForSession(sess, pane, socket), opts.MaxBytes, sshx.ExecOptions{":                                                                                                                                      true, // unified readAgyColorScreenWithColsOpts fallback: fixed read-only agyColorScreenForSession verifying tmux #{pid}+#{session_id}+#{pane_id} atomically before/after capture-pane (or herdr recent/visible ANSI); mode, validated pane id and discovery socket quoted; nothing typed
-		"web/convo_agy_actions.go: lr, lerr := sshx.Exec(ctx, sess.Client(), locCmd, convoLocateMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                           true, // fixed read-only convoLocateCommand / convoLocateTmuxWithIdentity probe for agy-dismiss-survey and agy-trust foreground verification; validated tmux name, id, socket and pane quoted; output capped at convoLocateMax
+		"web/convo_agy_actions.go: lr, lerr := sshx.Exec(ctx, sess.Client(), locCmd, convoLocateMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                           true, // fixed read-only convoLocateCommand / convoLocateTmuxWithIdentity probe for agy-dismiss-survey, agy-trust, and skip-update foreground verification; validated tmux name, id, socket and pane quoted; output capped at convoLocateMax
+		"web/convo_agy_actions.go: _, err := sshx.Exec(ctx, sess.Client(), tmuxStartupKeyCommand(sess, pane, tmuxKey), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                    true, // fixed tmux send-keys script for verified startup workspace-trust and update-skip dialogs (claude/codex only); checks bound tmux #{pid}+#{session_id}+#{pane_id} atomically before sending allowlisted Escape/Up/Down/Enter after foreground (pid, start), digest, and cursor verification
 		"web/convo_agy_input.go: res, err = sshx.Exec(rctx, sess.Client(), agyColorScreenForSession(sess, b.Pane, \"\"), 256<<10, sshx.ExecOptions{})":                                                                                                                                           true, // fixed read-only tmux capture-pane -e for agy waiting/mode detection verifying #{pid}+#{session_id}+#{pane_id} atomically before/after capture-pane; nothing typed
 		"web/convo_devin_input.go: res, err = sshx.Exec(rctx, sess.Client(), devinScreenForSession(sess, b.Pane, \"\"), 256<<10, sshx.ExecOptions{})":                                                                                                                                            true, // fixed read-only tmux capture-pane for Devin waiting detection verifying #{pid}+#{session_id}+#{pane_id} atomically before/after capture-pane; nothing typed
 		"web/convo_opencode_input.go: res, err := sshx.Exec(rctx, sess.Client(), convoScreenForSession(sess, b.Pane, \"\"), 256<<10, sshx.ExecOptions{})":                                                                                                                                        true, // the same fixed read-only screen capture as the conversation's (convoScreenCommandWithTmux: the bound tmux #{session_id}/socket checked, then capture-pane of a validated pane id, quoted), for OpenCode 2's waiting detection on plain tmux; output capped at 256 KiB; nothing typed
@@ -693,6 +696,8 @@ func TestApprovalMenuEnterUsesSingleVerifier(t *testing.T) {
 		`corrald/agent/pane_send.go: return r.herdrSendKeys(r.ctx, []string{herdrKey})`:                     true,
 		// convo_panel.go: live terminal panel key passthrough (not approval card)
 		`web/convo_panel.go: serr = c.SendKeys(ctx, pane, []string{key})`: true,
+		// convo_agy_actions.go: verified startup workspace-trust and startup update-skip navigation/confirm (claude/codex only; allowlisted esc/up/down/enter after foreground pid+start, 16-hex digest, and cursor row verification)
+		`web/convo_agy_actions.go: serr := c.SendKeys(ctx, pane, []string{herdrKey})`: true,
 		// low-level transport declarations themselves
 		`corrald/agent/herdr_exec.go: func (e *HerdrExecutor) SendKeys(ctx context.Context, actionCap, sockPath, paneID string, keys []string) error {`: true,
 		`corrald/agent/tmux_exec.go: func (e *TmuxExecutor) SendKey(ctx context.Context, actionCap, paneID, key string) error {`:                        true,

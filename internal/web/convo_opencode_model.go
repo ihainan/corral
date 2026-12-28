@@ -99,12 +99,15 @@ var ocModelCache = struct {
 }
 
 func ocAPICommand(method, path, body string) string {
-	cmd := `PATH="$HOME/.opencode/bin:$HOME/.local/bin:$HOME/bin:/usr/local/bin:$PATH" opencode api ` +
-		sshx.QuoteShell(method) + ` ` + sshx.QuoteShell(path)
+	pathSetup := `PATH="$HOME/.opencode/bin:$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"` + "\n" + agentSupplementPathBody
 	if body != "" {
-		cmd += ` -d ` + sshx.QuoteShell(body)
+		script := pathSetup + "\nexec opencode api \"$1\" \"$2\" -d \"$3\""
+		return "sh -c " + sshx.QuoteShell(script) + " corral " +
+			sshx.QuoteShell(method) + " " + sshx.QuoteShell(path) + " " + sshx.QuoteShell(body)
 	}
-	return cmd
+	script := pathSetup + "\nexec opencode api \"$1\" \"$2\""
+	return "sh -c " + sshx.QuoteShell(script) + " corral " +
+		sshx.QuoteShell(method) + " " + sshx.QuoteShell(path)
 }
 
 const ocDefaultModelScript = "import json, os, re, sys\n" + ocCfgModelPy + "m = cfg_model(sys.argv[1] if len(sys.argv) > 1 else '')\nif m:\n    sys.stdout.write(m + '\\n')\n"

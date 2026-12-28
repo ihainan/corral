@@ -317,6 +317,7 @@ const NONE_CHECK_TRIES = 3
 const NONE_CHECK_AGAIN_MS = 3000
 const noneChecking = new Set<string>()
 function seenIfNone(v: { sid: string; pane: string; round: number; session: string; instanceId?: string }) {
+  if (!v.sid || v.sid.startsWith('obs_') || !(v.round > 0)) return
   const key = JSON.stringify(v)
   if (noneChecking.has(key)) return
   noneChecking.add(key)
@@ -1226,6 +1227,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       /* not kept */
     }
     if (stack && screen === 'list') {
+      screenRef.current = 'chat'
       setScreen('chat')
       runInternalNav(() => navigate(chatAddress(e, exitedAgentsOn), false, FROM_LIST)) // (down the ladder: an entry)
     } else runInternalNav(() => navigate(chatAddress(e, exitedAgentsOn), true, history.state)) // (another, in its place: its mark kept, wide or not)
@@ -1518,7 +1520,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   const closeTabs = (ids: ReadonlySet<string>) => {
     const ws = workspaceRef.current
-    const unmountsVisibleChat = ws.groups.some((g) => !!g.front && ids.has(g.front))
+    const unmountsVisibleChat = ws.groups.some((g) => {
+      if (!g.front || !ids.has(g.front)) return false
+      const front = g.tabs.find((x) => x.id === g.front)
+      return !front || !isDraftTabKey(front.key)
+    })
     if (unmountsVisibleChat && hasActiveUnsavedDictation()) {
       guardDictationUnmount(() => closeTabsNow(ids))
       return
@@ -4137,12 +4143,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           initialResumeQuery={ask?.initialResumeQuery}
           lockHost={ask?.lockHost}
           onDone={(s, pane, first, p, meta) => {
+            started(s, pane, first, p, { ...meta, originFocusedKey: tabKey, originOnPhoneList: false })
             closeTabs(new Set([tabIdToClose]))
-            started(s, pane, first, p, meta)
           }}
           onOpen={(s, pane) => {
-            closeTabs(new Set([tabIdToClose]))
             choose({ s, pane, key: agentKey(s, pane) }, 'tab')
+            closeTabs(new Set([tabIdToClose]))
           }}
           onSessionCreated={() => {
             void readSessionsNow()
@@ -6259,7 +6265,12 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   // so a cross-generation `available: false` response cannot mark a newer round seen before
   // its own conversation check completes; leaving early before a slow read finishes is
   // handled by doneVisit -> seenIfNone below.)
-  const canSeen = (herdr || cur.s.persistence === 'tmux') && !!row
+  const seenRound = row?.a.round ?? 0
+  const canSeen =
+    (herdr || cur.s.persistence === 'tmux') &&
+    !!row &&
+    seenRound > 0 &&
+    (isStandaloneExited || !cur.s.id.startsWith('obs_'))
   const doneStatus = row ? agent?.status === 'done' : !agent || agent.status === 'idle' || agent.status === 'unknown'
   const heldUnreadHere = manuallyUnreadKeys.has(cur.key)
   useEffect(() => {
@@ -6298,6 +6309,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         .catch(() => {})
       return
     }
+    if (!sid || sid.startsWith('obs_') || !(round > 0)) return
     api(
       'POST',
       `/api/sessions/${sid}/herdr/panes/${encodeURIComponent(pane)}/seen`,
@@ -11545,6 +11557,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
       )}
       {showTrustCard && activeBlocker?.workspacePath && activeBlocker?.trustDigest && (
         <AgyWorkspaceTrustCard
+          agent={convoBindAgent}
           workspacePath={activeBlocker.workspacePath}
           trustDigest={activeBlocker.trustDigest}
           onSubmit={onSubmitAgyTrust}

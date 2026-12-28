@@ -546,6 +546,192 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
   // R3-05: prompt_unknown uses dedicated honest toast key present in both zh-CN and en i18n dictionaries
   assert.match(newAgentSrc, /r\.prompt_unknown \? 'newAgent\.devinPromptUnknown'/, 'R3-05: newAgent.tsx must use newAgent.devinPromptUnknown toast when prompt_unknown=true')
   assert.equal((i18nSrc.match(/'newAgent\.devinPromptUnknown':/g) || []).length, 2, 'R3-05: newAgent.devinPromptUnknown must exist in both zh-CN and en')
+
+  // ============================================================================
+  // 5. Wave-4 fixes: Draft Tab auto-focus, ColdStart field error routing,
+  //    discovered pure-shell sessions in NewAgent, generalized Trust + Startup
+  //    Update cards, and obs_* /seen HTTP 400 prevention
+  // ============================================================================
+  const newAgentPol = await import(loadTs('../src/terminal/newAgentPolicy.ts'))
+  const livePol = await import(loadTs('../src/terminal/liveTerminalPolicy.ts'))
+  const chatSrc = readSrc('../src/pages/AgentsChat.tsx')
+  const replySrc = readSrc('../src/terminal/ReplyDialog.tsx')
+  const agyCardsSrc = readSrc('../src/terminal/AgyNativeCards.tsx')
+
+  // 5.1 Task 1: NewAgentDraftPane auto-focus on launch & background toast when switched away
+  assert.equal(
+    newAgentPol.shouldAutoFocusArriving({
+      arrivingKey: '1|corral|pane1',
+      focusedKey: 'draft:t1',
+      originFocusedKey: 'draft:t1',
+      originOnPhoneList: false,
+      onPhoneList: false,
+      forStarted: true,
+    }),
+    true,
+    'Task 1: staying on Draft Tab at launch completion must auto-focus new agent tab',
+  )
+  assert.equal(
+    newAgentPol.shouldAutoFocusArriving({
+      arrivingKey: '1|corral|pane1',
+      focusedKey: '1|other|pane9',
+      originFocusedKey: 'draft:t1',
+      originOnPhoneList: false,
+      onPhoneList: false,
+      forStarted: true,
+    }),
+    false,
+    'Task 1: switching away from Draft Tab while submitting must preserve current tab & show toast',
+  )
+  assert.match(
+    chatSrc,
+    /onDone=\{\(s, pane, first, p, meta\) => \{\s*started\(s, pane, first, p, \{ \.\.\.meta, originFocusedKey: tabKey, originOnPhoneList: false \}\)\s*closeTabs\(new Set\(\[tabIdToClose\]\)\)\s*\}\}/,
+    'Task 1: NewAgentDraftPane onDone must call started(..., { ...meta, originFocusedKey: tabKey, originOnPhoneList: false }) BEFORE closeTabs',
+  )
+  assert.match(
+    chatSrc,
+    /onOpen=\{\(s, pane\) => \{\s*choose\(\{ s, pane, key: agentKey\(s, pane\) \}, 'tab'\)\s*closeTabs\(new Set\(\[tabIdToClose\]\)\)\s*\}\}/,
+    'Task 1: NewAgentDraftPane onOpen must call choose BEFORE closeTabs',
+  )
+
+  // 5.2 Task 2: ColdStartHostCard field-level error routing
+  assert.equal(onboarding.coldStartErrorField('address', 'key'), 'address')
+  assert.equal(onboarding.coldStartErrorField('address', 'password'), 'address')
+  assert.equal(onboarding.coldStartErrorField('port', 'key'), 'port')
+  assert.equal(onboarding.coldStartErrorField('username', 'key'), 'username')
+  assert.equal(onboarding.coldStartErrorField('password', 'password'), 'password')
+  assert.equal(onboarding.coldStartErrorField('install_password', 'password'), 'password')
+  assert.equal(onboarding.coldStartErrorField('password', 'key'), '')
+  assert.equal(onboarding.coldStartErrorField('credential_id', 'key'), 'credential_id')
+  assert.equal(onboarding.coldStartErrorField('credential_id', 'password'), '')
+  assert.equal(onboarding.coldStartErrorField('unknown_field', 'key'), '')
+  assert.equal(onboarding.coldStartErrorField(undefined, 'key'), '')
+  assert.match(coldStartSrc, /coldStartErrorField\(r\.field, auth\)/, 'Task 2: runAutoKey !r.ok must route via coldStartErrorField')
+  assert.match(coldStartSrc, /coldStartErrorField\(c\.field, auth\)/, 'Task 2: runCheckAndSave !c.ok must route via coldStartErrorField')
+  assert.equal(
+    (coldStartSrc.match(/coldStartErrorField\(err instanceof ApiError \? err\.field : undefined, auth\)/g) || []).length,
+    2,
+    'Task 2: runAutoKey and runCheckAndSave catch blocks must route ApiError.field via coldStartErrorField',
+  )
+
+  // 5.3 Task 3: Discovered 0-agent pure-shell herdr / tmux sessions in NewAgentDraftPane
+  {
+    const shells = [
+      { host_id: 1, host_name: '192.168.100.230', mux_kind: 'herdr', session_name: 'corral-v2-preexist', panes: 1 },
+      { host_id: 1, host_name: '192.168.100.230', mux_kind: 'herdr', session_name: 'default', panes: 1 },
+      { host_id: 1, host_name: '192.168.100.230', mux_kind: 'herdr', session_name: 'already-attached', attached_session_id: 's-att', panes: 1 },
+      { host_id: 1, host_name: '192.168.100.230', mux_kind: 'tmux', session_name: 'work', session_id: '$2', socket_path: '/tmp/tmux-1/default', panes: 2 },
+      { host_id: 1, host_name: '192.168.100.230', mux_kind: 'tmux', session_name: 'dup-tmux', session_id: '$9', socket_path: '/tmp/tmux-1/default', panes: 1 },
+      { host_id: 2, host_name: 'other-box', mux_kind: 'herdr', session_name: 'extra', panes: 1 },
+    ]
+    const existing = [
+      { id: 's-1', host_id: 1, persistence: 'herdr', mux_session: '' }, // matches herdr 'default'
+      { id: 's-2', host_id: 1, persistence: 'tmux', mux_session: 'renamed', tmux_session_id: '$9', tmux_socket: '/tmp/tmux-1/default' }, // matches tmux $9
+    ]
+    const filtered = newAgentPol.filterAttachableDiscoveredShells(shells, existing, { eligibleHostIds: new Set([1, 2]) })
+    assert.deepEqual(
+      filtered.map((x) => `${x.host_id}:${x.mux_kind}:${x.session_name}`),
+      ['1:herdr:corral-v2-preexist', '1:tmux:work', '2:herdr:extra'],
+      'Task 3: must surface unattached 0-agent herdr/tmux shells and dedup default herdr + attached + existing tmux',
+    )
+    const locked = newAgentPol.filterAttachableDiscoveredShells(shells, existing, { hostLock: 1 })
+    assert.deepEqual(
+      locked.map((x) => x.session_name),
+      ['corral-v2-preexist', 'work'],
+      'Task 3: hostLock must scope discovered shells',
+    )
+    assert.deepEqual(
+      newAgentPol.buildDiscoveredShellOpenChoice({ host_id: 1, host_name: 'h', mux_kind: 'herdr', session_name: 'default' }),
+      { kind: 'herdr', name: '' },
+    )
+    assert.deepEqual(
+      newAgentPol.buildDiscoveredShellOpenChoice({ host_id: 1, host_name: 'h', mux_kind: 'herdr', session_name: 'corral-v2-preexist' }),
+      { kind: 'herdr', name: 'corral-v2-preexist' },
+    )
+    assert.deepEqual(
+      newAgentPol.buildDiscoveredShellOpenChoice({ host_id: 1, host_name: 'h', mux_kind: 'tmux', session_name: 'work', session_id: '$2', socket_path: '/tmp/sock' }),
+      { kind: 'tmux', name: 'work', session_id: '$2', tmux_socket: '/tmp/sock' },
+    )
+    const optVal = newAgentPol.discoveredShellOptionValue(shells[0])
+    assert.equal(newAgentPol.isDiscoveredShellChoice(optVal), true)
+    assert.equal(newAgentPol.isDiscoveredShellChoice('s-1'), false)
+    const matched = newAgentPol.findMatchingDiscoveredShellForName(filtered, {
+      hostId: 1,
+      createKind: 'herdr_new',
+      name: 'corral-v2-preexist',
+    })
+    assert.equal(matched?.session_name, 'corral-v2-preexist')
+    assert.match(newAgentSrc, /'\/api\/discovered-shells'/, 'Task 3: newAgent.tsx must fetch /api/discovered-shells')
+    assert.match(newAgentSrc, /filterAttachableDiscoveredShells\(/, 'Task 3: newAgent.tsx must filter discovered shells')
+    assert.match(newAgentSrc, /buildDiscoveredShellOpenChoice\(/, 'Task 3: newAgent.tsx must attach discovered shells via POST /api/sessions')
+  }
+
+  // 5.4 Task 4: Generalized AgyWorkspaceTrustCard (agy/claude/codex) & StartupUpdateSkipCard
+  {
+    const HEX16 = 'a'.repeat(16)
+    for (const a of ['agy', 'claude', 'codex']) {
+      assert.equal(
+        livePol.canUseTrustCard({ code: 'workspace_trust', agent: a, workspacePath: '/repo', trustDigest: HEX16 }),
+        true,
+        `Task 4: canUseTrustCard must accept ${a}`,
+      )
+    }
+    assert.equal(
+      livePol.canUseTrustCard({ code: 'workspace_trust', agent: 'devin', workspacePath: '/repo', trustDigest: HEX16 }),
+      false,
+    )
+    assert.match(agyCardsSrc, /export function StartupUpdateSkipCard\(/, 'Task 4: StartupUpdateSkipCard exported')
+    assert.match(agyCardsSrc, /data-card-kind="agy_workspace_trust"/, 'Task 4: keep agy_workspace_trust data attribute')
+    assert.match(agyCardsSrc, /data-card-kind="startup_update"/, 'Task 4: startup_update data attribute')
+    assert.match(agyCardsSrc, /data-update-action="skip"/, 'Task 4: startup_update skip action attribute')
+    assert.match(agyCardsSrc, /data-update-action="terminal"/, 'Task 4: startup_update terminal action attribute')
+    assert.match(replySrc, /skipUpdate\?: \(body: \{ update_digest: string; pid\?: number; start\?: number \}\) => Promise<\{ ok\?: boolean \}>/, 'Task 4: ReplyTarget.skipUpdate typed')
+    assert.equal((replySrc.match(/\/skip-update/g) || []).length, 2, 'Task 4: both herdrTarget and convoTarget must wire /skip-update')
+    assert.equal(
+      (replySrc.match(/screen\.prompt_kind === 'startup_update'/g) || []).length,
+      2,
+      'Task 4: both modal ReplyDialog and InlineReply must detect startup_update',
+    )
+    assert.equal(
+      (replySrc.match(/<StartupUpdateSkipCard/g) || []).length,
+      2,
+      'Task 4: both modal ReplyDialog and InlineReply must render StartupUpdateSkipCard',
+    )
+    assert.match(replySrc, /\(agent\.agent === 'agy' \|\| agent\.agent === 'claude' \|\| agent\.agent === 'codex'\)/, 'Task 4: modal ReplyDialog trust card supports agy/claude/codex')
+    assert.match(replySrc, /\(target\.agent === 'agy' \|\| target\.agent === 'claude' \|\| target\.agent === 'codex'\)/, 'Task 4: InlineReply trust card supports agy/claude/codex')
+    assert.match(chatSrc, /<AgyWorkspaceTrustCard[\s\S]*?agent=\{convoBindAgent\}/, 'Task 4: AgentsChat passes convoBindAgent to AgyWorkspaceTrustCard')
+    for (const k of [
+      'agy.trust.descForAgent',
+      'agy.trust.exitDescForAgent',
+      'startup.update.title',
+      'startup.update.desc',
+      'startup.update.descForAgent',
+      'startup.update.skip',
+      'startup.update.skipping',
+      'startup.update.screenChanged',
+      'startup.update.notWaiting',
+      'newAgent.useExistingSession',
+    ]) {
+      assert.equal((i18nSrc.match(new RegExp(`'${k.replace(/\./g, '\\.')}':`, 'g')) || []).length, 2, `Task 4 i18n parity for ${k}`)
+    }
+  }
+
+  // 5.5 Task 5: Prevent HTTP 400 on POST /api/sessions/obs_.../herdr/panes/.../seen
+  assert.match(
+    chatSrc,
+    /function seenIfNone\([^)]*\)\s*\{\s*if \(!v\.sid \|\| v\.sid\.startsWith\('obs_'\) \|\| !\(v\.round > 0\)\) return/,
+    'Task 5: seenIfNone must guard against obs_* sessions and non-positive round',
+  )
+  assert.match(
+    chatSrc,
+    /const seenRound = row\?\.a\.round \?\? 0\s*const canSeen =\s*\(herdr \|\| cur\.s\.persistence === 'tmux'\) &&\s*!!row &&\s*seenRound > 0 &&\s*\(isStandaloneExited \|\| !cur\.s\.id\.startsWith\('obs_'\)\)/,
+    'Task 5: canSeen must require round > 0 and exclude non-standalone obs_* sessions',
+  )
+  assert.match(
+    chatSrc,
+    /if \(!sid \|\| sid\.startsWith\('obs_'\) \|\| !\(round > 0\)\) return\s*api\(\s*'POST',\s*`\/api\/sessions\/\$\{sid\}\/herdr\/panes\/\$\{encodeURIComponent\(pane\)\}\/seen`/,
+    'Task 5: doneKey effect must guard /herdr/panes/.../seen against obs_* and round <= 0',
+  )
 }
 
 console.log('test-m3-workbench-draft: all assertions passed')

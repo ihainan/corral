@@ -10,6 +10,7 @@ import { HostKeyDialog } from './HostKeyDialog'
 import { checkText, formatKeyOptionLabel, hostFormErrors, parseHostAddressInput, type HostCheck } from '../pages/pageText'
 import { makeInstallKeyOperationId, type PasswordFlowMode } from '../pages/m1HostAccessLogic'
 import { generatedKeyName } from '../terminal/accessHint'
+import { coldStartErrorField } from '../terminal/onboardingLogic'
 
 const PRESET_USERS = ['root', 'ubuntu', 'ec2-user', 'debian'] as const
 const KEY_FILE_MAX = 64 << 10
@@ -452,7 +453,8 @@ export function ColdStartHostCard({
       }
       autoKeyOpRef.current = null
       if (!r.ok) {
-        setErrors({ '': checkText(r, 'password') })
+        const field = coldStartErrorField(r.field, auth)
+        setErrors({ [field]: checkText(r, 'password') })
         return
       }
       const createdCredId = r.created_credential_id ?? r.credential?.id ?? null
@@ -466,7 +468,8 @@ export function ColdStartHostCard({
       )
     } catch (err) {
       autoKeyOpRef.current = null
-      setErrors({ '': errorText(err) })
+      const field = coldStartErrorField(err instanceof ApiError ? err.field : undefined, auth)
+      setErrors({ [field]: errorText(err) })
     } finally {
       setBusy(false)
     }
@@ -495,7 +498,8 @@ export function ColdStartHostCard({
         return
       }
       if (!c.ok) {
-        setErrors({ '': checkText(c, auth) })
+        const field = coldStartErrorField(c.field, auth)
+        setErrors({ [field]: checkText(c, auth) })
         return
       }
       await saveHost(body, { hostKeyToken: c.host_key_token })
@@ -511,7 +515,8 @@ export function ColdStartHostCard({
         })
         return
       }
-      setErrors({ '': errorText(err) })
+      const field = coldStartErrorField(err instanceof ApiError ? err.field : undefined, auth)
+      setErrors({ [field]: errorText(err) })
     } finally {
       setBusy(false)
     }

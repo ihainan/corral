@@ -32,7 +32,7 @@ import (
 // compare-and-swap afterward (same contract as Claude Code's settings.json).
 
 const (
-	agyModelsCommand = `PATH="$HOME/.local/bin:$HOME/bin:/usr/local/bin:$PATH" agy models 2>/dev/null`
+	agyModelsCommand = "sh -c 'PATH=\"$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"\n" + agentSupplementPathBody + "\nexec agy models 2>/dev/null'"
 
 	agySettingsReadCommand = `f="$HOME/.gemini/antigravity-cli/settings.json"
 if [ -L "$f" ]; then f=$(readlink -f "$f") && [ -n "$f" ] || exit 5; fi
