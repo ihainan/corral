@@ -37,6 +37,7 @@ import {
   sortReviewComments,
   upsertReviewComment,
   type ReviewComment,
+  type ReviewCommentScope,
 } from './reviewComments'
 
 export type ChangesAgainst = 'work' | 'base'
@@ -427,7 +428,15 @@ export function ChangesBody({
   const [previewError, setPreviewError] = useState('')
   const [inlineError, setInlineError] = useState('')
   const [sendingReview, setSendingReview] = useState(false)
-  const previewSentIdsRef = useRef<Set<string>>(new Set())
+  const scopeRef = useRef<ReviewCommentScope>(scope)
+  scopeRef.current = scope
+  const editingRef = useRef<EditingLine | null>(editing)
+  editingRef.current = editing
+  const draftTextRef = useRef<string>(draftText)
+  draftTextRef.current = draftText
+  const selectedLineIdRef = useRef<string | null>(selectedLineId)
+  selectedLineIdRef.current = selectedLineId
+  const previewSentSnapshotRef = useRef<{ sentScope: ReviewCommentScope; sentTexts: Map<string, string> } | null>(null)
 
   // Reload persisted comments & viewed state when session, pane, or work/base scope changes.
   useEffect(() => {
@@ -638,30 +647,34 @@ export function ChangesBody({
     if (selectedLineId === id) setSelectedLineId(null)
   }
 
-  const clearSentSnapshot = (sentIds: ReadonlySet<string>) => {
-    const remaining = reviewCommentStore.removeIds(scope, sentIds)
+  const clearSentSnapshot = (sentScope: ReviewCommentScope, sentTexts: ReadonlyMap<string, string>) => {
+    const remaining = reviewCommentStore.removeMatching(sentScope, sentTexts)
+    if (reviewCommentScopeKey(scopeRef.current) !== reviewCommentScopeKey(sentScope)) return
     setComments(remaining)
-    if (editing && sentIds.has(editing.id)) {
+    const curEdit = editingRef.current
+    if (curEdit && sentTexts.has(curEdit.id) && sentTexts.get(curEdit.id) === draftTextRef.current.trim()) {
       setEditing(null)
       setDraftText('')
     }
-    if (selectedLineId && sentIds.has(selectedLineId)) {
+    const curSel = selectedLineIdRef.current
+    if (curSel && sentTexts.has(curSel) && !remaining.some((item) => item.id === curSel)) {
       setSelectedLineId(null)
     }
   }
 
   const formatCurrentSnapshot = () => {
-    const sentIds = new Set(comments.map((item) => item.id))
+    const sentScope = scope
+    const sentTexts = new Map(comments.map((item) => [item.id, item.text] as const))
     const formatted = formatReviewCommentsMessage(
       comments,
       files.map((f) => f.path),
     )
-    return { sentIds, formatted, tooLong: utf8ByteLength(formatted) > MAX_SEND_TEXT }
+    return { sentScope, sentTexts, formatted, tooLong: utf8ByteLength(formatted) > MAX_SEND_TEXT }
   }
 
   const openPreview = () => {
-    const { sentIds, formatted } = formatCurrentSnapshot()
-    previewSentIdsRef.current = sentIds
+    const { sentScope, sentTexts, formatted } = formatCurrentSnapshot()
+    previewSentSnapshotRef.current = { sentScope, sentTexts }
     setPreviewText(formatted)
     setPreviewError('')
     setInlineError('')
@@ -670,7 +683,7 @@ export function ChangesBody({
 
   const handleDirectSend = async () => {
     if (!review || sendingReview || review.sending) return
-    const { sentIds, formatted, tooLong } = formatCurrentSnapshot()
+    const { sentScope, sentTexts, formatted, tooLong } = formatCurrentSnapshot()
     if (!formatted.trim()) return
     if (staleCount > 0 || tooLong || review.disabledReason) {
       openPreview()
@@ -681,7 +694,7 @@ export function ChangesBody({
     try {
       const outcome = await review.onSend(formatted)
       if (outcome.ok) {
-        clearSentSnapshot(sentIds)
+        clearSentSnapshot(sentScope, sentTexts)
       } else {
         setInlineError(outcome.error || t('gch.review.sendFailed'))
       }
@@ -694,16 +707,16 @@ export function ChangesBody({
 
   const handleInsertDraft = () => {
     if (!review?.onInsertDraft) return
-    const { sentIds, formatted } = formatCurrentSnapshot()
+    const { sentScope, sentTexts, formatted } = formatCurrentSnapshot()
     if (!formatted.trim()) return
     setInlineError('')
     review.onInsertDraft(formatted)
-    clearSentSnapshot(sentIds)
+    clearSentSnapshot(sentScope, sentTexts)
   }
 
   const handleDeliverToPeer = async (peer: ReviewPeerTarget) => {
     if (sendingReview || review?.sending) return
-    const { sentIds, formatted, tooLong } = formatCurrentSnapshot()
+    const { sentScope, sentTexts, formatted, tooLong } = formatCurrentSnapshot()
     if (!formatted.trim()) return
     if (tooLong) {
       setInlineError(t('convo.err.textTooLong'))
@@ -714,7 +727,7 @@ export function ChangesBody({
     try {
       const outcome = await peer.onDeliver(formatted)
       if (outcome.ok) {
-        clearSentSnapshot(sentIds)
+        clearSentSnapshot(sentScope, sentTexts)
       } else {
         setInlineError(outcome.error || t('gch.review.sendFailed'))
       }
@@ -727,11 +740,11 @@ export function ChangesBody({
 
   const handleNewReviewAgent = () => {
     if (!review?.onNewReviewAgent) return
-    const { sentIds, formatted } = formatCurrentSnapshot()
+    const { sentScope, sentTexts, formatted } = formatCurrentSnapshot()
     if (!formatted.trim()) return
     setInlineError('')
     review.onNewReviewAgent(formatted)
-    clearSentSnapshot(sentIds)
+    clearSentSnapshot(sentScope, sentTexts)
   }
 
   const buildRouteMenuItems = (): MenuItem[] => {
@@ -774,15 +787,18 @@ export function ChangesBody({
 
   const confirmSendReview = async () => {
     if (!review || sendingReview || !previewText.trim() || previewTooLong) return
-    const sentIds = previewSentIdsRef.current.size > 0
-      ? new Set(previewSentIdsRef.current)
-      : new Set(comments.map((item) => item.id))
+    const snap = previewSentSnapshotRef.current
+    const sentScope = snap?.sentScope ?? scope
+    const sentTexts =
+      snap && snap.sentTexts.size > 0
+        ? new Map(snap.sentTexts)
+        : new Map(comments.map((item) => [item.id, item.text] as const))
     setSendingReview(true)
     setPreviewError('')
     try {
       const outcome = await review.onSend(previewText)
       if (outcome.ok) {
-        clearSentSnapshot(sentIds)
+        clearSentSnapshot(sentScope, sentTexts)
         setPreviewOpen(false)
       } else {
         setPreviewError(outcome.error)

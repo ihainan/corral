@@ -474,4 +474,47 @@ const entry = (seq, role, parts, extra = {}) => ({
   }
 }
 
+// 10. P1 #5: maskFailureSecrets & buildFailureFixDraft secret masking (JSON keys, JWTs, URL query params, cmd line).
+{
+  const fakeJwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMTIzIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'
+  const jsonErr = `{"access_token": "${fakeJwt}", "apiKey": "secret123", "client_secret": "xyz987", "empty": "", "ok": true}`
+  const maskedJson = shellCard.maskFailureSecrets(jsonErr)
+  assert.ok(!maskedJson.includes('eyJhbGci'), 'masks JWT inside JSON access_token')
+  assert.ok(!maskedJson.includes('secret123'), 'masks camelCase JSON apiKey')
+  assert.ok(!maskedJson.includes('xyz987'), 'masks JSON client_secret')
+  assert.ok(maskedJson.includes('"access_token": "***"'), 'preserves JSON key and quotes for access_token')
+  assert.ok(maskedJson.includes('"apiKey": "***"'), 'preserves JSON key and quotes for apiKey')
+  assert.ok(maskedJson.includes('"client_secret": "***"'), 'preserves JSON key and quotes for client_secret')
+  assert.ok(maskedJson.includes('"empty": ""') && maskedJson.includes('"ok": true'), 'keeps non-secret JSON fields intact')
+
+  const rawJwtMasked = shellCard.maskFailureSecrets(`Auth failed for token ${fakeJwt} on request`)
+  assert.ok(!rawJwtMasked.includes('eyJhbGci'), 'masks standalone raw JWT')
+  assert.ok(rawJwtMasked.includes('eyJ***'), 'replaces raw JWT with eyJ***')
+
+  const urlMasked = shellCard.maskFailureSecrets('GET https://api.example.com/v1/data?access_token=tok_live_9999&page=2&api_key=k_abc123')
+  assert.ok(!urlMasked.includes('tok_live_9999'), 'masks URL query access_token')
+  assert.ok(!urlMasked.includes('k_abc123'), 'masks URL query api_key')
+  assert.ok(urlMasked.includes('access_token=***'), 'replaces query token value with ***')
+  assert.ok(urlMasked.includes('page=2'), 'preserves non-secret query params')
+
+  const draft = shellCard.buildFailureFixDraft({
+    cmd: `curl "https://api.example.com/sync?access_token=cmd_tok_777" -d '{"apiKey":"cmd_secret_888"}'`,
+    exitCode: 22,
+    stderr: `HTTP 401: {"client_secret": "resp_sec_999", "jwt": "${fakeJwt}"}`,
+  })
+  assert.ok(!draft.includes('cmd_tok_777'), 'masks URL token in opts.cmd')
+  assert.ok(!draft.includes('cmd_secret_888'), 'masks JSON secret in opts.cmd')
+  assert.ok(!draft.includes('resp_sec_999'), 'masks JSON client_secret in stderr')
+  assert.ok(!draft.includes('eyJhbGci'), 'masks JWT in stderr')
+  assert.ok(draft.includes('退出码 22'), 'includes exit code in draft')
+
+  // POSIX PWD / OLDPWD must NOT be masked, while password / PASSWD ARE masked
+  const envLine = 'PWD=/workspace/corral OLDPWD=/home/user PASSWD=supersecret {"password": "db_pass_42"}'
+  const maskedEnv = shellCard.maskFailureSecrets(envLine)
+  assert.ok(maskedEnv.includes('PWD=/workspace/corral'), 'preserves POSIX PWD path intact')
+  assert.ok(maskedEnv.includes('OLDPWD=/home/user'), 'preserves POSIX OLDPWD path intact')
+  assert.ok(!maskedEnv.includes('supersecret') && maskedEnv.includes('PASSWD=***'), 'masks PASSWD env var')
+  assert.ok(!maskedEnv.includes('db_pass_42') && maskedEnv.includes('"password": "***"'), 'masks JSON password')
+}
+
 console.log('bangShellCard: all tests passed')

@@ -720,6 +720,57 @@ const broadcast = await import(toDataUrl(broadcastLogicJs))
   assert.equal(afterFinal.length, 0)
   assert.equal(backing._map.size, 0)
 
+  // P1 #2: removeMatchingReviewComments & store.removeMatching MUST preserve
+  // a same-line comment edited from A -> B while A's send request was in flight!
+  const scopeWork = { sid: 's-match', pane: 'p-1', against: 'work' }
+  const scopeBase = { sid: 's-match', pane: 'p-1', against: 'base' }
+  let matchList = []
+  matchList = review.upsertReviewComment(matchList, {
+    path: 'src/a.ts',
+    kind: 'add',
+    line: 10,
+    code: 'const a = 1',
+    text: 'Comment A (sent)',
+    now: 2001,
+  })
+  matchList = review.upsertReviewComment(matchList, {
+    path: 'src/b.ts',
+    kind: 'add',
+    line: 20,
+    code: 'const b = 2',
+    text: 'Unchanged comment (sent)',
+    now: 2002,
+  })
+  const sentSnapshotTexts = new Map(matchList.map((c) => [c.id, c.text]))
+  // While the send is in flight, user edits src/a.ts:add:10 to Comment B
+  const editedInFlight = review.upsertReviewComment(matchList, {
+    path: 'src/a.ts',
+    kind: 'add',
+    line: 10,
+    code: 'const a = 1',
+    text: 'Comment B (edited while sending)',
+    now: 2003,
+  })
+  store.save(scopeWork, editedInFlight)
+  // Also store an unrelated comment in scopeBase to verify scope isolation
+  const baseList = review.upsertReviewComment([], {
+    path: 'src/base.ts',
+    kind: 'add',
+    line: 5,
+    code: 'base()',
+    text: 'Base comment',
+    now: 2004,
+  })
+  store.save(scopeBase, baseList)
+
+  const afterMatch = store.removeMatching(scopeWork, sentSnapshotTexts)
+  assert.equal(afterMatch.length, 1, 'removeMatching must preserve same-line comment edited to B while A was in flight')
+  assert.equal(afterMatch[0].text, 'Comment B (edited while sending)')
+  assert.equal(store.load(scopeWork).length, 1)
+  assert.equal(store.load(scopeBase).length, 1, 'removing from scopeWork must never touch scopeBase')
+  store.clear(scopeWork)
+  store.clear(scopeBase)
+
   // Strict parseReviewCommentsMessage:
   const formatted = review.formatReviewCommentsMessage(cNew, ['src/a.ts', 'src/b.ts', 'src/c.ts'])
   const parsed = review.parseReviewCommentsMessage(formatted)
@@ -770,12 +821,19 @@ const broadcast = await import(toDataUrl(broadcastLogicJs))
     'non-sequential numbering must NOT be folded',
   )
 
-  // Static wiring checks for Batch 2 Change 04 routing
+  // Static wiring checks for Batch 2 Change 04 routing & P1 #1/#2/#3 fixes
   const changesViewSrc = readSrc('../src/terminal/changesView.tsx')
-  assert.ok(changesViewSrc.includes('reviewCommentStore.removeIds('), 'changesView.tsx must use snapshot-isolated removeIds')
+  assert.ok(changesViewSrc.includes('reviewCommentStore.removeMatching('), 'changesView.tsx must use content-matched removeMatching')
+  assert.ok(changesViewSrc.includes('reviewCommentScopeKey(scopeRef.current) !== reviewCommentScopeKey(sentScope)'), 'changesView.tsx must isolate React state across scope switches')
   assert.ok(changesViewSrc.includes('onInsertDraft'), 'changesView.tsx must support insert-to-draft routing')
   assert.ok(changesViewSrc.includes('sameDirPeers'), 'changesView.tsx must support same-directory peer routing')
   assert.ok(changesViewSrc.includes('onNewReviewAgent'), 'changesView.tsx must support new review agent routing')
+
+  const agentsChatSrc = readSrc('../src/pages/AgentsChat.tsx')
+  assert.ok(
+    agentsChatSrc.includes('const pinned = await pinBroadcastTarget(peerKey, initialIdentity)'),
+    'AgentsChat.tsx must pin peer target identity via pinBroadcastTarget before sending',
+  )
 }
 
 console.log('review-broadcast: all tests passed')

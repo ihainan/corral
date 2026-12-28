@@ -4810,7 +4810,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         }}
         onClosed={handleAgentClosed}
         onAskResolved={handleAskResolvedInChat}
-        onSendPeer={(peerKey, text) => sendBroadcastOne(peerKey, text)}
+        onSendPeer={async (peerKey, text, initialIdentity) => {
+          const pinned = await pinBroadcastTarget(peerKey, initialIdentity)
+          if (!pinned) return { ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') }
+          return sendBroadcastOne(peerKey, text, pinned)
+        }}
         revivingKeys={revivingKeys}
         onReviveEntry={reviveEntry}
         onDismissExited={dismissExitedEntry}
@@ -5983,7 +5987,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   lead?: ReactNode
   onClosed: (key: string) => void // (a pane closed from here: this one's, or another's from its row's menu)
   onAskResolved?: (key: string) => void
-  onSendPeer?: (key: string, text: string) => Promise<ConversationSendOutcome>
+  onSendPeer?: (key: string, text: string, initialIdentity?: BroadcastTargetIdentity) => Promise<ConversationSendOutcome>
   onStarted: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void // (a copy of one started: gone to, its first message in its composer)
   onViewList?: () => void
   revivingKeys?: ReadonlySet<string>
@@ -10801,12 +10805,21 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             .map((e) => {
               const peerRow = sharedRows?.find((r) => r.key === e.key)
               const peerTitle = peerRow?.title || e.row?.a.title || e.s.host_name
+              const initialIdentity = broadcastIdentityFromBind(
+                liveAgentsRef?.current.get(e.key)?.getLiveState()?.bind ?? keptConvoState(e.s.id, e.pane)?.bind,
+                {
+                  pane: e.pane ?? e.row?.a.pane_id,
+                  terminalId: e.row?.a.terminal_id,
+                  session: e.row?.a.session,
+                  agent: peerRow?.program ?? e.row?.a.agent,
+                },
+              )
               return {
                 key: e.key,
                 title: peerTitle,
                 program: e.row?.a.agent,
                 onDeliver: async (text: string) => {
-                  const outcome = await onSendPeer(e.key, text)
+                  const outcome = await onSendPeer(e.key, text, initialIdentity)
                   if (outcome.ok) {
                     toast(t(outcome.status === 'queued' ? 'gch.review.peerQueuedToast' : 'gch.review.peerSentToast', { title: peerTitle }))
                   }

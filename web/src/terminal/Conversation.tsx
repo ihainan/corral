@@ -8438,14 +8438,17 @@ onSubscriptionQuotaSync((ev) => {
 function ensureGlobalSubsFetched() {
   if (globalSubsInFlight) return
   if (globalSubsCache !== null && Date.now() - globalSubsFetchedAt < GLOBAL_SUBS_CACHE_TTL_MS) return
+  const account = authGen()
   const p = api<SubscriptionsListResponse>('GET', '/api/subscriptions', undefined, { timeoutMs: 10000 })
     .then(
       (res) => {
+        if (authGen() !== account) return
         globalSubsCache = Array.isArray(res.items) ? res.items : []
         globalSubsFetchedAt = Date.now()
         notifyGlobalSubs()
       },
       () => {
+        if (authGen() !== account) return
         globalSubsFetchedAt = Date.now()
       },
     )

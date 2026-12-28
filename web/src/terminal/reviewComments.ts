@@ -209,6 +209,18 @@ export function removeReviewCommentsByIds(
   return next.length === comments.length ? (comments as ReviewComment[]) : next
 }
 
+// Removes only comments whose id AND text still match the exact snapshot that
+// was sent, so editing a comment on the same line while the send request is in
+// flight never loses the user's newer revision.
+export function removeMatchingReviewComments(
+  comments: readonly ReviewComment[],
+  sentTextsById: ReadonlyMap<string, string>,
+): ReviewComment[] {
+  if (sentTextsById.size === 0) return comments as ReviewComment[]
+  const next = comments.filter((c) => !(sentTextsById.has(c.id) && sentTextsById.get(c.id) === c.text))
+  return next.length === comments.length ? (comments as ReviewComment[]) : next
+}
+
 export function sortReviewComments(
   comments: readonly ReviewComment[],
   fileOrder?: readonly string[],
@@ -436,6 +448,13 @@ export function createReviewCommentStore(storage?: ReviewCommentStorageLike | nu
     removeIds(scope: ReviewCommentScope, ids: ReadonlySet<string>): ReviewComment[] {
       const latest = this.load(scope)
       const remaining = removeReviewCommentsByIds(latest, ids)
+      this.save(scope, remaining)
+      return remaining
+    },
+
+    removeMatching(scope: ReviewCommentScope, sentTextsById: ReadonlyMap<string, string>): ReviewComment[] {
+      const latest = this.load(scope)
+      const remaining = removeMatchingReviewComments(latest, sentTextsById)
       this.save(scope, remaining)
       return remaining
     },
