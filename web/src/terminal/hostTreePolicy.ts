@@ -92,6 +92,7 @@ export type HostTreeFlatNode =
       isSnoozed: boolean
       canSnooze: boolean
       displayTitle: string
+      inlineDetail: string
       tooltipText: string
       item: HostTreeAgentInput
     }
@@ -248,11 +249,13 @@ export function formatTreeShortAgo(ts: number | undefined, nowMs: number): strin
   return `${Math.floor(diff / (30 * 86_400_000))}mo`
 }
 
+const GENERIC_PANE_TITLE_RX = /^(?:term|pane|tab|ws|w|p)\d+$/i
+
 function resolveSessionDisplayTitle(
   item: HostTreeAgentInput,
   dirPath: string,
-  titleCountInBucket: number,
-): { displayTitle: string; tooltipText: string } {
+  titleCount: number,
+): { displayTitle: string; inlineDetail: string; tooltipText: string } {
   const rawTitle = item.title.trim()
   const titleNorm = rawTitle.toLowerCase()
   const dirNorm = normalizeTreeDirPath(dirPath).toLowerCase()
@@ -265,11 +268,28 @@ function resolveSessionDisplayTitle(
     (titleNorm === dirBase ||
       titleNorm === dirShort ||
       titleNorm === dirNorm ||
-      titleCountInBucket > 1 ||
+      titleCount > 1 ||
       TREE_SUB_BRAND_NOISE.has(titleNorm) ||
-      TREE_SUB_SHELL_NOISE.has(titleNorm))
+      TREE_SUB_SHELL_NOISE.has(titleNorm) ||
+      GENERIC_PANE_TITLE_RX.test(titleNorm))
 
   const displayTitle = shouldPromote ? cleanedWhere : item.title
+  let inlineDetail = ''
+  if (!shouldPromote && cleanedWhere.length > 0) {
+    const dtTrim = displayTitle.trim()
+    let candidate = cleanedWhere
+    if (dtTrim && candidate.toLowerCase().startsWith(dtTrim.toLowerCase())) {
+      const rest = candidate.slice(dtTrim.length)
+      const midAsciiWord = /[A-Za-z0-9]$/.test(dtTrim) && /^[A-Za-z0-9]/.test(rest)
+      if (!midAsciiWord) {
+        candidate = rest.replace(/^[\s·\-:：—–]+/, '').trim()
+      }
+    }
+    if (candidate && candidate.toLowerCase() !== dtTrim.toLowerCase()) {
+      inlineDetail = candidate
+    }
+  }
+
   const tipParts: string[] = []
   const addTip = (v: string) => {
     const s = v.trim()
@@ -278,7 +298,7 @@ function resolveSessionDisplayTitle(
   addTip(displayTitle)
   if (cleanedWhere && cleanedWhere !== displayTitle) addTip(cleanedWhere)
   addTip(dirPath)
-  return { displayTitle, tooltipText: tipParts.join(' — ') }
+  return { displayTitle, inlineDetail, tooltipText: tipParts.join(' — ') }
 }
 
 function effectiveStatus(item: HostTreeAgentInput): HostTreeAgentInput['status'] {
@@ -550,13 +570,19 @@ export function buildHostProjectTree(
   const singleHostMode = effectiveHostCount <= 1 && !hasHostIssue
 
   const nodes: HostTreeFlatNode[] = []
-  const pushParent = (pm: ParentMeta, dirPath: string, parentTitleCounts: ReadonlyMap<string, number>) => {
+  const pushParent = (
+    pm: ParentMeta,
+    dirPath: string,
+    parentTitleCounts: ReadonlyMap<string, number>,
+    hostTitleCounts: ReadonlyMap<string, number>,
+  ) => {
     const hasChildren = pm.children.length > 0
     const childrenCollapsed = hasChildren && !searching && collapsedParents.has(pm.item.key)
     const isSnoozed = !pm.effectiveNeeds && (pm.item.snoozedUntil ?? 0) > opts.nowMs
     const canSnooze = !pm.effectiveNeeds && isTreeRunning(pm.item)
-    const pTitleCount = parentTitleCounts.get(pm.item.title.trim().toLowerCase()) ?? 1
-    const { displayTitle, tooltipText } = resolveSessionDisplayTitle(pm.item, dirPath, pTitleCount)
+    const titleKey = pm.item.title.trim().toLowerCase()
+    const pTitleCount = Math.max(parentTitleCounts.get(titleKey) ?? 1, hostTitleCounts.get(titleKey) ?? 1)
+    const { displayTitle, inlineDetail, tooltipText } = resolveSessionDisplayTitle(pm.item, dirPath, pTitleCount)
     nodes.push({
       kind: 'session',
       id: `sess:${pm.item.key}`,
@@ -576,6 +602,7 @@ export function buildHostProjectTree(
       isSnoozed,
       canSnooze,
       displayTitle,
+      inlineDetail,
       tooltipText,
       item: pm.item,
     })
@@ -611,6 +638,7 @@ export function buildHostProjectTree(
           isSnoozed: false,
           canSnooze: false,
           displayTitle: childResolved.displayTitle,
+          inlineDetail: childResolved.inlineDetail,
           tooltipText: childResolved.tooltipText,
           item: child,
         })
@@ -635,6 +663,18 @@ export function buildHostProjectTree(
         totalCount: hb.totalCount,
       })
       if (hostCollapsed) continue
+    }
+
+    const hostTitleCounts = new Map<string, number>()
+    for (const db of hb.dirs.values()) {
+      for (const pm of db.active) {
+        const k = pm.item.title.trim().toLowerCase()
+        hostTitleCounts.set(k, (hostTitleCounts.get(k) ?? 0) + 1)
+      }
+      for (const pm of db.idle) {
+        const k = pm.item.title.trim().toLowerCase()
+        hostTitleCounts.set(k, (hostTitleCounts.get(k) ?? 0) + 1)
+      }
     }
 
     const sortedDirs = [...hb.dirs.values()].sort((a, b) => {
@@ -675,7 +715,7 @@ export function buildHostProjectTree(
 
       db.active.sort((a, b) => compareStableSessions(a.item, b.item))
       for (const pm of db.active) {
-        pushParent(pm, db.dirPath, parentTitleCounts)
+        pushParent(pm, db.dirPath, parentTitleCounts, hostTitleCounts)
       }
 
       if (db.idle.length > 0) {
@@ -693,7 +733,7 @@ export function buildHostProjectTree(
         })
         if (!idleCollapsed) {
           for (const pm of db.idle) {
-            pushParent(pm, db.dirPath, parentTitleCounts)
+            pushParent(pm, db.dirPath, parentTitleCounts, hostTitleCounts)
           }
         }
       }

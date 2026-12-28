@@ -587,15 +587,15 @@ function makeInput(overrides = {}) {
 
   // Single-host mode omits kind: 'host' when effectiveHostCount <= 1 and no lost/reconnecting.
   const singleItems = [
-    mkTreeItem('s-1', 1, 'solo', '/home/ihainan/shared/Projects/AI', 'AI', 'working', {
+    mkTreeItem('s-1', 1, 'solo', '/home/dev/shared/Projects/AI', 'AI', 'working', {
       where: 'solo · AI · 当前分支代码变更提交',
       createdAt: 1000,
     }),
-    mkTreeItem('s-child-1', 1, 'solo', '/home/ihainan/shared/Projects/AI', 'Worker A', 'working', {
+    mkTreeItem('s-child-1', 1, 'solo', '/home/dev/shared/Projects/AI', 'Worker A', 'working', {
       parentKey: 's-1',
       createdAt: 1100,
     }),
-    mkTreeItem('s-child-2', 1, 'solo', '/home/ihainan/shared/Projects/AI', 'Worker B', 'idle', {
+    mkTreeItem('s-child-2', 1, 'solo', '/home/dev/shared/Projects/AI', 'Worker B', 'idle', {
       parentKey: 's-1',
       createdAt: 1200,
     }),
@@ -603,13 +603,37 @@ function makeInput(overrides = {}) {
     mkTreeItem('s-2', 1, 'solo', '/srv/alpha/web', 'alpha-task', 'idle', { createdAt: 2000 }),
     mkTreeItem('s-3', 1, 'solo', '/srv/beta/web', 'beta-task', 'idle', { createdAt: 2100 }),
     // Duplicate sibling titles in same directory -> promote cleaned where
-    mkTreeItem('s-dup-1', 1, 'solo', '/srv/ZGCAI-PPT', 'ZGCAI-Agent-Platform', 'idle', {
+    mkTreeItem('s-dup-1', 1, 'solo', '/srv/acme-slides', 'acme-platform', 'idle', {
       where: '50人并发下的交互稳定性与并发安全',
       createdAt: 3000,
     }),
-    mkTreeItem('s-dup-2', 1, 'solo', '/srv/ZGCAI-PPT', 'ZGCAI-Agent-Platform', 'idle', {
+    mkTreeItem('s-dup-2', 1, 'solo', '/srv/acme-slides', 'acme-platform', 'idle', {
       where: '请先读取 ~/tmp/handoff/HANDOFF.md',
       createdAt: 3100,
+    }),
+    // Generic pane/workspace label (w2) -> promote conversation title
+    mkTreeItem('s-w2', 1, 'solo', '/srv/boot', 'w2', 'idle', {
+      where: 'agent-host-2',
+      createdAt: 4000,
+    }),
+    // Same workspace title across TWO different directories on the same host -> both promote
+    mkTreeItem('s-xdir-1', 1, 'solo', '/repo/one', 'corral', 'working', {
+      where: 'Inspect sheet pipeline',
+      createdAt: 4100,
+    }),
+    mkTreeItem('s-xdir-2', 1, 'solo', '/repo/two', 'corral', 'done', {
+      where: 'Second session pane',
+      createdAt: 4200,
+    }),
+    // Custom workspace label + prefix-matching conversation title -> keep displayTitle & strip prefix for inlineDetail
+    mkTreeItem('s-dgx', 1, 'solo', '/srv/dgx', 'DGX Spark', 'working', {
+      where: 'DGX Spark 机器状态检查',
+      createdAt: 4300,
+    }),
+    // Custom workspace label + distinct conversation title -> keep displayTitle & expose inlineDetail
+    mkTreeItem('s-workws', 1, 'solo', '/srv/sample', 'work-ws', 'idle', {
+      where: 'Fresh Live Replacement',
+      createdAt: 4400,
     }),
   ]
 
@@ -619,19 +643,44 @@ function makeInput(overrides = {}) {
 
   // Basename-first directory labels + collision disambiguation
   const dirs = tSingle.nodes.filter((n) => n.kind === 'dir')
-  assert.equal(dirs.find((d) => d.dirPath === '/home/ihainan/shared/Projects/AI')?.dirLabel, 'AI')
-  assert.equal(dirs.find((d) => d.dirPath === '/home/ihainan/shared/Projects/AI')?.runningCount, 1)
-  assert.equal(dirs.find((d) => d.dirPath === '/srv/ZGCAI-PPT')?.dirLabel, 'ZGCAI-PPT')
+  assert.equal(dirs.find((d) => d.dirPath === '/home/dev/shared/Projects/AI')?.dirLabel, 'AI')
+  assert.equal(dirs.find((d) => d.dirPath === '/home/dev/shared/Projects/AI')?.runningCount, 1)
+  assert.equal(dirs.find((d) => d.dirPath === '/srv/acme-slides')?.dirLabel, 'acme-slides')
   assert.equal(dirs.find((d) => d.dirPath === '/srv/alpha/web')?.dirLabel, 'alpha/web')
   assert.equal(dirs.find((d) => d.dirPath === '/srv/beta/web')?.dirLabel, 'beta/web')
 
-  // Smart title promotion & noise filtering
+  // Smart title promotion, inlineDetail & noise filtering
   const s1Node = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-1')
   assert.equal(s1Node?.displayTitle, '当前分支代码变更提交', 'dir-echoing title must promote clean where task')
+  assert.equal(s1Node?.inlineDetail, '', 'promoted title must not duplicate inlineDetail')
   const dup1Node = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-dup-1')
   const dup2Node = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-dup-2')
   assert.equal(dup1Node?.displayTitle, '50人并发下的交互稳定性与并发安全', 'duplicate sibling title must promote clean where')
-  assert.equal(dup2Node?.displayTitle, 'ZGCAI-Agent-Platform', 'handoff file-read noise in where must be dropped and keep title')
+  assert.equal(dup1Node?.inlineDetail, '')
+  assert.equal(dup2Node?.displayTitle, 'acme-platform', 'handoff file-read noise in where must be dropped and keep title')
+  assert.equal(dup2Node?.inlineDetail, '')
+
+  // Generic pane/workspace label (w2) promotion
+  const w2Node = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-w2')
+  assert.equal(w2Node?.displayTitle, 'agent-host-2', 'generic w2 workspace label must promote conversation title')
+  assert.equal(w2Node?.inlineDetail, '')
+
+  // Cross-directory shared workspace title disambiguation on same host
+  const xdir1Node = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-xdir-1')
+  const xdir2Node = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-xdir-2')
+  assert.equal(xdir1Node?.displayTitle, 'Inspect sheet pipeline', 'cross-dir duplicate host workspace title must promote where (pane 1)')
+  assert.equal(xdir1Node?.inlineDetail, '')
+  assert.equal(xdir2Node?.displayTitle, 'Second session pane', 'cross-dir duplicate host workspace title must promote where (pane 2)')
+  assert.equal(xdir2Node?.inlineDetail, '')
+
+  // Custom workspace label + prefix-stripped inlineDetail & non-prefix inlineDetail
+  const dgxNode = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-dgx')
+  assert.equal(dgxNode?.displayTitle, 'DGX Spark', 'distinct custom workspace label must remain displayTitle')
+  assert.equal(dgxNode?.inlineDetail, '机器状态检查', 'inlineDetail must strip redundant leading displayTitle prefix')
+
+  const workWsNode = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-workws')
+  assert.equal(workWsNode?.displayTitle, 'work-ws')
+  assert.equal(workWsNode?.inlineDetail, 'Fresh Live Replacement', 'non-promoted meaningful where must appear in inlineDetail')
 
   // isLastChild flags on child Workers
   const c1Node = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-child-1')

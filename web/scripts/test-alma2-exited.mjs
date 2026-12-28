@@ -438,7 +438,7 @@ async function runFlagOffBrowserChecks(bin) {
       await send('Page.navigate', { url: 'about:blank' })
       await new Promise((r) => setTimeout(r, 80))
       paneExitedStatus = 'done'
-      await send('Page.navigate', { url: `${baseUrl}/` })
+      await send('Page.navigate', { url: `${baseUrl}/hosts` })
       await waitFor(`document.readyState === 'complete'`, `${label} origin load`)
       await evalJson(`localStorage.clear(); sessionStorage.clear()`)
       convoRequests.length = 0
@@ -522,7 +522,7 @@ async function runFlagOffBrowserChecks(bin) {
     await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
     await send('Page.navigate', { url: 'about:blank' })
     await new Promise((r) => setTimeout(r, 80))
-    await send('Page.navigate', { url: `${baseUrl}/` })
+    await send('Page.navigate', { url: `${baseUrl}/hosts` })
     await waitFor(`document.readyState === 'complete'`, 'N2 origin load')
     await evalJson(`localStorage.clear(); sessionStorage.clear()`)
     convoRequests.length = 0
@@ -1048,7 +1048,7 @@ async function runR38BrowserChecks(bin) {
       await send('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: 1, mobile: false })
       await send('Page.navigate', { url: 'about:blank' })
       await new Promise((r) => setTimeout(r, 80))
-      await send('Page.navigate', { url: `${baseUrl}/` })
+      await send('Page.navigate', { url: `${baseUrl}/hosts` })
       await waitFor(`document.readyState === 'complete'`, `${label} r38a origin`)
       await evalJson(`localStorage.clear(); sessionStorage.clear()`)
 
@@ -1113,7 +1113,7 @@ async function runR38BrowserChecks(bin) {
       await send('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: 1, mobile: vw <= 500 })
       await send('Page.navigate', { url: 'about:blank' })
       await new Promise((r) => setTimeout(r, 80))
-      await send('Page.navigate', { url: `${baseUrl}/` })
+      await send('Page.navigate', { url: `${baseUrl}/hosts` })
       await waitFor(`document.readyState === 'complete'`, `${label} r38b origin`)
       await evalJson(`localStorage.clear(); sessionStorage.clear()`)
 
@@ -1145,7 +1145,7 @@ async function runR38BrowserChecks(bin) {
       await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
       await send('Page.navigate', { url: 'about:blank' })
       await new Promise((r) => setTimeout(r, 80))
-      await send('Page.navigate', { url: `${baseUrl}/` })
+      await send('Page.navigate', { url: `${baseUrl}/hosts` })
       await waitFor(`document.readyState === 'complete'`, 'r17 origin')
       await evalJson(`(() => {
         localStorage.clear();

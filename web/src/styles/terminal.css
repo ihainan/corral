@@ -10856,14 +10856,27 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   flex: 1 1 0;
   min-width: 0;
   display: flex;
-  align-items: center;
+  align-items: baseline;
+  gap: 6px;
+  overflow: clip;
 }
 .wb-tree-session-title {
-  display: block;
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.wb-tree-session-detail {
+  flex: 0 999 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--term-fg-3);
+  font-weight: 400;
 }
 .wb-tree-badge {
   flex: none;

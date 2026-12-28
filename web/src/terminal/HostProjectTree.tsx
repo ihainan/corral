@@ -418,6 +418,9 @@ export const HostProjectTree = memo(function HostProjectTree({
                     </span>
                     <span className="wb-tree-session-text">
                       <span className="wb-tree-session-title">{node.displayTitle}</span>
+                      {node.inlineDetail && (
+                        <span className="wb-tree-session-detail">{node.inlineDetail}</span>
+                      )}
                     </span>
                     {node.foldedChildAskCount > 0 && (
                       <span className="wb-tree-child-badge is-ask">
