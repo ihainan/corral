@@ -104,6 +104,7 @@ export function SessionOptionRow({
         <span
           className={'session-opt-dir' + (dirHintMatched ? ' is-match' : '')}
           title={dirHint}
+          aria-hidden="true"
         >
           <bdi dir="ltr">{dirHint}</bdi>
         </span>

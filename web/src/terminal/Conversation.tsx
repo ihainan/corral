@@ -1,6 +1,6 @@
 import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
-import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, ExternalLink, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquare, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, Wrench, X } from 'lucide-react'
 import { effortName, getI18nRev, getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
@@ -36,9 +36,9 @@ import { useFlip } from '../flip'
 import { CodeSpanOf, ConvoLinkOpenContext, FileLinkOf, HighlightOf, Markdown } from './markdown'
 import { codeRef, type LineSpan } from './paths'
 import { Hunks } from './hunks'
-import { ChangesView, type ChangesAgainst, type ChangesReviewSend } from './changesView'
-import { SideQuestion } from './sideQuestion'
-import { Dock, dockKept, keepDock, shouldConfirmDockClose, type DockSink, type DockTab, type FilesAsk } from './dock'
+import type { ChangesAgainst, ChangesReviewSend } from './changesView'
+import { dockKept, keepDock, shouldConfirmDockClose, type DockTab } from './dockState'
+import type { DockSink, FilesAsk } from './dock'
 import { extractAllTurnEdits, type ThreeScopeAgainst } from './threeScopeDiffPolicy'
 import { canShowInlineTerminalToggle } from './mobileRoundTripPolicy'
 import { useSubConvo } from './subagent'
@@ -53,7 +53,6 @@ import { IMAGE_EXT, previewable, readError } from './textPreview'
 import { useObjectURL } from './picture'
 import { previewOf } from './convoTurns'
 import { itemKey } from './convoSearch'
-import { exportMarkdown } from './convoExport'
 import { AgentIcon, AgentIconBadge, agentMark, ModelGlyph } from './agentIcons'
 import { MuxBadge } from './muxIcons'
 import { isPi, matchQuery } from './agents'
@@ -120,7 +119,68 @@ const PeerCtx = createContext<{
   onOpenPeer?: (sessionId: string, pane: string | undefined, how?: PeerPickHow, href?: string) => void
 }>({})
 const WaitSince = createContext<number | undefined>(undefined)
-const OnDraftOf = createContext<((text: string) => void) | undefined>(undefined)
+// On-demand loaders for secondary overlays/panels (Dock, ChangesView,
+// SideQuestion) so they split out of the synchronous initial entry bundle.
+type DockModule = typeof import('./dock')
+type ChangesViewModule = typeof import('./changesView')
+type SideQuestionModule = typeof import('./sideQuestion')
+
+function createOnDemandLoader<M>(importer: () => Promise<M>) {
+  let cached: M | null = null
+  let inFlight: Promise<M> | null = null
+  const load = (): Promise<M> => {
+    if (cached) return Promise.resolve(cached)
+    inFlight ??= importer().then(
+      (m) => (cached = m),
+      (e) => {
+        inFlight = null
+        throw e
+      },
+    )
+    return inFlight
+  }
+  return { get: () => cached, load }
+}
+
+const dockLoader = createOnDemandLoader<DockModule>(() => import('./dock'))
+const changesViewLoader = createOnDemandLoader<ChangesViewModule>(() => import('./changesView'))
+const sideQuestionLoader = createOnDemandLoader<SideQuestionModule>(() => import('./sideQuestion'))
+
+function useOnDemandModule<M>(loader: { get: () => M | null; load: () => Promise<M> }): M | null {
+  const [mod, setMod] = useState<M | null>(() => loader.get())
+  useEffect(() => {
+    if (mod) return
+    let live = true
+    void loader.load().then(
+      (m) => {
+        if (live) setMod(() => m)
+      },
+      () => {},
+    )
+    return () => {
+      live = false
+    }
+  }, [loader, mod])
+  return mod
+}
+
+function LazyDock(props: ComponentProps<DockModule['Dock']>) {
+  const mod = useOnDemandModule(dockLoader)
+  if (!mod) return null
+  return <mod.Dock {...props} />
+}
+
+function LazyChangesView(props: ComponentProps<ChangesViewModule['ChangesView']>) {
+  const mod = useOnDemandModule(changesViewLoader)
+  if (!mod) return null
+  return <mod.ChangesView {...props} />
+}
+
+function LazySideQuestion(props: ComponentProps<SideQuestionModule['SideQuestion']>) {
+  const mod = useOnDemandModule(sideQuestionLoader)
+  if (!mod) return null
+  return <mod.SideQuestion {...props} />
+}
 
 // The conversation view: the agent's log as turns, over the terminal (which
 // stays mounted under it). Each turn is what the person wrote, then one line
@@ -453,6 +513,7 @@ const ConvoItemsList = memo(function ConvoItemsList({
   copy,
   onToggle,
   onShow,
+  onDraft,
   onToggleFold,
   onShowEarlier,
   windowBannerRef,
@@ -472,6 +533,7 @@ const ConvoItemsList = memo(function ConvoItemsList({
   copy: (s: string) => void
   onToggle: (key: string, open: boolean) => void
   onShow: (key: string, path?: string) => void
+  onDraft?: (text: string) => void
   onToggleFold: (key: string, open: boolean) => void
   onShowEarlier: () => void
   windowBannerRef: { current: HTMLDivElement | null }
@@ -550,6 +612,7 @@ const ConvoItemsList = memo(function ConvoItemsList({
                 canFork={canFork}
                 onToggle={onToggle}
                 onShow={onShow}
+                onDraft={onDraft}
                 turnKey={it.kind === 'work' ? workTurnKeyMap.get(it.key) : undefined}
                 summaryOpen={summaryOpen}
                 summaryKey={summaryKey}
@@ -3529,6 +3592,7 @@ export function ConversationView({
           copy={copy}
           onToggle={toggle}
           onShow={show}
+          onDraft={onDraft}
           onToggleFold={onToggleFold}
           onShowEarlier={showEarlier}
           windowBannerRef={windowBannerRef}
@@ -3654,60 +3718,74 @@ export function ConversationView({
     exporting.current()
     const title = name[0] || t('convo.title')
     const when = (ts?: string | number) => (ts ? new Date(ts).toLocaleString(getLang()) : '')
-    exporting.current = exportMarkdown(
-      list,
-      {
-        title,
-        exported: when(Date.now()),
-        from: convo.older ? when(convo.entries[0]?.ts) || '?' : undefined,
-        you: t('convoExport.you'),
-        agent: t('convoExport.agent'),
-        summary: t('convoExport.summary'),
-        note: t('convoExport.note'),
-        thinking: t('convoExport.thinking'),
-        cut: t('convoExport.cut'),
-        image: t('convoExport.image'),
-        gone: t('convoExport.gone'),
-        tool: (n, what, state) => t('convoExport.tool', { name: n, what: what ? (getLang() === 'zh-CN' ? '：' : ': ') + what : '', state: t(state === 'running' ? 'convoExport.running' : state === 'failed' ? 'convoExport.failed' : 'convoExport.ok') }),
-        event: (p) => {
-          const ev = p.event
-          if (!ev) return ''
-          if (ev.kind === 'peer') {
-            const resolved = resolvePeerSender({
-              from: ev.from,
-              peerPid: ev.peer_pid,
-              peerStart: ev.peer_start,
-              peers: convo.peers,
-              peerTitles,
-              failing: convo.failing,
+    let cancelled = false
+    let cancelInner = () => {}
+    exporting.current = () => {
+      cancelled = true
+      cancelInner()
+    }
+    void import('./convoExport').then(
+      ({ exportMarkdown }) => {
+        if (cancelled) return
+        cancelInner = exportMarkdown(
+          list,
+          {
+            title,
+            exported: when(Date.now()),
+            from: convo.older ? when(convo.entries[0]?.ts) || '?' : undefined,
+            you: t('convoExport.you'),
+            agent: t('convoExport.agent'),
+            summary: t('convoExport.summary'),
+            note: t('convoExport.note'),
+            thinking: t('convoExport.thinking'),
+            cut: t('convoExport.cut'),
+            image: t('convoExport.image'),
+            gone: t('convoExport.gone'),
+            tool: (n, what, state) => t('convoExport.tool', { name: n, what: what ? (getLang() === 'zh-CN' ? '：' : ': ') + what : '', state: t(state === 'running' ? 'convoExport.running' : state === 'failed' ? 'convoExport.failed' : 'convoExport.ok') }),
+            event: (p) => {
+              const ev = p.event
+              if (!ev) return ''
+              if (ev.kind === 'peer') {
+                const resolved = resolvePeerSender({
+                  from: ev.from,
+                  peerPid: ev.peer_pid,
+                  peerStart: ev.peer_start,
+                  peers: convo.peers,
+                  peerTitles,
+                  failing: convo.failing,
+                })
+                const head = formatPeerPlain(resolved, {
+                  from: (name) => t('convo.peerFrom', { name }),
+                  fromSession: (name) => t('convo.queuedFromName', { name }),
+                  notInCorral: t('convo.peerNotInCorral'),
+                })
+                return paren(head) + (ev.text ? ' ' + ev.text : '')
+              }
+              // (Background work ended: as its line says it, its state and exit code.)
+              if (ev.kind === 'task')
+                return paren(t(`convo.task.${ev.task ?? 'cmd'}.${ev.status ?? 'done'}` as Parameters<typeof t>[0]) + (ev.code ? t('convo.task.code', { n: ev.code }) : '')) + (ev.text ? ' ' + ev.text : '')
+              const said = [ev.text, ev.goal, ev.why].filter(Boolean).join(' · ')
+              return paren(t(('convoExport.ev.' + ev.kind) as Parameters<typeof t>[0])) + (said ? ' ' + said : '')
+            },
+            trouble: (p) => {
+              const tr = p.trouble
+              if (!tr) return ''
+              return paren(t(('convoExport.tr.' + tr.kind) as Parameters<typeof t>[0])) + [tr.name, tr.text].filter(Boolean).map((x) => ' ' + x).join('')
+            },
+            head: (tt, ex, from) => `# ${tt}\n\n${t('convoExport.head', { at: ex })}${from ? t('convoExport.from', { from }) : t('convoExport.whole')}`,
+          },
+          (md) => {
+            const name = (title.replace(/[\\/:*?"<>|\s]+/g, '-').slice(0, 60) || 'conversation') + '-' + new Date().toISOString().slice(0, 10) + '.md'
+            void saveFile(name, md).then((saved) => {
+              if (saved.how === 'saved') toast(t('file.saved', { name: saved.as }))
+              else if (saved.how === 'started') toast(t('file.started', { name }))
+              else if (saved.how === 'failed') toast(t('file.saveFailed'), true)
             })
-            const head = formatPeerPlain(resolved, {
-              from: (name) => t('convo.peerFrom', { name }),
-              fromSession: (name) => t('convo.queuedFromName', { name }),
-              notInCorral: t('convo.peerNotInCorral'),
-            })
-            return paren(head) + (ev.text ? ' ' + ev.text : '')
-          }
-          // (Background work ended: as its line says it, its state and exit code.)
-          if (ev.kind === 'task')
-            return paren(t(`convo.task.${ev.task ?? 'cmd'}.${ev.status ?? 'done'}` as Parameters<typeof t>[0]) + (ev.code ? t('convo.task.code', { n: ev.code }) : '')) + (ev.text ? ' ' + ev.text : '')
-          const said = [ev.text, ev.goal, ev.why].filter(Boolean).join(' · ')
-          return paren(t(('convoExport.ev.' + ev.kind) as Parameters<typeof t>[0])) + (said ? ' ' + said : '')
-        },
-        trouble: (p) => {
-          const tr = p.trouble
-          if (!tr) return ''
-          return paren(t(('convoExport.tr.' + tr.kind) as Parameters<typeof t>[0])) + [tr.name, tr.text].filter(Boolean).map((x) => ' ' + x).join('')
-        },
-        head: (tt, ex, from) => `# ${tt}\n\n${t('convoExport.head', { at: ex })}${from ? t('convoExport.from', { from }) : t('convoExport.whole')}`,
+          },
+        )
       },
-      (md) => {
-        const name = (title.replace(/[\\/:*?"<>|\s]+/g, '-').slice(0, 60) || 'conversation') + '-' + new Date().toISOString().slice(0, 10) + '.md'
-        void saveFile(name, md).then((saved) => {
-          if (saved.how === 'saved') toast(t('file.saved', { name: saved.as }))
-          else if (saved.how === 'started') toast(t('file.started', { name }))
-          else if (saved.how === 'failed') toast(t('file.saveFailed'), true)
-        })
+      () => {
+        if (!cancelled) toast(t('file.saveFailed'), true)
       },
     )
   }
@@ -4648,7 +4726,7 @@ export function ConversationView({
         </Dialog>
       )}
       {gitChanges && convo.of && (
-        <ChangesView
+        <LazyChangesView
           sid={convo.of.split(' ')[0]}
           pane={convo.of.split(' ')[1] || convo.bind?.pane || ''}
           base={gitChanges.base}
@@ -4660,7 +4738,7 @@ export function ConversationView({
       )}
       {/* (Over this page only while it is the one shown: not over a terminal's tab gone to — kept, and shown again on coming back.) */}
       {btwShown && btwShown === sideIdent && sideBind && convo.of && active && (
-        <SideQuestion
+        <LazySideQuestion
           key={sideIdent}
           sid={convo.of.split(' ')[0]}
           bind={{ pane: sideBind.pane, pid: sideBind.pid, start: sideBind.start, session: sideBind.session }}
@@ -4723,11 +4801,9 @@ export function ConversationView({
                   <SubSummaryCtx.Provider value={subSummaryCtx}>
                     <WaitSince.Provider value={agent?.status === 'blocked' ? agent.since : awaitingApproval ? awaitingApprovalSince : undefined}>
                       <RunbarShown.Provider value={showRunbar}>
-                        <OnDraftOf.Provider value={onDraft}>
-                          <WorkStepCtx.Provider value={workStepCtx}>
-                            <TurnLive.Provider value={turnLive}>{body}</TurnLive.Provider>
-                          </WorkStepCtx.Provider>
-                        </OnDraftOf.Provider>
+                        <WorkStepCtx.Provider value={workStepCtx}>
+                          <TurnLive.Provider value={turnLive}>{body}</TurnLive.Provider>
+                        </WorkStepCtx.Provider>
                       </RunbarShown.Provider>
                     </WaitSince.Provider>
                   </SubSummaryCtx.Provider>
@@ -5211,7 +5287,7 @@ export function ConversationView({
       })()}
       {/* (The dock in the panels' slot: put aside while one of them is open.) */}
       {dockable && dockOpen && convo.of && convo.status === 'ready' && !(changes && shownEdits) && !subs?.length && !bgCmd && (
-        <Dock
+        <LazyDock
           of={convo.of}
           ident={bindIdent}
           pane={convo.of.split(' ')[1] || convo.bind?.pane || ''}
@@ -12035,13 +12111,13 @@ function Tasks({ tasks, fold, open: openProp, onOpenChange }: { tasks: ConvoTask
 
 // A notice with a command's output in it: each of its parts in turn, what
 // it printed as a terminal shows it, any words as a notice's.
-function NoteParts({ e, onCopy }: { e: ConvoEntry; onCopy: (s: string) => void }) {
+function NoteParts({ e, onCopy, onDraft }: { e: ConvoEntry; onCopy: (s: string) => void; onDraft?: (text: string) => void }) {
   // (One element for the one item: the list's places are counted by them.)
   return (
     <div className="convo-note-parts">
       {e.parts.map((p, i) =>
         p.shell ? (
-          <ShellOut key={i} sh={p.shell} onCopy={onCopy} />
+          <ShellOut key={i} sh={p.shell} onCopy={onCopy} onDraft={onDraft} />
         ) : p.text?.trim() ? (
           <p key={i} className="convo-note">
             {p.text}
@@ -12055,7 +12131,7 @@ function NoteParts({ e, onCopy }: { e: ConvoEntry; onCopy: (s: string) => void }
 // What a "!" command printed: as a tool's output is shown (the terminal's
 // letters, a long one by its start and end, all of it on a tap), what it
 // wrote to stderr under it.
-function ShellOut({ sh, onCopy }: { sh: ConvoShell; onCopy: (s: string) => void }) {
+function ShellOut({ sh, onCopy, onDraft }: { sh: ConvoShell; onCopy: (s: string) => void; onDraft?: (text: string) => void }) {
   const [full, setFull] = useState(false)
   const head = sh.out ?? ''
   const tail = sh.out_tail
@@ -12079,7 +12155,6 @@ function ShellOut({ sh, onCopy }: { sh: ConvoShell; onCopy: (s: string) => void 
     for (const e of [outEl.current, errEl.current]) if (e) ro.observe(e)
     return () => ro.disconnect()
   }, [all, sh.err, full])
-  const onDraft = useContext(OnDraftOf)
   return (
     <div className="convo-shell">
       {all && (
@@ -12222,6 +12297,7 @@ const ListItem = memo(
     canFork,
     onToggle,
     onShow,
+    onDraft,
     turnKey,
     summaryOpen,
     summaryKey,
@@ -12233,7 +12309,8 @@ const ListItem = memo(
     open: boolean
     canFork?: boolean
     onToggle: (key: string, open: boolean) => void
-    onShow: (key: string, path?: string) => void
+    onShow?: (key: string, path?: string) => void
+    onDraft?: (text: string) => void
     turnKey?: string
     summaryOpen?: boolean
     summaryKey?: string
@@ -12241,13 +12318,13 @@ const ListItem = memo(
   }) {
     switch (it.kind) {
       case 'user':
-        return it.bang ? <BangUserTurn e={it.e} bang={it.bang} canFork={canFork} onCopy={copy} /> : <UserTurn e={it.e} canFork={canFork} onCopy={copy} />
+        return it.bang ? <BangUserTurn e={it.e} bang={it.bang} canFork={canFork} onCopy={copy} onDraft={onDraft} /> : <UserTurn e={it.e} canFork={canFork} onCopy={copy} />
       case 'note': {
         const p = it.e.parts[0]
         if (p?.event) return <EventNote ev={p.event} idle={it.idle} sum={sum} summaryOpen={summaryOpen} summaryKey={summaryKey} onToggleSummary={onToggleSummary} />
         // (Retries next to each other: on the first's line, the last's.)
         if (p?.trouble) return <TroubleNote key={troubleKey(p.trouble)} t={(it.last ?? it.e).parts[0]?.trouble ?? p.trouble} />
-        if (it.e.parts.some((x) => x.shell)) return <NoteParts e={it.e} onCopy={copy} />
+        if (it.e.parts.some((x) => x.shell)) return <NoteParts e={it.e} onCopy={copy} onDraft={onDraft} />
         return <p className="convo-note">{noteText(it.e)}</p>
       }
       case 'summary':
@@ -12266,9 +12343,9 @@ const ListItem = memo(
           />
         )
       case 'answer':
-        return <Answer it={it} onCopy={copy} onShow={onShow} />
+        return <Answer it={it} onCopy={copy} onShow={onShow ?? noShow} />
       case 'turnFooter':
-        return <TurnFooter it={it} onShow={onShow} />
+        return <TurnFooter it={it} onShow={onShow ?? noShow} />
       case 'text':
         return (
           <div className={'convo-md convo-mid' + (brief(it.text) ? ' is-brief' : '')}>
@@ -12277,7 +12354,7 @@ const ListItem = memo(
           </div>
         )
       case 'work':
-        return <Work it={it} open={open} onToggle={onToggle} onCopy={copy} onShow={onShow} turnKey={turnKey} />
+        return <Work it={it} open={open} onToggle={onToggle} onCopy={copy} onShow={onShow && onShow !== noShow ? onShow : undefined} onDraft={onDraft} turnKey={turnKey} />
       case 'gone':
         return <Gone it={it} copy={copy} />
     }
@@ -12288,6 +12365,7 @@ const ListItem = memo(
     a.canFork === b.canFork &&
     a.onToggle === b.onToggle &&
     a.onShow === b.onShow &&
+    a.onDraft === b.onDraft &&
     a.turnKey === b.turnKey &&
     a.sum === b.sum &&
     a.summaryOpen === b.summaryOpen &&
@@ -13509,14 +13587,13 @@ function PicTile({ path, n, one, thumb, onOpen }: { path: string | null; n: numb
   )
 }
 
-function BangUserTurn({ e, bang, canFork, onCopy }: { e: ConvoEntry; bang: BangCardData; canFork?: boolean; onCopy: (s: string) => void }) {
+function BangUserTurn({ e, bang, canFork, onCopy, onDraft }: { e: ConvoEntry; bang: BangCardData; canFork?: boolean; onCopy: (s: string) => void; onDraft?: (text: string) => void }) {
   const text = e.parts
     .filter((p) => p.kind === 'text')
     .map((p) => p.text)
     .join('\n')
   const forkAt = useContext(ForkAtOf)
   const rewindAt = useContext(RewindAtOf)
-  const onDraft = useContext(OnDraftOf)
   const allowFork = !!forkAt && !e.mid && !e.gone && !!e.id && (canFork !== undefined ? canFork : forkAt.can(e))
   const metaActs = (
     <MetaActs
@@ -14105,6 +14182,7 @@ function Work({
   onToggle,
   onCopy,
   onShow,
+  onDraft,
   turnKey,
 }: {
   it: Extract<Item, { kind: 'work' }>
@@ -14112,6 +14190,7 @@ function Work({
   onToggle: (key: string, open: boolean) => void
   onCopy: (s: string) => void
   onShow?: (key: string, path?: string) => void
+  onDraft?: (text: string) => void
   turnKey?: string
 }) {
   const [workEl, setWorkEl] = useState<HTMLDivElement | null>(null)
@@ -14437,13 +14516,13 @@ function Work({
             const s = entry.step
             if (isNote(s)) {
               if (s.role === 'summary') {
-                return <ListItem key={entry.key} it={{ kind: 'summary', e: s }} copy={onCopy} open={false} onToggle={onToggle} onShow={noShow} />
+                return <ListItem key={entry.key} it={{ kind: 'summary', e: s }} copy={onCopy} open={false} onToggle={onToggle} onShow={onShow} />
               }
               if (s.parts[0]?.event) {
                 return <EventNote key={entry.key} ev={s.parts[0].event} />
               }
               if (s.parts.some((x) => x.shell)) {
-                return <NoteParts key={entry.key} e={s} onCopy={onCopy} />
+                return <NoteParts key={entry.key} e={s} onCopy={onCopy} onDraft={onDraft} />
               }
               if (s.parts[0]?.trouble) {
                 return <TroubleNote key={entry.key} t={s.parts[0].trouble!} />
@@ -14462,7 +14541,8 @@ function Work({
                   statusMeta={isSolo ? soloMeta : undefined}
                   unfinishedState={entry.tool.done ? undefined : unfinishedStateOf(entry)}
                   turnKey={turnKey}
-                  onOpenFileDiff={onShow && onShow !== noShow ? onShow : undefined}
+                  onOpenFileDiff={onShow}
+                  onDraft={onDraft}
                 />
               )
             }
@@ -14868,6 +14948,7 @@ function ToolRow({
   hlQuery,
   turnKey,
   onOpenFileDiff,
+  onDraft,
 }: {
   tool: ConvoTool
   stepKey?: string
@@ -14879,10 +14960,10 @@ function ToolRow({
   hlQuery?: string
   turnKey?: string
   onOpenFileDiff?: (turnKey: string, path?: string) => void
+  onDraft?: (text: string) => void
 }) {
   const openSub = useContext(OpenSub)
   const subReadOnlyHint = useContext(SubReadOnlyHint)
-  const onDraft = useContext(OnDraftOf)
   const openAll = useContext(OpenAllOf)
   const wantFull = openAll >= 2
   // When storageKey is explicitly provided (including '' for unscoped missing-id

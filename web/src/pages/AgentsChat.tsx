@@ -4812,7 +4812,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         onAskResolved={handleAskResolvedInChat}
         onSendPeer={async (peerKey, text, initialIdentity) => {
           const pinned = await pinBroadcastTarget(peerKey, initialIdentity)
-          if (!pinned) return { ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') }
+          if (!pinned || (!broadcastIdentityHasProcess(pinned) && !pinned.session)) {
+            return { ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') }
+          }
           return sendBroadcastOne(peerKey, text, pinned)
         }}
         revivingKeys={revivingKeys}

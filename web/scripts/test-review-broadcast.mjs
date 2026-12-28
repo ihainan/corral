@@ -834,6 +834,10 @@ const broadcast = await import(toDataUrl(broadcastLogicJs))
     agentsChatSrc.includes('const pinned = await pinBroadcastTarget(peerKey, initialIdentity)'),
     'AgentsChat.tsx must pin peer target identity via pinBroadcastTarget before sending',
   )
+  assert.ok(
+    agentsChatSrc.includes('if (!pinned || (!broadcastIdentityHasProcess(pinned) && !pinned.session))'),
+    'AgentsChat.tsx must skip peer delivery when pinned identity lacks both process PID/start and session',
+  )
 }
 
 console.log('review-broadcast: all tests passed')

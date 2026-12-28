@@ -1037,7 +1037,9 @@ assert.equal((i18nSrc.match(/'convo\.ask\.waiting':/g) ?? []).length, 2, 'convo.
       shouldTriggerWatchedAgyLiveRefresh,
     } from '${qpDataUrl}';
     const React = globalThis.__P12_REACT__;
-    const { useState, useEffect } = globalThis.__P12_HOOKS__;
+    const { useState, useEffect, useLayoutEffect, useRef } = globalThis.__P12_HOOKS__;
+    const createPortal = (node) => node;
+    const computeQuotaPopPos = () => ({ left: 12, bottom: 40 });
     const useRedraw = () => {};
     const api = (...args) => globalThis.__P12_API__(...args);
     const onAuthChange = (fn) => globalThis.__P12_AUTH__(fn);
@@ -1096,6 +1098,14 @@ assert.equal((i18nSrc.match(/'convo\.ask\.waiting':/g) ?? []).length, 2, 'convo.
     },
     useEffect(fn) {
       hookEffects.push(fn)
+    },
+    useLayoutEffect(fn) {
+      hookEffects.push(fn)
+    },
+    useRef(init) {
+      const i = sIdx++
+      if (i >= hookStates.length) hookStates.push({ current: init })
+      return hookStates[i]
     },
   }
   globalThis.__P12_AUTH__ = (fn) => {

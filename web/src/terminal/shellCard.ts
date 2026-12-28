@@ -298,6 +298,25 @@ export const FAILURE_DRAFT_MAX_CHARS = 1800
 
 const SECRET_TRIVIAL_LITERALS = new Set(['', 'null', 'true', 'false', 'undefined', '***'])
 
+function maskQuotedOrBareSecret(
+  full: string,
+  prefix: string,
+  rawVal: string,
+  escDqVal?: string,
+  dqVal?: string,
+  sqVal?: string,
+  bareVal?: string,
+): string {
+  const inner = escDqVal ?? dqVal ?? sqVal ?? bareVal ?? ''
+  const lower = inner.trim().toLowerCase()
+  if (SECRET_TRIVIAL_LITERALS.has(lower)) return full
+  if (bareVal !== undefined && (lower === 'bearer' || lower === 'basic')) return full
+  if (rawVal.startsWith('\\"') && rawVal.endsWith('\\"')) return `${prefix}\\"***\\"`
+  if (rawVal.startsWith('"')) return `${prefix}"***"`
+  if (rawVal.startsWith("'")) return `${prefix}'***'`
+  return `${prefix}***`
+}
+
 // Masks common credential/token shapes before placing shell command output into
 // a troubleshooting draft so secrets are never pasted verbatim into chat.
 export function maskFailureSecrets(text: string): string {
@@ -308,19 +327,18 @@ export function maskFailureSecrets(text: string): string {
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, 'AKIA***')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, 'eyJ***')
     .replace(/\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***')
+    .replace(/((?:^|\s)(?:-u|--user)\s+[^:\s"'`]+:)([^\s"'`]+)/g, '$1***')
     .replace(
       /([?&](?:access_token|refresh_token|id_token|token|api_key|apikey|secret|password|client_secret|sig|signature)=)[^&\s"'`<>]+/gi,
       '$1***',
     )
     .replace(
-      /((?:"|')?[A-Za-z0-9_-]*?(?:token|password|passwd|secret|api[-_]?key|private[-_]?key|access[-_]?key|client[-_]?secret|auth[-_]?key|session[-_]?id|cookie|authorization)(?:"|')?\s*[=:]\s*)("([^"]*)"|'([^']*)'|([^\s"'`,}\];)&]+))/gi,
-      (full, prefix: string, rawVal: string, dqVal?: string, sqVal?: string, bareVal?: string) => {
-        const inner = dqVal ?? sqVal ?? bareVal ?? ''
-        if (SECRET_TRIVIAL_LITERALS.has(inner.trim().toLowerCase())) return full
-        if (rawVal.startsWith('"')) return `${prefix}"***"`
-        if (rawVal.startsWith("'")) return `${prefix}'***'`
-        return `${prefix}***`
-      },
+      /((?:^|\s)--(?:access-token|refresh-token|id-token|auth-token|token|api-key|apikey|password|passwd|client-secret|secret|access-key|private-key|auth-key)\s+)(\\"((?:\\.|[^"\\])*)\\"|"(?:((?:\\.|[^"\\])*))"|'(?:((?:\\.|[^'\\])*))'|(?!-)([^\s"'`;,)]+))/gi,
+      maskQuotedOrBareSecret,
+    )
+    .replace(
+      /((?:\\?["'])?[A-Za-z0-9_-]*?(?:token|password|passwd|secret|api[-_]?key|private[-_]?key|access[-_]?key|client[-_]?secret|auth[-_]?key|session[-_]?id|cookie|authorization)(?:\\?["'])?\s*[=:]\s*)(\\"((?:\\.|[^"\\])*)\\"|"(?:((?:\\.|[^"\\])*))"|'(?:((?:\\.|[^'\\])*))'|([^\s"'`,}\];)&\\]+))/gi,
+      maskQuotedOrBareSecret,
     )
     .replace(/(https?:\/\/[^/\s:@]+:)([^/\s@]+)(@)/g, '$1***$3')
 }

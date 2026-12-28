@@ -515,6 +515,23 @@ const entry = (seq, role, parts, extra = {}) => ({
   assert.ok(maskedEnv.includes('OLDPWD=/home/user'), 'preserves POSIX OLDPWD path intact')
   assert.ok(!maskedEnv.includes('supersecret') && maskedEnv.includes('PASSWD=***'), 'masks PASSWD env var')
   assert.ok(!maskedEnv.includes('db_pass_42') && maskedEnv.includes('"password": "***"'), 'masks JSON password')
+
+  // R2 P1 #2: space-separated CLI secret flags, curl -u basic auth, escaped JSON quotes, and escaped quotes inside JSON values
+  const cliFlagMasked = shellCard.maskFailureSecrets('cli deploy --token my-secret-val --api-key "quoted key 123" --region us-east-1')
+  assert.ok(!cliFlagMasked.includes('my-secret-val') && cliFlagMasked.includes('--token ***'), 'masks space-separated --token flag')
+  assert.ok(!cliFlagMasked.includes('quoted key 123') && cliFlagMasked.includes('--api-key "***"'), 'masks quoted --api-key flag')
+  assert.ok(cliFlagMasked.includes('--region us-east-1'), 'keeps non-secret CLI flags intact')
+
+  const curlBasicMasked = shellCard.maskFailureSecrets('curl -u admin:s3cr3tPass https://api.example.com/v1')
+  assert.ok(!curlBasicMasked.includes('s3cr3tPass') && curlBasicMasked.includes('-u admin:***'), 'masks curl -u basic auth password')
+
+  const escapedJsonCmd = shellCard.maskFailureSecrets('curl -d "{\\"access_token\\":\\"tok_live_12345\\"}" https://api.example.com')
+  assert.ok(!escapedJsonCmd.includes('tok_live_12345'), 'masks backslash-escaped JSON access_token in shell command')
+  assert.ok(escapedJsonCmd.includes('\\"access_token\\":\\"***\\"'), 'preserves escaped JSON quote wrapper')
+
+  const escapedInnerQuote = shellCard.maskFailureSecrets('{"password": "p@ss\\"word123", "user": "alice"}')
+  assert.ok(!escapedInnerQuote.includes('p@ss') && !escapedInnerQuote.includes('word123'), 'masks JSON secret containing escaped quote completely')
+  assert.ok(escapedInnerQuote.includes('"password": "***"') && escapedInnerQuote.includes('"user": "alice"'), 'preserves surrounding JSON structure')
 }
 
 console.log('bangShellCard: all tests passed')
