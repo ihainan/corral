@@ -27,34 +27,62 @@ export interface HostProjectTreeProps {
 }
 
 const TREE_HEADER_HEIGHT = 28
-const TREE_SESSION_HEIGHT = 32
-const TREE_SESSION_SUB_HEIGHT = 44
+const TREE_SESSION_HEIGHT = 28
+const TREE_SESSION_SUB_HEIGHT = 40
 const TREE_COARSE_HEADER_HEIGHT = 40
 const TREE_COARSE_SESSION_HEIGHT = 44
 const TREE_COARSE_SESSION_SUB_HEIGHT = 52
 
-function formatTreeSessionSub(where: string | undefined, dirPath: string, title: string): string {
+const TREE_SUB_BRAND_NOISE = new Set([
+  'claude',
+  'claude code',
+  'antigravity',
+  'agy',
+  'codex',
+  'openai codex',
+  'opencode',
+  'devin',
+  'pi',
+])
+
+const TREE_SUB_SHELL_NOISE = new Set([
+  'bash',
+  'zsh',
+  'sh',
+  'fish',
+  'tmux',
+  'herdr',
+  'main',
+  'default',
+  'term',
+  'terminal',
+])
+
+function formatTreeSessionSub(where: string | undefined, dirPath: string, title: string, program?: string): string {
   const raw = (where ?? '').trim()
   if (!raw) return ''
   const titleNorm = title.trim().toLowerCase()
+  const progNorm = (program ?? '').trim().toLowerCase()
   if (raw.toLowerCase() === titleNorm) return ''
   const dirNorm = dirPath.trim().replace(/\/+$/, '').toLowerCase()
   const dirBase = dirNorm.split('/').filter(Boolean).pop() ?? ''
   const dirShort = shortTreeDirLabel(dirPath).trim().toLowerCase()
-  const isRedundantDir = (seg: string) => {
+  const isNoiseSeg = (seg: string) => {
     const s = seg.trim().replace(/\/+$/, '').toLowerCase()
     if (!s) return true
-    if (s === titleNorm) return true
+    if (s === titleNorm || (progNorm && s === progNorm)) return true
+    if (TREE_SUB_BRAND_NOISE.has(s) || TREE_SUB_SHELL_NOISE.has(s)) return true
+    if (/^\d+$/.test(s)) return true
+    if (/^(?:term|pane|tab|ws|w|p)\d+$/i.test(s)) return true
+    if (/^[a-z0-9_-]{1,2}$/i.test(s)) return true
     if (dirNorm && dirNorm !== '~' && dirNorm !== '/' && (s === dirNorm || s === dirShort || (dirBase && s === dirBase))) {
       return true
     }
     return false
   }
-  if (raw.includes(' · ')) {
-    const kept = raw.split(' · ').filter((seg) => !isRedundantDir(seg))
-    return kept.join(' · ')
-  }
-  return isRedundantDir(raw) ? '' : raw
+  const parts = raw.includes(' · ') ? raw.split(' · ') : [raw]
+  const kept = parts.map((p) => p.trim()).filter((seg) => !isNoiseSeg(seg))
+  return kept.join(' · ')
 }
 
 function renderGitLabel(badge: GitLandedBadge): string {
@@ -131,13 +159,27 @@ export const HostProjectTree = memo(function HostProjectTree({
     [items, filter, query, nowMs, collapsedHosts, collapsedDirs, collapsedParents, expandedIdleGroups],
   )
 
+  const dirsWithChildren = useMemo(() => {
+    const set = new Set<string>()
+    for (const node of tree.nodes) {
+      if (node.kind === 'session' && node.hasChildren) {
+        set.add(`${node.hostId}\0${node.dirPath}`)
+      }
+    }
+    return set
+  }, [tree.nodes])
+
   const rowHeights = useMemo(() => {
     const headerH = coarsePointer ? TREE_COARSE_HEADER_HEIGHT : TREE_HEADER_HEIGHT
     const sessH = coarsePointer ? TREE_COARSE_SESSION_HEIGHT : TREE_SESSION_HEIGHT
     const sessSubH = coarsePointer ? TREE_COARSE_SESSION_SUB_HEIGHT : TREE_SESSION_SUB_HEIGHT
-    return tree.nodes.map((node) => {
+    return tree.nodes.map((node, idx) => {
+      if (node.kind === 'dir') {
+        const prev = idx > 0 ? tree.nodes[idx - 1] : null
+        return headerH + (prev?.kind === 'host' ? 2 : 6)
+      }
       if (node.kind !== 'session') return headerH
-      const sub = formatTreeSessionSub(node.item.where, node.dirPath, node.item.title)
+      const sub = formatTreeSessionSub(node.item.where, node.dirPath, node.item.title, node.item.program)
       return sub ? sessSubH : sessH
     })
   }, [tree.nodes, coarsePointer])
@@ -343,8 +385,9 @@ export const HostProjectTree = memo(function HostProjectTree({
                   ? 'is-outcome'
                   : node.isRunning
                     ? 'is-running'
-                    : 'is-idle'
-              const subText = formatTreeSessionSub(it.where, node.dirPath, it.title)
+                    : ''
+              const dirHasExpand = dirsWithChildren.has(`${node.hostId}\0${node.dirPath}`)
+              const subText = formatTreeSessionSub(it.where, node.dirPath, it.title, it.program)
               const rowMenu = buildRowMenu(node)
               return (
                 <div
@@ -354,6 +397,7 @@ export const HostProjectTree = memo(function HostProjectTree({
                   aria-current={it.current ? 'true' : undefined}
                   className={
                     'wb-tree-row wb-tree-session' +
+                    (dirHasExpand ? ' has-expand-col' : '') +
                     (subText ? ' has-sub' : '') +
                     (node.isChild ? ' is-child' : '') +
                     (it.current ? ' is-current' : '') +
@@ -374,9 +418,9 @@ export const HostProjectTree = memo(function HostProjectTree({
                     >
                       {node.childrenCollapsed ? <ChevronRight size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
                     </button>
-                  ) : (
+                  ) : dirHasExpand ? (
                     <span className="wb-tree-expand-spacer" aria-hidden="true" />
-                  )}
+                  ) : null}
                   <button
                     type="button"
                     className="wb-tree-session-main"
@@ -385,12 +429,12 @@ export const HostProjectTree = memo(function HostProjectTree({
                       onSelect(node.key, how)
                     }}
                   >
-                    <span className={'wb-tree-dot ' + statusDotCls} aria-hidden="true" />
                     <AgentIcon program={it.program} size={13} bare />
                     <span className="wb-tree-session-text">
                       <span className="wb-tree-session-title">{it.title}</span>
                       {subText && <span className="wb-tree-session-sub">{subText}</span>}
                     </span>
+                    {statusDotCls && <span className={'wb-tree-dot ' + statusDotCls} aria-hidden="true" />}
                     {node.foldedChildAskCount > 0 && (
                       <span className="wb-tree-child-badge is-ask">
                         {t('inbox.childAskCount', { n: node.foldedChildAskCount })}

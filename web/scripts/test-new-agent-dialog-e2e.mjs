@@ -1368,6 +1368,9 @@ try {
     checkedLabel: document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent?.trim(),
     cardOrder: [...document.querySelectorAll('.new-agent-kinds [role="radio"] .new-agent-kind-name')].map((el) => el.textContent.trim()),
     startKbdVisible: (() => {
+      if (document.querySelector('.new-agent-draft-pane')) {
+        return Boolean(document.querySelector('.new-agent-launch-circle')?.getAttribute('title')?.includes('Enter'));
+      }
       const k = document.querySelector('.new-agent-start-kbd');
       return Boolean(k && getComputedStyle(k).display !== 'none');
     })(),

@@ -1475,6 +1475,16 @@ export function NewAgentDialog({
   const [agySandbox, setAgySandbox] = useState<boolean>(() => initialDraft?.agySandbox ?? false)
   const [label, setLabel] = useState<string>(() => initialDraft?.label ?? '')
   const [first, setFirst] = useState<string>(() => initialDraft?.first ?? '')
+  const draftInputRef = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => {
+    if (mode !== 'tab' || parent || tab !== 'new') return
+    const el = draftInputRef.current
+    if (!el) return
+    el.style.height = ''
+    if (first) {
+      el.style.height = `${Math.min(el.scrollHeight, 260)}px`
+    }
+  }, [first, mode, parent, tab])
   const [moreOpen, setMoreOpen] = useState(false)
   const [historyHostScope, setHistoryHostScope] = useState<'current' | 'all'>(() => initialDraft?.historyHostScope ?? 'current')
   const [activeIntentId, setActiveIntentId] = useState<string>(() => initialDraft?.activeIntentId ?? '')
@@ -3769,25 +3779,28 @@ export function NewAgentDialog({
       }
     })
   }
+  const isDraftComposer = mode === 'tab' && !parent
   const dirField = (
     <div className="field">
       <div className="new-agent-field-head">
         <label htmlFor="new-agent-dir-input">{t('newAgent.dir')}</label>
-        <button
-          ref={wtPickerBtn}
-          type="button"
-          className="new-agent-label-link"
-          disabled={!hostHelperSess || busy}
-          aria-label={t('worktree.picker.title')}
-          title={t('worktree.picker.title')}
-          onClick={() => {
-            cancelPendingStart()
-            setWtPickerOpen(true)
-          }}
-        >
-          <GitFork size={13} aria-hidden="true" />
-          <span>{t('newAgent.dirWorktree')}</span>
-        </button>
+        {!isDraftComposer && (
+          <button
+            ref={wtPickerBtn}
+            type="button"
+            className="new-agent-label-link"
+            disabled={!hostHelperSess || busy}
+            aria-label={t('worktree.picker.title')}
+            title={t('worktree.picker.title')}
+            onClick={() => {
+              cancelPendingStart()
+              setWtPickerOpen(true)
+            }}
+          >
+            <GitFork size={13} aria-hidden="true" />
+            <span>{t('newAgent.dirWorktree')}</span>
+          </button>
+        )}
       </div>
       <div className={'new-agent-dir-box' + (preflightDirWarn ? ' is-invalid' : '')}>
         <div className="new-agent-dir-field">
@@ -3851,6 +3864,42 @@ export function NewAgentDialog({
           <Folder size={16} aria-hidden="true" />
         </button>
       </div>
+      {isDraftComposer && (
+        <div className="new-agent-dir-wt-bar">
+          {canWorktree && (
+            <>
+              <label className="check new-agent-wt-inline-check" title={t('newAgent.worktree')}>
+                <input
+                  id="new-agent-worktree-check"
+                  type="checkbox"
+                  checked={worktree}
+                  onChange={(e) => {
+                    cancelPendingStart()
+                    setWorktree(e.target.checked)
+                  }}
+                />
+                <span>{t('newAgent.worktreeShort')}</span>
+              </label>
+              <span className="new-agent-dir-wt-sep" aria-hidden="true">·</span>
+            </>
+          )}
+          <button
+            ref={wtPickerBtn}
+            type="button"
+            className="new-agent-label-link"
+            disabled={!hostHelperSess || busy}
+            aria-label={t('worktree.picker.title')}
+            title={t('worktree.picker.title')}
+            onClick={() => {
+              cancelPendingStart()
+              setWtPickerOpen(true)
+            }}
+          >
+            <GitFork size={12} aria-hidden="true" />
+            <span>{t('newAgent.dirWorktree')}</span>
+          </button>
+        </div>
+      )}
       {preflightDirWarn && (
         <p className="err new-agent-field-err" role="status">
           {preflightDirWarn}
@@ -3903,7 +3952,6 @@ export function NewAgentDialog({
     kindRefs.current[next]?.focus()
   }
   const activeKindIdx = visibleKinds.indexOf(kind)
-  const isDraftComposer = mode === 'tab' && !parent
   const kindField = (
     <div className="field">
       <span className={isDraftComposer ? 'sr-only' : undefined}>{t('newAgent.kind')}</span>
@@ -4408,25 +4456,41 @@ export function NewAgentDialog({
     }
   }
   const cliDraftCaps = getCliDraftCapabilities(kind)
+  const showEffortStatic = !isDraftComposer && cliDraftCaps.effortDisplay === 'tool_default'
+  const modelRefreshBtn = (canRefreshModels || modelLoadFailed) ? (
+    <button
+      type="button"
+      className="new-agent-model-refresh"
+      aria-label={modelRefreshLabel}
+      title={modelRefreshLabel}
+      disabled={refreshingModels || fetchingModels || busy}
+      onClick={triggerModelRetryOrRefresh}
+    >
+      <RotateCw size={13} className={refreshingModels || fetchingModels ? 'spin' : undefined} aria-hidden="true" />
+    </button>
+  ) : null
+  const modelRefreshNoticeNode = refreshNotice ? (
+    <p className="hint new-agent-model-notice" role="status">
+      <span>{refreshNotice}</span>
+      {(canRefreshModels || modelLoadFailed) && !refreshingModels && !fetchingModels && !busy && (
+        <button
+          type="button"
+          className="new-agent-model-retry-link"
+          onClick={triggerModelRetryOrRefresh}
+        >
+          {t('newAgent.modelRetry')}
+        </button>
+      )}
+    </p>
+  ) : null
   const modelField = !noneInstalled ? (
     agentSupportsStartupModel(kind) ? (
       <div className="field new-agent-model">
-        <div className={'new-agent-model-row' + (effortState.visible || cliDraftCaps.effortDisplay === 'tool_default' ? ' has-effort' : '')}>
+        <div className={'new-agent-model-row' + (effortState.visible || showEffortStatic ? ' has-effort' : '')}>
           <div className="new-agent-model-col">
             <div className="new-agent-field-head">
               <span id="new-agent-model-label" className={isDraftComposer ? 'sr-only' : undefined}>{t('newAgent.model')}</span>
-              {(canRefreshModels || modelLoadFailed) && (
-                <button
-                  type="button"
-                  className="new-agent-model-refresh"
-                  aria-label={modelRefreshLabel}
-                  title={modelRefreshLabel}
-                  disabled={refreshingModels || fetchingModels || busy}
-                  onClick={triggerModelRetryOrRefresh}
-                >
-                  <RotateCw size={13} className={refreshingModels || fetchingModels ? 'spin' : undefined} aria-hidden="true" />
-                </button>
-              )}
+              {!isDraftComposer && modelRefreshBtn}
             </div>
             <ListboxSelect
               id="new-agent-model-select"
@@ -4445,6 +4509,7 @@ export function NewAgentDialog({
               emptyText={t('newAgent.modelNoMatch')}
               onChange={selectModelValue}
             />
+            {isDraftComposer && modelRefreshBtn}
           </div>
           {effortState.visible ? (
             <div className="new-agent-effort-col">
@@ -4471,7 +4536,7 @@ export function NewAgentDialog({
                 }}
               />
             </div>
-          ) : cliDraftCaps.effortDisplay === 'tool_default' ? (
+          ) : showEffortStatic ? (
             <div className="new-agent-effort-col">
               <div className="new-agent-field-head">
                 <span className={isDraftComposer ? 'sr-only' : undefined}>{t('newAgent.effort')}</span>
@@ -4512,20 +4577,7 @@ export function NewAgentDialog({
         {effortDisabledReasonText && (
           <span id="new-agent-effort-hint" className="sr-only">{effortDisabledReasonText}</span>
         )}
-        {refreshNotice && (
-          <p className="hint new-agent-model-notice" role="status">
-            <span>{refreshNotice}</span>
-            {(canRefreshModels || modelLoadFailed) && !refreshingModels && !fetchingModels && !busy && (
-              <button
-                type="button"
-                className="new-agent-model-retry-link"
-                onClick={triggerModelRetryOrRefresh}
-              >
-                {t('newAgent.modelRetry')}
-              </button>
-            )}
-          </p>
-        )}
+        {!isDraftComposer && modelRefreshNoticeNode}
       </div>
     ) : (
       <div className="field new-agent-model">
@@ -4657,7 +4709,7 @@ export function NewAgentDialog({
             }}
           />
         </div>
-      ) : (
+      ) : isDraftComposer ? null : (
         <span className="new-agent-perm-inline" aria-label={t('newAgent.permissionPostLaunch')}>
           {t('newAgent.permissionPostLaunch')}
         </span>
@@ -5453,46 +5505,48 @@ export function NewAgentDialog({
         )}
         {mode === 'tab' && !parent ? (
           <div className="new-agent-draft-subbar">
-            {showNarrowPreview ? (
-              <div className="new-agent-draft-back-row">
-                <button
-                  type="button"
-                  className="icon-btn hist-back"
-                  onClick={returnToHistoryList}
-                  aria-label={t('newAgent.history.backToList')}
-                >
-                  <ChevronDown size={18} className="hist-ic-left" aria-hidden="true" />
-                </button>
-                <span className="new-agent-draft-back-title">{t('newAgent.history.previewTitle')}</span>
-              </div>
-            ) : (
-              <div className="seg new-agent-draft-seg" role="tablist" aria-label={t('newAgent.title')}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === 'new'}
-                  aria-pressed={tab === 'new'}
-                  onClick={() => {
-                    cancelPendingStart()
-                    setTab('new')
-                  }}
-                >
-                  {t('newAgent.tab.new')}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === 'resume'}
-                  aria-pressed={tab === 'resume'}
-                  onClick={() => {
-                    cancelPendingStart()
-                    setTab('resume')
-                  }}
-                >
-                  {t('newAgent.tab.resume')}
-                </button>
-              </div>
-            )}
+            <div className="new-agent-draft-subbar-inner">
+              {showNarrowPreview ? (
+                <div className="new-agent-draft-back-row">
+                  <button
+                    type="button"
+                    className="icon-btn hist-back"
+                    onClick={returnToHistoryList}
+                    aria-label={t('newAgent.history.backToList')}
+                  >
+                    <ChevronDown size={18} className="hist-ic-left" aria-hidden="true" />
+                  </button>
+                  <span className="new-agent-draft-back-title">{t('newAgent.history.previewTitle')}</span>
+                </div>
+              ) : (
+                <div className="seg new-agent-draft-seg" role="tablist" aria-label={t('newAgent.title')}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === 'new'}
+                    aria-pressed={tab === 'new'}
+                    onClick={() => {
+                      cancelPendingStart()
+                      setTab('new')
+                    }}
+                  >
+                    {t('newAgent.tab.new')}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === 'resume'}
+                    aria-pressed={tab === 'resume'}
+                    onClick={() => {
+                      cancelPendingStart()
+                      setTab('resume')
+                    }}
+                  >
+                    {t('newAgent.tab.resume')}
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         ) : isHistoryTab ? (
           <div className={'hist-head' + (showNarrowPreview ? ' is-preview' : '')}>
@@ -5610,13 +5664,36 @@ export function NewAgentDialog({
                 <div className="new-agent-draft-ctx">
                   <div className="new-agent-draft-ctx-host">{sessionTargetField}</div>
                   <div className="new-agent-draft-ctx-dir">{dirField}</div>
-                  {canWorktree && <div className="new-agent-draft-ctx-wt">{worktreeField(true)}</div>}
+                  {inWorktree && (
+                    <div className="new-agent-draft-ctx-wt is-expanded">
+                      <p className="hint">{t(isHerdrSess && (kind === 'agy' || kind === 'opencode' || kind === 'devin' || !!worktreeBranch.trim()) ? 'newAgent.worktreeHintHerdr' : 'newAgent.worktreeHint', { agent: t(`newAgent.kind.${kind}`) })}</p>
+                      {canCustomWorktreeBranch && (
+                        <label className="field new-agent-wt-branch">
+                          <span>{t('newAgent.worktreeBranch')}</span>
+                          <input
+                            className="input"
+                            value={worktreeBranch}
+                            maxLength={120}
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck={false}
+                            placeholder={t('newAgent.worktreeBranchHint')}
+                            onChange={(e) => {
+                              cancelPendingStart()
+                              setWorktreeBranch(e.target.value)
+                            }}
+                          />
+                        </label>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div className="new-agent-draft-brands">{kindField}</div>
 
                 <div className="new-agent-draft-composer">
                   <textarea
+                    ref={draftInputRef}
                     id="new-agent-first-input"
                     className="new-agent-draft-input"
                     rows={3}
@@ -5665,13 +5742,14 @@ export function NewAgentDialog({
                       </button>
                     </div>
                     <div className="new-agent-draft-actions dialog-actions">
-                      {tab === 'new' && !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession && (
-                        <kbd className="new-agent-start-kbd" aria-hidden="true">↵</kbd>
-                      )}
                       <button
                         type="submit"
                         className="new-agent-launch-circle"
-                        title={draftLaunchLabel}
+                        title={
+                          !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession
+                            ? t('newAgent.launchWithEnter', { label: draftLaunchLabel })
+                            : draftLaunchLabel
+                        }
                         aria-label={draftLaunchLabel}
                         aria-busy={busy || waitingPreflight || undefined}
                         disabled={submitDisabled || intentLockResend}
@@ -5695,6 +5773,7 @@ export function NewAgentDialog({
                   </div>
                 </div>
 
+                {!noneInstalled && agentSupportsStartupModel(kind) && modelRefreshNoticeNode}
                 {isDevinNew && <p className="hint">{t('newAgent.firstHintDevin')}</p>}
                 {permissionResetBanner}
 
@@ -5713,6 +5792,12 @@ export function NewAgentDialog({
                       />
                       <span>{t('newAgent.agySandbox')}</span>
                     </label>
+                  )}
+                  {kind !== 'agy' && cliDraftCaps.permissionModes.length <= 1 && (
+                    <div className="field new-agent-more-perm-note">
+                      <span>{t('newAgent.permissionMode')}</span>
+                      <p className="hint">{t('newAgent.permissionPostLaunch')}</p>
+                    </div>
                   )}
                 </div>
               </div>

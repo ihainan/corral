@@ -235,11 +235,17 @@ export const FocusInboxView = memo(function FocusInboxView({
 
       <div className="wb-inbox-scroll">
         {isEmpty ? (
-          <div className="wb-inbox-empty">
-            <Inbox size={22} strokeWidth={1.5} aria-hidden="true" className="wb-inbox-empty-ico" />
-            <div className="wb-inbox-empty-title">{t('inbox.emptyTitle')}</div>
-            <p className="wb-inbox-empty-body">{t('inbox.emptyBody')}</p>
-          </div>
+          runningTotal > 0 ? (
+            <div className="wb-inbox-empty is-with-running">
+              <span className="wb-inbox-empty-quiet">{t('inbox.emptyWithRunning')}</span>
+            </div>
+          ) : (
+            <div className="wb-inbox-empty">
+              <Inbox size={22} strokeWidth={1.5} aria-hidden="true" className="wb-inbox-empty-ico" />
+              <div className="wb-inbox-empty-title">{t('inbox.emptyTitle')}</div>
+              <p className="wb-inbox-empty-body">{t('inbox.emptyBody')}</p>
+            </div>
+          )
         ) : (
           <>
             {projection.asks.length > 0 && (
@@ -317,6 +323,7 @@ export const FocusInboxView = memo(function FocusInboxView({
                   <button
                     type="button"
                     className="wb-inbox-head-act"
+                    title={t('inbox.markAllOutcomesRead')}
                     disabled={markingAllOutcomes}
                     onClick={handleMarkAllClick}
                   >
