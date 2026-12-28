@@ -910,7 +910,7 @@ const PlainChunk = memo(function PlainChunk({
   if (!packed && !hasUltraLong) {
     const sliceStart = starts[firstLine]
     const sliceEnd = ends[firstLine + lineCount - 1]
-    return <div className="text-preview-chunk" style={style}>{text.slice(sliceStart, sliceEnd)}</div>
+    return <div className="text-preview-chunk" data-first-line={firstLine + 1} style={style}>{text.slice(sliceStart, sliceEnd)}</div>
   }
   const rows: ReactNode[] = []
   for (let offset = 0; offset < lineCount; offset++) {
@@ -939,7 +939,7 @@ const PlainChunk = memo(function PlainChunk({
       </Fragment>,
     )
   }
-  return <div className="text-preview-chunk" style={style}>{rows}</div>
+  return <div className="text-preview-chunk" data-first-line={firstLine + 1} style={style}>{rows}</div>
 })
 
 const WrappedBlockView = memo(function WrappedBlockView({
@@ -981,6 +981,7 @@ const WrappedBlockView = memo(function WrappedBlockView({
       <div className="text-preview-wchunk" data-highlight-state={highlightState} ref={refCb}>
         <div
           ref={isFirstMarked ? markRef : undefined}
+          data-line={lineNo}
           className={'text-preview-wline' + (isMarked ? ' is-marked' : '') + (showNums ? '' : ' is-no-nums')}
         >
           {showNums && <span className="text-preview-wnum" aria-hidden="true">{block.isFirst ? lineNo : ''}</span>}
@@ -1003,6 +1004,7 @@ const WrappedBlockView = memo(function WrappedBlockView({
       <div
         key={lineNo}
         ref={isFirstMarked ? markRef : undefined}
+        data-line={lineNo}
         className={'text-preview-wline' + (isMarked ? ' is-marked' : '') + (showNums ? '' : ' is-no-nums')}
       >
         {showNums && <span className="text-preview-wnum" aria-hidden="true">{lineNo}</span>}

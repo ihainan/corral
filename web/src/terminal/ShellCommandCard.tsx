@@ -1,8 +1,8 @@
 import { useState, type ReactNode } from 'react'
-import { Copy, SquareTerminal } from 'lucide-react'
+import { Copy, SquareTerminal, Wrench } from 'lucide-react'
 import { t } from '../i18n'
 import type { ConvoShell } from './conversation'
-import { buildShellOutputView } from './shellCard'
+import { buildFailureFixDraft, buildShellOutputView } from './shellCard'
 
 export interface ShellCommandCardProps {
   cmd: string
@@ -15,6 +15,7 @@ export interface ShellCommandCardProps {
   sending?: boolean
   initialExpanded?: boolean
   onCopy?: (s: string) => void
+  onDraftFix?: (draftText: string) => void
   meta?: ReactNode
   after?: ReactNode
 }
@@ -33,6 +34,7 @@ export function ShellCommandCard({
   sending = false,
   initialExpanded = false,
   onCopy,
+  onDraftFix,
   meta,
   after,
 }: ShellCommandCardProps) {
@@ -42,6 +44,12 @@ export function ShellCommandCard({
     omittedLines: (n) => t('convo.omittedLines', { n }),
     cut: t('convo.cut'),
   })
+  const showDraftFix = !running && view.exitCode !== undefined && view.exitCode !== 0 && !!onDraftFix
+  const handleDraftFix = () => {
+    if (!onDraftFix || view.exitCode === undefined) return
+    const stdout = [shell?.out, shell?.out_tail].filter(Boolean).join('\n')
+    onDraftFix(buildFailureFixDraft({ cmd, exitCode: view.exitCode, stdout, stderr: shell?.err }))
+  }
 
   const rootClass =
     'convo-user is-shell-card' +
@@ -87,6 +95,17 @@ export function ShellCommandCard({
               {view.exitCode !== undefined && view.exitCode !== 0 && (
                 <p className="convo-shell-code">
                   <span className="convo-failed">{t('convo.exitCode', { n: String(view.exitCode) })}</span>
+                  {showDraftFix && (
+                    <button
+                      type="button"
+                      className="link-btn convo-shell-fix-btn"
+                      title={t('convo.shell.draftFixTitle')}
+                      onClick={handleDraftFix}
+                    >
+                      <Wrench size={12} aria-hidden="true" />
+                      <span>{t('convo.shell.draftFix')}</span>
+                    </button>
+                  )}
                 </p>
               )}
             </>
@@ -120,6 +139,17 @@ export function ShellCommandCard({
                   {view.exitCode !== undefined && view.exitCode !== 0 && (
                     <p className="convo-shell-code">
                       <span className="convo-failed">{t('convo.exitCode', { n: String(view.exitCode) })}</span>
+                      {showDraftFix && (
+                        <button
+                          type="button"
+                          className="link-btn convo-shell-fix-btn"
+                          title={t('convo.shell.draftFixTitle')}
+                          onClick={handleDraftFix}
+                        >
+                          <Wrench size={12} aria-hidden="true" />
+                          <span>{t('convo.shell.draftFix')}</span>
+                        </button>
+                      )}
                     </p>
                   )}
                 </div>

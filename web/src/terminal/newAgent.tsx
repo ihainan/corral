@@ -150,6 +150,7 @@ export type NewAgentAsk = {
   skipCurrentDir?: boolean
   initialTab?: 'new' | 'resume'
   initialResumeQuery?: string
+  initialDraft?: string
 }
 let newAgentAsked: NewAgentAsk | null = null
 export function askNewAgent(opts?: NewAgentAsk) {
@@ -386,6 +387,7 @@ export function NewAgentDialog({
   initialKind,
   initialTab,
   initialResumeQuery,
+  initialFirst,
   lockHost,
   onDone,
   onOpen,
@@ -412,6 +414,7 @@ export function NewAgentDialog({
   initialKind?: StartableAgentKind
   initialTab?: 'new' | 'resume'
   initialResumeQuery?: string
+  initialFirst?: string
   lockHost?: boolean
   onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void
   onOpen: (s: SessionInfo, pane: string) => void
@@ -1576,7 +1579,7 @@ export function NewAgentDialog({
   )
   const [agySandbox, setAgySandbox] = useState<boolean>(() => initialDraft?.agySandbox ?? false)
   const [label, setLabel] = useState<string>(() => initialDraft?.label ?? '')
-  const [first, setFirst] = useState<string>(() => initialDraft?.first ?? '')
+  const [first, setFirst] = useState<string>(() => initialDraft?.first ?? initialFirst ?? '')
   const draftInputRef = useRef<HTMLTextAreaElement>(null)
   useEffect(() => {
     if (mode !== 'tab' || parent || tab !== 'new') return

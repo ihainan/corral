@@ -114,7 +114,7 @@ import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled
 import { buildStatusFilterChips, isUnseenDoneRow, isWaitingForUserRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type PhoneStatusFilter, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { applyActivePaneLiveStatus, canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, reconcileHerdrBgWithEndedNative, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type ActivePaneLiveStatus, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesFromSessions, subscribeWorktreeCache } from '../terminal/worktreeCache'
-import { detectWorktreeFromPath, resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
+import { detectWorktreeFromPath, normalizeDirPath, resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { isCommand, matchMergedSent, queueRows, recentUserEntrySlice, sameMessage, sameSubmissionMessage } from '../terminal/sentSeen'
@@ -1288,6 +1288,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       sessionId: ask?.sessionId,
       dir: ask?.dir,
       kind: ask?.kind,
+      first: ask?.initialDraft,
     })
     draftMapRef.current.set(key, { snap: freshSnap, ask, originSessionId, originDir })
     hadTabs.current = true
@@ -4808,6 +4809,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         }}
         onClosed={handleAgentClosed}
         onAskResolved={handleAskResolvedInChat}
+        onSendPeer={(peerKey, text) => sendBroadcastOne(peerKey, text)}
         revivingKeys={revivingKeys}
         onReviveEntry={reviveEntry}
         onDismissExited={dismissExitedEntry}
@@ -5271,6 +5273,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           initialKind={typeof newAgent === 'object' && 'kind' in newAgent ? newAgent.kind : undefined}
           initialTab={typeof newAgent === 'object' && 'initialTab' in newAgent ? newAgent.initialTab : undefined}
           initialResumeQuery={typeof newAgent === 'object' && 'initialResumeQuery' in newAgent ? newAgent.initialResumeQuery : undefined}
+          initialFirst={typeof newAgent === 'object' && 'initialDraft' in newAgent ? newAgent.initialDraft : undefined}
           lockHost={typeof newAgent === 'object' && 'lockHost' in newAgent ? newAgent.lockHost : undefined}
           onDone={started}
           onOpen={(s, pane) => (setNewAgent(false), choose({ s, pane, key: agentKey(s, pane) }, 'tab'))}
@@ -5960,7 +5963,7 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onStarted, onViewList, revivingKeys, onReviveEntry, onDismissExited, liveAgentsRef, starting, query, onQuery }: {
+function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, onDismissExited, liveAgentsRef, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
@@ -5979,6 +5982,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   lead?: ReactNode
   onClosed: (key: string) => void // (a pane closed from here: this one's, or another's from its row's menu)
   onAskResolved?: (key: string) => void
+  onSendPeer?: (key: string, text: string) => Promise<ConversationSendOutcome>
   onStarted: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void // (a copy of one started: gone to, its first message in its composer)
   onViewList?: () => void
   revivingKeys?: ReadonlySet<string>
@@ -10764,6 +10768,60 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           }
           return outcome
         },
+        onInsertDraft: pi
+          ? undefined
+          : (text) => {
+              onInteract?.()
+              const d = composerRef.current ? composerRef.current.getLatestDraft() : getDraft(draftKeyNow.current)
+              const next = d.trim() ? d.replace(/\s*$/, '\n\n') + text : text
+              if (composerRef.current) composerRef.current.setDraftAndFocusEnd(next)
+              else keepDraft(draftKeyNow.current, next)
+              toast(t('gch.review.insertedDraftToast'))
+            },
+        sameDirPeers: (() => {
+          if (!onSendPeer) return undefined
+          const curDirRaw = cur.row?.a.cwd || agent?.cwd || ''
+          const curNormDir = normalizeDirPath(curDirRaw)
+          if (!curNormDir) return undefined
+          const peers = entries
+            .filter((e) => {
+              if (e.key === cur.key) return false
+              if (e.s.host_id !== cur.s.host_id) return false
+              if (e.row?.lost || e.row?.a.exited || e.s.standalone_exited) return false
+              if (isPi(e.row?.a.agent)) return false
+              return normalizeDirPath(e.row?.a.cwd ?? '') === curNormDir
+            })
+            .map((e) => {
+              const peerRow = sharedRows?.find((r) => r.key === e.key)
+              const peerTitle = peerRow?.title || e.row?.a.title || e.s.host_name
+              return {
+                key: e.key,
+                title: peerTitle,
+                program: e.row?.a.agent,
+                onDeliver: async (text: string) => {
+                  const outcome = await onSendPeer(e.key, text)
+                  if (outcome.ok) {
+                    toast(t(outcome.status === 'queued' ? 'gch.review.peerQueuedToast' : 'gch.review.peerSentToast', { title: peerTitle }))
+                  }
+                  return outcome
+                },
+              }
+            })
+          return peers.length > 0 ? peers : undefined
+        })(),
+        onNewReviewAgent: (() => {
+          const curDirRaw = cur.row?.a.cwd || agent?.cwd || ''
+          if (!curDirRaw) return undefined
+          return (text: string) => {
+            askNewAgent({
+              hostId: cur.s.host_id,
+              hostName: cur.s.host_name,
+              dir: curDirRaw,
+              initialDraft: text,
+              skipCurrentDir: true,
+            })
+          }
+        })(),
         disabledReason: pi ? t('convo.piReadOnly') : blocked,
         sending,
       }}
@@ -10792,6 +10850,18 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           setReading(null)
           setFilesAt(reading)
         }}
+        onQuoteSelection={
+          pi
+            ? undefined
+            : (quote) => {
+                onInteract?.()
+                const d = composerRef.current ? composerRef.current.getLatestDraft() : getDraft(draftKeyNow.current)
+                const next = d.trim() ? d.replace(/\s*$/, '\n\n') + quote : quote
+                if (composerRef.current) composerRef.current.setDraftAndFocusEnd(next)
+                else keepDraft(draftKeyNow.current, next)
+                toast(t('preview.quotedToast'))
+              }
+        }
       />
     )}
     {filesAt && active && (
@@ -10805,6 +10875,18 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           setFilesAt(null)
           insertPath(p)
         }}
+        onQuoteSelection={
+          pi
+            ? undefined
+            : (quote) => {
+                onInteract?.()
+                const d = composerRef.current ? composerRef.current.getLatestDraft() : getDraft(draftKeyNow.current)
+                const next = d.trim() ? d.replace(/\s*$/, '\n\n') + quote : quote
+                if (composerRef.current) composerRef.current.setDraftAndFocusEnd(next)
+                else keepDraft(draftKeyNow.current, next)
+                toast(t('preview.quotedToast'))
+              }
+        }
         onClose={() => setFilesAt(null)}
       />
     )}

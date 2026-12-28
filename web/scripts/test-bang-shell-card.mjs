@@ -56,6 +56,7 @@ const lucideStubUrl = `data:text/javascript;base64,${Buffer.from(
   `const React = globalThis.__TEST_REACT__
 export function SquareTerminal(props) { return React.createElement('svg', { 'data-icon': 'SquareTerminal', width: props.size, height: props.size }) }
 export function Copy(props) { return React.createElement('svg', { 'data-icon': 'Copy', width: props.size, height: props.size }) }
+export function Wrench(props) { return React.createElement('svg', { 'data-icon': 'Wrench', width: props.size, height: props.size }) }
 `,
 ).toString('base64')}`
 

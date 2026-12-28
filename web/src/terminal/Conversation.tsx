@@ -2,7 +2,7 @@ import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, ExternalLink, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, X } from 'lucide-react'
+import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, ExternalLink, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquare, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, Wrench, X } from 'lucide-react'
 import { effortName, getI18nRev, getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
 import { api, authGen, errorText, onAuthChange, type Forward } from '../api'
 import { useSession } from '../app'
@@ -104,7 +104,8 @@ import { canMarkModelAsCurrent, modelChipView, shouldShowRuns } from './modelChi
 import { initialPickerHighlight, nextPickerHighlight, rankSearchMatches } from './pickerNav'
 import { disambiguateCostModels, formatDevinCostParts } from './costFormat'
 import { formatPeerPlain, peerClickHow, resolvePeerSender, type ConvoPeerInfo, type PeerPickHow } from './peerSender'
-import { isClaudeAgent, parsePendingBangCommand, type BangCardData } from './shellCard'
+import { buildFailureFixDraft, isClaudeAgent, parsePendingBangCommand, type BangCardData } from './shellCard'
+import { parseReviewCommentsMessage } from './reviewComments'
 import { ShellCommandCard } from './ShellCommandCard'
 import { resolveSubPeers } from './sideState'
 import { formatCodexModeLabel, isCodexAutoReview } from './codexMode'
@@ -118,6 +119,7 @@ const PeerCtx = createContext<{
   onOpenPeer?: (sessionId: string, pane: string | undefined, how?: PeerPickHow, href?: string) => void
 }>({})
 const WaitSince = createContext<number | undefined>(undefined)
+const OnDraftOf = createContext<((text: string) => void) | undefined>(undefined)
 
 // The conversation view: the agent's log as turns, over the terminal (which
 // stays mounted under it). Each turn is what the person wrote, then one line
@@ -474,6 +476,24 @@ const ConvoItemsList = memo(function ConvoItemsList({
   windowBannerRef: { current: HTMLDivElement | null }
 }) {
   const foldShut = (key: string | undefined) => !!key && !(unfolded[key] ?? (allOpen >= 2))
+  // Associate each `work` item with the turnKey of its enclosing turn's
+  // `answer` / `turnFooter` (so clicking `+add −del` on an edit step opens that
+  // exact turn's diff in the right dock).
+  const workTurnKeyMap = useMemo(() => {
+    const map = new Map<string, string>()
+    let curTurnKey: string | undefined
+    for (let idx = list.length - 1; idx >= 0; idx--) {
+      const item = list[idx]
+      if (item.kind === 'answer' || item.kind === 'turnFooter') {
+        curTurnKey = item.key
+      } else if (item.kind === 'user') {
+        curTurnKey = undefined
+      } else if (item.kind === 'work' && curTurnKey) {
+        map.set(item.key, curTurnKey)
+      }
+    }
+    return map
+  }, [list])
   return (
     <>
       {list.map((it, i) => {
@@ -529,6 +549,7 @@ const ConvoItemsList = memo(function ConvoItemsList({
                 canFork={canFork}
                 onToggle={onToggle}
                 onShow={onShow}
+                turnKey={it.kind === 'work' ? workTurnKeyMap.get(it.key) : undefined}
                 summaryOpen={summaryOpen}
                 summaryKey={summaryKey}
                 onToggleSummary={onToggleFold}
@@ -4640,9 +4661,11 @@ export function ConversationView({
                   <SubSummaryCtx.Provider value={subSummaryCtx}>
                     <WaitSince.Provider value={agent?.status === 'blocked' ? agent.since : awaitingApproval ? awaitingApprovalSince : undefined}>
                       <RunbarShown.Provider value={showRunbar}>
-                        <WorkStepCtx.Provider value={workStepCtx}>
-                          <TurnLive.Provider value={turnLive}>{body}</TurnLive.Provider>
-                        </WorkStepCtx.Provider>
+                        <OnDraftOf.Provider value={onDraft}>
+                          <WorkStepCtx.Provider value={workStepCtx}>
+                            <TurnLive.Provider value={turnLive}>{body}</TurnLive.Provider>
+                          </WorkStepCtx.Provider>
+                        </OnDraftOf.Provider>
                       </RunbarShown.Provider>
                     </WaitSince.Provider>
                   </SubSummaryCtx.Provider>
@@ -5081,6 +5104,7 @@ export function ConversationView({
           start={dockStart}
           ask={filesAsk}
           onInsert={(p) => dockSink?.insert(p)}
+          onQuoteSelection={onDraft}
           acts={files ? { view: (p) => files.view(p), open: files.open } : undefined}
           review={review}
           over={
@@ -11920,6 +11944,7 @@ function ShellOut({ sh, onCopy }: { sh: ConvoShell; onCopy: (s: string) => void 
     for (const e of [outEl.current, errEl.current]) if (e) ro.observe(e)
     return () => ro.disconnect()
   }, [all, sh.err, full])
+  const onDraft = useContext(OnDraftOf)
   return (
     <div className="convo-shell">
       {all && (
@@ -11976,6 +12001,26 @@ function ShellOut({ sh, onCopy }: { sh: ConvoShell; onCopy: (s: string) => void 
       {sh.exit_code !== undefined && sh.exit_code !== 0 && (
         <p className="convo-shell-code">
           <span className="convo-failed">{t('convo.exitCode', { n: String(sh.exit_code) })}</span>
+          {onDraft && (
+            <button
+              type="button"
+              className="link-btn convo-shell-fix-btn"
+              title={t('convo.shell.draftFixTitle')}
+              onClick={() =>
+                onDraft(
+                  buildFailureFixDraft({
+                    cmd: '',
+                    exitCode: sh.exit_code!,
+                    stdout: [sh.out, sh.out_tail].filter(Boolean).join('\n'),
+                    stderr: sh.err,
+                  }),
+                )
+              }
+            >
+              <Wrench size={12} aria-hidden="true" />
+              <span>{t('convo.shell.draftFix')}</span>
+            </button>
+          )}
         </p>
       )}
       {!full && (over || outSlice?.truncated || errSlice?.truncated) && (
@@ -12042,6 +12087,7 @@ const ListItem = memo(
     canFork,
     onToggle,
     onShow,
+    turnKey,
     summaryOpen,
     summaryKey,
     onToggleSummary,
@@ -12053,6 +12099,7 @@ const ListItem = memo(
     canFork?: boolean
     onToggle: (key: string, open: boolean) => void
     onShow: (key: string, path?: string) => void
+    turnKey?: string
     summaryOpen?: boolean
     summaryKey?: string
     onToggleSummary?: (key: string, open: boolean) => void
@@ -12095,7 +12142,7 @@ const ListItem = memo(
           </div>
         )
       case 'work':
-        return <Work it={it} open={open} onToggle={onToggle} onCopy={copy} />
+        return <Work it={it} open={open} onToggle={onToggle} onCopy={copy} onShow={onShow} turnKey={turnKey} />
       case 'gone':
         return <Gone it={it} copy={copy} />
     }
@@ -12106,6 +12153,7 @@ const ListItem = memo(
     a.canFork === b.canFork &&
     a.onToggle === b.onToggle &&
     a.onShow === b.onShow &&
+    a.turnKey === b.turnKey &&
     a.sum === b.sum &&
     a.summaryOpen === b.summaryOpen &&
     a.summaryKey === b.summaryKey &&
@@ -13333,6 +13381,7 @@ function BangUserTurn({ e, bang, canFork, onCopy }: { e: ConvoEntry; bang: BangC
     .join('\n')
   const forkAt = useContext(ForkAtOf)
   const rewindAt = useContext(RewindAtOf)
+  const onDraft = useContext(OnDraftOf)
   const allowFork = !!forkAt && !e.mid && !e.gone && !!e.id && (canFork !== undefined ? canFork : forkAt.can(e))
   const metaActs = (
     <MetaActs
@@ -13350,6 +13399,7 @@ function BangUserTurn({ e, bang, canFork, onCopy }: { e: ConvoEntry; bang: BangC
       mid={e.mid}
       truncated={e.parts.some((p) => p.truncated)}
       onCopy={onCopy}
+      onDraftFix={onDraft}
       meta={
         <div className="convo-meta">
           {e.mid && <span>{t('convo.midSent')}</span>}
@@ -13398,21 +13448,52 @@ function UserTurn({ e, canFork, onCopy }: { e: ConvoEntry; canFork?: boolean; on
   const rewindAt = useContext(RewindAtOf)
   // (A long one — a pasted command, a log — folded to its first lines, opened at a tap.)
   const written = useContext(WordsAsWritten) && !shell
+  const parsedReview = useMemo(() => (!shell && !written ? parseReviewCommentsMessage(text) : null), [shell, written, text])
   // (A subagent's task, in its panel: what it was asked, a few lines of it —
   // what it does now is what is looked for there, most of all on a phone.)
   const long = written ? text.split('\n').length > 4 || text.length > 280 : text.split('\n').length > LONG_LINES || text.length > LONG_CHARS
   const [whole, setWhole] = useState(false)
+  const [reviewOpen, setReviewOpen] = useState(false)
   const words = written ? <Markdown text={text} /> : shown
   return (
     <div className={'convo-user' + (e.mid ? ' is-mid' : '')}>
       {grid && <PicGrid paths={grid} thumb={acts!.thumb!} onOpen={(p) => acts!.view(p, group)} />}
       {(text.trim() || !grid) && (
-      <div className={'convo-user-text' + (shell ? ' is-shell' : '') + (written ? ' convo-md is-written' : '')}>
-        {long && !whole ? <span className="convo-user-fold">{words}</span> : words}
-        {long && (
-          <button type="button" className="link-btn convo-user-more" aria-expanded={whole} onClick={() => setWhole(!whole)}>
-            {t(whole ? 'convo.userLess' : 'convo.userMore')}
-          </button>
+      <div className={'convo-user-text' + (shell ? ' is-shell' : '') + (written ? ' convo-md is-written' : '') + (parsedReview ? ' is-review-card' : '')}>
+        {parsedReview ? (
+          <div className="convo-review-card">
+            <div className="convo-review-card-head">
+              <span className="convo-review-card-title">
+                <MessageSquare size={13} aria-hidden="true" />
+                <span>{t('convo.reviewCardTitle', { n: parsedReview.commentCount, m: parsedReview.files.length })}</span>
+              </span>
+              <button
+                type="button"
+                className="link-btn convo-review-card-toggle"
+                aria-expanded={reviewOpen}
+                onClick={() => setReviewOpen((v) => !v)}
+              >
+                {t(reviewOpen ? 'convo.reviewCardHide' : 'convo.reviewCardShow')}
+              </button>
+            </div>
+            <div className="convo-review-card-files">
+              {parsedReview.files.map((f) => (
+                <span key={f.path} className="convo-review-file-pill" title={f.path}>
+                  {f.baseName} ({f.count})
+                </span>
+              ))}
+            </div>
+            {reviewOpen && <div className="convo-review-card-body">{shown}</div>}
+          </div>
+        ) : (
+          <>
+            {long && !whole ? <span className="convo-user-fold">{words}</span> : words}
+            {long && (
+              <button type="button" className="link-btn convo-user-more" aria-expanded={whole} onClick={() => setWhole(!whole)}>
+                {t(whole ? 'convo.userLess' : 'convo.userMore')}
+              </button>
+            )}
+          </>
         )}
         {images > 0 && !told.some(Boolean) && !/\[Image #\d+\]/.test(text) && <span className="convo-image">{t(images === 1 ? 'convo.images1' : 'convo.images', { n: images })}</span>}
         {any && !grid && (
@@ -13883,7 +13964,21 @@ function childRowTextCandidates(entry: VisibleStepEntry): string[] {
   return []
 }
 
-function Work({ it, open: openProp, onToggle, onCopy }: { it: Extract<Item, { kind: 'work' }>; open: boolean; onToggle: (key: string, open: boolean) => void; onCopy: (s: string) => void }) {
+function Work({
+  it,
+  open: openProp,
+  onToggle,
+  onCopy,
+  onShow,
+  turnKey,
+}: {
+  it: Extract<Item, { kind: 'work' }>
+  open: boolean
+  onToggle: (key: string, open: boolean) => void
+  onCopy: (s: string) => void
+  onShow?: (key: string, path?: string) => void
+  turnKey?: string
+}) {
   const [workEl, setWorkEl] = useState<HTMLDivElement | null>(null)
   const seen = useSeen(workEl)
   const runbarShown = useContext(RunbarShown)
@@ -14231,6 +14326,8 @@ function Work({ it, open: openProp, onToggle, onCopy }: { it: Extract<Item, { ki
                   live={false}
                   statusMeta={isSolo ? soloMeta : undefined}
                   unfinishedState={entry.tool.done ? undefined : unfinishedStateOf(entry)}
+                  turnKey={turnKey}
+                  onOpenFileDiff={onShow && onShow !== noShow ? onShow : undefined}
                 />
               )
             }
@@ -14634,6 +14731,8 @@ function ToolRow({
   statusMeta,
   unfinishedState,
   hlQuery,
+  turnKey,
+  onOpenFileDiff,
 }: {
   tool: ConvoTool
   stepKey?: string
@@ -14643,9 +14742,12 @@ function ToolRow({
   statusMeta?: ToolRowStatusMeta
   unfinishedState?: ToolUnfinishedState
   hlQuery?: string
+  turnKey?: string
+  onOpenFileDiff?: (turnKey: string, path?: string) => void
 }) {
   const openSub = useContext(OpenSub)
   const subReadOnlyHint = useContext(SubReadOnlyHint)
+  const onDraft = useContext(OnDraftOf)
   const openAll = useContext(OpenAllOf)
   const wantFull = openAll >= 2
   // When storageKey is explicitly provided (including '' for unscoped missing-id
@@ -14792,8 +14894,22 @@ function ToolRow({
         : statusMeta?.kind === 'running'
           ? ' is-running'
           : ''
+  const editJumpPath = cat === 'edit' && !!d && !d.includes('\n') ? d : ''
+  const canJumpEditDiff =
+    !statusMeta &&
+    cat === 'edit' &&
+    Boolean((tool.add ?? 0) > 0 || (tool.del ?? 0) > 0) &&
+    Boolean(turnKey && editJumpPath && onOpenFileDiff)
+  const canDraftCmdFix =
+    !statusMeta &&
+    v === 'cmd' &&
+    !!tool.done &&
+    !!tool.error &&
+    !tool.rejected &&
+    !!onDraft
+  const hasHeadActs = canJumpEditDiff || canDraftCmdFix
   return (
-    <div className={'convo-step' + rowStateClass} data-tool={tool.id} data-step-key={stepKey}>
+    <div className={'convo-step' + rowStateClass + (hasHeadActs ? ' has-head-acts' : '')} data-tool={tool.id} data-step-key={stepKey}>
       <button
         type="button"
         className={'convo-step-head' + (statusMeta ? ' is-live' + (statusMeta.kind === 'waiting' ? ' is-asking' : '') : '')}
@@ -14831,7 +14947,7 @@ function ToolRow({
                 says it alone: "Run local server…" is not to be read after "Run". It is kept for the screen reader.) */}
             <span className={told ? 'sr-only' : 'convo-step-verb'}>{tool.stdin ? stdinSaid(tool.stdin).verb : toolVerbLabel(tool.name)}</span>
             <span ref={objRef} className={'convo-step-obj' + (obj.code ? ' is-code' : '')}>{v === 'cmd' && obj.code ? <Code text={obj.text} lang="bash" /> : obj.text}</span>
-            {cat === 'edit' && <LineCounts add={tool.add ?? 0} del={tool.del ?? 0} />}
+            {cat === 'edit' && !canJumpEditDiff && <LineCounts add={tool.add ?? 0} del={tool.del ?? 0} />}
             {tool.rejected ? (
               <span className="convo-rejected" data-tool-status="rejected">
                 <Ban size={13} aria-hidden="true" />
@@ -14856,6 +14972,41 @@ function ToolRow({
           </>
         )}
       </button>
+      {canJumpEditDiff && (
+        <button
+          type="button"
+          className="convo-lines-btn"
+          title={t('convo.jumpFileDiff', { path: editJumpPath })}
+          aria-label={t('convo.jumpFileDiff', { path: editJumpPath })}
+          onClick={(e) => {
+            e.stopPropagation()
+            onOpenFileDiff!(turnKey!, editJumpPath)
+          }}
+        >
+          <LineCounts add={tool.add ?? 0} del={tool.del ?? 0} />
+        </button>
+      )}
+      {canDraftCmdFix && (
+        <button
+          type="button"
+          className="link-btn convo-step-fix-btn"
+          title={t('convo.shell.draftFixTitle')}
+          onClick={(e) => {
+            e.stopPropagation()
+            const parsedCode = Number(code)
+            onDraft!(
+              buildFailureFixDraft({
+                cmd: d || tool.title || '',
+                exitCode: Number.isFinite(parsedCode) && parsedCode !== 0 ? parsedCode : 1,
+                stderr: result || undefined,
+              }),
+            )
+          }}
+        >
+          <Wrench size={12} aria-hidden="true" />
+          <span>{t('convo.shell.draftFix')}</span>
+        </button>
+      )}
       {isArtifact && (
         <ArtifactBanner
           path={artifactPath}

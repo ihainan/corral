@@ -121,6 +121,7 @@ export function Dock({
   start,
   ask,
   onInsert,
+  onQuoteSelection,
   acts,
   review,
   over,
@@ -144,6 +145,7 @@ export function Dock({
   start?: { against: ThreeScopeAgainst; base?: string; turnKey?: string; focusPath?: string; n: number }
   ask?: FilesAsk // (the Files tab asked for a file or a folder)
   onInsert: (path: string) => void // (a path put in the composer, from the Files tab)
+  onQuoteSelection?: (formattedQuote: string) => void
   acts?: ChangesActs
   review?: ChangesReviewSend
   over: boolean // (over the thread, not beside it)
@@ -267,7 +269,7 @@ export function Dock({
       {/* (Files kept once shown — its folder, an upload going — while another tab is: hidden, not gone.) */}
       {filesShown && (
         <div className="convo-tray-body" role="tabpanel" id={uid + 'panel-files'} aria-labelledby={uid + 'tab-files'} hidden={tab !== 'files'}>
-          <DockFiles key={of + ' ' + ident} of={of} mem={of + ' ' + ident} sid={sid} pane={pane} ask={ask} onInsert={onInsert} onUploadingChange={onUploadingChange} active={active && tab === 'files'} />
+          <DockFiles key={of + ' ' + ident} of={of} mem={of + ' ' + ident} sid={sid} pane={pane} ask={ask} onInsert={onInsert} onQuoteSelection={onQuoteSelection} onUploadingChange={onUploadingChange} active={active && tab === 'files'} />
         </div>
       )}
       <div className="convo-tray-body" role="tabpanel" id={tab === 'files' ? undefined : uid + 'panel-' + tab} aria-labelledby={tab === 'files' ? undefined : uid + 'tab-' + tab} hidden={tab === 'files'}>
@@ -374,6 +376,9 @@ function DockChanges({
   const [turnOpen, setTurnOpen] = useState<Record<string, boolean>>(() =>
     start?.focusPath ? { [start.focusPath]: true } : {},
   )
+  const turnBodyRef = useRef<HTMLDivElement>(null)
+  const [focusedTurnPath, setFocusedTurnPath] = useState<string | null>(null)
+  const lastTurnFocusRef = useRef<string>('')
 
   useEffect(() => {
     if (!start || !fresh(start)) return
@@ -387,6 +392,38 @@ function DockChanges({
       setTurnOpen((prev) => ({ ...prev, [start.focusPath!]: true }))
     }
   })
+
+  useEffect(() => {
+    if (scope !== 'turn' || !start?.focusPath || !turnEdits?.files.length) return
+    const token = `${start.n}\0${start.focusPath}`
+    if (lastTurnFocusRef.current === token) return
+    const normFocus = start.focusPath.replace(/\/+$/, '')
+    const hit =
+      turnEdits.files.find((f) => f.path === normFocus) ??
+      turnEdits.files.find((f) => normFocus.endsWith('/' + f.path) || f.path.endsWith('/' + normFocus))
+    if (!hit) return
+    lastTurnFocusRef.current = token
+    setTurnOpen((prev) => ({ ...prev, [hit.path]: true }))
+    setFocusedTurnPath(hit.path)
+    const raf = requestAnimationFrame(() => {
+      const box = turnBodyRef.current
+      if (!box) return
+      const sections = box.querySelectorAll<HTMLElement>('[data-diff-path]')
+      for (const sec of sections) {
+        if (sec.dataset.diffPath === hit.path) {
+          sec.scrollIntoView({ block: 'nearest' })
+          break
+        }
+      }
+    })
+    const timer = window.setTimeout(() => {
+      setFocusedTurnPath((cur) => (cur === hit.path ? null : cur))
+    }, 2400)
+    return () => {
+      cancelAnimationFrame(raf)
+      window.clearTimeout(timer)
+    }
+  }, [scope, start?.focusPath, start?.n, turnEdits])
 
   useEffect(() => {
     scopeKept.set(of, scope)
@@ -461,8 +498,15 @@ function DockChanges({
         </div>
       </div>
       {scope === 'turn' ? (
-        <div className={'gch term-vars ' + (isDark() ? 'dark' : 'light') + ' is-docked'}>
-          {!turnEdits || turnEdits.files.length === 0 ? (
+        <div ref={turnBodyRef} className={'gch term-vars ' + (isDark() ? 'dark' : 'light') + ' is-docked'}>
+          {turnEdits?.missingRequestedTurn ? (
+            <div className="gch-note gch-turn-missing">
+              <p>{t('gch.scopeTurnMissing')}</p>
+              <button type="button" className="btn" onClick={() => setScope('work')}>
+                {t('gch.switchToWork')}
+              </button>
+            </div>
+          ) : !turnEdits || turnEdits.files.length === 0 ? (
             <p className="gch-note">{t('gch.scopeTurnEmpty')}</p>
           ) : (
             <>
@@ -470,7 +514,11 @@ function DockChanges({
                 const isOpen = turnOpen[f.path] ?? (turnEdits.files.length <= 5)
                 const slash = f.path.lastIndexOf('/')
                 return (
-                  <section key={f.path} className="gch-file">
+                  <section
+                    key={f.path}
+                    className={'gch-file' + (focusedTurnPath === f.path ? ' is-focused-file' : '')}
+                    data-diff-path={f.path}
+                  >
                     <div className="gch-file-head">
                       <button
                         type="button"
@@ -519,7 +567,15 @@ function DockChanges({
           )}
         </div>
       ) : (
-        <ChangesBody c={c} base={shownBase} acts={acts} review={review} className="is-docked is-scoped" />
+        <ChangesBody
+          c={c}
+          base={shownBase}
+          acts={acts}
+          review={review}
+          focusPath={start?.focusPath}
+          focusNonce={start?.n}
+          className="is-docked is-scoped"
+        />
       )}
     </>
   )
@@ -534,6 +590,7 @@ function DockFiles({
   pane,
   ask,
   onInsert,
+  onQuoteSelection,
   onUploadingChange,
   active,
 }: {
@@ -543,6 +600,7 @@ function DockFiles({
   pane: string
   ask?: FilesAsk
   onInsert: (path: string) => void
+  onQuoteSelection?: (formattedQuote: string) => void
   onUploadingChange?: (count: number) => void
   active: boolean
 }) {
@@ -645,6 +703,7 @@ function DockFiles({
           docked
           onClose={back}
           onReveal={() => setView((v) => ({ start: null, reveal: v.file!.path, file: undefined, n: v.n + 1, asked: v.asked }))}
+          onQuoteSelection={onQuoteSelection}
         />
       )}
     </>

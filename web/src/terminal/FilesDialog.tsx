@@ -22,6 +22,7 @@ type Props = {
   insertTarget?: InsertTarget // where onInsert places the path (terminal vs message composer)
   onPath: (p: string) => void
   onInsert: (path: string) => void // puts a path into the terminal (or the composer)
+  onQuoteSelection?: (formattedQuote: string) => void
   onClose: () => void
 }
 
@@ -155,6 +156,7 @@ function FilesPanel({
   insertTarget = 'terminal',
   onPath,
   onInsert,
+  onQuoteSelection,
   onClose,
   docked,
   pane,
@@ -1445,7 +1447,7 @@ function FilesPanel({
           onClose={() => setViewing(null)}
         />
       )}
-      {reading && <TextPreview sid={sessionId} path={reading.path} size={reading.size} onClose={() => setReading(null)} />}
+      {reading && <TextPreview sid={sessionId} path={reading.path} size={reading.size} onClose={() => setReading(null)} onQuoteSelection={onQuoteSelection} />}
     </div>
   )
 }

@@ -46,23 +46,38 @@ export interface TurnDiffBundle {
   add: number
   del: number
   totalFiles: number
+  missingRequestedTurn?: boolean
 }
 
 // Extracts ALL files modified in the requested turn (or the latest turn with
-// edits if preferredTurnKey is omitted). Never truncates to top-3; returns null
-// when the conversation has no turn edits so cross-session switches reset cleanly.
+// edits if preferredTurnKey is omitted). Never truncates to top-3; when a
+// non-empty preferredTurnKey is explicitly requested but absent from items,
+// returns a `missingRequestedTurn: true` bundle instead of silently falling
+// back to a different turn's edits.
 export function extractAllTurnEdits(
   items: readonly TurnDiffItemLike[] | null | undefined,
   preferredTurnKey?: string | null,
 ): TurnDiffBundle | null {
-  if (!items || items.length === 0) return null
-  let hit: TurnDiffItemLike | undefined
-  if (preferredTurnKey) {
-    hit = items.find(
-      (it) => (it.kind === 'answer' || it.kind === 'turnFooter') && it.key === preferredTurnKey && !!it.edits && it.edits.files.length > 0,
-    )
+  const wantedKey = typeof preferredTurnKey === 'string' && preferredTurnKey.length > 0 ? preferredTurnKey : ''
+  if (!items || items.length === 0) {
+    return wantedKey ? { turnKey: wantedKey, files: [], add: 0, del: 0, totalFiles: 0, missingRequestedTurn: true } : null
   }
-  if (!hit) {
+  let hit: TurnDiffItemLike | undefined
+  if (wantedKey) {
+    hit = items.find(
+      (it) => (it.kind === 'answer' || it.kind === 'turnFooter') && it.key === wantedKey && !!it.edits && it.edits.files.length > 0,
+    )
+    if (!hit) {
+      return {
+        turnKey: wantedKey,
+        files: [],
+        add: 0,
+        del: 0,
+        totalFiles: 0,
+        missingRequestedTurn: true,
+      }
+    }
+  } else {
     for (let i = items.length - 1; i >= 0; i--) {
       const it = items[i]
       if ((it.kind === 'answer' || it.kind === 'turnFooter') && it.edits && it.edits.files.length > 0) {

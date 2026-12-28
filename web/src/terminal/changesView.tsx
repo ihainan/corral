@@ -9,10 +9,10 @@
 // the host's cap left out is read alone on asking.
 import { useEffectOnChange } from '../shown'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronRight, Eye, FolderOpen, GitCompareArrows, MessageSquare, MessageSquarePlus, Pencil, RotateCw, Send, Trash2 } from 'lucide-react'
+import { ChevronDown, ChevronRight, Eye, FolderOpen, GitCompareArrows, MessageSquare, MessageSquarePlus, Pencil, Plus, RotateCw, Send, TextCursorInput, Trash2, Users } from 'lucide-react'
 import { api, ApiError } from '../api'
 import { t, type I18nKey, getLang } from '../i18n'
-import { Dialog, DialogHead, HeadTool, useMedia } from '../components/ui'
+import { Dialog, DialogHead, HeadTool, Menu, useMedia, type MenuItem } from '../components/ui'
 import { isDark, usePrefs } from '../prefs'
 import type { ConvoHunk } from './conversation'
 import type { ConversationSendOutcome } from './conversationSend'
@@ -34,8 +34,18 @@ import {
 
 export type ChangesAgainst = 'work' | 'base'
 
+export interface ReviewPeerTarget {
+  key: string
+  title: string
+  program?: string
+  onDeliver: (text: string) => Promise<ConversationSendOutcome>
+}
+
 export interface ChangesReviewSend {
   onSend: (text: string) => Promise<ConversationSendOutcome>
+  onInsertDraft?: (text: string) => void
+  sameDirPeers?: readonly ReviewPeerTarget[]
+  onNewReviewAgent?: (text: string) => void
   disabledReason?: string | null
   sending?: boolean
 }
@@ -374,12 +384,16 @@ export function ChangesBody({
   base,
   acts,
   review,
+  focusPath,
+  focusNonce,
   className = '',
 }: {
   c: ChangesState
   base?: string
   acts?: ChangesActs
   review?: ChangesReviewSend
+  focusPath?: string
+  focusNonce?: number
   className?: string
 }) {
   const { sid, pane, against, setAgainst, read, error, folded, alone, put, files, foldAtFirst, loadAlone, add, del, full } = c
@@ -387,6 +401,9 @@ export function ChangesBody({
   const shownBase = base ?? read?.base // (the dock's: known from the card's git, or from a reading against it)
   // Phone & tablet (< 1024px or coarse pointer) tap a row to reveal the Comment button rather than relying on hover.
   const compactTouch = useMedia('(pointer: coarse), (max-width: 1023px)')
+  const rootRef = useRef<HTMLDivElement>(null)
+  const [focusedFilePath, setFocusedFilePath] = useState<string | null>(null)
+  const lastFocusHandledRef = useRef<string>('')
 
   const scope = useMemo(() => ({ sid, pane, against }), [sid, pane, against])
   const scopeKey = reviewCommentScopeKey(scope)
@@ -397,7 +414,9 @@ export function ChangesBody({
   const [previewOpen, setPreviewOpen] = useState(false)
   const [previewText, setPreviewText] = useState('')
   const [previewError, setPreviewError] = useState('')
+  const [inlineError, setInlineError] = useState('')
   const [sendingReview, setSendingReview] = useState(false)
+  const previewSentIdsRef = useRef<Set<string>>(new Set())
 
   // Reload persisted comments when session, pane, or work/base scope changes.
   useEffect(() => {
@@ -407,7 +426,41 @@ export function ChangesBody({
     setDraftText('')
     setPreviewOpen(false)
     setPreviewError('')
+    setInlineError('')
   }, [scope])
+
+  // Auto-expand and scroll to requested file path (exact or suffix match against repo-relative path).
+  useEffect(() => {
+    if (!focusPath || !files.length) return
+    const token = `${focusNonce ?? 0}\0${focusPath}`
+    if (lastFocusHandledRef.current === token) return
+    const normFocus = focusPath.replace(/\/+$/, '')
+    const hit =
+      files.find((f) => f.path === normFocus) ??
+      files.find((f) => normFocus.endsWith('/' + f.path) || f.path.endsWith('/' + normFocus))
+    if (!hit) return
+    lastFocusHandledRef.current = token
+    put(setFolded, hit.path, false)
+    setFocusedFilePath(hit.path)
+    const raf = requestAnimationFrame(() => {
+      const container = rootRef.current
+      if (!container) return
+      const sections = container.querySelectorAll<HTMLElement>('[data-diff-path]')
+      for (const sec of sections) {
+        if (sec.dataset.diffPath === hit.path) {
+          sec.scrollIntoView({ block: 'nearest' })
+          break
+        }
+      }
+    })
+    const timer = window.setTimeout(() => {
+      setFocusedFilePath((cur) => (cur === hit.path ? null : cur))
+    }, 2400)
+    return () => {
+      cancelAnimationFrame(raf)
+      window.clearTimeout(timer)
+    }
+  }, [focusPath, focusNonce, files]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Stay synchronized across Dialog and Dock views showing the same scope.
   useEffect(() => {
@@ -490,14 +543,135 @@ export function ChangesBody({
     if (selectedLineId === id) setSelectedLineId(null)
   }
 
-  const openPreview = () => {
+  const clearSentSnapshot = (sentIds: ReadonlySet<string>) => {
+    const remaining = reviewCommentStore.removeIds(scope, sentIds)
+    setComments(remaining)
+    if (editing && sentIds.has(editing.id)) {
+      setEditing(null)
+      setDraftText('')
+    }
+    if (selectedLineId && sentIds.has(selectedLineId)) {
+      setSelectedLineId(null)
+    }
+  }
+
+  const formatCurrentSnapshot = () => {
+    const sentIds = new Set(comments.map((item) => item.id))
     const formatted = formatReviewCommentsMessage(
       comments,
       files.map((f) => f.path),
     )
+    return { sentIds, formatted, tooLong: utf8ByteLength(formatted) > MAX_SEND_TEXT }
+  }
+
+  const openPreview = () => {
+    const { sentIds, formatted } = formatCurrentSnapshot()
+    previewSentIdsRef.current = sentIds
     setPreviewText(formatted)
     setPreviewError('')
+    setInlineError('')
     setPreviewOpen(true)
+  }
+
+  const handleDirectSend = async () => {
+    if (!review || sendingReview || review.sending) return
+    const { sentIds, formatted, tooLong } = formatCurrentSnapshot()
+    if (!formatted.trim()) return
+    if (staleCount > 0 || tooLong || review.disabledReason) {
+      openPreview()
+      return
+    }
+    setSendingReview(true)
+    setInlineError('')
+    try {
+      const outcome = await review.onSend(formatted)
+      if (outcome.ok) {
+        clearSentSnapshot(sentIds)
+      } else {
+        setInlineError(outcome.error || t('gch.review.sendFailed'))
+      }
+    } catch {
+      setInlineError(t('gch.review.sendFailed'))
+    } finally {
+      setSendingReview(false)
+    }
+  }
+
+  const handleInsertDraft = () => {
+    if (!review?.onInsertDraft) return
+    const { sentIds, formatted } = formatCurrentSnapshot()
+    if (!formatted.trim()) return
+    setInlineError('')
+    review.onInsertDraft(formatted)
+    clearSentSnapshot(sentIds)
+  }
+
+  const handleDeliverToPeer = async (peer: ReviewPeerTarget) => {
+    if (sendingReview || review?.sending) return
+    const { sentIds, formatted, tooLong } = formatCurrentSnapshot()
+    if (!formatted.trim()) return
+    if (tooLong) {
+      setInlineError(t('convo.err.textTooLong'))
+      return
+    }
+    setSendingReview(true)
+    setInlineError('')
+    try {
+      const outcome = await peer.onDeliver(formatted)
+      if (outcome.ok) {
+        clearSentSnapshot(sentIds)
+      } else {
+        setInlineError(outcome.error || t('gch.review.sendFailed'))
+      }
+    } catch {
+      setInlineError(t('gch.review.sendFailed'))
+    } finally {
+      setSendingReview(false)
+    }
+  }
+
+  const handleNewReviewAgent = () => {
+    if (!review?.onNewReviewAgent) return
+    const { sentIds, formatted } = formatCurrentSnapshot()
+    if (!formatted.trim()) return
+    setInlineError('')
+    review.onNewReviewAgent(formatted)
+    clearSentSnapshot(sentIds)
+  }
+
+  const buildRouteMenuItems = (): MenuItem[] => {
+    const out: MenuItem[] = [
+      {
+        label: t('gch.review.editBeforeSend'),
+        icon: <Pencil size={14} aria-hidden="true" />,
+        onSelect: openPreview,
+      },
+    ]
+    if (review?.onInsertDraft) {
+      out.push({
+        label: t('gch.review.insertDraft'),
+        icon: <TextCursorInput size={14} aria-hidden="true" />,
+        onSelect: handleInsertDraft,
+      })
+    }
+    const peers = review?.sameDirPeers ?? []
+    peers.forEach((peer, idx) => {
+      out.push({
+        label: t('gch.review.sendToPeer', { title: peer.title }),
+        icon: <Users size={14} aria-hidden="true" />,
+        separator: idx === 0,
+        onSelect: () => void handleDeliverToPeer(peer),
+      })
+    })
+    if (review?.onNewReviewAgent) {
+      out.push({
+        label: t('gch.review.newReviewAgent'),
+        icon: <Plus size={14} aria-hidden="true" />,
+        separator: true,
+        onSelect: handleNewReviewAgent,
+      })
+    }
+    return out
   }
 
   const previewBytes = useMemo(() => utf8ByteLength(previewText), [previewText])
@@ -505,16 +679,15 @@ export function ChangesBody({
 
   const confirmSendReview = async () => {
     if (!review || sendingReview || !previewText.trim() || previewTooLong) return
+    const sentIds = previewSentIdsRef.current.size > 0
+      ? new Set(previewSentIdsRef.current)
+      : new Set(comments.map((item) => item.id))
     setSendingReview(true)
     setPreviewError('')
     try {
       const outcome = await review.onSend(previewText)
       if (outcome.ok) {
-        reviewCommentStore.clear(scope)
-        setComments([])
-        setSelectedLineId(null)
-        setEditing(null)
-        setDraftText('')
+        clearSentSnapshot(sentIds)
         setPreviewOpen(false)
       } else {
         setPreviewError(outcome.error)
@@ -572,7 +745,7 @@ export function ChangesBody({
   }
 
   return (
-    <div className={'gch term-vars ' + (isDark() ? 'dark' : 'light') + (className ? ' ' + className : '')}>
+    <div ref={rootRef} className={'gch term-vars ' + (isDark() ? 'dark' : 'light') + (className ? ' ' + className : '')}>
       <div className="gch-bar">
         {shownBase ? (
           <div className="gch-tabs" role="tablist" aria-label={t('gch.title')}>
@@ -589,21 +762,47 @@ export function ChangesBody({
       </div>
       {comments.length > 0 && (
         <div className="gch-review-bar" role="region" aria-label={t('gch.review.send')}>
-          <div className="gch-review-meta">
-            <MessageSquare size={15} aria-hidden="true" />
-            <span className="gch-review-count">{t('gch.review.pendingCount', { n: comments.length })}</span>
-            {staleCount > 0 && <span className="gch-cmt-stale-tag">{t('gch.review.staleCount', { n: staleCount })}</span>}
+          <div className="gch-review-bar-row">
+            <div className="gch-review-meta">
+              <MessageSquare size={15} aria-hidden="true" />
+              <span className="gch-review-count">{t('gch.review.pendingCount', { n: comments.length })}</span>
+              {staleCount > 0 && <span className="gch-cmt-stale-tag">{t('gch.review.staleCount', { n: staleCount })}</span>}
+            </div>
+            {review && (
+              <div className="gch-review-split">
+                <button
+                  type="button"
+                  className="btn btn-primary gch-review-send-btn"
+                  disabled={sendingReview || !!review.sending}
+                  onClick={() => void handleDirectSend()}
+                >
+                  <Send size={13} aria-hidden="true" />
+                  <span>{sendingReview ? t('gch.review.sending') : t('gch.review.sendN', { n: comments.length })}</span>
+                </button>
+                <Menu
+                  label={t('gch.review.routeMenuAria')}
+                  items={buildRouteMenuItems}
+                  button={(open, toggle) => (
+                    <button
+                      type="button"
+                      className={'btn btn-primary gch-review-more-btn' + (open ? ' is-open' : '')}
+                      disabled={sendingReview || !!review.sending}
+                      aria-label={t('gch.review.routeMenuAria')}
+                      aria-haspopup="menu"
+                      aria-expanded={open}
+                      onClick={toggle}
+                    >
+                      <ChevronDown size={13} aria-hidden="true" />
+                    </button>
+                  )}
+                />
+              </div>
+            )}
           </div>
-          {review && (
-            <button
-              type="button"
-              className="btn btn-primary gch-review-send-btn"
-              disabled={sendingReview || !!review.sending}
-              onClick={openPreview}
-            >
-              <Send size={14} aria-hidden="true" />
-              <span>{t('gch.review.send')}</span>
-            </button>
+          {inlineError && (
+            <p className="gch-review-inline-err" role="alert">
+              {inlineError}
+            </p>
           )}
         </div>
       )}
@@ -639,7 +838,12 @@ export function ChangesBody({
                   )
                 : []
             return (
-              <section key={f.path} className="gch-file" data-status={f.status}>
+              <section
+                key={f.path}
+                className={'gch-file' + (focusedFilePath === f.path ? ' is-focused-file' : '')}
+                data-diff-path={f.path}
+                data-status={f.status}
+              >
                 <div className="gch-file-head">
                   <button type="button" className="gch-file-btn" aria-expanded={open} onClick={() => put(setFolded, f.path, open)} title={f.from ? f.from + ' → ' + f.path : f.path}>
                     <ChevronRight size={14} className="gch-chev" aria-hidden="true" />

@@ -2339,6 +2339,48 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-work-body { display: flex; flex-direction: column; gap: 2px; padding: 4px 0 2px 24px; }
 .convo-work-body.is-solo { padding: 0; }
 .convo-step { display: flex; flex-direction: column; min-width: 0; }
+.convo-step.has-head-acts { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px; }
+.convo-step.has-head-acts > .convo-step-head { flex: 1 1 0; min-width: 0; width: auto; }
+.convo-step.has-head-acts > .convo-step-body,
+.convo-step.has-head-acts > .convo-artifact-banner,
+.convo-step.has-head-acts > .swarm-card { flex: 1 0 100%; width: 100%; }
+.convo-lines-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border: 1px solid var(--term-line);
+  border-radius: 999px;
+  background: var(--term-chrome);
+  cursor: pointer;
+}
+.convo-lines-btn:hover {
+  background: var(--term-accent-soft);
+  border-color: color-mix(in srgb, var(--term-accent-text) 35%, var(--term-line));
+}
+.convo-lines-btn:focus-visible {
+  outline: 2px solid var(--term-accent-text);
+  outline-offset: 1px;
+}
+.convo-step-fix-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: var(--r-xs);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--term-accent-text);
+  white-space: nowrap;
+}
+.convo-step-fix-btn:hover {
+  background: var(--term-accent-soft);
+}
+@media (pointer: coarse) {
+  .convo-lines-btn,
+  .convo-step-fix-btn { min-height: 36px; padding: 4px 8px; }
+}
 .convo-step-head { width: 100%; }
 /* (The verb: of the line's words, not a column of its own down the run — regular, inheriting hover.) */
 .convo-step-verb { flex: none; color: inherit; }
@@ -2511,7 +2553,18 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .gch-hint { margin: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); }
 .gch-note { display: flex; flex-direction: column; align-items: center; gap: 12px; margin: 0; padding: 24px 0; text-align: center; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-2); }
 .gch-note p { margin: 0; }
-.gch-file { flex: none; border: 1px solid var(--term-line); border-radius: var(--r-lg); overflow: clip; }
+.gch-file { flex: none; border: 1px solid var(--term-line); border-radius: var(--r-lg); overflow: clip; transition: border-color 0.2s var(--ease), box-shadow 0.2s var(--ease); }
+.gch-file.is-focused-file {
+  border-color: var(--term-accent-text);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--term-accent-text) 22%, transparent);
+}
+.gch-turn-missing {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+.gch-turn-missing > p { margin: 0; }
 .gch-file-head { position: sticky; top: -12px; /* (the box's padding above: stuck at its very edge, no line showing over it) */ z-index: 1; display: flex; align-items: center; background: var(--term-chrome); }
 .gch-file-head:not(:last-child) { border-bottom: 1px solid var(--term-line); }
 .gch-file-btn { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 8px 12px; border: 0; background: none; color: var(--term-fg); font: inherit; font-size: var(--fs-sub); line-height: var(--lh-sub); text-align: left; cursor: pointer; }
@@ -7122,7 +7175,62 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   .composer-blocked-act { position: relative; min-height: 32px; }
   .composer-blocked-act::after { content: ''; position: absolute; inset: -6px -4px; }
 }
-.convo-shell-code { margin: 4px 0 0; font-size: var(--fs-sub); line-height: var(--lh-sub); }
+.convo-shell-code { margin: 4px 0 0; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
+.convo-shell-fix-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: var(--r-xs);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--term-accent-text);
+}
+.convo-shell-fix-btn:hover { background: var(--term-accent-soft); }
+@media (pointer: coarse) {
+  .convo-shell-fix-btn { min-height: 36px; padding: 4px 8px; }
+}
+.convo-user-text.is-review-card { white-space: normal; }
+.convo-review-card { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.convo-review-card-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.convo-review-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+  font-weight: 500;
+  color: var(--term-fg);
+}
+.convo-review-card-title > svg { flex: none; color: var(--term-accent-text); }
+.convo-review-card-toggle { flex: none; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-accent-text); }
+.convo-review-card-files { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.convo-review-file-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 8px;
+  border: 1px solid var(--term-line);
+  border-radius: 999px;
+  background: var(--term-bg);
+  color: var(--term-fg-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.convo-review-card-body {
+  padding-top: 8px;
+  border-top: 1px solid var(--term-line);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--term-fg-2);
+}
 
 /* Voice dictation: mic button in composer toolbar, status bar above composer box,
    and first-use org notice dialog. Uses existing theme variables without loud blocks. */
@@ -7356,13 +7464,31 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   .convo-hunk-line.is-reviewable { cursor: pointer; }
 }
 .gch-review-bar {
-  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px;
-  padding: 8px 12px; border: 1px solid var(--term-line); border-radius: var(--r);
-  background: var(--term-accent-soft); color: var(--term-fg);
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 8px 10px; border: 1px solid var(--term-line); border-radius: var(--r);
+  background: var(--term-accent-soft); color: var(--term-fg); min-width: 0;
 }
-.gch-review-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500; color: var(--term-accent-text); }
+.gch-review-bar-row {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; min-width: 0;
+}
+.gch-review-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500; color: var(--term-accent-text); }
 .gch-review-count { min-width: 0; }
-.gch-review-send-btn { flex: none; display: inline-flex; align-items: center; gap: 6px; }
+.gch-review-split { flex: none; display: inline-flex; align-items: stretch; max-width: 100%; }
+.gch-review-send-btn {
+  flex: none; display: inline-flex; align-items: center; gap: 6px;
+  border-top-right-radius: 0; border-bottom-right-radius: 0;
+}
+.gch-review-more-btn {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  padding: 0 8px; border-top-left-radius: 0; border-bottom-left-radius: 0;
+  border-left: 1px solid color-mix(in srgb, var(--term-bg) 24%, transparent);
+}
+.gch-review-inline-err {
+  margin: 0; padding: 6px 8px; border-radius: var(--r-xs);
+  background: color-mix(in srgb, var(--term-danger-text) 12%, var(--term-bg));
+  color: var(--term-danger-text);
+  font-size: var(--fs-note); line-height: var(--lh-note); overflow-wrap: anywhere;
+}
 .gch-file-cmts {
   flex: none; display: inline-flex; align-items: center; gap: 4px;
   padding: 1px 6px; border-radius: 999px;
@@ -7481,8 +7607,9 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 .broadcast-result-reason { margin: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--danger); overflow-wrap: anywhere; }
 .broadcast-result.is-skipped .broadcast-result-reason, .broadcast-result.is-uncertain .broadcast-result-reason { color: var(--warn-text, var(--warn)); }
 @media (max-width: 520px) {
-  .gch-review-bar { flex-direction: column; align-items: stretch; }
-  .gch-review-send-btn { justify-content: center; }
+  .gch-review-bar-row { flex-direction: column; align-items: stretch; }
+  .gch-review-split { width: 100%; }
+  .gch-review-send-btn { flex: 1 1 auto; justify-content: center; }
   .broadcast-row { flex-wrap: wrap; min-height: 44px; }
   .broadcast-tag { max-width: 100%; }
   .broadcast-result-main { flex-wrap: wrap; }

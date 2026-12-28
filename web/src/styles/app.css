@@ -2133,8 +2133,19 @@ details.adv > .form { margin-top: 16px; }
   .text-preview-docked .dlg-tools { order: 3; flex: 1 0 100%; justify-content: flex-end; flex-wrap: wrap; margin-top: -4px; }
 }
 .text-preview-mode { flex: none; gap: 6px; }
+.text-preview-quote-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  white-space: nowrap;
+}
 @media (max-width: 520px), (pointer: coarse) {
   .text-preview-mode { min-height: 44px; min-width: 44px; }
+  .text-preview-quote-btn { min-height: 44px; min-width: 44px; }
 }
 .text-preview { position: relative; flex: 1 1 auto; min-height: 160px; overflow: auto; overflow-anchor: none; overscroll-behavior: contain; background: var(--term-bg); color: var(--term-fg); border-top: 1px solid var(--line); }
 .text-preview.is-html-preview { display: flex; flex-direction: column; overflow: hidden; min-width: 0; }

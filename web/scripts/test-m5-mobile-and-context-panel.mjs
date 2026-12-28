@@ -16,6 +16,7 @@ const lease = await loadTs('../src/terminal/paneLeasePolicy.ts')
 const paneWsMsg = await loadTs('../src/terminal/paneWsMsg.ts')
 const mobile = await loadTs('../src/terminal/mobileRoundTripPolicy.ts')
 const diffPol = await loadTs('../src/terminal/threeScopeDiffPolicy.ts')
+const shellCard = await loadTs('../src/terminal/shellCard.ts')
 
 // ============================================================================
 // 1. 5-state x 3-action PaneTerminal lease matrix + auto-reply & replaced guard
@@ -217,6 +218,22 @@ const diffPol = await loadTs('../src/terminal/threeScopeDiffPolicy.ts')
   const specific = diffPol.extractAllTurnEdits(items, 'turn-1')
   assert.equal(specific.turnKey, 'turn-1')
   assert.equal(specific.files.length, 2)
+  assert.ok(!specific.missingRequestedTurn)
+
+  // Batch 2 / Change 05: Explicit non-empty preferredTurnKey that is absent MUST NOT
+  // silently fall back to another turn's edits — returns missingRequestedTurn: true!
+  const missingTurn = diffPol.extractAllTurnEdits(items, 'turn-old-evicted')
+  assert.deepEqual(missingTurn, {
+    turnKey: 'turn-old-evicted',
+    files: [],
+    add: 0,
+    del: 0,
+    totalFiles: 0,
+    missingRequestedTurn: true,
+  })
+  const missingOnEmpty = diffPol.extractAllTurnEdits([], 'turn-old-evicted')
+  assert.equal(missingOnEmpty.missingRequestedTurn, true)
+  assert.equal(missingOnEmpty.files.length, 0)
 
   // Switching to a conversation with no turn edits resets cleanly to null (no bleed).
   assert.equal(diffPol.extractAllTurnEdits([{ kind: 'answer', key: 'empty-turn' }]), null)
@@ -307,6 +324,60 @@ const diffPol = await loadTs('../src/terminal/threeScopeDiffPolicy.ts')
     false,
     'AdHocTerminalDialog.tsx must be removed',
   )
+
+  // Batch 2 / Change 05 & 06 static wiring checks
+  assert.match(dockSrc, /gch\.scopeTurnMissing/, 'dock.tsx must display missing turn snapshot notice')
+  assert.match(dockSrc, /data-diff-path/, 'dock.tsx must bind data-diff-path on turn diff file sections')
+  assert.match(dockSrc, /onQuoteSelection/, 'dock.tsx must forward onQuoteSelection to DockFiles/TextPreview')
+  assert.match(convoSrc, /convo-review-card/, 'Conversation.tsx must render semantic collapsible review card')
+  assert.match(convoSrc, /convo-lines-btn/, 'Conversation.tsx must render clickable +add -del diff jump button')
+  assert.match(convoSrc, /buildFailureFixDraft/, 'Conversation.tsx must wire failure fix draft helper')
+}
+
+// ============================================================================
+// 5. Batch 2 / Change 06: buildFailureFixDraft truncation & secret masking
+// ============================================================================
+{
+  const secretCmd = 'API_KEY=supersecretvalue123 curl -H "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456" https://user:myPass99@api.example.com/v1'
+  const repeatedLines = [
+    'init step ok',
+    'sk-proj-1234567890abcdefghijklmnop failed',
+    'TOKEN=ghp_12345678901234567890123456',
+    'DB_PASSWORD="TopSecretPassword!"',
+    ...Array.from({ length: 40 }, (_, i) => `log line ${i + 1}`),
+    'same warning line',
+    'same warning line',
+    'same warning line',
+    'same warning line',
+    'FATAL: exit status 2',
+  ].join('\n')
+
+  const draft = shellCard.buildFailureFixDraft({
+    cmd: secretCmd,
+    exitCode: 2,
+    stderr: repeatedLines,
+  })
+  assert.ok(draft.includes('退出码 2'), 'draft must include exit code')
+  assert.ok(!draft.includes('supersecretvalue123'), 'API_KEY value must be masked')
+  assert.ok(!draft.includes('eyJhbGciOiJIUzI1NiJ9'), 'Bearer token must be masked')
+  assert.ok(!draft.includes('myPass99'), 'URL basic-auth password must be masked')
+  assert.ok(!draft.includes('sk-proj-1234567890abcdefghijklmnop'), 'sk- token must be masked')
+  assert.ok(!draft.includes('TopSecretPassword'), 'PASSWORD value must be masked')
+  assert.ok(draft.includes('Bearer ***'), 'Bearer token shape preserved as Bearer ***')
+  assert.ok(draft.includes('API_KEY=***'), 'API_KEY shape preserved as API_KEY=***')
+  assert.ok(draft.includes('repeated 3 more times'), 'consecutive duplicate lines collapsed')
+  assert.ok(draft.includes('FATAL: exit status 2'), 'final error tail preserved')
+  assert.ok(draft.includes('已截断'), 'over-limit output must note truncation')
+
+  // Direct secret masking check for sk- and AKIA shapes
+  const masked = shellCard.maskFailureSecrets('key=sk-ant-1234567890abcdef1234 aws=AKIAIOSFODNN7EXAMPLE')
+  assert.equal(masked, 'key=sk-*** aws=AKIA***')
+
+  // Character-cap check (~1800 chars) on very long lines
+  const hugeLine = 'E'.repeat(3000)
+  const capped = shellCard.buildFailureFixDraft({ cmd: 'npm test', exitCode: 1, stderr: hugeLine })
+  assert.ok(capped.includes('已截断'), 'over-1800-char output must note truncation')
+  assert.ok(capped.length < 2200, `draft length must stay bounded, got ${capped.length}`)
 }
 
 console.log('m5 mobile & context panel tests: ok')
