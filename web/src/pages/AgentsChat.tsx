@@ -355,6 +355,28 @@ function seenIfNone(v: { sid: string; pane: string; round: number; session: stri
 const ESC_HELD = '[aria-modal="true"], [role="menu"], [role="dialog"], .convo-search, .convo-sub-body'
 // What is left without the "/" the commands button put in, or null when a word has been typed on to it.
 const unslash = (s: string) => (s === '/' ? '' : s.startsWith('/ ') ? s.slice(2) : null)
+// Migrate unsent composer drafts when an agent key upgrades in place (e.g.
+// pre-summary tmux `host|tmux||name:foo|%1` -> `host|tmux|sock#pid|$0|%1`, or
+// pane-less -> concrete pane adoption), preserving both base and pane-bound keys.
+const migrateAgentDraftKeys = (oldKey: string, newKey: string, pane?: string) => {
+  if (!oldKey || !newKey || oldKey === newKey) return
+  const oldBase = 'agents ' + oldKey
+  const newBase = 'agents ' + newKey
+  const oldPane = pane ? oldBase + ' ' + pane : ''
+  const newPane = pane ? newBase + ' ' + pane : ''
+  if (oldPane && newPane) {
+    const paneDraft = getDraft(oldPane)
+    if (paneDraft && !getDraft(newPane)) {
+      keepDraft(newPane, paneDraft)
+      keepDraft(oldPane, '')
+    }
+  }
+  const baseDraft = getDraft(oldBase)
+  if (baseDraft && !getDraft(newBase) && (!newPane || !getDraft(newPane))) {
+    keepDraft(newBase, baseDraft)
+    keepDraft(oldBase, '')
+  }
+}
 // One empty list for every chat with nothing sent yet: a fresh [] at each
 // render would make the composer's history rebuild on every key.
 const NO_SENT: Sent[] = []
@@ -1437,8 +1459,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       (instFromKey(f.key, exitedAgentsOn) ?? '') === (entryInst(cur, exitedAgentsOn) ?? '') &&
       adoptsTab({ s: f.s, pane: f.pane, key: f.key }, { s: cur.s.id, pane: cur.pane, key: cur.key }, !!findAgentInWorkspace(ws, cur.key))
     ) {
+      migrateAgentDraftKeys(f.key, cur.key, cur.pane ?? f.pane)
       const adopted = mapWorkspaceTabs(ws, (x) => (x.id === f.id ? { ...x, key: cur.key, s: cur.s.id, pane: cur.pane } : x))
       if (adopted.changed) putWorkspace(adopted.state)
+      if (shownKey.current === f.key) shownKey.current = cur.key
+      if (pickKey.current?.key === f.key) pickKey.current = { ...pickKey.current, key: cur.key, pane: cur.pane ?? pickKey.current.pane }
       return
     }
     const res = openAgentInWorkspace(ws, { key: cur.key, s: cur.s.id, pane: cur.pane }, 'preview', newTabId)
@@ -1712,10 +1737,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     let nextWs = workspaceRef.current
     let wsChanged = false
     for (const tab of flattenWorkspaceTabs(nextWs)) {
-      if (tab.pane) continue
       const s = byId.get(tab.s)
-      if (!s || !isEarlierTmuxKeyForSession(tab.key, s)) continue
-      const nextKey = tmuxKey(s)
+      if (!s || !isEarlierTmuxKeyForSession(tab.key, s, tab.pane)) continue
+      const nextKey = tab.pane ? agentKey(s, tab.pane) : tmuxKey(s)
+      if (nextKey === tab.key) continue
+      migrateAgentDraftKeys(tab.key, nextKey, tab.pane)
       const mig = migrateWorkspaceKey(nextWs, tab.key, nextKey)
       if (mig.changed) {
         nextWs = mig.state
@@ -2142,20 +2168,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       })
       for (const { item, entry: e } of matched) {
         if (e.key !== item.key) {
-          const oldBase = 'agents ' + item.key
-          const oldPane = e.pane ? oldBase + ' ' + e.pane : ''
-          const newBase = 'agents ' + e.key
-          const newPane = e.pane ? newBase + ' ' + e.pane : ''
-          const carried = getDraft(oldBase) || (oldPane ? getDraft(oldPane) : '')
-          if (carried && !getDraft(newBase) && (!newPane || !getDraft(newPane))) {
-            keepDraft(newBase, carried)
-            if (getDraft(oldBase)) keepDraft(oldBase, '')
-            if (oldPane && getDraft(oldPane)) keepDraft(oldPane, '')
+          migrateAgentDraftKeys(item.key, e.key, e.pane ?? (item.pane || undefined))
+          const mig = migrateWorkspaceKey(workspaceRef.current, item.key, e.key)
+          if (mig.changed) {
+            const synced = mapWorkspaceTabs(mig.state, (tab) =>
+              tab.key === e.key && (tab.s !== e.s.id || (tab.pane ?? '') !== (e.pane ?? ''))
+                ? { ...tab, s: e.s.id, pane: e.pane }
+                : tab,
+            )
+            putWorkspace(synced.changed ? synced.state : mig.state)
           }
-          const upgraded = mapWorkspaceTabs(workspaceRef.current, (tab) =>
-            tab.key === item.key ? { ...tab, key: e.key, s: e.s.id, pane: e.pane } : tab,
-          )
-          if (upgraded.changed) putWorkspace(upgraded.state)
         }
         const autoFocus =
           !item.tabClosed &&
@@ -7424,6 +7446,21 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   // empty <-> non-empty boolean needed for askHides / stop placement.
   const baseKey = 'agents ' + cur.key
   const draftKey = baseKey + (!herdr && convo.bind ? ' ' + convo.bind.pane : '')
+  // Migrate any initial launch draft stored under `baseKey` (before `convo.bind`
+  // resolved or written by an arriving/key-upgrade effect) into the bound pane's
+  // `draftKey` so tmux standalone and `in_session` prompts never vanish.
+  useLayoutEffect(() => {
+    if (draftKey === baseKey) return
+    const migrate = () => {
+      const carried = getDraft(baseKey)
+      if (carried && !getDraft(draftKey)) {
+        keepDraft(draftKey, carried)
+        keepDraft(baseKey, '')
+      }
+    }
+    migrate()
+    return subscribeDraftKey(baseKey, migrate)
+  }, [baseKey, draftKey])
   // (The box in front: what another agent's send puts back is not shown over this one's.)
   const draftKeyNow = useRef(draftKey)
   draftKeyNow.current = draftKey

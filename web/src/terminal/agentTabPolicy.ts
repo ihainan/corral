@@ -1065,14 +1065,95 @@ export function migrateWorkspaceKey<T extends AgentTabLike>(
   newKey: string,
 ): { state: AgentWorkspaceState<T>; changed: boolean } {
   if (!oldKey || !newKey || oldKey === newKey) return { state, changed: false }
+  const existingNew = findAgentInWorkspace(state, newKey)
+  if (!existingNew) {
+    let changed = false
+    const nextGroups = state.groups.map((g) => {
+      const res = migrateAgentTabsKey(g.tabs, oldKey, newKey)
+      if (!res.changed) return g
+      changed = true
+      return { ...g, tabs: res.tabs }
+    })
+    return changed ? { state: { ...state, groups: nextGroups }, changed: true } : { state, changed: false }
+  }
+
+  // `newKey` already exists in the workspace: deduplicate while preserving
+  // pinned status and redirecting `front` if the dropped duplicate was active.
   let changed = false
+  let promoteExistingNew = false
   const nextGroups = state.groups.map((g) => {
-    const res = migrateAgentTabsKey(g.tabs, oldKey, newKey)
-    if (!res.changed) return g
+    const oldIdx = g.tabs.findIndex((t) => t.key === oldKey)
+    const newIdx = g.tabs.findIndex((t) => t.key === newKey)
+    const hasSplitRef = g.tabs.some((t) => t.split === oldKey)
+    if (oldIdx < 0 && !hasSplitRef) return g
+
     changed = true
-    return { ...g, tabs: res.tabs }
+    let nextFront = g.front
+    let nextTabs: T[]
+
+    if (oldIdx >= 0 && newIdx >= 0) {
+      const oldTab = g.tabs[oldIdx]
+      const newTab = g.tabs[newIdx]
+      if (!oldTab.preview && newTab.preview) {
+        const upgraded: T = withoutPreview({
+          ...oldTab,
+          key: newKey,
+          s: newTab.s || oldTab.s,
+          pane: newTab.pane ?? oldTab.pane,
+          ...(oldTab.split === oldKey ? { split: newKey } : {}),
+        })
+        nextTabs = g.tabs
+          .filter((_, i) => i !== newIdx)
+          .map((t) => {
+            if (t.id === oldTab.id) return upgraded
+            return t.split === oldKey ? { ...t, split: newKey } : t
+          })
+        if (nextFront === newTab.id) nextFront = oldTab.id
+      } else {
+        nextTabs = g.tabs
+          .filter((_, i) => i !== oldIdx)
+          .map((t) => (t.split === oldKey ? { ...t, split: newKey } : t))
+        if (nextFront === oldTab.id) nextFront = newTab.id
+      }
+    } else if (oldIdx >= 0) {
+      const oldTab = g.tabs[oldIdx]
+      if (!oldTab.preview && existingNew.tab.preview) promoteExistingNew = true
+      nextTabs = g.tabs
+        .filter((_, i) => i !== oldIdx)
+        .map((t) => (t.split === oldKey ? { ...t, split: newKey } : t))
+      if (nextFront === oldTab.id) {
+        const fallback = nextTabs[Math.min(oldIdx, nextTabs.length - 1)] ?? null
+        nextFront = fallback?.id ?? null
+      }
+    } else {
+      nextTabs = g.tabs.map((t) => (t.split === oldKey ? { ...t, split: newKey } : t))
+    }
+
+    return { ...g, tabs: nextTabs, front: nextFront }
   })
-  return changed ? { state: { ...state, groups: nextGroups }, changed: true } : { state, changed: false }
+
+  if (!changed) return { state, changed: false }
+
+  const promotedGroups = promoteExistingNew
+    ? nextGroups.map((g) =>
+        g.id === existingNew.group.id
+          ? { ...g, tabs: g.tabs.map((t) => (t.id === existingNew.tab.id && t.preview ? withoutPreview(t) : t)) }
+          : g,
+      )
+    : nextGroups
+
+  const nonEmpty = promotedGroups.length > 1 ? promotedGroups.filter((g) => g.tabs.length > 0) : promotedGroups
+  const finalGroups = nonEmpty.length > 0 ? nonEmpty : [promotedGroups[0]]
+  const focusedGroupId = finalGroups.some((g) => g.id === state.focusedGroupId) ? state.focusedGroupId : finalGroups[0].id
+
+  return {
+    state: {
+      ...state,
+      groups: finalGroups,
+      focusedGroupId,
+    },
+    changed: true,
+  }
 }
 
 export function mapWorkspaceTabs<T extends AgentTabLike>(

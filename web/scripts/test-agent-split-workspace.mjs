@@ -347,6 +347,83 @@ const makeSeq = (prefix) => {
   const mig = migrateWorkspaceKey(s2.state, '1||p2', '1||p2-renamed')
   assert.equal(mig.changed, true)
   assert.equal(mig.state.groups[1].tabs[0].key, '1||p2-renamed')
+
+  // Deduplication when both pre-meta key and upgraded key exist in the same group:
+  // pinned pre-meta tab + duplicate preview upgraded tab -> collapses to 1 pinned tab and keeps focus.
+  const oldTmuxKey = '23|tmux||name:demo|%1'
+  const newTmuxKey = '23|tmux|/tmp/tmux-1000/default#99|$0|%1'
+  const dupSameGroup = {
+    groups: [
+      {
+        id: 'g1',
+        tabs: [
+          { id: 't0', key: '1||other', s: 's0', pane: 'p0' },
+          { id: 't-old', key: oldTmuxKey, s: 's-tmux', pane: '%1' },
+          { id: 't-new', key: newTmuxKey, s: 's-tmux', pane: '%1', preview: true },
+        ],
+        front: 't-new',
+      },
+    ],
+    focusedGroupId: 'g1',
+    direction: 'row',
+    ratioRow: 50,
+    ratioCol: 50,
+  }
+  const dedup1 = migrateWorkspaceKey(dupSameGroup, oldTmuxKey, newTmuxKey)
+  assert.equal(dedup1.changed, true)
+  assert.equal(dedup1.state.groups[0].tabs.length, 2)
+  assert.deepEqual(
+    dedup1.state.groups[0].tabs.map((t) => ({ id: t.id, key: t.key, preview: t.preview })),
+    [
+      { id: 't0', key: '1||other', preview: undefined },
+      { id: 't-old', key: newTmuxKey, preview: undefined },
+    ],
+  )
+  assert.equal(dedup1.state.groups[0].front, 't-old', 'front redirects from dropped preview duplicate to surviving pinned tab')
+
+  // Deduplication when preview old tab + pinned new tab exist in same group -> keeps pinned new tab.
+  const dupReverse = {
+    groups: [
+      {
+        id: 'g1',
+        tabs: [
+          { id: 't-old', key: oldTmuxKey, s: 's-tmux', pane: '%1', preview: true },
+          { id: 't-new', key: newTmuxKey, s: 's-tmux', pane: '%1' },
+        ],
+        front: 't-old',
+      },
+    ],
+    focusedGroupId: 'g1',
+    direction: 'row',
+    ratioRow: 50,
+    ratioCol: 50,
+  }
+  const dedup2 = migrateWorkspaceKey(dupReverse, oldTmuxKey, newTmuxKey)
+  assert.equal(dedup2.changed, true)
+  assert.equal(dedup2.state.groups[0].tabs.length, 1)
+  assert.equal(dedup2.state.groups[0].tabs[0].id, 't-new')
+  assert.equal(dedup2.state.groups[0].tabs[0].preview, undefined)
+  assert.equal(dedup2.state.groups[0].front, 't-new')
+
+  // Cross-group deduplication collapses an emptied split group and preserves pinned status.
+  const dupAcrossGroups = {
+    groups: [
+      { id: 'g1', tabs: [{ id: 't-old', key: oldTmuxKey, s: 's-tmux', pane: '%1' }], front: 't-old' },
+      { id: 'g2', tabs: [{ id: 't-new', key: newTmuxKey, s: 's-tmux', pane: '%1', preview: true }], front: 't-new' },
+    ],
+    focusedGroupId: 'g1',
+    direction: 'row',
+    ratioRow: 50,
+    ratioCol: 50,
+  }
+  const dedup3 = migrateWorkspaceKey(dupAcrossGroups, oldTmuxKey, newTmuxKey)
+  assert.equal(dedup3.changed, true)
+  assert.equal(dedup3.state.groups.length, 1)
+  assert.equal(dedup3.state.groups[0].id, 'g2')
+  assert.equal(dedup3.state.groups[0].tabs.length, 1)
+  assert.equal(dedup3.state.groups[0].tabs[0].key, newTmuxKey)
+  assert.equal(dedup3.state.groups[0].tabs[0].preview, undefined, 'pinned status from dropped tab is preserved')
+  assert.equal(dedup3.state.focusedGroupId, 'g2')
 }
 
 // ============================================================================

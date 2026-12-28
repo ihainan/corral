@@ -337,6 +337,35 @@ export interface ReconcileViewPoolResult<TEl, TBox> {
   removedSlotIds: string[]
 }
 
+function parseTmuxPaneSlotKey(key: string, pane: string): { host: string; srv: string; sid: string } | null {
+  const suffix = '|' + pane
+  if (!pane || !key.endsWith(suffix)) return null
+  const head = key.slice(0, -suffix.length)
+  const first = head.indexOf('|')
+  if (first <= 0) return null
+  const host = head.slice(0, first)
+  if (!/^\d+$/.test(host)) return null
+  if (!head.startsWith('|tmux|', first)) return null
+  const rest = head.slice(first + '|tmux|'.length)
+  const srvSep = rest.indexOf('|')
+  if (srvSep < 0) return null
+  const srv = rest.slice(0, srvSep)
+  const sid = rest.slice(srvSep + 1)
+  if (!sid) return null
+  return { host, srv, sid }
+}
+
+function isTmuxPaneSlotUpgrade(fromKey: string, toKey: string, pane: string): boolean {
+  if (!pane || fromKey === toKey) return false
+  const from = parseTmuxPaneSlotKey(fromKey, pane)
+  const to = parseTmuxPaneSlotKey(toKey, pane)
+  if (!from || !to || from.host !== to.host) return false
+  if (from.sid.startsWith('name:')) {
+    return !to.sid.startsWith('name:') || (from.srv !== to.srv && !!to.srv)
+  }
+  return from.sid === to.sid && from.srv !== to.srv && !!to.srv
+}
+
 // Reconcile the flat <Activity> view pool across visible tabs, hidden pinned
 // tabs, and the small-capacity preview warm pool (PREVIEW_POOL_MAX = 2):
 // 1. Reuses an existing slot by exact (entryKey, sid) whether tab-owned or
@@ -403,6 +432,15 @@ export function reconcileDrawnViewPool<TEl, TBox>(
         break
       }
       if (req.pane !== undefined && slot.sid === req.sid && slot.pane === undefined) {
+        matched = slot
+        break
+      }
+      if (
+        req.pane !== undefined &&
+        slot.sid === req.sid &&
+        slot.pane === req.pane &&
+        isTmuxPaneSlotUpgrade(slot.entryKey, req.entryKey, req.pane)
+      ) {
         matched = slot
         break
       }
