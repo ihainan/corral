@@ -285,6 +285,9 @@ export function resolveInitialAgentSession(opts: {
     return { sid: opts.parentSessionId, hostMissing: false }
   }
   if (opts.initialSessionId) {
+    if (opts.initialSessionId.startsWith('__corral_discovered_shell__:')) {
+      return { sid: opts.initialSessionId, hostMissing: false }
+    }
     const exact = opts.herdrs.find(
       (s) => s.id === opts.initialSessionId && (!opts.initialHostId || s.host_id === opts.initialHostId),
     )

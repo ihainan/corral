@@ -732,6 +732,166 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
     /if \(!sid \|\| sid\.startsWith\('obs_'\) \|\| !\(round > 0\)\) return\s*api\(\s*'POST',\s*`\/api\/sessions\/\$\{sid\}\/herdr\/panes\/\$\{encodeURIComponent\(pane\)\}\/seen`/,
     'Task 5: doneKey effect must guard /herdr/panes/.../seen against obs_* and round <= 0',
   )
+
+  // ============================================================================
+  // 6. codex-review r1 fixes (P1-01, P1-02, P2-01)
+  // ============================================================================
+  const palettePol = await import(
+    loadTs('../src/paletteLogic.ts', [
+      ["import { resolveAgentDisplayStatus } from './terminal/sideState'", 'const resolveAgentDisplayStatus = () => ({ mark: "", bgNote: "" })'],
+    ]),
+  )
+
+  // P1-01: startSession shares hasLaunchTarget with submitDisabled so immediate
+  // submit while attaching a discovered shell never silently drops.
+  assert.match(
+    newAgentSrc,
+    /const hasLaunchTarget = Boolean\(sess \|\| selectedDiscoveredShell \|\| \(createKind && selectedNewHost\)\)/,
+    'P1-01: newAgent.tsx must define shared hasLaunchTarget including selectedDiscoveredShell',
+  )
+  assert.match(
+    newAgentSrc,
+    /const startSession = async[\s\S]*?if \(!hasLaunchTarget\) return/,
+    'P1-01: startSession entry guard must check !hasLaunchTarget instead of rejecting selectedDiscoveredShell',
+  )
+  assert.match(
+    newAgentSrc,
+    /const submitDisabled =[\s\S]*?!hasLaunchTarget \|\|/,
+    'P1-01: submitDisabled must reuse hasLaunchTarget',
+  )
+
+  // P1-02: Draft tab remount preserves pending discovered-shell target AND
+  // attached/created tmux inSessionTargetIds across tab switches.
+  {
+    const pendingShell = {
+      host_id: 7,
+      host_name: 'dev-box',
+      mux_kind: 'tmux',
+      session_name: 'preexist-tmux',
+      session_id: '$4',
+      socket_path: '/tmp/tmux-1000/default',
+    }
+    const pendingVal = newAgentPol.discoveredShellOptionValue(pendingShell)
+    // Branch A1: before attach completes, resolveInitialAgentSession preserves discovered shell choice
+    const resolvedPending = palettePol.resolveInitialAgentSession({
+      herdrs: [{ id: 's-other', host_id: 7 }],
+      initialHostId: 7,
+      initialSessionId: pendingVal,
+      currentSessionId: 's-other',
+    })
+    assert.deepEqual(
+      resolvedPending,
+      { sid: pendingVal, hostMissing: false },
+      'P1-02 Branch A: resolveInitialAgentSession must preserve pending discovered-shell sid instead of falling back to s-other',
+    )
+    // Branch A2: if attach completed in background while away, findExistingSessionForDiscoveredShell matches live session
+    const liveAttached = [
+      { id: 's-other', host_id: 7, persistence: 'tmux', mux_session: 'other', tmux_socket: '' },
+      { id: 's-attached-b', host_id: 7, persistence: 'tmux', mux_session: 'preexist-tmux', tmux_session_id: '$4', tmux_socket: '' },
+    ]
+    const matchedLive = newAgentPol.findExistingSessionForDiscoveredShell(liveAttached, pendingShell)
+    assert.equal(matchedLive?.id, 's-attached-b', 'P1-02 Branch A: must reconcile pending discovered shell against already-attached session')
+
+    // Branch B: DraftTabSnapshot preserves discoveredShellTarget & inSessionTargetIds across remount,
+    // while createFreshDraftState() starts clean with null/undefined.
+    const freshSnap = draftPolicy.createFreshDraftState()
+    assert.equal(freshSnap.discoveredShellTarget, null)
+    assert.equal(freshSnap.inSessionTargetIds, undefined)
+    const seededSnap = draftPolicy.createFreshDraftState({
+      discoveredShellTarget: pendingShell,
+      inSessionTargetIds: ['s-attached-b'],
+    })
+    assert.deepEqual(seededSnap.discoveredShellTarget, pendingShell)
+    assert.deepEqual(seededSnap.inSessionTargetIds, ['s-attached-b'])
+    assert.match(newAgentSrc, /discoveredShellTarget:/, 'P1-02: onDraftChange must persist discoveredShellTarget')
+    assert.match(newAgentSrc, /inSessionTargetIds: inSessionTargetIds\.length > 0 \? inSessionTargetIds : undefined/, 'P1-02: onDraftChange must persist inSessionTargetIds')
+    assert.match(
+      newAgentSrc,
+      /inSessionTargetIds\.includes\(targetSess\.id\)/,
+      'P1-02 Branch B: useInSession must check persisted inSessionTargetIds across remount',
+    )
+    assert.match(
+      newAgentSrc,
+      /const \[discoveredShellsLoaded, setDiscoveredShellsLoaded\] = useState\(false\)/,
+      'P1-02 Branch A: track discoveredShellsLoaded so pending discovered shell survives until fetch resolves',
+    )
+  }
+
+  // P2-01: Default tmux socket equivalence (/tmp/tmux-<uid>/default & /private/tmp/tmux-<uid>/default === "")
+  // while keeping custom sockets strictly isolated.
+  {
+    assert.equal(newAgentPol.normalizeComparableTmuxSocket(''), '')
+    assert.equal(newAgentPol.normalizeComparableTmuxSocket(undefined), '')
+    assert.equal(newAgentPol.normalizeComparableTmuxSocket('/tmp/tmux-1000/default'), '')
+    assert.equal(newAgentPol.normalizeComparableTmuxSocket('/private/tmp/tmux-501/default'), '')
+    assert.equal(newAgentPol.normalizeComparableTmuxSocket('/tmp/tmux-1000/custom'), '/tmp/tmux-1000/custom')
+    assert.equal(newAgentPol.normalizeComparableTmuxSocket('/var/run/tmux-team.sock'), '/var/run/tmux-team.sock')
+    assert.equal(newAgentPol.normalizeComparableTmuxSocket('team'), 'team')
+
+    const defaultSocketShell = {
+      host_id: 1,
+      host_name: 'box',
+      mux_kind: 'tmux',
+      session_name: 'preexist',
+      session_id: '$3',
+      socket_path: '/tmp/tmux-1000/default',
+    }
+    const macDefaultSocketShell = {
+      host_id: 1,
+      host_name: 'mac',
+      mux_kind: 'tmux',
+      session_name: 'mac-work',
+      session_id: '$5',
+      socket_path: '/private/tmp/tmux-501/default',
+    }
+    const customSocketShell = {
+      host_id: 1,
+      host_name: 'box',
+      mux_kind: 'tmux',
+      session_name: 'preexist',
+      session_id: '$8',
+      socket_path: '/tmp/tmux-1000/custom',
+    }
+
+    // Dedup against existing session whose tmux_socket is ""
+    const deduped = newAgentPol.filterAttachableDiscoveredShells(
+      [defaultSocketShell, macDefaultSocketShell, customSocketShell],
+      [
+        { id: 's-def', host_id: 1, persistence: 'tmux', mux_session: 'preexist', tmux_socket: '' },
+        { id: 's-mac', host_id: 1, persistence: 'tmux', mux_session: 'mac-work', tmux_socket: '' },
+      ],
+    )
+    assert.deepEqual(
+      deduped.map((x) => `${x.session_name}@${x.socket_path}`),
+      ['preexist@/tmp/tmux-1000/custom'],
+      'P2-01: default socket shells must dedup against "" sessions while custom socket stays distinct',
+    )
+
+    // Matching for 409 session_name_taken / "Use existing session" when host.tmux_socket is ""
+    const hitDefault = newAgentPol.findMatchingDiscoveredShellForName([defaultSocketShell, customSocketShell], {
+      hostId: 1,
+      createKind: 'tmux_new',
+      name: 'preexist',
+      listedSocket: '',
+    })
+    assert.equal(hitDefault?.socket_path, '/tmp/tmux-1000/default', 'P2-01: "" listedSocket must match /tmp/tmux-1000/default')
+
+    const hitCustom = newAgentPol.findMatchingDiscoveredShellForName([defaultSocketShell, customSocketShell], {
+      hostId: 1,
+      createKind: 'tmux_new',
+      name: 'preexist',
+      listedSocket: '/tmp/tmux-1000/custom',
+    })
+    assert.equal(hitCustom?.socket_path, '/tmp/tmux-1000/custom', 'P2-01: custom listedSocket must match only custom socket')
+
+    const missOtherCustom = newAgentPol.findMatchingDiscoveredShellForName([defaultSocketShell, customSocketShell], {
+      hostId: 1,
+      createKind: 'tmux_new',
+      name: 'preexist',
+      listedSocket: '/tmp/tmux-1000/other',
+    })
+    assert.equal(missOtherCustom, undefined, 'P2-01: unmatched custom socket must not match default or another custom socket')
+  }
 }
 
 console.log('test-m3-workbench-draft: all assertions passed')

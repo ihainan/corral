@@ -2474,6 +2474,18 @@ export type DiscoveredShellOpenChoice =
   | { kind: 'herdr'; name: string }
   | { kind: 'tmux'; name: string; session_id?: string; tmux_socket?: string }
 
+const DEFAULT_TMUX_SOCKET_RE = /^\/(?:private\/)?tmp\/tmux-[0-9]+\/default$/
+
+// Normalizes tmux socket paths for equivalence comparisons matching backend
+// `isDefaultTmuxSocketPath`: empty string and standard default tmux socket
+// paths (/tmp/tmux-<uid>/default or /private/tmp/tmux-<uid>/default) normalize
+// to "", while custom socket paths remain strictly isolated.
+export function normalizeComparableTmuxSocket(sock?: string | null): string {
+  const s = (sock ?? '').trim()
+  if (!s || DEFAULT_TMUX_SOCKET_RE.test(s)) return ''
+  return s
+}
+
 function normalizeHerdrSessionName(name?: string): string {
   const s = (name ?? '').trim()
   return s === '' || s === 'default' ? '' : s
@@ -2484,11 +2496,12 @@ export function isDiscoveredShellChoice(v: string): boolean {
 }
 
 export function discoveredShellOptionValue(sh: DiscoveredShellLike): string {
+  const sock = sh.mux_kind === 'tmux' ? normalizeComparableTmuxSocket(sh.socket_path) : (sh.socket_path ?? '')
   const identity =
     sh.mux_kind === 'tmux'
       ? sh.session_id || sh.session_name
       : normalizeHerdrSessionName(sh.session_name)
-  return `${DISCOVERED_SHELL_PREFIX}${sh.host_id}|${sh.mux_kind}|${sh.socket_path ?? ''}|${identity}`
+  return `${DISCOVERED_SHELL_PREFIX}${sh.host_id}|${sh.mux_kind}|${sock}|${identity}`
 }
 
 export function buildDiscoveredShellOpenChoice(sh: DiscoveredShellLike): DiscoveredShellOpenChoice {
@@ -2515,13 +2528,21 @@ function existingSessionMatchesDiscoveredShell(
     s.meta && typeof s.meta === 'object' && 't' in s.meta && (s.meta as { t?: unknown }).t === 'tmux'
       ? (s.meta as { session_id?: string; socket_path?: string })
       : undefined
-  const sSock = (metaTmux?.socket_path || s.tmux_socket || '').trim()
-  const shSock = (sh.socket_path || '').trim()
+  const sSock = normalizeComparableTmuxSocket(metaTmux?.socket_path || s.tmux_socket)
+  const shSock = normalizeComparableTmuxSocket(sh.socket_path)
   if (sSock !== shSock) return false
   const sTmuxId = (s.tmux_session_id || metaTmux?.session_id || '').trim()
   const shTmuxId = (sh.session_id || '').trim()
   if (shTmuxId && sTmuxId && shTmuxId === sTmuxId) return true
   return !!sh.session_name && (s.mux_session ?? '') === sh.session_name
+}
+
+export function findExistingSessionForDiscoveredShell<S extends DiscoveredShellExistingSessionLike>(
+  sessions: readonly S[],
+  shell: DiscoveredShellLike | null | undefined,
+): S | undefined {
+  if (!shell) return undefined
+  return sessions.find((s) => existingSessionMatchesDiscoveredShell(s, shell))
 }
 
 export function filterAttachableDiscoveredShells<T extends DiscoveredShellLike>(
@@ -2553,13 +2574,13 @@ export function findMatchingDiscoveredShellForName<T extends DiscoveredShellLike
   const trimmed = opts.name.trim()
   if (!trimmed || opts.hostId <= 0) return undefined
   const wantKind: 'herdr' | 'tmux' = opts.createKind === 'tmux_new' ? 'tmux' : 'herdr'
-  const wantSock = wantKind === 'tmux' ? (opts.listedSocket ?? '').trim() : ''
+  const wantSock = wantKind === 'tmux' ? normalizeComparableTmuxSocket(opts.listedSocket) : ''
   return shells.find((sh) => {
     if (sh.host_id !== opts.hostId || sh.mux_kind !== wantKind) return false
     if (wantKind === 'herdr') {
       return normalizeHerdrSessionName(sh.session_name) === normalizeHerdrSessionName(trimmed)
     }
-    if ((sh.socket_path ?? '').trim() !== wantSock) return false
+    if (normalizeComparableTmuxSocket(sh.socket_path) !== wantSock) return false
     return sh.session_name === trimmed
   })
 }

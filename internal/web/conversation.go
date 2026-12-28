@@ -3985,6 +3985,11 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 				ans.AgentStatus, ans.WaitingFor = "waiting", "permission prompt"
 			}
 		}
+		if st.reason == convoNoLog && sess.CurrentPersistence() == "tmux" && st.bind != nil && st.agent == "codex" && !st.sub {
+			if s.codexNoLogWaits(ctx, sess, st) {
+				ans.AgentStatus, ans.WaitingFor = "waiting", "permission prompt"
+			}
+		}
 		if st.reason == convoNoLog && st.bind != nil && !st.sub {
 			if fm := s.convoFreshDefaultMeta(ctx, sess, st); fm != nil {
 				ans.Meta = fm
@@ -10005,7 +10010,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	// say: nothing typed — needs it to be the same process, its thread not
 	// told for sure (a daemon's Codex is often bound weakly, 11-15); one told
 	// to be another is not this conversation's.)
-	lookOnly := what == "suggest" && front != nil && front.agent == "codex"
+	lookOnly := (what == "suggest" || (what == "screen" && b.Session == convoNoSession)) && front != nil && front.agent == "codex"
 	if what == "reply" && front != nil && front.pid == b.PID && front.start == b.Start &&
 		((front.agent == "agy" && (!s.screenMatchV2On() || b.InstanceID == "" || front.sid != b.Session)) || front.agent == "devin" || (front.agent == "opencode" && (!s.screenMatchV2On() || s.shouldRefuseOpenCodeHerdrReplyWithIdentity(sess, b.Pane, readonlyApprovalIdentity{
 			SID:   front.sid,

@@ -718,6 +718,11 @@ func (s *Server) apiConversationAgyTrust(w http.ResponseWriter, r *http.Request)
 	}
 
 	// Claude Code / Codex startup workspace trust confirmation (gateway-verified).
+	// Startup workspace trust only occurs before an active conversation log exists.
+	if normalizeRealSID(front.sid) != "" && strings.TrimSpace(front.log) != "" {
+		writeError(w, http.StatusConflict, "screen_changed", "workspace trust can only be confirmed at startup before an active conversation log exists")
+		return
+	}
 	scr, serr := s.readStartupPromptScreen(ctx, sess, req.Pane, socket)
 	if serr != nil {
 		if isPaneMovedExit(serr) {
@@ -775,6 +780,9 @@ func (s *Server) apiConversationAgyTrust(w http.ResponseWriter, r *http.Request)
 			}
 		}
 		s.notePaneInput(sess.ID, req.Pane)
+		if front.agent == "codex" {
+			s.codexPressed(sess, req.Pane)
+		}
 		s.convoRelocNow(sess, req.Pane)
 		if !cleared {
 			writeError(w, http.StatusConflict, "cannot_verify", "could not verify workspace trust exit; check the terminal")
@@ -897,6 +905,9 @@ func (s *Server) apiConversationAgyTrust(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	s.notePaneInput(sess.ID, req.Pane)
+	if front.agent == "codex" {
+		s.codexPressed(sess, req.Pane)
+	}
 	s.convoRelocNow(sess, req.Pane)
 	if !cleared {
 		writeError(w, http.StatusConflict, "cannot_verify", "could not verify workspace trust confirmation; check the terminal")
@@ -970,6 +981,11 @@ func (s *Server) apiConversationSkipUpdate(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// Startup update prompts only occur before an active conversation log exists.
+	if normalizeRealSID(front.sid) != "" && strings.TrimSpace(front.log) != "" {
+		writeError(w, http.StatusConflict, "screen_changed", "startup update prompt can only be dismissed at startup before an active conversation log exists")
+		return
+	}
 	scr, serr := s.readStartupPromptScreen(ctx, sess, req.Pane, socket)
 	if serr != nil {
 		if isPaneMovedExit(serr) {
@@ -1099,6 +1115,9 @@ func (s *Server) apiConversationSkipUpdate(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	s.notePaneInput(sess.ID, req.Pane)
+	if front.agent == "codex" {
+		s.codexPressed(sess, req.Pane)
+	}
 	s.convoRelocNow(sess, req.Pane)
 	if !cleared {
 		writeError(w, http.StatusConflict, "cannot_verify", "could not verify startup update dismissal; check the terminal")

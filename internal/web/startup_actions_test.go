@@ -7,9 +7,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 
 	"github.com/ihainan/corral/internal/term"
 )
@@ -38,7 +42,7 @@ func TestWorkspaceTrustClaudeAndCodexEndToEnd(t *testing.T) {
 		strings.Repeat("─", 80),
 		" Accessing workspace:",
 		"",
-		" /home/ihainan/tmp/corral-v2-real-e2e-repo",
+		" /home/user/tmp/corral-v2-real-e2e-repo",
 		"",
 		" Quick safety check: Is this a project you created or one you trust?",
 		"",
@@ -56,7 +60,7 @@ func TestWorkspaceTrustClaudeAndCodexEndToEnd(t *testing.T) {
 
 	codexTrustRow0 := strings.Join([]string{
 		"Folder access",
-		"/home/ihainan/tmp/corral-v2-real-e2e-repo",
+		"/home/user/tmp/corral-v2-real-e2e-repo",
 		"",
 		"Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings can run code automatically, even without a model request. Continue only if you trust these files. Your trust decision will be saved.",
 		"",
@@ -129,7 +133,7 @@ func TestWorkspaceTrustClaudeAndCodexEndToEnd(t *testing.T) {
 		}
 		wsPath, _ := body["workspace_path"].(string)
 		trustDig, _ := body["trust_digest"].(string)
-		if wsPath != "/home/ihainan/tmp/corral-v2-real-e2e-repo" || len(trustDig) != 16 {
+		if wsPath != "/home/user/tmp/corral-v2-real-e2e-repo" || len(trustDig) != 16 {
 			t.Fatalf("unexpected workspace_path=%q trust_digest=%q", wsPath, trustDig)
 		}
 
@@ -422,4 +426,231 @@ func TestOpenCodeAndAgyCommandsResolveNonDefaultNVMPath(t *testing.T) {
 	if !strings.Contains(string(outAgy), "gemini-4-neon-high\tGemini 4 Neon (High)") {
 		t.Fatalf("agyModelsCommand output = %q", outAgy)
 	}
+}
+
+func TestTmuxCodexNoLogStartupTrustAndUpdateEndToEnd(t *testing.T) {
+	prevPoll := startupActionPollInterval
+	startupActionPollInterval = time.Millisecond
+	t.Cleanup(func() { startupActionPollInterval = prevPoll })
+
+	codexTrust := strings.Join([]string{
+		"Folder access",
+		"/home/user/tmp/corral-v2-real-e2e-repo",
+		"",
+		"Trust this folder? Codex can read, edit, and run files here, subject to your permission settings.",
+		"",
+		"> 1. Trust and continue",
+		"  2. Back to Agent Command Center",
+		"",
+		"  enter continue · esc back · ^c quit",
+	}, "\n")
+	codexUpdateRow0 := strings.Join([]string{
+		"Update available! 0.163.0 -> 0.180.0",
+		"",
+		"› 1. Update now (runs `npm install -g @openai/codex`)",
+		"  2. Skip",
+		"  3. Skip until next version",
+		"",
+		"enter continue · esc skip",
+	}, "\n")
+	codexUpdateRow1 := strings.Replace(strings.Replace(codexUpdateRow0, "› 1. Update now", "  1. Update now", 1), "  2. Skip", "› 2. Skip", 1)
+	codexIdle := "› Ask Codex to do anything\n"
+
+	nowSec := time.Now().Unix()
+	procRec := convoRec(
+		"pid=7001", "start=66001", "fg=1", "procstart=66001",
+		"sid="+convoNoSession, "log=", "tty=/dev/pts/1",
+		"cwd=/home/user/tmp/corral-v2-real-e2e-repo",
+		"anc=50:zsh,", "agent=codex",
+		"TMUX=/tmp/tmux-1000/default,99,0", "TMUX_PANE=%0",
+	)
+	locateOut := "tmux=%0 99 /dev/pts/1 codex\x00" +
+		"panetty=/dev/pts/1\x00" +
+		"panetitle=codex\x00" +
+		"hostnow=" + strconv.FormatInt(nowSec, 10) + "\x00" +
+		procRec
+	tmuxAllOut := "tmuxpanes=" + tmuxPaneLine("/tmp/tmux-1000/default", "99", "$0", "main", 1, "@0", 0, "main", 1, "%0", 0, 50, "/dev/pts/1", "codex", "/home/user/tmp/corral-v2-real-e2e-repo", 1, 0, 0, "codex") + "\x00" +
+		"hostnow=" + strconv.FormatInt(nowSec, 10) + "\x00" +
+		procRec
+
+	runScenario := func(t *testing.T, name, initialScreen string, onSendKey func(key string) string, wantPromptKind string, act func(admin *client, id string, scr map[string]any, bind map[string]any), wantKeys []string) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			curScreen := initialScreen
+			var sentKeys []string
+
+			h := newHarness(t)
+			admin := h.admin()
+			srv := h.sshServer(t.TempDir())
+			srv.HandleExec(func(cmd string) func(ssh.Channel) {
+				switch {
+				case strings.Contains(cmd, "send-keys -t \"$pane\" \"$key\""):
+					return func(ch ssh.Channel) {
+						defer ch.Close()
+						var key string
+						for _, k := range []string{"Escape", "Up", "Down", "Enter"} {
+							if strings.HasSuffix(cmd, " '"+k+"'") {
+								key = k
+								break
+							}
+						}
+						mu.Lock()
+						sentKeys = append(sentKeys, key)
+						if next := onSendKey(key); next != "" {
+							curScreen = next
+						}
+						mu.Unlock()
+						_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+					}
+				case strings.Contains(cmd, "capture-pane -p -J"):
+					return func(ch ssh.Channel) {
+						defer ch.Close()
+						mu.Lock()
+						s := curScreen
+						mu.Unlock()
+						_, _ = ch.Write([]byte(strconv.Itoa(len(s)) + "\n" + s + s))
+						_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+					}
+				case strings.Contains(cmd, "capture-pane -p"):
+					return func(ch ssh.Channel) {
+						defer ch.Close()
+						mu.Lock()
+						s := curScreen
+						mu.Unlock()
+						_, _ = ch.Write([]byte(s))
+						_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+					}
+				case strings.Contains(cmd, ` corral 'tmux_all' `) || strings.Contains(cmd, ` corral 'host_observe' `):
+					return sshExecReply(tmuxAllOut, 0)
+				case strings.Contains(cmd, ` corral 'tmux' 'main'`):
+					return sshExecReply(locateOut, 0)
+				case cmd == tmuxResolveSessionIDCommand("main"):
+					return sshExecReply("$0 99 /tmp/tmux-1000/default\n", 0)
+				case strings.Contains(cmd, "OPENAI_RE"):
+					return sshExecReply("", 0)
+				}
+				return nil
+			})
+
+			hostRes := admin.do("POST", "/api/hosts", map[string]any{
+				"name": "tmux-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+				"username": "alice", "auth": "password", "password": "alice-pass",
+				"persistence": "tmux", "tmux_session": "main",
+			})
+			mustStatus(t, hostRes, http.StatusCreated, "create host")
+			hostID := int64(hostRes.json()["id"].(float64))
+
+			sessRes := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+			mustStatus(t, sessRes, http.StatusCreated, "open session")
+			id := sessRes.json()["id"].(string)
+
+			me := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+			sess, err := h.srv.terms.Get(me, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sess.SetTmuxIdentity("$0", "99", "/tmp/tmux-1000/default")
+
+			// 1) GET /conversation?pane=%0 returns reason=no_log, agent_status=waiting,
+			//    waiting_for="permission prompt" (accepted by frontend answerable()), and valid bind.
+			convRes := admin.do("GET", "/api/sessions/"+id+"/conversation?pane=%250", nil)
+			mustStatus(t, convRes, http.StatusOK, "GET conversation")
+			conv := convRes.json()
+			if conv["reason"] != convoNoLog {
+				t.Fatalf("reason = %v, want %q (body=%+v)", conv["reason"], convoNoLog, conv)
+			}
+			if conv["agent_status"] != "waiting" || conv["waiting_for"] != "permission prompt" {
+				t.Fatalf("agent_status=%v waiting_for=%v, want waiting / permission prompt (body=%+v)", conv["agent_status"], conv["waiting_for"], conv)
+			}
+			bind, _ := conv["bind"].(map[string]any)
+			if bind == nil || bind["pid"] != float64(7001) || bind["start"] != float64(66001) || bind["session"] != convoNoSession {
+				t.Fatalf("unexpected bind: %+v", bind)
+			}
+
+			// 2) POST /conversation/screen returns structured prompt_kind with approval_readonly=false.
+			scrRes := admin.do("POST", "/api/sessions/"+id+"/conversation/screen", map[string]any{
+				"pane":    "%0",
+				"pid":     bind["pid"],
+				"start":   bind["start"],
+				"session": bind["session"],
+			})
+			mustStatus(t, scrRes, http.StatusOK, "POST conversation/screen")
+			scr := scrRes.json()
+			if scr["prompt_kind"] != wantPromptKind || scr["approval_readonly"] != false {
+				t.Fatalf("screen got prompt_kind=%v approval_readonly=%v, want %q / false (body=%+v)", scr["prompt_kind"], scr["approval_readonly"], wantPromptKind, scr)
+			}
+
+			// 3) POST /conversation/agy-trust or /skip-update succeeds and sends exact tmux keys.
+			act(admin, id, scr, bind)
+			mu.Lock()
+			gotKeys := append([]string(nil), sentKeys...)
+			mu.Unlock()
+			if !reflect.DeepEqual(gotKeys, wantKeys) {
+				t.Fatalf("tmux keys = %v, want %v", gotKeys, wantKeys)
+			}
+
+			// 4) Subsequent GET /conversation clears waiting status immediately (codexPressed invalidated cache).
+			convAfter := admin.do("GET", "/api/sessions/"+id+"/conversation?pane=%250", nil)
+			mustStatus(t, convAfter, http.StatusOK, "GET conversation after action")
+			if convAfter.json()["agent_status"] == "waiting" {
+				t.Fatalf("expected waiting status to clear after action, got %+v", convAfter.json())
+			}
+		})
+	}
+
+	runScenario(
+		t,
+		"folder_access_trust",
+		codexTrust,
+		func(key string) string {
+			if key == "Enter" {
+				return codexIdle
+			}
+			return ""
+		},
+		"agy_workspace_trust",
+		func(admin *client, id string, scr, bind map[string]any) {
+			res := admin.do("POST", "/api/sessions/"+id+"/conversation/agy-trust", map[string]any{
+				"pane":           "%0",
+				"pid":            bind["pid"],
+				"start":          bind["start"],
+				"session":        bind["session"],
+				"workspace_path": scr["workspace_path"],
+				"trust_digest":   scr["trust_digest"],
+				"action":         "trust",
+			})
+			mustStatus(t, res, http.StatusOK, "tmux codex agy-trust")
+		},
+		[]string{"Enter"},
+	)
+
+	var sawDown bool
+	runScenario(
+		t,
+		"startup_update_skip",
+		codexUpdateRow0,
+		func(key string) string {
+			if key == "Down" {
+				sawDown = true
+				return codexUpdateRow1
+			}
+			if key == "Enter" && sawDown {
+				return codexIdle
+			}
+			return ""
+		},
+		"startup_update",
+		func(admin *client, id string, scr, bind map[string]any) {
+			res := admin.do("POST", "/api/sessions/"+id+"/conversation/skip-update", map[string]any{
+				"pane":          "%0",
+				"pid":           bind["pid"],
+				"start":         bind["start"],
+				"session":       bind["session"],
+				"update_digest": scr["update_digest"],
+			})
+			mustStatus(t, res, http.StatusOK, "tmux codex skip-update")
+		},
+		[]string{"Down", "Enter"},
+	)
 }

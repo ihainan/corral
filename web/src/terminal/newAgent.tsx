@@ -53,6 +53,7 @@ import {
   dedupeHostDirs,
   discoveredShellOptionValue,
   filterAttachableDiscoveredShells,
+  findExistingSessionForDiscoveredShell,
   findMatchingDiscoveredShellForName,
   formatClaudeModelDisplay,
   formatDisplayDir,
@@ -74,6 +75,7 @@ import {
   mergePreflightAgents,
   modelRefreshErrorKey,
   newAgentRequestSig,
+  normalizeComparableTmuxSocket,
   normalizeLaunchDir,
   normalizeLaunchInfoResponse,
   openCodeDisplayModelName,
@@ -440,9 +442,28 @@ export function NewAgentDialog({
   availHostsRef.current = availHosts
   const [hostsLoaded, setHostsLoaded] = useState(false)
   const [discoveredShells, setDiscoveredShells] = useState<DiscoveredShell[]>([])
+  const [discoveredShellsLoaded, setDiscoveredShellsLoaded] = useState(false)
+  const [savedDiscoveredTarget, setSavedDiscoveredTarget] = useState<DiscoveredShell | null>(() => {
+    const t = initialDraft?.discoveredShellTarget
+    return t ? { ...t, panes: 0 } : null
+  })
+  const [inSessionTargetIds, setInSessionTargetIds] = useState<string[]>(() => {
+    const base = initialDraft?.inSessionTargetIds ? [...initialDraft.inSessionTargetIds] : []
+    const matched = !parent
+      ? findExistingSessionForDiscoveredShell(herdrs, initialDraft?.discoveredShellTarget)
+      : undefined
+    if (matched && matched.persistence === 'tmux' && !base.includes(matched.id)) {
+      base.push(matched.id)
+    }
+    return base
+  })
+  const markInSessionTarget = (s: SessionInfo) => {
+    if (s.persistence !== 'tmux') return
+    setInSessionTargetIds((prev) => (prev.includes(s.id) ? prev : [...prev, s.id]))
+  }
   const [attachingShell, setAttachingShell] = useState(false)
   const attachShellSeqRef = useRef(0)
-  const attachShellInFlightRef = useRef<{ key: string; promise: Promise<SessionInfo> } | null>(null)
+  const attachShellInFlightRef = useRef<{ key: string; promise: Promise<SessionInfo>; notified: boolean } | null>(null)
   const [waitingPreflight, setWaitingPreflight] = useState(false)
   const waitingPreflightRef = useRef<number | null>(null)
   const preflightWaitSeqRef = useRef(0)
@@ -456,7 +477,10 @@ export function NewAgentDialog({
     void api<{ shells?: DiscoveredShell[] }>('GET', '/api/discovered-shells', undefined, { timeoutMs: 12000 })
       .then((res) => {
         if (!mountedRef.current || authGen() !== startAuthGen) return
-        if (Array.isArray(res?.shells)) setDiscoveredShells(res.shells)
+        if (Array.isArray(res?.shells)) {
+          setDiscoveredShells(res.shells)
+          setDiscoveredShellsLoaded(true)
+        }
       })
       .catch(() => {})
   }
@@ -467,7 +491,10 @@ export function NewAgentDialog({
     void api<{ shells?: DiscoveredShell[] }>('GET', '/api/discovered-shells', undefined, { timeoutMs: 12000 })
       .then((res) => {
         if (!alive || authGen() !== startAuthGen) return
-        if (Array.isArray(res?.shells)) setDiscoveredShells(res.shells)
+        if (Array.isArray(res?.shells)) {
+          setDiscoveredShells(res.shells)
+          setDiscoveredShellsLoaded(true)
+        }
       })
       .catch(() => {})
     return () => {
@@ -543,6 +570,10 @@ export function NewAgentDialog({
   )
   const [sid, setSid] = useState(() => {
     if (resolvingTerminalSession || terminalSessionNotFound) return ''
+    if (!parent && initialDraft?.discoveredShellTarget) {
+      const matched = findExistingSessionForDiscoveredShell(herdrs, initialDraft.discoveredShellTarget)
+      if (matched) return matched.id
+    }
     const res = resolveInitialAgentSession({
       herdrs,
       parentSessionId: parent?.sessionId,
@@ -563,14 +594,19 @@ export function NewAgentDialog({
 
   const createKind = parent ? null : newSessionKindOf(sid)
   const sess = createKind || isDiscoveredShellChoice(sid) ? undefined : herdrs.find((s) => s.id === sid)
+  const effectiveDiscoveredShells = useMemo(() => {
+    if (parent) return []
+    if (!savedDiscoveredTarget || discoveredShellsLoaded) return discoveredShells
+    return [...discoveredShells, savedDiscoveredTarget]
+  }, [parent, discoveredShells, discoveredShellsLoaded, savedDiscoveredTarget])
   const attachableDiscoveredShells = useMemo(() => {
     if (parent) return []
     const eligibleIds = hostsLoaded && availHosts.length > 0 ? new Set(availHosts.map((h) => h.id)) : undefined
-    return filterAttachableDiscoveredShells(discoveredShells, herdrs, {
+    return filterAttachableDiscoveredShells(effectiveDiscoveredShells, herdrs, {
       hostLock,
       eligibleHostIds: eligibleIds,
     })
-  }, [parent, discoveredShells, herdrs, hostLock, hostsLoaded, availHosts])
+  }, [parent, effectiveDiscoveredShells, herdrs, hostLock, hostsLoaded, availHosts])
   const selectedDiscoveredShell = useMemo(
     () =>
       !parent && isDiscoveredShellChoice(sid)
@@ -578,6 +614,32 @@ export function NewAgentDialog({
         : null,
     [parent, sid, attachableDiscoveredShells],
   )
+  // Reconcile a restored pending discovered-shell target across tab switches:
+  // - If it was attached meanwhile and appears in `herdrs`, promote `sid` to
+  //   the attached session ID and preserve tmux `in_session` intent.
+  // - Once `/api/discovered-shells` has loaded, clear the saved placeholder if
+  //   it neither attached into `herdrs` nor still exists on the host.
+  useEffect(() => {
+    if (parent || !savedDiscoveredTarget) return
+    const savedKey = discoveredShellOptionValue(savedDiscoveredTarget)
+    if (sid !== savedKey) {
+      setSavedDiscoveredTarget(null)
+      return
+    }
+    const matched = findExistingSessionForDiscoveredShell(herdrs, savedDiscoveredTarget)
+    if (matched) {
+      markInSessionTarget(matched)
+      setSid(matched.id)
+      setSavedDiscoveredTarget(null)
+      return
+    }
+    if (discoveredShellsLoaded) {
+      const stillListed = attachableDiscoveredShells.some((sh) => discoveredShellOptionValue(sh) === savedKey)
+      if (!stillListed) {
+        setSavedDiscoveredTarget(null)
+      }
+    }
+  }, [parent, savedDiscoveredTarget, sid, herdrs, discoveredShellsLoaded, attachableDiscoveredShells])
   const discoveredShellLabelInput = (sh: DiscoveredShell) => ({
     host_name: sh.host_name || availHosts.find((h) => h.id === sh.host_id)?.name || `#${sh.host_id}`,
     persistence: sh.mux_kind,
@@ -589,6 +651,11 @@ export function NewAgentDialog({
     if (existingFlight && existingFlight.key === optVal) {
       return existingFlight.promise
     }
+    const flight: { key: string; promise: Promise<SessionInfo>; notified: boolean } = {
+      key: optVal,
+      notified: false,
+      promise: Promise.resolve(null as unknown as SessionInfo),
+    }
     const p = api<(SessionInfo & { reused?: boolean }) | HostChoices>('POST', '/api/sessions', {
       host_id: sh.host_id,
       cols: 120,
@@ -598,9 +665,14 @@ export function NewAgentDialog({
       if ('choose' in res) {
         throw new ApiError(0, 'start_failed', 'unexpected session picker response')
       }
+      if (!flight.notified) {
+        flight.notified = true
+        onSessionCreated?.(res)
+      }
       return res
     })
-    attachShellInFlightRef.current = { key: optVal, promise: p }
+    flight.promise = p
+    attachShellInFlightRef.current = flight
     void p.finally(() => {
       if (attachShellInFlightRef.current?.promise === p) {
         attachShellInFlightRef.current = null
@@ -1431,10 +1503,22 @@ export function NewAgentDialog({
   // with zero remote overhead.
   useEffect(() => {
     if (mode !== 'tab' || !onDraftChange) return
+    const pendingShell = selectedDiscoveredShell ?? (isDiscoveredShellChoice(sid) ? savedDiscoveredTarget : null)
     onDraftChange({
       tabMode: tab,
       hostId: activeHostId > 0 ? activeHostId : undefined,
       sessionId: sid || undefined,
+      discoveredShellTarget: pendingShell
+        ? {
+            host_id: pendingShell.host_id,
+            host_name: pendingShell.host_name,
+            mux_kind: pendingShell.mux_kind,
+            session_name: pendingShell.session_name,
+            ...(pendingShell.session_id ? { session_id: pendingShell.session_id } : {}),
+            ...(pendingShell.socket_path ? { socket_path: pendingShell.socket_path } : {}),
+          }
+        : null,
+      inSessionTargetIds: inSessionTargetIds.length > 0 ? inSessionTargetIds : undefined,
       dir,
       kind,
       modelChoice,
@@ -1458,6 +1542,9 @@ export function NewAgentDialog({
     tab,
     activeHostId,
     sid,
+    selectedDiscoveredShell,
+    savedDiscoveredTarget,
+    inSessionTargetIds,
     dir,
     kind,
     modelChoice,
@@ -2271,13 +2358,16 @@ export function NewAgentDialog({
   const existingNamesOnTargetHost = useMemo(() => {
     if (!createKind || !selectedNewHost) return []
     const targetKind = createKind === 'tmux_new' ? 'tmux' : 'herdr'
-    const targetSock = selectedNewHost.tmux_socket ?? ''
+    const targetSock = normalizeComparableTmuxSocket(selectedNewHost.tmux_socket)
     const fromSessions = allSessions
       .filter(
         (s) =>
           s.host_id === selectedNewHost.id &&
           s.persistence === targetKind &&
-          (targetKind !== 'tmux' || (s.tmux_socket ?? '') === targetSock),
+          (targetKind !== 'tmux' ||
+            normalizeComparableTmuxSocket(
+              (s.meta?.t === 'tmux' ? s.meta.socket_path : undefined) || s.tmux_socket,
+            ) === targetSock),
       )
       .map((s) => s.mux_session ?? '')
     const fromDiscovered = attachableDiscoveredShells
@@ -2285,7 +2375,7 @@ export function NewAgentDialog({
         (sh) =>
           sh.host_id === selectedNewHost.id &&
           sh.mux_kind === targetKind &&
-          (targetKind !== 'tmux' || (sh.socket_path ?? '') === targetSock),
+          (targetKind !== 'tmux' || normalizeComparableTmuxSocket(sh.socket_path) === targetSock),
       )
       .map((sh) => sh.session_name ?? '')
     return [...fromSessions, ...fromDiscovered]
@@ -2819,6 +2909,8 @@ export function NewAgentDialog({
     }
   }
 
+  const hasLaunchTarget = Boolean(sess || selectedDiscoveredShell || (createKind && selectedNewHost))
+
   const startSession = async (
     override?: OldSession,
     opts?: { confirmDuplicate?: boolean; forceFork?: boolean; confirmMaybeRunning?: boolean },
@@ -2826,7 +2918,7 @@ export function NewAgentDialog({
     if (intentLockResend) return
     if (submittingRef.current || busy || waitingPreflightRef.current !== null) return
     if (terminalPending || terminalHostUnavailable) return
-    if (!sess && (!createKind || !selectedNewHost)) return
+    if (!hasLaunchTarget) return
     const target = override ?? (tab === 'resume' ? picked : null)
     const isFreshBodyHit = (item: OldSession | null): boolean =>
       !!item &&
@@ -3145,9 +3237,10 @@ export function NewAgentDialog({
         launchedInNewTmux = attached.persistence === 'tmux'
         const optVal = discoveredShellOptionValue(snap.selectedDiscoveredShell)
         setCreatedSessions((prev) => (prev.some((x) => x.id === attached.id) ? prev : [...prev, attached]))
+        markInSessionTarget(attached)
+        setSavedDiscoveredTarget(null)
         setDiscoveredShells((prev) => prev.filter((x) => discoveredShellOptionValue(x) !== optVal))
         setSid(attached.id)
-        onSessionCreated?.(attached)
         if (intentHostId > 0) {
           await api<LaunchIntentStatusResponse>(
             'POST',
@@ -3214,6 +3307,7 @@ export function NewAgentDialog({
         targetSess = created
         launchedInNewTmux = expectedPersistence === 'tmux'
         setCreatedSessions((prev) => (prev.some((x) => x.id === created.id) ? prev : [...prev, created]))
+        markInSessionTarget(created)
         setSid(created.id)
         onSessionCreated?.(created)
         if (intentHostId > 0) {
@@ -3277,7 +3371,10 @@ export function NewAgentDialog({
       return
     }
 
-    const useInSession = launchedInNewTmux || (targetSess.persistence === 'tmux' && createdSessions.some((x) => x.id === targetSess!.id))
+    const useInSession =
+      launchedInNewTmux ||
+      (targetSess.persistence === 'tmux' &&
+        (createdSessions.some((x) => x.id === targetSess!.id) || inSessionTargetIds.includes(targetSess.id)))
     const targetIsHerdr = targetSess.persistence === 'herdr'
     const body = {
       dir: snap.useDir,
@@ -3553,7 +3650,7 @@ export function NewAgentDialog({
     waitingPreflight ||
     terminalPending ||
     terminalHostUnavailable ||
-    (!sess && !selectedDiscoveredShell && (!createKind || !selectedNewHost)) ||
+    !hasLaunchTarget ||
     (!!createKind && !!effectiveNewNameErr) ||
     (tab === 'new' && (!activeDir || noneInstalled || customModelInvalid || preflightBlocksSubmit)) ||
     (tab === 'resume' && (!picked || !activeDir || !pickedCanLaunch || (pickedDirMissing && !pickedExactRunning)))
@@ -4595,6 +4692,7 @@ export function NewAgentDialog({
     } else if (nextDiscovered && newHostId !== nextDiscovered.host_id) {
       setNewHostId(nextDiscovered.host_id)
     }
+    setSavedDiscoveredTarget(nextDiscovered ?? null)
     setSid(nextId)
     setNewSessionNameErr('')
     setPool(null)
@@ -4639,9 +4737,10 @@ export function NewAgentDialog({
         .then((attached) => {
           if (!mountedRef.current || authGen() !== startAuthGen) return
           setCreatedSessions((prev) => (prev.some((x) => x.id === attached.id) ? prev : [...prev, attached]))
+          markInSessionTarget(attached)
           setDiscoveredShells((prev) => prev.filter((x) => discoveredShellOptionValue(x) !== nextId))
-          onSessionCreated?.(attached)
           if (sidRef.current === nextId) {
+            setSavedDiscoveredTarget(null)
             setSid(attached.id)
           }
         })

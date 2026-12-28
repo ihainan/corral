@@ -1,5 +1,5 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
-import { memo, useCallback, useContext, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { lazy, memo, Suspense, useCallback, useContext, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink } from 'lucide-react'
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
@@ -40,7 +40,6 @@ import { consumeAlertAnswerError, heldOpen, onAlertAnswerError, onHeldOpen, onOp
 import { offerAlerts } from '../push'
 import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePrefs, getPrefs } from '../prefs'
 import { isAgentsWorkbenchPath, primaryNavHref } from '../routePolicy'
-import { ColdStartHostCard } from '../components/ColdStartHostCard'
 import { CorralMascot } from '../components/CorralMascot'
 import { createFreshDraftState, isDraftTabKey, makeDraftTabKey, type DraftTabSnapshot } from '../terminal/draftTabPolicy'
 import { shouldShowMobileNewAgentFab } from '../terminal/mobileRoundTripPolicy'
@@ -72,12 +71,12 @@ import { ApprovalStatusIcon, ApprovalStatusRow, outcomeTextFor, StructuredPermis
 import { activeHeldPermissionRequests, isFallbackOutcome, isSubagentPermissionRequest, latestConvoEntryMs, mergeSubagentPermRequests, sameStructuredSessionCtx, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
 import { SessionOpDialog, type SessionOp } from '../terminal/sessionOps'
 import { askNewAgent, hasPendingNewAgentAsk, NEW_AGENT, NewAgentDialog, NewAgentDraftPane, takeNewAgentAsk, type NewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
-import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDialog, type RenameTarget, RewindDialog, type RewindTarget } from '../terminal/agentOps'
+import type { CodexRewind, LinkPane, RenameTarget, RewindTarget } from '../terminal/agentOps'
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
 import { agentWho, ChimeCounter, chime, countsOf } from '../terminal/chime'
 import { AgentList, AgentSidePane, BROADCAST_AGENTS, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerHiddenCtx, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, showConvoSidebar, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
-import { BroadcastDialog, type BroadcastTargetOption } from '../terminal/BroadcastDialog'
+import type { BroadcastTargetOption } from '../terminal/BroadcastDialog'
 import {
   broadcastIdentityFromBind,
   broadcastIdentityHasProcess,
@@ -92,9 +91,16 @@ import { formatAgentTargetKey } from '../components/inPageAlertSuppress'
 import { canSwitchEffort, canSwitchModel, isOpenCodeModelPendingSession } from '../terminal/modelChipPolicy'
 import { saveTranslateConfig, useTranslateConfig } from '../terminal/thoughtTranslate'
 import { FilesDialog } from '../terminal/FilesDialog'
-import { PortsDialog } from '../terminal/PortsDialog'
-import { ShareDialog } from '../terminal/ShareDialog'
 import { useCode } from '../terminal/CodeDialog'
+
+const ColdStartHostCard = lazy(() => import('../components/ColdStartHostCard').then((m) => ({ default: m.ColdStartHostCard })))
+const BroadcastDialog = lazy(() => import('../terminal/BroadcastDialog').then((m) => ({ default: m.BroadcastDialog })))
+const PortsDialog = lazy(() => import('../terminal/PortsDialog').then((m) => ({ default: m.PortsDialog })))
+const ShareDialog = lazy(() => import('../terminal/ShareDialog').then((m) => ({ default: m.ShareDialog })))
+const ForkDialog = lazy(() => import('../terminal/agentOps').then((m) => ({ default: m.ForkDialog })))
+const LinkParentDialog = lazy(() => import('../terminal/agentOps').then((m) => ({ default: m.LinkParentDialog })))
+const RenameDialog = lazy(() => import('../terminal/agentOps').then((m) => ({ default: m.RenameDialog })))
+const RewindDialog = lazy(() => import('../terminal/agentOps').then((m) => ({ default: m.RewindDialog })))
 import { isLogPic, logPic, lookAt, PictureDialog, useDownload } from '../terminal/picture'
 import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
 import { attach, ATTACH_LABEL, attachHostImages, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
@@ -4387,16 +4393,18 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (coldStart && (coldStart.kind === 'no_hosts' || coldStart.kind === 'needs_host_repair')) {
         return (
           <div className="agents-chat-empty is-cold-start">
-            <ColdStartHostCard
-              mode={coldStart.kind}
-              unreadyHosts={coldStart.kind === 'needs_host_repair' ? emptyHosts : undefined}
-              onConnected={(created) => {
-                setEmptyHosts((prev) => (prev.some((h) => h.id === created.id) ? prev : [...prev, created]))
-                setEmptyHostsLoaded(true)
-                noteCachedHosts([...emptyHosts, created])
-                void readSessionsNow()
-              }}
-            />
+            <Suspense fallback={<p className="loading">{t('common.loading')}</p>}>
+              <ColdStartHostCard
+                mode={coldStart.kind}
+                unreadyHosts={coldStart.kind === 'needs_host_repair' ? emptyHosts : undefined}
+                onConnected={(created) => {
+                  setEmptyHosts((prev) => (prev.some((h) => h.id === created.id) ? prev : [...prev, created]))
+                  setEmptyHostsLoaded(true)
+                  noteCachedHosts([...emptyHosts, created])
+                  void readSessionsNow()
+                }}
+              />
+            </Suspense>
           </div>
         )
       }
@@ -5060,12 +5068,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       {corraldHintDialog}
       {reopenConnect.dialogs}
       {broadcastOpen && sessions !== null && (
-        <BroadcastDialog
-          targets={broadcastTargets}
-          onPinTarget={pinBroadcastTarget}
-          onSendOne={sendBroadcastOne}
-          onClose={() => setBroadcastOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <BroadcastDialog
+            targets={broadcastTargets}
+            onPinTarget={pinBroadcastTarget}
+            onSendOne={sendBroadcastOne}
+            onClose={() => setBroadcastOpen(false)}
+          />
+        </Suspense>
       )}
       {newAgent && (sessions || (typeof newAgent === 'object' && 'terminalSessionId' in newAgent && !!newAgent.terminalSessionId)) && (
         <NewAgentDialog
@@ -10596,6 +10606,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         onClose={() => setFilesAt(null)}
       />
     )}
+    <Suspense fallback={null}>
     {forking && (
       <ForkDialog
         sessionId={forking.s.id}
@@ -10715,8 +10726,17 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             }}
           />
         ))(linkPaneOf(linking))}
-    {portsOpen && active && <PortsDialog hostId={cur.s.host_id} onClose={() => setPortsOpen(false)} />}
-    {shareOpen && active && <ShareDialog sessionId={sid} onClose={() => setShareOpen(false)} />}
+    </Suspense>
+    {portsOpen && active && (
+      <Suspense fallback={null}>
+        <PortsDialog hostId={cur.s.host_id} onClose={() => setPortsOpen(false)} />
+      </Suspense>
+    )}
+    {shareOpen && active && (
+      <Suspense fallback={null}>
+        <ShareDialog sessionId={sid} onClose={() => setShareOpen(false)} />
+      </Suspense>
+    )}
     {code.dialog}
     {op && <SessionOpDialog op={op.op} name={convoTitle} codex={op.bind.agent === 'codex'} onSend={(text) => runOp(op.bind, text)} onClose={() => setOp(null)} onShowTerminal={openTerminal} />}
     {closing?.row && (

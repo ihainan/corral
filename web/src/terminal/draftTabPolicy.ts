@@ -168,10 +168,21 @@ export function resetHighRiskPermissionOnContextChange(
   }
 }
 
+export interface PendingDiscoveredShellSnapshot {
+  host_id: number
+  host_name: string
+  mux_kind: 'herdr' | 'tmux'
+  session_name: string
+  session_id?: string
+  socket_path?: string
+}
+
 export interface DraftTabSnapshot {
   tabMode: 'new' | 'resume'
   hostId?: number
   sessionId?: string
+  discoveredShellTarget?: PendingDiscoveredShellSnapshot | null
+  inSessionTargetIds?: string[]
   dir: string
   kind?: DraftAgentKind
   modelChoice: string
@@ -202,6 +213,8 @@ export function createFreshDraftState(seed?: Partial<DraftTabSnapshot>): DraftTa
     tabMode: seed?.tabMode === 'resume' ? 'resume' : 'new',
     hostId: seed?.hostId,
     sessionId: seed?.sessionId,
+    discoveredShellTarget: seed?.discoveredShellTarget ?? null,
+    inSessionTargetIds: seed?.inSessionTargetIds ? [...seed.inSessionTargetIds] : undefined,
     dir: seed?.dir ?? '',
     kind,
     modelChoice: seed?.modelChoice ?? '',

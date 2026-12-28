@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/term"
 )
@@ -47,6 +48,40 @@ func (s *Server) codexWaits(ctx context.Context, sess *term.Session, st *convoSt
 	res, err := sshx.Exec(ctx, sess.Client(), codexTitleForSession(sess, b.Pane), 4<<10, sshx.ExecOptions{})
 	waits := err == nil && codexTitleWaits(strings.TrimRight(string(res.Out), "\n"))
 	st.cxTitleAt, st.cxTitleFor, st.cxTitleWait, st.cxTitleFail, st.cxTitleFailAt = began, who, waits, err != nil, time.Now()
+	return waits
+}
+
+// codexNoLogWaits checks whether a brand-new tmux Codex pane with no rollout
+// log yet (convoNoLog) is waiting on a startup workspace trust or startup
+// update prompt, caching the result for convoTitleTTL (2s) and invalidating
+// immediately on codexPressed. Reuses readFreshAgentScreen so no new remote
+// exec callsite is introduced. (Under st.mu.)
+func (s *Server) codexNoLogWaits(ctx context.Context, sess *term.Session, st *convoState) bool {
+	b := st.bind
+	if b == nil || b.Pane == "" {
+		return false
+	}
+	who := strings.Join([]string{b.Pane, strconv.FormatInt(b.PID, 10), strconv.FormatInt(b.Start, 10), b.Session}, "\x00")
+	pressed, _ := s.cxPressed.Load(s.convoReplyKey(sess, b.Pane))
+	at, _ := pressed.(time.Time)
+	if waits, ok := st.codexTitleKept(who, at, time.Now()); ok {
+		return waits
+	}
+	began := time.Now()
+	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if sess.CurrentPersistence() == "tmux" {
+		s.ensureTmuxTarget(rctx, sess)
+	}
+	scr, ok := s.readFreshAgentScreen(rctx, sess, b)
+	if !ok {
+		st.cxTitleAt, st.cxTitleFor, st.cxTitleWait, st.cxTitleFail, st.cxTitleFailAt = began, who, false, true, time.Now()
+		return false
+	}
+	_, isTrust := convo.ParseWorkspaceTrust("codex", scr)
+	_, isUpd := convo.ParseStartupUpdatePrompt("codex", scr)
+	waits := isTrust || isUpd
+	st.cxTitleAt, st.cxTitleFor, st.cxTitleWait, st.cxTitleFail, st.cxTitleFailAt = began, who, waits, false, time.Now()
 	return waits
 }
 

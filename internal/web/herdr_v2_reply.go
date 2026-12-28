@@ -780,7 +780,8 @@ func (s *Server) populateHerdrScreenV2(
 		}
 		trustInfo, isTrust := convo.ParseWorkspaceTrust("codex", full)
 		updInfo, isUpd := convo.ParseStartupUpdatePrompt("codex", full)
-		if isTrust || isUpd {
+		codexHasActiveLog := cxProc != nil && normalizeRealSID(cxProc.sid) != "" && strings.TrimSpace(cxProc.log) != ""
+		if (isTrust || isUpd) && !codexHasActiveLog {
 			var fgPID, fgStart int64
 			var fgSID string
 			if cxProc != nil && cxProc.fg && cxProc.pid > 0 && cxProc.start > 0 {
@@ -877,6 +878,10 @@ func (s *Server) populateHerdrScreenV2(
 	}
 
 	// Claude Code on herdr.
+	// Startup workspace trust / startup update prompts only exist BEFORE an
+	// active conversation log has turns; once a bound session has a non-empty
+	// log file, any trust/update-looking screen text must fail closed through
+	// normal v2 call_id resolution (degrading to missing_call_id).
 	if trustInfo, isTrust := convo.ParseWorkspaceTrust("claude", full); isTrust {
 		herdrSID := normalizeSessionID(agentSession(hp))
 		if probe, probed := s.runHerdrClaudeProbe(ctx, sess, socket, pane, herdrSID, 64); probed && !probe.noProc && probe.fgClaudeCount <= 1 && probe.otherFGAgent == "" {
@@ -884,7 +889,8 @@ func (s *Server) populateHerdrScreenV2(
 			if fgProc == nil {
 				fgProc = probe.fgClaudeNoSess
 			}
-			if fgProc != nil && fgProc.fg && fgProc.pid > 0 && fgProc.start > 0 {
+			hasActiveLog := fgProc != nil && normalizeRealSID(fgProc.sid) != "" && strings.TrimSpace(fgProc.log) != "" && (probe.logOK || probe.logSize > 0)
+			if fgProc != nil && fgProc.fg && fgProc.pid > 0 && fgProc.start > 0 && !hasActiveLog {
 				resp["waiting"] = true
 				resp["prompt_kind"] = "agy_workspace_trust"
 				resp["workspace_path"] = trustInfo.WorkspacePath
@@ -910,7 +916,8 @@ func (s *Server) populateHerdrScreenV2(
 			if fgProc == nil {
 				fgProc = probe.fgClaudeNoSess
 			}
-			if fgProc != nil && fgProc.fg && fgProc.pid > 0 && fgProc.start > 0 {
+			hasActiveLog := fgProc != nil && normalizeRealSID(fgProc.sid) != "" && strings.TrimSpace(fgProc.log) != "" && (probe.logOK || probe.logSize > 0)
+			if fgProc != nil && fgProc.fg && fgProc.pid > 0 && fgProc.start > 0 && !hasActiveLog {
 				resp["waiting"] = true
 				resp["prompt_kind"] = "startup_update"
 				resp["update_title"] = updInfo.Title
