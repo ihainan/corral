@@ -2167,25 +2167,40 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         return next
       })
       for (const { item, entry: e } of matched) {
-        if (e.key !== item.key) {
-          migrateAgentDraftKeys(item.key, e.key, e.pane ?? (item.pane || undefined))
-          const mig = migrateWorkspaceKey(workspaceRef.current, item.key, e.key)
-          if (mig.changed) {
-            const synced = mapWorkspaceTabs(mig.state, (tab) =>
+        const intermediateKey = e.s.persistence === 'tmux' ? (item.pane ? agentKey(e.s, item.pane) : tmuxKey(e.s)) : item.key
+        const upgradePane = e.pane ?? (item.pane || undefined)
+        const sourceKeys: string[] = []
+        if (item.key !== e.key) sourceKeys.push(item.key)
+        if (intermediateKey !== item.key && intermediateKey !== e.key) sourceKeys.push(intermediateKey)
+        if (sourceKeys.length > 0) {
+          let nextWs = workspaceRef.current
+          let wsChanged = false
+          for (const srcKey of sourceKeys) {
+            migrateAgentDraftKeys(srcKey, e.key, upgradePane)
+            const mig = migrateWorkspaceKey(nextWs, srcKey, e.key)
+            if (mig.changed) {
+              nextWs = mig.state
+              wsChanged = true
+            }
+          }
+          if (wsChanged) {
+            const synced = mapWorkspaceTabs(nextWs, (tab) =>
               tab.key === e.key && (tab.s !== e.s.id || (tab.pane ?? '') !== (e.pane ?? ''))
                 ? { ...tab, s: e.s.id, pane: e.pane }
                 : tab,
             )
-            putWorkspace(synced.changed ? synced.state : mig.state)
+            putWorkspace(synced.changed ? synced.state : nextWs)
           }
         }
+        const effectiveFocusedKey =
+          !item.openInSplit && (focusedKey === e.key || focusedKey === intermediateKey) ? item.key : focusedKey
         const autoFocus =
           !item.tabClosed &&
           shouldAutoFocusArriving({
             arrivingKey: item.key,
             openInSplit: item.openInSplit,
             parentKey: item.parentKey,
-            focusedKey,
+            focusedKey: effectiveFocusedKey,
             onPhoneList,
           })
         const asSplit = item.openInSplit && canSplit && cur && cur.key !== e.key
@@ -2207,7 +2222,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         }
         if (asSplit) {
           openSplit(e)
-        } else if (cur?.key !== e.key || e.key !== item.key) {
+        } else if (cur?.key !== e.key || (focusedKey !== e.key && e.key !== item.key)) {
           choose(e, 'tab')
         }
       }

@@ -110,8 +110,148 @@ assert.match(effect, /!kept\.has\(to\)/, 'a reading already kept for the new pan
 
 assert.match(chat, /adoptsTab\(\{ s: f\.s, pane: f\.pane, key: f\.key \}/, 'the tab-sync effect must adopt the session tab before opening another')
 assert.match(chat, /isEarlierTmuxKeyForSession\(tab\.key, s, tab\.pane\)/, 'pre-summary tmux upgrade effect must cover paned tmux tabs too')
-assert.match(chat, /migrateWorkspaceKey\(workspaceRef\.current, item\.key, e\.key\)/, 'arriving upgrade must deduplicate via migrateWorkspaceKey')
+assert.match(chat, /migrateWorkspaceKey\(nextWs, srcKey, e\.key\)/, 'arriving upgrade must deduplicate via migrateWorkspaceKey across item.key and intermediateKey')
 assert.match(chat, /subscribeDraftKey\(baseKey, migrate\)/, 'AgentChat must migrate baseKey launch drafts into bound tmux draftKey')
+assert.match(
+  chat,
+  /const effectiveFocusedKey =\s*!item\.openInSplit && \(focusedKey === e\.key \|\| focusedKey === intermediateKey\) \? item\.key : focusedKey/,
+  'arriving auto-focus must treat an already-upgraded focused tab key as still focused on the arriving agent',
+)
+
+// Regression replay 1: standalone `!pane` tmux launch switched to another tab before summary arrives:
+// `23|tmux|demo` -> intermediate `23|tmux|sock#99|demo` (pre-summary effect) -> `23|tmux|sock#99|$0|%1` (arriving effect)
+// -> bound `draftKey` `'agents 23|tmux|sock#99|$0|%1 %1'` preserves the initial `'first'` draft end-to-end.
+{
+  const tabPolicyPath = fileURLToPath(new URL('../src/terminal/agentTabPolicy.ts', import.meta.url))
+  const { outputText: tabPolicyJs } = ts.transpileModule(readFileSync(tabPolicyPath, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  })
+  const { migrateWorkspaceKey, mapWorkspaceTabs } = await import(
+    `data:text/javascript;base64,${Buffer.from(tabPolicyJs).toString('base64')}`
+  )
+  const newAgentPolicyPath = fileURLToPath(new URL('../src/terminal/newAgentPolicy.ts', import.meta.url))
+  const { outputText: newAgentPolicyJs } = ts.transpileModule(readFileSync(newAgentPolicyPath, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  })
+  const { shouldAutoFocusArriving } = await import(
+    `data:text/javascript;base64,${Buffer.from(newAgentPolicyJs).toString('base64')}`
+  )
+
+  const drafts = new Map()
+  const getDraft = (k) => drafts.get(k) ?? ''
+  const keepDraft = (k, v) => {
+    if (v) drafts.set(k, v)
+    else drafts.delete(k)
+  }
+  const migrateAgentDraftKeys = (oldKey, newKey, pane) => {
+    if (!oldKey || !newKey || oldKey === newKey) return
+    const oldBase = 'agents ' + oldKey
+    const newBase = 'agents ' + newKey
+    const oldPane = pane ? oldBase + ' ' + pane : ''
+    const newPane = pane ? newBase + ' ' + pane : ''
+    if (oldPane && newPane) {
+      const paneDraft = getDraft(oldPane)
+      if (paneDraft && !getDraft(newPane)) {
+        keepDraft(newPane, paneDraft)
+        keepDraft(oldPane, '')
+      }
+    }
+    const baseDraft = getDraft(oldBase)
+    if (baseDraft && !getDraft(newBase) && (!newPane || !getDraft(newPane))) {
+      keepDraft(newBase, baseDraft)
+      keepDraft(oldBase, '')
+    }
+  }
+
+  const itemKey = '23|tmux|demo'
+  const intermediateKey = '23|tmux|sock#99|demo'
+  const finalKey = '23|tmux|sock#99|$0|%1'
+  // 1. User starts standalone tmux agent with initial draft, then switches to background tab `1||other`.
+  keepDraft('agents ' + itemKey, 'first')
+  let ws = {
+    groups: [
+      {
+        id: 'g1',
+        tabs: [
+          { id: 't0', key: '1||other', s: 'S0', pane: 'p0' },
+          { id: 't1', key: itemKey, s: 'S2' },
+        ],
+        front: 't0',
+      },
+    ],
+    focusedGroupId: 'g1',
+    direction: 'row',
+    ratioRow: 50,
+    ratioCol: 50,
+  }
+  // 2. Pre-summary tmux upgrade effect upgrades `t1` and draft to intermediateKey.
+  migrateAgentDraftKeys(itemKey, intermediateKey, undefined)
+  ws = migrateWorkspaceKey(ws, itemKey, intermediateKey).state
+  assert.equal(getDraft('agents ' + itemKey), '')
+  assert.equal(getDraft('agents ' + intermediateKey), 'first')
+  assert.equal(ws.groups[0].tabs[1].key, intermediateKey)
+
+  // 3. Arriving effect migrates from both itemKey and intermediateKey -> finalKey.
+  for (const srcKey of [itemKey, intermediateKey]) {
+    migrateAgentDraftKeys(srcKey, finalKey, '%1')
+    const mig = migrateWorkspaceKey(ws, srcKey, finalKey)
+    if (mig.changed) ws = mig.state
+  }
+  ws = mapWorkspaceTabs(ws, (tab) => (tab.key === finalKey ? { ...tab, s: 'S2', pane: '%1' } : tab)).state
+  assert.equal(getDraft('agents ' + intermediateKey), '', 'intermediate draft key must be drained')
+  assert.equal(getDraft('agents ' + finalKey), 'first', 'initial draft must reach final entry baseKey')
+  assert.equal(ws.groups[0].tabs.length, 2)
+  assert.equal(ws.groups[0].tabs[1].key, finalKey)
+  assert.equal(ws.groups[0].tabs[1].pane, '%1')
+
+  // 4. AgentChat mounts/binds to pane `%1` -> baseKey migrates to bound draftKey.
+  const baseKey = 'agents ' + finalKey
+  const draftKey = baseKey + ' %1'
+  if (getDraft(baseKey) && !getDraft(draftKey)) {
+    keepDraft(draftKey, getDraft(baseKey))
+    keepDraft(baseKey, '')
+  }
+  assert.equal(getDraft(baseKey), '')
+  assert.equal(getDraft(draftKey), 'first', 'first prompt must survive end-to-end into bound tmux draftKey')
+
+  // Regression replay 2: in_session tmux launch whose focused tab already upgraded to e.key
+  // (or standalone tmux whose focused tab already upgraded to intermediateKey) before arriving
+  // runs must stay autoFocus=true (no spurious background toast).
+  const inSessItemKey = '23|tmux||name:demo|%1'
+  const inSessFinalKey = '23|tmux|/tmp/tmux-1000/default#99|$0|%1'
+  const normalizeFocused = (focused, arrivingKey, finalK, interK) =>
+    focused === finalK || focused === interK ? arrivingKey : focused
+  assert.equal(
+    shouldAutoFocusArriving({
+      arrivingKey: inSessItemKey,
+      openInSplit: false,
+      focusedKey: normalizeFocused(inSessFinalKey, inSessItemKey, inSessFinalKey, inSessFinalKey),
+      onPhoneList: false,
+    }),
+    true,
+    'already-upgraded in_session focused tab must keep autoFocus=true and not trigger a background toast',
+  )
+  assert.equal(
+    shouldAutoFocusArriving({
+      arrivingKey: itemKey,
+      openInSplit: false,
+      focusedKey: normalizeFocused(intermediateKey, itemKey, finalKey, intermediateKey),
+      onPhoneList: false,
+    }),
+    true,
+    'already-upgraded standalone tmux focused tab (intermediateKey) must keep autoFocus=true',
+  )
+  // User genuinely navigated to another tab -> still returns false (toast shown as expected).
+  assert.equal(
+    shouldAutoFocusArriving({
+      arrivingKey: inSessItemKey,
+      openInSplit: false,
+      focusedKey: normalizeFocused('1||other', inSessItemKey, inSessFinalKey, inSessFinalKey),
+      onPhoneList: false,
+    }),
+    false,
+  )
+}
 
 // reconcileDrawnViewPool keeps the same <Activity> slot across pre-meta tmux paned key upgrade on same tab/sid/pane.
 {
