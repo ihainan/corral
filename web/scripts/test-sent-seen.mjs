@@ -432,6 +432,24 @@ assert.equal(squeezed('!  echo   hi '), '! echo hi')
     0,
     'direct pairSent caller omitting inlineImagePaths must NOT ignore unexpected inline image path in sub.text',
   )
+
+  // R3 P1-2: state='stuck' items MUST NOT be matched or absorbed via AGY `.user_uploaded/` tray count inference.
+  const stuckImgThenCaption = [
+    { id: 311, text: up1, at: now, after: 30, state: 'stuck' },
+    { id: 312, text: `${up2} caption`, at: now + 500, after: 30 },
+  ]
+  const pStuckImg = pairSent(stuckImgThenCaption, [subTrayPlusDup], new Set())
+  assert.equal(pStuckImg.length, 1)
+  assert.deepEqual(
+    (pStuckImg[0].mergedGroup ?? [pStuckImg[0].p]).map((x) => x.id),
+    [312],
+    'state=stuck image-only item must NOT be absorbed by AGY tray turn',
+  )
+  assert.equal(
+    pairSent([{ id: 313, text: `${up1} compare`, at: now, after: 30, state: 'stuck' }], [agyCaptionOnly], new Set()).length,
+    0,
+    'state=stuck item must NOT match via AGY tray wildcard',
+  )
 }
 
 console.log('sentSeen: all tests passed')

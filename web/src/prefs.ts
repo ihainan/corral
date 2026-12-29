@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { api, authGen, unauthorized } from './api'
+import { api, reqAuthGen, unauthorized } from './api'
 import { reloadPage } from './leaveGuard'
 import { resolveScheme, type Scheme } from './terminal/themes'
 import { controlChars } from './terminal/macro'
@@ -294,7 +294,7 @@ function save() {
   const gen = generation
   queue = queue.then(async () => {
     if (gen !== generation || pending.size === 0 || owner === null) return
-    const sentAt = authGen()
+    const sentAt = reqAuthGen()
     const sent = new Map(pending)
     const ctl = new AbortController()
     const timer = window.setTimeout(() => ctl.abort(), 10000)

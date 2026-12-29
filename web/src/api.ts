@@ -718,7 +718,9 @@ export function setMFARequiredHandler(fn: () => void) {
 // if no sign-in or sign-out happened since its request was sent: a late
 // answer to a request of an earlier sign-in must not end the current one.
 let authGeneration = 0
+let requestAuthGeneration = 0
 export const authGen = () => authGeneration
+export const reqAuthGen = () => requestAuthGeneration
 // startup: who is signed in learnt as the page starts, which changes no
 // one: what was asked for early was asked as them, and is kept.
 // onAuthChange: told of each sign-in and sign-out (what was kept of the one before let go).
@@ -729,12 +731,13 @@ export function onAuthChange(f: () => void): () => void {
 }
 export function bumpAuthGen(startup = false) {
   authGeneration++
+  requestAuthGeneration++
   if (!startup) for (const f of authListeners) f()
   if (!startup) clearEarly() // (asked for as another sign-in, or none)
-  else for (const e of early.values()) e.gen = authGeneration
+  else for (const e of early.values()) e.gen = requestAuthGeneration
 }
 export function bumpSameUserAuthGen() {
-  authGeneration++
+  requestAuthGeneration++
   clearEarly()
 }
 
@@ -750,7 +753,7 @@ export function askEarly(paths: string[]) {
     const ctl = new AbortController()
     const res = fetch(p, { credentials: 'same-origin', signal: ctl.signal })
     res.catch(() => {}) // (one never taken may fail unseen; the one taking it asks again)
-    early.set(p, { at: Date.now(), gen: authGeneration, res, ctl })
+    early.set(p, { at: Date.now(), gen: requestAuthGeneration, res, ctl })
   }
 }
 export function clearEarly() {
@@ -761,13 +764,13 @@ function takeEarly(path: string): Early | undefined {
   const e = early.get(path)
   if (!e) return undefined
   early.delete(path)
-  return e.gen === authGeneration && Date.now() - e.at <= EARLY_MS ? e : undefined
+  return e.gen === requestAuthGeneration && Date.now() - e.at <= EARLY_MS ? e : undefined
 }
 export function unauthorized(sentAt: number) {
-  if (sentAt === authGeneration && onUnauthorized) onUnauthorized()
+  if (sentAt === requestAuthGeneration && onUnauthorized) onUnauthorized()
 }
 export function mfaRequired(sentAt: number) {
-  if (sentAt === authGeneration && onMFARequired) onMFARequired()
+  if (sentAt === requestAuthGeneration && onMFARequired) onMFARequired()
 }
 
 export const VERSION_EVENT = 'corral.gatewayVersion'
@@ -795,7 +798,7 @@ export interface ApiOptions {
 
 export async function api<T>(method: string, path: string, body?: unknown, opts: ApiOptions = {}): Promise<T> {
   let res: Response
-  const sentAt = authGeneration
+  const sentAt = requestAuthGeneration
   const ctl = new AbortController()
   const onAbort = () => ctl.abort()
   if (opts.signal?.aborted) ctl.abort() // (cancelled before it was asked: not asked at all)
@@ -871,7 +874,7 @@ export function beginActiveUpload(): () => void {
 // postFile sends one file as a multipart upload, reporting progress; aborting
 // the signal stops it (and rejects with code 'aborted').
 export async function postFile<T = { path: string }>(url: string, file: Blob, onProgress?: (p: number) => void, signal?: AbortSignal): Promise<T> {
-  const sentAt = authGeneration
+  const sentAt = requestAuthGeneration
   if (signal?.aborted) throw new ApiError(0, 'aborted', '')
   const endUpload = beginActiveUpload()
   try {

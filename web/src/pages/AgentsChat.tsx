@@ -6254,7 +6254,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
 // afterTs: the time of the log's last entry when it went; read anew (other
 // seqs), only a turn after that can be it.)
 // (wentSeen: when one found gone to a subagent was first shown, its note let go of WENT_SHOWN_MS after.)
-type Sent = ConvoPending & { bind: string; after: number; gen: number; at: number; idleSinceMs?: number; was?: string; afterTs?: string; beforeQueued?: number[]; looked?: boolean; wentSeen?: number; sinceAt?: number /* (the agent's state's time as the gateway said it when sent) */; relook?: number /* (looked at again: a queued one, its turn over) */ }
+type Sent = ConvoPending & { bind: string; after: number; gen: number; at: number; idleSinceMs?: number; was?: string; fromSending?: boolean; afterTs?: string; beforeQueued?: number[]; looked?: boolean; wentSeen?: number; sinceAt?: number /* (the agent's state's time as the gateway said it when sent) */; relook?: number /* (looked at again: a queued one, its turn over) */ }
 
 // What was sent and not seen in the log yet, as this tab kept it (the page
 // reloaded meanwhile): looked for again in all of the log, by its time as
@@ -6298,13 +6298,13 @@ function restoreSent(): Record<string, Sent[]> {
         if (!SENT_STATES.includes(p.state as string)) return false
         const age = now - p.at
         if (age >= SENT_KEPT_MS) return false
-        const isProtectedRestore = Boolean(p.unknownResult || p.was !== undefined || p.state === 'stuck' || p.state === 'sending')
+        const isProtectedRestore = Boolean(p.unknownResult || p.was !== undefined || p.fromSending || p.state === 'stuck' || p.state === 'sending')
         if (!isProtectedRestore && age > SENT_WAITING_RESTORE_MAX_MS) return false
         return true
       })
       // (A look at the screen under way when the page went is not asked again: the
       // screen of a later moment says nothing of that one.)
-      .map((p) => ({ ...(p as Sent), state: p.state === 'stuck' ? ('stuck' as const) : ('waiting' as const), look: p.look && typeof p.look === 'object' && p.look.went ? p.look : undefined, looked: true, gen: -1, after: -Infinity }))
+      .map((p) => ({ ...(p as Sent), ...(p.fromSending || p.state === 'sending' ? { fromSending: true } : {}), state: p.state === 'stuck' ? ('stuck' as const) : ('waiting' as const), look: p.look && typeof p.look === 'object' && p.look.went ? p.look : undefined, looked: true, gen: -1, after: -Infinity }))
     if (ps.length) out[k] = ps
   }
   return out

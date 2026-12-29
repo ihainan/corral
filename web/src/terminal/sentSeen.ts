@@ -1103,6 +1103,7 @@ export function pairSent<P extends Waiting>(
 
   const isUncertainOrFailed = (p: P): boolean => isUncertainOrFailedWaiting(p)
   const isProtectedItem = (p: P): boolean => isProtectedWaiting(p)
+  const isAgyTrayProtected = (p: P): boolean => isProtectedItem(p) || p.state === 'stuck'
 
   const hasMixedOrderRisk = (x: Submission, p: P, pIdx: number): boolean => {
     if (!x.hasMixedImageSources || !isProtectedItem(p)) return false
@@ -1140,7 +1141,7 @@ export function pairSent<P extends Waiting>(
           } else {
             ok = sameLineStructureMessage(x.text, p.text, x.imagePaths, x.truncated)
           }
-          if (!ok && !isProtectedItem(p)) {
+          if (!ok && !isAgyTrayProtected(p)) {
             ok = matchesUnprotectedAgyTraySubmission(x, p.text, true)
           }
         }
@@ -1170,7 +1171,7 @@ export function pairSent<P extends Waiting>(
     const matched = x.hasMixedImageSources
       ? sameSubmissionMessage(x, p.text)
       : sameOrTruncatedMessage(x.text, p.text, x.imagePaths, x.truncated)
-    if (!matched && !matchesUnprotectedAgyTraySubmission(x, p.text, false)) return false
+    if (!matched && (isAgyTrayProtected(p) || !matchesUnprotectedAgyTraySubmission(x, p.text, false))) return false
     if (getPrecomputedSubLines(x).totalTokens > 0) {
       if (hasUnresolvedPlaceholderConflict(x, p, pIdx, waiting, wWords, wPics, claimedWaitingIdx, opts)) {
         return false
@@ -1399,7 +1400,7 @@ export function pairSent<P extends Waiting>(
     claimedWaitingIdx.add(oneIdx)
     takenSubs.add(x.key)
     const absorbedIdxs: number[] = []
-    if (!isProtectedItem(waiting[oneIdx]) && x.structuredImagePaths && x.structuredImagePaths.length > 0) {
+    if (!isAgyTrayProtected(waiting[oneIdx]) && x.structuredImagePaths && x.structuredImagePaths.length > 0) {
       const { agyTrayPics, normalPics: normalStructured } = splitAgyTrayPics(x.structuredImagePaths)
       if (agyTrayPics.length > 0) {
         const concreteLogged = mergeConcreteAgyPics(effectiveInlinePics(x), normalStructured)
@@ -1420,7 +1421,7 @@ export function pairSent<P extends Waiting>(
           let absorbedPicCount = 0
           for (let k = oneIdx - 1; k >= 0; k--) {
             if (claimedWaitingIdx.has(k)) break
-            if (isProtectedItem(waiting[k]) || wIsCmd[k] || wWords[k] !== '' || wPics[k].length === 0) break
+            if (isAgyTrayProtected(waiting[k]) || wIsCmd[k] || wWords[k] !== '' || wPics[k].length === 0) break
             if (!camesAfter(x, waiting[k])) break
             if (absorbedPicCount + wPics[k].length > excessAgyTrayCount) break
             absorbedIdxs.push(k)
