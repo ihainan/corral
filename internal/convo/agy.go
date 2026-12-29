@@ -32,10 +32,10 @@ type Agy struct {
 	title      string
 	headTitled bool // true when title came from an explicit SetTitle (head/summary)
 	meta       Meta
-	working bool
-	known   bool
-	trimmed bool
-	Skipped int
+	working    bool
+	known      bool
+	trimmed    bool
+	Skipped    int
 
 	// pending: tool calls awaiting their GENERIC result rows, in call order.
 	pending []agyPending

@@ -7,14 +7,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 
 	"github.com/ihainan/corral/internal/convo"
+	"github.com/ihainan/corral/internal/devinhook"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
@@ -176,20 +179,31 @@ func TestRestartHerdrAgentInPlaceAndExitSuppression(t *testing.T) {
 			sentKeys = append(sentKeys, append([]string(nil), keys...))
 			mu.Unlock()
 			// Simulate herdr firing an exit event while stopping the old process:
-			// intentional-restart suppression must prevent recording a spurious exited row.
+			// intentional-restart suppression must prevent recording a spurious exited row
+			// for the old PID (200), while NEVER suppressing a crash of a new PID (350)
+			// or a different mux server ("srv-other").
 			code := 130
 			h.srv.herdrSocks.recordExitEvent(h.srv, sessID, "w1:p1", "term-1", &code, "SIGINT", "signal")
-			_, _, persisted := h.srv.exitedAgents.recordExit(context.Background(), store.ExitedAgent{
+			_, _, persistedOld := h.srv.exitedAgents.recordExit(context.Background(), store.ExitedAgent{
 				OwnerID:      ownerID,
 				HostID:       hostID,
 				ServerKey:    "srv-1",
 				PaneID:       "w1:p1",
+				ProcPID:      200,
 				InstanceID:   "inst-spurious-1",
 				Agent:        "agy",
 				ExitAbnormal: true,
 			})
-			if persisted {
-				t.Errorf("spurious exited agent persisted during intentional restart")
+			if persistedOld {
+				t.Errorf("spurious exited agent for oldPID=200 persisted during intentional restart")
+			}
+			// Different mux server on same host must NOT be suppressed (no wildcard "*").
+			if h.srv.isIntentionalRestart(ownerID, hostID, "srv-other", "w1:p1", 200) {
+				t.Errorf("different mux server was wrongly suppressed by wildcard")
+			}
+			// Newly launched agent with different PID must NOT be suppressed.
+			if h.srv.isIntentionalRestart(ownerID, hostID, "srv-1", "w1:p1", 350) {
+				t.Errorf("new agent PID=350 was wrongly suppressed")
 			}
 			return nil
 		},
@@ -278,6 +292,21 @@ func TestRestartTmuxAgentInPlace(t *testing.T) {
 	const sid = "11111111-2222-4333-8444-555555555509"
 	var gotCmd string
 	h.srv.restartOps = &restartTestOps{
+		tmuxInspectPane: func(_ context.Context, _ *term.Session, _ string) (*tmuxRestartPaneInspect, error) {
+			return &tmuxRestartPaneInspect{
+				Found:              true,
+				PanePID:            4200,
+				PaneDead:           false,
+				PanePath:           "/home/alice/AI",
+				IsInteractiveShell: true,
+				FgPGID:             4300,
+				AgentPID:           4300,
+				AgentKind:          "codex",
+				FgNonShell:         true,
+				Argv:               []string{"codex", "resume", sid, "--sandbox", "read-only", "--model", "gpt-6.3-astra"},
+				Cwd:                "/home/alice/AI",
+			}, nil
+		},
 		tmuxRestartPane: func(_ context.Context, _ *term.Session, cmd string) ([]byte, error) {
 			gotCmd = cmd
 			return []byte("restarted_shell\n"), nil
@@ -286,16 +315,317 @@ func TestRestartTmuxAgentInPlace(t *testing.T) {
 
 	res := admin.do("POST", "/api/sessions/"+sessID+"/agents/restart", map[string]any{
 		"pane":    "%7",
-		"kind":    "claude",
+		"kind":    "codex",
 		"session": sid,
 	})
 	mustStatus(t, res, 200, "tmux in-place restart")
 	body := res.json()
-	if body["ok"] != true || body["pane"] != "%7" || body["kind"] != "claude" || body["session"] != sid {
+	if body["ok"] != true || body["pane"] != "%7" || body["kind"] != "codex" || body["session"] != sid {
 		t.Fatalf("unexpected tmux restart response: %v", body)
 	}
-	if !strings.Contains(gotCmd, "--resume") || !strings.Contains(gotCmd, sid) || !strings.Contains(gotCmd, "%7") || !strings.Contains(gotCmd, "respawn-pane -k") {
+	if !strings.Contains(gotCmd, "resume") || !strings.Contains(gotCmd, sid) || !strings.Contains(gotCmd, "%7") || !strings.Contains(gotCmd, "respawn-pane -k") {
 		t.Fatalf("tmuxRestartPaneCommand missing expected resume/respawn logic: %s", gotCmd)
+	}
+	// P1-4: Verify preserved flags (--sandbox read-only --model gpt-6.3-astra) were carried into tmux command!
+	if !strings.Contains(gotCmd, "--sandbox") || !strings.Contains(gotCmd, "read-only") || !strings.Contains(gotCmd, "--model") || !strings.Contains(gotCmd, "gpt-6.3-astra") {
+		t.Fatalf("tmuxRestartPaneCommand dropped preserved flags: %s", gotCmd)
+	}
+	// P1-2: Verify dash-safe kill syntax (never `kill -... --`).
+	if strings.Contains(gotCmd, "kill -INT --") || strings.Contains(gotCmd, "kill -TERM --") || strings.Contains(gotCmd, "kill -KILL --") || strings.Contains(gotCmd, "kill -0 --") {
+		t.Fatalf("tmuxRestartPaneCommand still uses dash-incompatible `kill ... --`: %s", gotCmd)
+	}
+
+	// P1-3: Tmux target identity mismatch checks (agent_changed & session_changed -> 409 Conflict).
+	resAgentMismatch := admin.do("POST", "/api/sessions/"+sessID+"/agents/restart", map[string]any{
+		"pane":    "%7",
+		"kind":    "claude",
+		"session": sid,
+	})
+	if resAgentMismatch.Status != http.StatusConflict || resAgentMismatch.code() != "agent_changed" {
+		t.Fatalf("tmux agent mismatch: got %d %s, want 409 agent_changed", resAgentMismatch.Status, resAgentMismatch.Body)
+	}
+	resSessMismatch := admin.do("POST", "/api/sessions/"+sessID+"/agents/restart", map[string]any{
+		"pane":    "%7",
+		"kind":    "codex",
+		"session": "22222222-3333-4444-8555-666666666609",
+	})
+	if resSessMismatch.Status != http.StatusConflict || resSessMismatch.code() != "session_changed" {
+		t.Fatalf("tmux session mismatch: got %d %s, want 409 session_changed", resSessMismatch.Status, resSessMismatch.Body)
+	}
+	// Non-agent foreground command (e.g. vim) must return 409 agent_changed, never kill vim.
+	h.srv.restartOps.tmuxInspectPane = func(_ context.Context, _ *term.Session, _ string) (*tmuxRestartPaneInspect, error) {
+		return &tmuxRestartPaneInspect{
+			Found:              true,
+			PanePID:            4200,
+			IsInteractiveShell: true,
+			FgPGID:             4999,
+			FgNonShell:         true,
+			AgentKind:          "",
+			Argv:               []string{"vim", "notes.txt"},
+		}, nil
+	}
+	resVim := admin.do("POST", "/api/sessions/"+sessID+"/agents/restart", map[string]any{
+		"pane":    "%7",
+		"kind":    "codex",
+		"session": sid,
+	})
+	if resVim.Status != http.StatusConflict || resVim.code() != "agent_changed" {
+		t.Fatalf("tmux non-agent fg cmd: got %d %s, want 409 agent_changed", resVim.Status, resVim.Body)
+	}
+}
+
+func TestRestartHerdrIdentityVerificationAndDevinHookEnv(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	srv := h.sshServer(t.TempDir())
+
+	r := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+	})
+	mustStatus(t, r, 201, "create host")
+	hostID := int64(r.json()["id"].(float64))
+
+	r = admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, r, 201, "open session")
+	sessID := r.json()["id"].(string)
+
+	me := admin.do("GET", "/api/me", nil)
+	ownerID := int64(me.json()["id"].(float64))
+	sess, err := h.srv.resolveWorkSession(ownerID, sessID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.Persistence = store.PersistHerdr
+	h.srv.herdrSocks.set(sessID, "/tmp/herdr-id.sock")
+
+	const liveSID = "7741b9ca-3d5d-448a-8418-1a8464f064bf"
+	const otherSID = "11111111-2222-4333-8444-555555555501"
+	killCalled := false
+	h.srv.restartOps = &restartTestOps{
+		graceTimeout: 100 * time.Millisecond,
+		pollInterval: 20 * time.Millisecond,
+		herdrSnapshot: func(_ context.Context, _ *term.Session, _ string) (*herdr.Snapshot, error) {
+			return &herdr.Snapshot{
+				Workspaces: []herdr.Workspace{{ID: "w1", Label: "AI"}},
+				Panes:      []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", Cwd: "/home/alice/AI"}},
+				Agents: []herdr.Pane{{
+					ID:           "w1:p1",
+					WorkspaceID:  "w1",
+					Agent:        "claude",
+					Cwd:          "/home/alice/AI",
+					AgentSession: &herdr.AgentSessionInfo{Agent: "claude", Value: liveSID},
+				}},
+			}, nil
+		},
+		herdrProcInfo: func(_ context.Context, _ *term.Session, _, pane string) (*herdr.PaneProcessInfoResult, error) {
+			return &herdr.PaneProcessInfoResult{
+				PaneID:                   pane,
+				ShellPID:                 100,
+				ForegroundProcessGroupID: 200,
+				ForegroundProcesses:      []herdr.ProcessEntry{{PID: 200, Name: "claude", Argv: []string{"claude", "--resume", liveSID}}},
+			}, nil
+		},
+		herdrKillGroup: func(_ context.Context, _ *term.Session, _, _ int) error {
+			killCalled = true
+			return nil
+		},
+	}
+
+	// P1-3a: Different agent kind while live -> 409 agent_changed (never stops/kills).
+	r1 := admin.do("POST", "/api/sessions/"+sessID+"/agents/restart", map[string]any{"pane": "w1:p1", "kind": "codex", "session": liveSID})
+	if r1.Status != http.StatusConflict || r1.code() != "agent_changed" {
+		t.Fatalf("herdr agent mismatch: got %d %s, want 409 agent_changed", r1.Status, r1.Body)
+	}
+	// P1-3b: Different session ID while live -> 409 session_changed.
+	r2 := admin.do("POST", "/api/sessions/"+sessID+"/agents/restart", map[string]any{"pane": "w1:p1", "kind": "claude", "session": otherSID})
+	if r2.Status != http.StatusConflict || r2.code() != "session_changed" {
+		t.Fatalf("herdr session mismatch: got %d %s, want 409 session_changed", r2.Status, r2.Body)
+	}
+	// P1-3c: Arbitrary non-agent foreground command (vim) -> 409 agent_changed.
+	h.srv.restartOps.herdrSnapshot = func(_ context.Context, _ *term.Session, _ string) (*herdr.Snapshot, error) {
+		return &herdr.Snapshot{
+			Workspaces: []herdr.Workspace{{ID: "w1", Label: "AI"}},
+			Panes:      []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Cwd: "/home/alice/AI"}},
+		}, nil
+	}
+	h.srv.restartOps.herdrProcInfo = func(_ context.Context, _ *term.Session, _, pane string) (*herdr.PaneProcessInfoResult, error) {
+		return &herdr.PaneProcessInfoResult{
+			PaneID:                   pane,
+			ShellPID:                 100,
+			ForegroundProcessGroupID: 300,
+			ForegroundProcesses:      []herdr.ProcessEntry{{PID: 300, Name: "vim", Argv: []string{"vim", "foo.go"}}},
+		}, nil
+	}
+	r3 := admin.do("POST", "/api/sessions/"+sessID+"/agents/restart", map[string]any{"pane": "w1:p1", "kind": "claude", "session": liveSID})
+	if r3.Status != http.StatusConflict || r3.code() != "agent_changed" || killCalled {
+		t.Fatalf("herdr non-agent fg cmd: got %d %s killCalled=%v, want 409 agent_changed", r3.Status, r3.Body, killCalled)
+	}
+
+	// P1-3d: FG PGID changes mid-stop before killGroup -> abort 409 agent_changed without calling killGroup!
+	calls := 0
+	h.srv.restartOps.herdrSnapshot = func(_ context.Context, _ *term.Session, _ string) (*herdr.Snapshot, error) {
+		return &herdr.Snapshot{
+			Workspaces: []herdr.Workspace{{ID: "w1", Label: "AI"}},
+			Panes:      []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", Cwd: "/home/alice/AI"}},
+			Agents: []herdr.Pane{{
+				ID:           "w1:p1",
+				WorkspaceID:  "w1",
+				Agent:        "claude",
+				Cwd:          "/home/alice/AI",
+				AgentSession: &herdr.AgentSessionInfo{Agent: "claude", Value: liveSID},
+			}},
+		}, nil
+	}
+	h.srv.restartOps.herdrProcInfo = func(_ context.Context, _ *term.Session, _, pane string) (*herdr.PaneProcessInfoResult, error) {
+		calls++
+		pgid := 200
+		if calls > 1 {
+			pgid = 999 // new unrelated process group started during grace poll
+		}
+		return &herdr.PaneProcessInfoResult{
+			PaneID:                   pane,
+			ShellPID:                 100,
+			ForegroundProcessGroupID: pgid,
+			ForegroundProcesses:      []herdr.ProcessEntry{{PID: pgid, Name: "claude"}},
+		}, nil
+	}
+	h.srv.restartOps.sendStopKeys = func(_ context.Context, _ *term.Session, _, _ string, _ []string) error { return nil }
+	r4 := admin.do("POST", "/api/sessions/"+sessID+"/agents/restart", map[string]any{"pane": "w1:p1", "kind": "claude", "session": liveSID})
+	if r4.Status != http.StatusConflict || r4.code() != "agent_changed" || killCalled {
+		t.Fatalf("herdr pgid changed mid-stop: got %d %s killCalled=%v, want 409 agent_changed killCalled=false", r4.Status, r4.Body, killCalled)
+	}
+
+	// P1-5: Herdr Devin restart exports devinhook.EnvLaunchToken and EnvSocketPath before startFn.
+	var order []string
+	var sentPrep string
+	const devinSID = "devin-sess-12345"
+	h.srv.restartOps = &restartTestOps{
+		devinHookToken:  "tok-fresh-devin-99",
+		devinHookSocket: "/run/user/1000/corrald.sock",
+		herdrSnapshot: func(_ context.Context, _ *term.Session, _ string) (*herdr.Snapshot, error) {
+			return &herdr.Snapshot{
+				Workspaces: []herdr.Workspace{{ID: "w1", Label: "AI"}},
+				Panes:      []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Agent: "devin", Cwd: "/home/alice", ForegroundCwd: "/home/alice/repo"}},
+				Agents: []herdr.Pane{{
+					ID:            "w1:p1",
+					WorkspaceID:   "w1",
+					Agent:         "devin",
+					Cwd:           "/home/alice",
+					ForegroundCwd: "/home/alice/repo",
+					AgentSession:  &herdr.AgentSessionInfo{Agent: "devin", Value: devinSID},
+				}},
+			}, nil
+		},
+		herdrProcInfo: func(_ context.Context, _ *term.Session, _, pane string) (*herdr.PaneProcessInfoResult, error) {
+			return &herdr.PaneProcessInfoResult{PaneID: pane, ShellPID: 100, ForegroundProcessGroupID: 100}, nil
+		},
+		herdrSendInput: func(_ context.Context, _ *term.Session, _, _, text string, _ []string) error {
+			order = append(order, "prep")
+			sentPrep = text
+			return nil
+		},
+		herdrStartAgent: func(_ context.Context, _ *term.Session, _, _, _, kind string, how agentStart) (bool, bool, string) {
+			order = append(order, "start")
+			return false, false, ""
+		},
+	}
+	r5 := admin.do("POST", "/api/sessions/"+sessID+"/agents/restart", map[string]any{"pane": "w1:p1", "kind": "devin", "session": devinSID})
+	mustStatus(t, r5, 200, "herdr devin restart")
+	if strings.Join(order, ",") != "prep,start" {
+		t.Fatalf("devin prep/start order = %v, want [prep start]", order)
+	}
+	if !strings.Contains(sentPrep, "cd -- '/home/alice/repo'") ||
+		!strings.Contains(sentPrep, devinhook.EnvLaunchToken+"='tok-fresh-devin-99'") ||
+		!strings.Contains(sentPrep, devinhook.EnvSocketPath+"='/run/user/1000/corrald.sock'") {
+		t.Fatalf("devin prep command missing cd or devinhook exports: %q", sentPrep)
+	}
+}
+
+func TestRestartShellScriptsUnderRealDash(t *testing.T) {
+	if _, err := exec.LookPath("/bin/sh"); err != nil {
+		t.Skip("no /bin/sh")
+	}
+
+	// 1. P1-2: Execute real killPaneFgGroupCommand under /bin/sh (dash on Debian)
+	//    against a real child process group created with Setpgid: true.
+	victim := exec.Command("/bin/sh", "-c", "sleep 30")
+	victim.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := victim.Start(); err != nil {
+		t.Fatalf("start victim: %v", err)
+	}
+	defer func() {
+		_ = syscall.Kill(-victim.Process.Pid, syscall.SIGKILL)
+		_ = victim.Wait()
+	}()
+	vpgid := victim.Process.Pid
+	killCmd := killPaneFgGroupCommand(vpgid+99999, vpgid)
+	out, err := exec.Command("/bin/sh", "-c", killCmd).CombinedOutput()
+	if err != nil {
+		t.Fatalf("killPaneFgGroupCommand failed under /bin/sh: err=%v out=%q", err, out)
+	}
+	if strings.Contains(string(out), "Illegal number") {
+		t.Fatalf("dash rejected kill syntax: %q", out)
+	}
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- victim.Wait() }()
+	select {
+	case <-waitDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("victim process group %d was not killed by killPaneFgGroupCommand", vpgid)
+	}
+
+	// Refuse invalid shellPID == fgPGID.
+	if err := exec.Command("/bin/sh", "-c", killPaneFgGroupCommand(500, 500)).Run(); err == nil {
+		t.Fatalf("killPaneFgGroupCommand must fail when shellPID == fgPGID")
+	}
+
+	// 2. P1-1: Execute real tmuxRestartPaneCommand under /bin/sh with a stub `tmux`
+	//    on PATH to verify that a non-interactive `/bin/sh -c 'export _corral_run=...'`
+	//    wrapper pane_pid takes `respawn-pane -k` and NEVER `send-keys`!
+	fakeBin := t.TempDir()
+	tmuxLog := filepath.Join(fakeBin, "tmux.log")
+	wrapperProc := exec.Command("/bin/sh", "-c", "export _corral_run=dummy; sleep 30")
+	if err := wrapperProc.Start(); err != nil {
+		t.Fatalf("start wrapper proc: %v", err)
+	}
+	defer func() {
+		_ = wrapperProc.Process.Kill()
+		_ = wrapperProc.Wait()
+	}()
+
+	fakeTmux := `#!/bin/sh
+echo "$@" >> ` + tmuxLog + `
+case "$*" in
+  *display-message*)
+    printf '$3\t%%7\t` + strconv.Itoa(wrapperProc.Process.Pid) + `\t/dev/null\tsh\t/tmp\t0\n'
+    exit 0
+    ;;
+  *respawn-pane*)
+    exit 0
+    ;;
+  *send-keys*)
+    exit 0
+    ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(fakeBin, "tmux"), []byte(fakeTmux), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := tmuxRestartPaneCommand("", "$3", "work", "%7", "/tmp", "claude", "", agentStart{resume: "11111111-2222-4333-8444-555555555509"}, wrapperProc.Process.Pid, 0)
+	runCmd := exec.Command("/bin/sh", "-c", cmd)
+	runCmd.Env = append(os.Environ(), "PATH="+fakeBin+":"+os.Getenv("PATH"))
+	rout, rerr := runCmd.CombinedOutput()
+	if rerr != nil {
+		t.Fatalf("tmuxRestartPaneCommand(wrapper) failed: err=%v out=%q", rerr, rout)
+	}
+	if strings.TrimSpace(string(rout)) != "restarted_respawn" {
+		t.Fatalf("wrapper pane expected restarted_respawn, got %q", rout)
+	}
+	logged, _ := os.ReadFile(tmuxLog)
+	if !strings.Contains(string(logged), "respawn-pane -k") || strings.Contains(string(logged), "send-keys") {
+		t.Fatalf("wrapper pane must call respawn-pane -k and NEVER send-keys; log=%q", logged)
 	}
 }
 

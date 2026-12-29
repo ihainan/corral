@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -18,11 +19,13 @@ import (
 )
 
 const (
-	restartSuppressTTL     = 20 * time.Second
-	restartGraceTimeout    = 2500 * time.Millisecond
-	restartPollInterval    = 250 * time.Millisecond
-	restartActionTimeout   = 60 * time.Second
-	restartFallbackProcMax = 16 << 10
+	restartSuppressTTL       = 15 * time.Second
+	restartDrainSuppressTTL  = 2 * time.Second
+	restartGraceTimeout      = 2500 * time.Millisecond
+	restartPollInterval      = 250 * time.Millisecond
+	restartActionTimeout     = 60 * time.Second
+	restartFallbackProcMax   = 16 << 10
+	restartTmuxInspectOutMax = 16 << 10
 )
 
 var (
@@ -31,65 +34,88 @@ var (
 	restartTmuxPaneRE    = regexp.MustCompile(`^%[0-9]+$`)
 )
 
-// restartSuppressor tracks short-lived intentional in-place restarts so that
-// exiting the old CLI process in a pane never records a spurious abnormal exit
-// row in herdrExitTracker, tmuxWatch, or exitedAgentManager.
+type restartSuppressEntry struct {
+	until  time.Time
+	oldPID int64 // > 0: suppress only exits for oldPID (or procPID == 0); never swallow a new process crash
+}
+
+// restartSuppressor tracks short-lived intentional in-place restarts scoped
+// strictly to (ownerID, hostID, muxKey, paneID) and oldPID so exiting the old
+// CLI process does not record a spurious abnormal exit row, while crashes of
+// the newly started process or agents in other mux instances are never hidden.
 type restartSuppressor struct {
-	mu    sync.Mutex
-	until map[string]time.Time
+	mu      sync.Mutex
+	entries map[string]restartSuppressEntry
 }
 
 func restartSupKey(ownerID, hostID int64, muxKey, paneID string) string {
 	return strconv.FormatInt(ownerID, 10) + "\x00" + strconv.FormatInt(hostID, 10) + "\x00" + muxKey + "\x00" + paneID
 }
 
-func (r *restartSuppressor) mark(ownerID, hostID int64, muxKey, paneID string, ttl time.Duration) {
+func (r *restartSuppressor) mark(ownerID, hostID int64, muxKey, paneID string, oldPID int64, ttl time.Duration) {
 	if r == nil || paneID == "" || ttl <= 0 {
 		return
 	}
-	exp := time.Now().Add(ttl)
-	r.mu.Lock()
-	if r.until == nil {
-		r.until = map[string]time.Time{}
-	}
 	now := time.Now()
-	for k, t := range r.until {
-		if !now.Before(t) {
-			delete(r.until, k)
+	exp := now.Add(ttl)
+	r.mu.Lock()
+	if r.entries == nil {
+		r.entries = map[string]restartSuppressEntry{}
+	}
+	for k, e := range r.entries {
+		if !now.Before(e.until) {
+			delete(r.entries, k)
 		}
 	}
-	if muxKey != "" {
-		r.until[restartSupKey(ownerID, hostID, muxKey, paneID)] = exp
+	r.entries[restartSupKey(ownerID, hostID, muxKey, paneID)] = restartSuppressEntry{
+		until:  exp,
+		oldPID: oldPID,
 	}
-	r.until[restartSupKey(ownerID, hostID, "*", paneID)] = exp
 	r.mu.Unlock()
 }
 
-func (r *restartSuppressor) isSuppressed(ownerID, hostID int64, muxKey, paneID string) bool {
+func (r *restartSuppressor) tighten(ownerID, hostID int64, muxKey, paneID string, maxRemaining time.Duration) {
+	if r == nil || paneID == "" {
+		return
+	}
+	key := restartSupKey(ownerID, hostID, muxKey, paneID)
+	now := time.Now()
+	capAt := now.Add(maxRemaining)
+	r.mu.Lock()
+	if e, ok := r.entries[key]; ok {
+		if maxRemaining <= 0 || !now.Before(e.until) {
+			delete(r.entries, key)
+		} else if e.until.After(capAt) {
+			e.until = capAt
+			r.entries[key] = e
+		}
+	}
+	r.mu.Unlock()
+}
+
+func (r *restartSuppressor) isSuppressed(ownerID, hostID int64, muxKey, paneID string, procPID int64) bool {
 	if r == nil || paneID == "" {
 		return false
 	}
 	now := time.Now()
+	key := restartSupKey(ownerID, hostID, muxKey, paneID)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.until) == 0 {
+	if len(r.entries) == 0 {
 		return false
 	}
-	if muxKey != "" {
-		if t, ok := r.until[restartSupKey(ownerID, hostID, muxKey, paneID)]; ok {
-			if now.Before(t) {
-				return true
-			}
-			delete(r.until, restartSupKey(ownerID, hostID, muxKey, paneID))
-		}
+	e, ok := r.entries[key]
+	if !ok {
+		return false
 	}
-	if t, ok := r.until[restartSupKey(ownerID, hostID, "*", paneID)]; ok {
-		if now.Before(t) {
-			return true
-		}
-		delete(r.until, restartSupKey(ownerID, hostID, "*", paneID))
+	if !now.Before(e.until) {
+		delete(r.entries, key)
+		return false
 	}
-	return false
+	if e.oldPID > 0 && procPID > 0 && procPID != e.oldPID {
+		return false
+	}
+	return true
 }
 
 func (r *restartSuppressor) clear(ownerID, hostID int64, muxKey, paneID string) {
@@ -97,25 +123,52 @@ func (r *restartSuppressor) clear(ownerID, hostID int64, muxKey, paneID string) 
 		return
 	}
 	r.mu.Lock()
-	if muxKey != "" {
-		delete(r.until, restartSupKey(ownerID, hostID, muxKey, paneID))
-	}
-	delete(r.until, restartSupKey(ownerID, hostID, "*", paneID))
+	delete(r.entries, restartSupKey(ownerID, hostID, muxKey, paneID))
 	r.mu.Unlock()
 }
 
-func (s *Server) markIntentionalRestart(ownerID, hostID int64, muxKey, paneID string, ttl time.Duration) {
+func (s *Server) markIntentionalRestart(ownerID, hostID int64, muxKey, paneID string, oldPID int64, ttl time.Duration) {
 	if s == nil {
 		return
 	}
-	s.restartSup.mark(ownerID, hostID, muxKey, paneID, ttl)
+	s.restartSup.mark(ownerID, hostID, muxKey, paneID, oldPID, ttl)
 }
 
-func (s *Server) isIntentionalRestart(ownerID, hostID int64, muxKey, paneID string) bool {
+func (s *Server) tightenIntentionalRestart(ownerID, hostID int64, muxKey, paneID string, maxRemaining time.Duration) {
+	if s == nil {
+		return
+	}
+	s.restartSup.tighten(ownerID, hostID, muxKey, paneID, maxRemaining)
+}
+
+func (s *Server) clearIntentionalRestart(ownerID, hostID int64, muxKey, paneID string) {
+	if s == nil {
+		return
+	}
+	s.restartSup.clear(ownerID, hostID, muxKey, paneID)
+}
+
+func (s *Server) isIntentionalRestart(ownerID, hostID int64, muxKey, paneID string, procPID int64) bool {
 	if s == nil {
 		return false
 	}
-	return s.restartSup.isSuppressed(ownerID, hostID, muxKey, paneID)
+	return s.restartSup.isSuppressed(ownerID, hostID, muxKey, paneID, procPID)
+}
+
+// tmuxRestartPaneInspect holds the live read-only process snapshot of a tmux
+// pane inspected before stopping or respawning it.
+type tmuxRestartPaneInspect struct {
+	Found              bool     `json:"found"`
+	PanePID            int      `json:"pane_pid"`
+	PaneDead           bool     `json:"pane_dead"`
+	PanePath           string   `json:"pane_path"`
+	IsInteractiveShell bool     `json:"is_interactive_shell"`
+	FgPGID             int      `json:"fg_pgid"`
+	AgentPID           int      `json:"agent_pid"`
+	AgentKind          string   `json:"agent_kind"`
+	FgNonShell         bool     `json:"fg_non_shell"`
+	Argv               []string `json:"argv"`
+	Cwd                string   `json:"cwd"`
 }
 
 // restartTestOps provides optional test-only seams for apiRestartAgent without
@@ -127,7 +180,10 @@ type restartTestOps struct {
 	herdrSendInput  func(ctx context.Context, sess *term.Session, socket, pane, text string, keys []string) error
 	herdrKillGroup  func(ctx context.Context, sess *term.Session, shellPID, fgPGID int) error
 	herdrStartAgent func(ctx context.Context, sess *term.Session, socket, pane, name, kind string, how agentStart) (failed, busy bool, why string)
+	tmuxInspectPane func(ctx context.Context, sess *term.Session, pane string) (*tmuxRestartPaneInspect, error)
 	tmuxRestartPane func(ctx context.Context, sess *term.Session, cmd string) ([]byte, error)
+	devinHookToken  string
+	devinHookSocket string
 	graceTimeout    time.Duration
 	pollInterval    time.Duration
 }
@@ -152,6 +208,19 @@ func normalizeRestartAgentKind(raw string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+func inferRestartKindFromProc(name string, argv []string) string {
+	if k, ok := normalizeRestartAgentKind(name); ok {
+		return k
+	}
+	for i := 0; i < len(argv) && i < 3; i++ {
+		base := strings.ToLower(path.Base(strings.TrimSpace(argv[i])))
+		if k, ok := normalizeRestartAgentKind(base); ok {
+			return k
+		}
+	}
+	return ""
 }
 
 func restartSessionIDValid(kind, sid string) bool {
@@ -374,11 +443,14 @@ func (s *Server) apiRestartAgent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "pane is required")
 		return
 	}
+	reqKind := ""
 	if b.Kind != "" {
-		if _, ok := normalizeRestartAgentKind(b.Kind); !ok {
+		norm, ok := normalizeRestartAgentKind(b.Kind)
+		if !ok {
 			writeError(w, http.StatusUnprocessableEntity, "unsupported_agent", "in-place restart is not supported for this agent")
 			return
 		}
+		reqKind = norm
 	}
 	if b.Session != "" {
 		if strings.HasPrefix(b.Session, "-") || !restartSafeSessionRE.MatchString(b.Session) {
@@ -403,7 +475,7 @@ func (s *Server) apiRestartAgent(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "not_running", "this session is not running")
 			return
 		}
-		s.restartTmuxAgent(ctx, w, r, sess, b.Pane, b.Kind, b.Session)
+		s.restartTmuxAgent(ctx, w, r, sess, b.Pane, reqKind, b.Session)
 		return
 	}
 
@@ -423,7 +495,7 @@ func (s *Server) apiRestartAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.restartHerdrAgent(ctx, w, r, sess, socket, b.Pane, b.Kind, b.Session)
+	s.restartHerdrAgent(ctx, w, r, sess, socket, b.Pane, reqKind, b.Session)
 }
 
 func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, reqKind, reqSession string) {
@@ -535,9 +607,26 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 	}
 
 	procInfo, _ := getProc(ctx)
+	isFgAlive := func(pi *herdr.PaneProcessInfoResult) bool {
+		if pi == nil {
+			return false
+		}
+		if pi.ShellPID > 0 && pi.ForegroundProcessGroupID > 0 {
+			return pi.ForegroundProcessGroupID != pi.ShellPID
+		}
+		return len(pi.ForegroundProcesses) > 0
+	}
+	fgAlive := isFgAlive(procInfo)
+	initialFgPGID := 0
+	var initialAgentPID int64
 	var fgArgv []string
 	var fgCwd string
+	var procKind string
 	if procInfo != nil {
+		if procInfo.ShellPID > 1 && procInfo.ForegroundProcessGroupID > 1 && procInfo.ForegroundProcessGroupID != procInfo.ShellPID {
+			initialFgPGID = procInfo.ForegroundProcessGroupID
+			initialAgentPID = int64(procInfo.ForegroundProcessGroupID)
+		}
 		for _, fp := range procInfo.ForegroundProcesses {
 			if len(fp.Argv) > 0 && len(fgArgv) == 0 {
 				fgArgv = fp.Argv
@@ -545,51 +634,94 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 			if fp.Cwd != "" && fgCwd == "" {
 				fgCwd = fp.Cwd
 			}
+			if fp.PID > 0 && initialAgentPID == 0 {
+				initialAgentPID = int64(fp.PID)
+			}
+			if procKind == "" {
+				if k := inferRestartKindFromProc(fp.Name, fp.Argv); k != "" {
+					procKind = k
+					if fp.PID > 0 {
+						initialAgentPID = int64(fp.PID)
+					}
+				}
+			}
 		}
 	}
 
-	// Resolve agent kind.
-	rawKind := reqKind
-	if rawKind == "" {
-		rawKind = targetPane.Agent
+	// Verify live agent identity before stopping anything (prevents killing a
+	// different agent/session or arbitrary shell command started while the user's
+	// confirm dialog was open).
+	liveKind, liveKindOK := normalizeRestartAgentKind(targetPane.Agent)
+	if !liveKindOK && procKind != "" {
+		liveKind, liveKindOK = procKind, true
 	}
-	kind, ok := normalizeRestartAgentKind(rawKind)
-	if !ok {
-		writeError(w, http.StatusUnprocessableEntity, "unsupported_agent", "in-place restart is not supported for this agent")
+	var kind string
+	if fgAlive {
+		if !liveKindOK {
+			if targetPane.Agent != "" {
+				writeError(w, http.StatusUnprocessableEntity, "unsupported_agent", "in-place restart is not supported for this agent")
+			} else {
+				writeError(w, http.StatusConflict, "agent_changed", "another foreground command is running in this pane")
+			}
+			return
+		}
+		if reqKind != "" && liveKind != reqKind {
+			writeError(w, http.StatusConflict, "agent_changed", "another agent is now running in this pane")
+			return
+		}
+		kind = liveKind
+	} else {
+		if liveKindOK {
+			if reqKind != "" && liveKind != reqKind {
+				writeError(w, http.StatusConflict, "agent_changed", "another agent is now running in this pane")
+				return
+			}
+			kind = liveKind
+		} else if reqKind != "" {
+			kind = reqKind
+		} else {
+			writeError(w, http.StatusUnprocessableEntity, "unsupported_agent", "in-place restart is not supported for this agent")
+			return
+		}
+	}
+
+	if reqSession != "" && !restartSessionIDValid(kind, reqSession) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid session id for agent kind")
 		return
 	}
 
-	// Resolve resumable conversation session ID.
-	resumeID := ""
-	if reqSession != "" {
-		if !restartSessionIDValid(kind, reqSession) {
-			writeError(w, http.StatusBadRequest, "bad_request", "invalid session id for agent kind")
-			return
-		}
-		resumeID = reqSession
-	}
-	if resumeID == "" && isTrackedProcAgent(kind) {
+	// Resolve live session ID first, then compare against reqSession when live.
+	liveSID := ""
+	if isTrackedProcAgent(kind) {
 		if info := s.paneClaudeSession(sess, *targetPane); restartSessionIDValid(kind, info.Current) {
-			resumeID = info.Current
+			liveSID = info.Current
 		}
 	}
-	if resumeID == "" {
+	if liveSID == "" {
 		if sid := agentSession(*targetPane); restartSessionIDValid(kind, sid) {
-			resumeID = sid
+			liveSID = sid
 		}
 	}
-	if resumeID == "" && len(fgArgv) > 0 {
-		resumeID = extractRestartSessionFromArgv(kind, fgArgv)
+	if liveSID == "" && len(fgArgv) > 0 {
+		liveSID = extractRestartSessionFromArgv(kind, fgArgv)
 	}
-	if resumeID == "" {
+	if liveSID == "" {
 		if st := s.convos.peek(sess.ID + "\x00" + pane); st != nil {
 			st.mu.Lock()
-			csid := st.sid
+			cagent, csid := st.agent, st.sid
 			st.mu.Unlock()
-			if restartSessionIDValid(kind, csid) {
-				resumeID = csid
+			if (cagent == "" || cagent == kind) && restartSessionIDValid(kind, csid) {
+				liveSID = csid
 			}
 		}
+	}
+	if fgAlive && liveSID != "" && reqSession != "" && !strings.EqualFold(liveSID, reqSession) {
+		writeError(w, http.StatusConflict, "session_changed", "a different session is now running in this pane")
+		return
+	}
+	resumeID := liveSID
+	if resumeID == "" {
+		resumeID = reqSession
 	}
 	if resumeID == "" {
 		writeError(w, http.StatusConflict, "no_agent_session", "agent has no resumable session yet")
@@ -632,6 +764,9 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 				}
 			}
 		}
+	} else if kind == "devin" && ops != nil && ops.devinHookToken != "" && ops.devinHookSocket != "" {
+		how.permHookLaunch = ops.devinHookToken
+		how.permHookSocket = ops.devinHookSocket
 	} else if kind == "devin" && s.corrald != nil && ops == nil {
 		if admitted, liveVer, liveBin, cfgHash := s.probeLiveDevinForLaunch(ctx, sess.OwnerID, sess.HostID, sess.Client()); admitted {
 			if tgt, ok := s.corrald.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok && tgt.SupportsDevin {
@@ -653,10 +788,11 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 		}
 	}
 
-	// Suppress spurious exited-agent records and clear old PID binding before stopping.
-	srvKey := sess.Info().InboxServerKey
-	s.markIntentionalRestart(sess.OwnerID, sess.HostID, srvKey, pane, restartSuppressTTL)
-	s.unbindConvoPIDForRestart(sess, pane)
+	// Exact serverKey matching herdrExitTracker & exitedAgentManager.
+	srvKey := s.herdrSocks.exitServerKey(sess.ID)
+	if srvKey == "" {
+		srvKey = sess.Info().InboxServerKey
+	}
 
 	// Gracefully stop the foreground agent process without closing the pane or killing shell_pid.
 	grace := restartGraceTimeout
@@ -669,23 +805,28 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 			pollEvery = ops.pollInterval
 		}
 	}
-	isFgAlive := func(pi *herdr.PaneProcessInfoResult) bool {
-		if pi == nil {
-			return false
-		}
-		if pi.ShellPID > 0 && pi.ForegroundProcessGroupID > 0 {
-			return pi.ForegroundProcessGroupID != pi.ShellPID
-		}
-		return len(pi.ForegroundProcesses) > 0
-	}
-	if isFgAlive(procInfo) {
+
+	markedStop := false
+	if fgAlive {
+		s.markIntentionalRestart(sess.OwnerID, sess.HostID, srvKey, pane, initialAgentPID, restartSuppressTTL)
+		markedStop = true
+		s.unbindConvoPIDForRestart(sess, pane)
+
 		_ = sendKeys(ctx, []string{"esc"})
 		if !sleepWithCtx(ctx, 250*time.Millisecond) {
+			s.tightenIntentionalRestart(sess.OwnerID, sess.HostID, srvKey, pane, restartDrainSuppressTTL)
+			if how.permHookLaunch != "" {
+				s.permHooks.removeLaunch(how.permHookLaunch)
+			}
 			writeError(w, http.StatusGatewayTimeout, "timeout", "restart canceled while stopping agent")
 			return
 		}
 		_ = sendKeys(ctx, []string{"ctrl+c"})
 		if !sleepWithCtx(ctx, 150*time.Millisecond) {
+			s.tightenIntentionalRestart(sess.OwnerID, sess.HostID, srvKey, pane, restartDrainSuppressTTL)
+			if how.permHookLaunch != "" {
+				s.permHooks.removeLaunch(how.permHookLaunch)
+			}
 			writeError(w, http.StatusGatewayTimeout, "timeout", "restart canceled while stopping agent")
 			return
 		}
@@ -694,6 +835,10 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 		deadline := time.Now().Add(grace)
 		for time.Now().Before(deadline) {
 			if !sleepWithCtx(ctx, pollEvery) {
+				s.tightenIntentionalRestart(sess.OwnerID, sess.HostID, srvKey, pane, restartDrainSuppressTTL)
+				if how.permHookLaunch != "" {
+					s.permHooks.removeLaunch(how.permHookLaunch)
+				}
 				writeError(w, http.StatusGatewayTimeout, "timeout", "restart canceled while waiting for shell")
 				return
 			}
@@ -705,21 +850,49 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 				}
 			}
 		}
-		if isFgAlive(procInfo) && procInfo.ShellPID > 1 && procInfo.ForegroundProcessGroupID > 1 && procInfo.ForegroundProcessGroupID != procInfo.ShellPID {
-			_ = killGroup(ctx, procInfo.ShellPID, procInfo.ForegroundProcessGroupID)
-			_ = sleepWithCtx(ctx, 300*time.Millisecond)
+		if isFgAlive(procInfo) {
+			// Guard against signaling a newly started process group if PGID changed mid-stop.
+			if initialFgPGID > 1 && procInfo.ForegroundProcessGroupID > 1 && procInfo.ForegroundProcessGroupID != initialFgPGID {
+				s.clearIntentionalRestart(sess.OwnerID, sess.HostID, srvKey, pane)
+				if how.permHookLaunch != "" {
+					s.permHooks.removeLaunch(how.permHookLaunch)
+				}
+				writeError(w, http.StatusConflict, "agent_changed", "foreground process changed during restart")
+				return
+			}
+			if procInfo.ShellPID > 1 && procInfo.ForegroundProcessGroupID > 1 && procInfo.ForegroundProcessGroupID != procInfo.ShellPID {
+				_ = killGroup(ctx, procInfo.ShellPID, procInfo.ForegroundProcessGroupID)
+				_ = sleepWithCtx(ctx, 300*time.Millisecond)
+				if cur, perr := getProc(ctx); perr == nil && cur != nil {
+					procInfo = cur
+				}
+			}
+			if isFgAlive(procInfo) {
+				s.tightenIntentionalRestart(sess.OwnerID, sess.HostID, srvKey, pane, restartDrainSuppressTTL)
+				if how.permHookLaunch != "" {
+					s.permHooks.removeLaunch(how.permHookLaunch)
+				}
+				writeError(w, http.StatusConflict, "quit_timeout", "previous agent process did not exit in time")
+				return
+			}
 		}
+	} else {
+		s.unbindConvoPIDForRestart(sess, pane)
 	}
 
-	// If shell cwd differs from the agent's working directory, cd into targetCwd first.
-	if targetCwd != "" && shellCwd != "" && targetCwd != shellCwd {
-		if err := sendInput(ctx, "cd -- "+sshx.QuoteShell(targetCwd), []string{"enter"}); err == nil {
+	if prepLine := herdrRestartPrepLine(targetCwd, shellCwd, kind, how); prepLine != "" {
+		if err := sendInput(ctx, prepLine, []string{"enter"}); err == nil {
 			_ = sleepWithCtx(ctx, 200*time.Millisecond)
 		}
 	}
 
 	startName := agentName(targetPane.Label, kind)
 	failed, busy, why := startFn(ctx, startName, kind, how)
+	if markedStop {
+		// Tighten suppression to a short drain window for late exit events of oldPID,
+		// so any real crash of the newly started process is immediately visible.
+		s.tightenIntentionalRestart(sess.OwnerID, sess.HostID, srvKey, pane, restartDrainSuppressTTL)
+	}
 	if busy {
 		if how.permHookLaunch != "" {
 			s.permHooks.removeLaunch(how.permHookLaunch)
@@ -760,6 +933,19 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 	})
 }
 
+func herdrRestartPrepLine(targetCwd, shellCwd, kind string, how agentStart) string {
+	var prepParts []string
+	if targetCwd != "" && shellCwd != "" && targetCwd != shellCwd {
+		prepParts = append(prepParts, "cd -- "+sshx.QuoteShell(targetCwd))
+	}
+	if kind == "devin" && how.permHookLaunch != "" && how.permHookSocket != "" {
+		prepParts = append(prepParts,
+			"export "+devinhook.EnvLaunchToken+"="+sshx.QuoteShell(how.permHookLaunch)+
+				" "+devinhook.EnvSocketPath+"="+sshx.QuoteShell(how.permHookSocket))
+	}
+	return strings.Join(prepParts, " && ")
+}
+
 func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r *http.Request, sess *term.Session, pane, reqKind, reqSession string) {
 	ops := s.restartOps
 	paneAg, _, hasPane := s.tmuxWatch.paneSummaryInfo(sess.ID, pane)
@@ -774,32 +960,111 @@ func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r 
 		st.mu.Unlock()
 	}
 
-	rawKind := reqKind
-	if rawKind == "" && hasPane {
-		rawKind = paneAg.Agent
+	tmuxSock := tmuxSocketOf(sess)
+	tmuxSID := sess.CurrentTmuxSessionID()
+	tmuxName := sess.CurrentTmuxSession()
+
+	// Inspect live pane process state BEFORE signaling/respawning so we can:
+	// (1) verify target agent/session identity (P1-3),
+	// (2) distinguish interactive shell vs /bin/sh -c wrapper (P1-1),
+	// (3) preserve runtime CLI flags (P1-4), and
+	// (4) scope intentional-restart suppression to exact oldPID (P1-6).
+	var inspected *tmuxRestartPaneInspect
+	if ops != nil && ops.tmuxInspectPane != nil {
+		pi, ierr := ops.tmuxInspectPane(ctx, sess, pane)
+		if ierr != nil {
+			writeError(w, http.StatusBadGateway, "tmux_unavailable", "could not inspect tmux pane")
+			return
+		}
+		inspected = pi
+	} else if ops == nil {
+		ires, ierr := sshx.Exec(ctx, sess.Client(), tmuxInspectRestartPaneCommand(tmuxSock, tmuxSID, tmuxName, pane), restartTmuxInspectOutMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		if ierr != nil {
+			if errors.Is(ierr, sshx.ErrBusy) {
+				writeError(w, http.StatusServiceUnavailable, "busy", "host connection is busy")
+				return
+			}
+			writeError(w, http.StatusBadGateway, "tmux_unavailable", "could not inspect tmux pane")
+			return
+		}
+		inspected = parseTmuxRestartPaneInspect(ires.Out)
 	}
-	if rawKind == "" {
-		rawKind = convoAgent
-	}
-	kind, ok := normalizeRestartAgentKind(rawKind)
-	if !ok {
-		writeError(w, http.StatusUnprocessableEntity, "unsupported_agent", "in-place restart is not supported for this agent")
+
+	if inspected != nil && !inspected.Found {
+		writeError(w, http.StatusNotFound, "pane_not_found", "pane not found in tmux session")
 		return
 	}
 
-	resumeID := ""
-	if reqSession != "" {
-		if !restartSessionIDValid(kind, reqSession) {
-			writeError(w, http.StatusBadRequest, "bad_request", "invalid session id for agent kind")
+	// Determine live agent kind and verify against reqKind when a foreground
+	// non-shell process is active.
+	liveKind := ""
+	liveKindOK := false
+	if inspected != nil && inspected.AgentKind != "" {
+		liveKind, liveKindOK = normalizeRestartAgentKind(inspected.AgentKind)
+	}
+	if !liveKindOK && inspected != nil && len(inspected.Argv) > 0 {
+		if k := inferRestartKindFromProc("", inspected.Argv); k != "" {
+			liveKind, liveKindOK = k, true
+		}
+	}
+	if !liveKindOK && hasPane {
+		liveKind, liveKindOK = normalizeRestartAgentKind(paneAg.Agent)
+	}
+
+	var kind string
+	if inspected != nil && inspected.FgNonShell {
+		if !liveKindOK {
+			writeError(w, http.StatusConflict, "agent_changed", "another foreground command is running in this pane")
 			return
 		}
+		if reqKind != "" && liveKind != reqKind {
+			writeError(w, http.StatusConflict, "agent_changed", "another agent is now running in this pane")
+			return
+		}
+		kind = liveKind
+	} else {
+		if liveKindOK {
+			if reqKind != "" && liveKind != reqKind {
+				writeError(w, http.StatusConflict, "agent_changed", "another agent is now running in this pane")
+				return
+			}
+			kind = liveKind
+		} else if reqKind != "" {
+			kind = reqKind
+		} else if k, ok := normalizeRestartAgentKind(convoAgent); ok {
+			kind = k
+		} else {
+			writeError(w, http.StatusUnprocessableEntity, "unsupported_agent", "in-place restart is not supported for this agent")
+			return
+		}
+	}
+
+	if reqSession != "" && !restartSessionIDValid(kind, reqSession) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid session id for agent kind")
+		return
+	}
+
+	liveSID := ""
+	if inspected != nil && len(inspected.Argv) > 0 {
+		liveSID = extractRestartSessionFromArgv(kind, inspected.Argv)
+	}
+	if liveSID == "" && hasPane {
+		paneKind, _ := normalizeRestartAgentKind(paneAg.Agent)
+		if (paneKind == "" || paneKind == kind) && restartSessionIDValid(kind, paneAg.Session) {
+			liveSID = paneAg.Session
+		}
+	}
+	if liveSID == "" && (convoAgent == "" || convoAgent == kind) && restartSessionIDValid(kind, convoSID) {
+		liveSID = convoSID
+	}
+	if inspected != nil && inspected.FgNonShell && liveSID != "" && reqSession != "" && !strings.EqualFold(liveSID, reqSession) {
+		writeError(w, http.StatusConflict, "session_changed", "a different session is now running in this pane")
+		return
+	}
+
+	resumeID := liveSID
+	if resumeID == "" {
 		resumeID = reqSession
-	}
-	if resumeID == "" && hasPane && restartSessionIDValid(kind, paneAg.Session) {
-		resumeID = paneAg.Session
-	}
-	if resumeID == "" && restartSessionIDValid(kind, convoSID) {
-		resumeID = convoSID
 	}
 	if resumeID == "" {
 		writeError(w, http.StatusConflict, "no_agent_session", "agent has no resumable session yet")
@@ -807,15 +1072,23 @@ func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r 
 	}
 
 	cwd := ""
-	if hasPane && paneAg.Cwd != "" {
+	if inspected != nil && inspected.Cwd != "" {
+		cwd = inspected.Cwd
+	} else if hasPane && paneAg.Cwd != "" {
 		cwd = paneAg.Cwd
+	} else if inspected != nil && inspected.PanePath != "" {
+		cwd = inspected.PanePath
 	}
 
-	tmuxSock := tmuxSocketOf(sess)
-	tmuxSID := sess.CurrentTmuxSessionID()
-	tmuxName := sess.CurrentTmuxSession()
+	var keptFlags []string
+	if inspected != nil && len(inspected.Argv) > 0 {
+		keptFlags = extractRestartKeptFlags(kind, inspected.Argv)
+	}
 
-	how := agentStart{resume: resumeID}
+	how := agentStart{
+		resume:     resumeID,
+		extraFlags: keptFlags,
+	}
 	home := ""
 	if ops == nil {
 		if kind == "claude" {
@@ -872,11 +1145,36 @@ func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r 
 		}
 	}
 
-	srvKey := sess.Info().InboxServerKey
-	s.markIntentionalRestart(sess.OwnerID, sess.HostID, srvKey, pane, restartSuppressTTL)
+	var expectedPanePID, expectedFgPGID int
+	var oldPID int64
+	if inspected != nil {
+		expectedPanePID = inspected.PanePID
+		expectedFgPGID = inspected.FgPGID
+		if inspected.AgentPID > 0 {
+			oldPID = int64(inspected.AgentPID)
+		} else if inspected.FgPGID > 0 {
+			oldPID = int64(inspected.FgPGID)
+		}
+	}
+
+	// Exact serverKey matching tmuxWatch & exitedAgentManager.
+	srvKey := ""
+	if _, _, srvPID, ok := s.tmuxWatch.serverIdentityOf(sess.ID); ok && srvPID != "" {
+		srvKey = tmuxSeenServerKey(sess.HostConfig, tmuxSock, srvPID)
+	}
+	if srvKey == "" {
+		if srvPID, _ := sess.CurrentTmuxServerIdentity(); srvPID != "" {
+			srvKey = tmuxSeenServerKey(sess.HostConfig, tmuxSock, srvPID)
+		}
+	}
+	if srvKey == "" {
+		srvKey = sess.Info().InboxServerKey
+	}
+
+	s.markIntentionalRestart(sess.OwnerID, sess.HostID, srvKey, pane, oldPID, restartSuppressTTL)
 	s.unbindConvoPIDForRestart(sess, pane)
 
-	cmd := tmuxRestartPaneCommand(tmuxSock, tmuxSID, tmuxName, pane, cwd, kind, home, how)
+	cmd := tmuxRestartPaneCommand(tmuxSock, tmuxSID, tmuxName, pane, cwd, kind, home, how, expectedPanePID, expectedFgPGID)
 	var out []byte
 	var execErr error
 	if ops != nil && ops.tmuxRestartPane != nil {
@@ -889,21 +1187,33 @@ func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r 
 		if how.permHookLaunch != "" {
 			s.permHooks.removeLaunch(how.permHookLaunch)
 		}
-		if errors.Is(execErr, sshx.ErrBusy) {
-			writeError(w, http.StatusServiceUnavailable, "busy", "host connection is busy")
-			return
-		}
 		msg := strings.TrimSpace(string(out))
 		if msg == "" {
 			msg = execErr.Error()
+		}
+		if strings.Contains(msg, "agent_changed") {
+			s.clearIntentionalRestart(sess.OwnerID, sess.HostID, srvKey, pane)
+			writeError(w, http.StatusConflict, "agent_changed", "another process is now running in this pane")
+			return
+		}
+		s.tightenIntentionalRestart(sess.OwnerID, sess.HostID, srvKey, pane, restartDrainSuppressTTL)
+		if errors.Is(execErr, sshx.ErrBusy) {
+			writeError(w, http.StatusServiceUnavailable, "busy", "host connection is busy")
+			return
 		}
 		if strings.Contains(msg, "pane_not_found") {
 			writeError(w, http.StatusNotFound, "pane_not_found", "pane not found in tmux session")
 			return
 		}
+		if strings.Contains(msg, "quit_timeout") {
+			writeError(w, http.StatusConflict, "quit_timeout", "previous agent process did not exit in time")
+			return
+		}
 		writeError(w, http.StatusUnprocessableEntity, "restart_failed", truncate(maskSecrets(msg), 400))
 		return
 	}
+
+	s.tightenIntentionalRestart(sess.OwnerID, sess.HostID, srvKey, pane, restartDrainSuppressTTL)
 
 	if kind == "devin" && how.permHookLaunch != "" && ops == nil {
 		s.registerDevinLaunchBinding(ctx, sess, how, "tmux", "", "", "", tmuxSock, tmuxName, tmuxSID, pane, true)
@@ -1007,27 +1317,213 @@ func parseHerdrPaneProcFallback(pane string, raw []byte) *herdr.PaneProcessInfoR
 	return &res
 }
 
+// tmuxInspectRestartPaneCommand is a fixed read-only python3 -I script that
+// inspects a verified tmux pane's pane_pid, whether pane_pid is a true
+// interactive user shell (vs Corral's /bin/sh -c wrapper), and the live
+// foreground process's agent kind, argv, cwd, and pgid.
+func tmuxInspectRestartPaneCommand(sock, tmuxSID, tmuxName, pane string) string {
+	q := sshx.QuoteShell
+	sock = sanitizeTmuxSocketArg(sock)
+	target := ""
+	if tmuxSID != "" && tmuxSessionIDRE.MatchString(tmuxSID) {
+		target = tmuxSID
+	} else if tmuxName != "" && validTmuxSessionName(tmuxName) {
+		target = tmuxName
+	}
+	return `command -v python3 >/dev/null 2>&1 || exit 0
+exec python3 -I -c ` + q(tmuxInspectRestartPaneScript) + ` ` + q(sock) + ` ` + q(target) + ` ` + q(pane)
+}
+
+const tmuxInspectRestartPaneScript = `import json, os, subprocess, sys
+
+sock = sys.argv[1]
+target = sys.argv[2]
+pane = sys.argv[3]
+uid = os.geteuid()
+shell_names = {'sh', 'bash', 'zsh', 'fish', 'dash', 'ash', 'ksh', 'csh', 'tcsh', 'nu'}
+
+PATH = os.path.expanduser('~/.local/bin') + ':' + os.path.expanduser('~/bin') + ':/opt/homebrew/bin:/usr/local/bin:' + os.environ.get('PATH', '')
+env = dict(os.environ, PATH=PATH)
+env.pop('TMUX', None)
+env.pop('TMUX_PANE', None)
+
+tcmd = ['tmux', '-u']
+if sock.startswith('/'):
+    tcmd += ['-S', sock]
+elif sock:
+    tcmd += ['-L', sock]
+
+r = subprocess.run(
+    tcmd + ['display-message', '-p', '-t', pane, '#{session_id}\t#{pane_id}\t#{pane_pid}\t#{pane_tty}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_dead}'],
+    capture_output=True, timeout=5, env=env,
+)
+if r.returncode != 0:
+    sys.stdout.write(json.dumps({'found': False}))
+    sys.exit(0)
+
+parts = r.stdout.decode('utf-8', 'replace').rstrip('\r\n').split('\t')
+if len(parts) < 7:
+    sys.stdout.write(json.dumps({'found': False}))
+    sys.exit(0)
+
+got_sid, got_pane, pane_pid_s, pane_tty, pane_cmd, pane_path, pane_dead_s = parts[:7]
+if got_pane != pane or (target.startswith('$') and got_sid != target):
+    sys.stdout.write(json.dumps({'found': False}))
+    sys.exit(0)
+
+pane_pid = int(pane_pid_s) if pane_pid_s.isdigit() else 0
+pane_dead = pane_dead_s == '1'
+
+def read_argv(pid):
+    try:
+        raw = open(f'/proc/{pid}/cmdline', 'rb').read()
+        return [x.decode('utf-8', 'replace') for x in raw.split(b'\x00') if x]
+    except Exception:
+        return []
+
+def read_comm(pid):
+    try:
+        return open(f'/proc/{pid}/comm', 'rb').read().decode('utf-8', 'replace').strip()
+    except Exception:
+        return ''
+
+def is_interactive_shell_proc(comm, argv):
+    c = comm.lstrip('-')
+    if c not in shell_names:
+        return False
+    for a in argv[1:]:
+        if a == '--':
+            break
+        if a in ('-c', '-lc', '-cl') or (a.startswith('-') and not a.startswith('--') and 'c' in a[1:]):
+            return False
+    for a in argv:
+        if '_corral_run' in a:
+            return False
+    return True
+
+def detect_kind(comm, argv):
+    cands = [comm.lower()]
+    for a in argv[:3]:
+        cands.append(os.path.basename(a).lower())
+    for c in cands:
+        if 'claude' in c:
+            return 'claude'
+        if 'codex' in c:
+            return 'codex'
+        if c == 'agy' or 'antigravity' in c:
+            return 'agy'
+        if 'opencode' in c:
+            return 'opencode'
+        if c.startswith('devin'):
+            return 'devin'
+    return ''
+
+pane_comm = read_comm(pane_pid) or pane_cmd
+pane_argv = read_argv(pane_pid)
+is_inter_shell = (not pane_dead) and is_interactive_shell_proc(pane_comm, pane_argv)
+
+fg_pgid = 0
+fg_non_shell = False
+agent_pid = 0
+agent_kind = ''
+agent_argv = []
+agent_cwd = ''
+
+if not pane_dead and pane_tty:
+    for name in os.listdir('/proc'):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        pdir = '/proc/' + name
+        try:
+            if os.stat(pdir).st_uid != uid:
+                continue
+            if os.readlink(pdir + '/fd/0') != pane_tty:
+                continue
+            st = open(pdir + '/stat', 'rb').read().decode('utf-8', 'replace')
+            rp = st.rfind(')')
+            if rp < 0:
+                continue
+            sp = st[rp+2:].split()
+            pgrp = int(sp[2])
+            tpgid = int(sp[5])
+        except Exception:
+            continue
+        if tpgid <= 1 or pgrp != tpgid:
+            continue
+        if is_inter_shell and pgrp == pane_pid:
+            continue
+        comm = read_comm(pid)
+        argv = read_argv(pid)
+        if is_interactive_shell_proc(comm, argv):
+            continue
+        fg_pgid = tpgid
+        fg_non_shell = True
+        k = detect_kind(comm, argv)
+        if k and (not agent_kind or pid < agent_pid):
+            agent_kind = k
+            agent_pid = pid
+            agent_argv = argv
+            try:
+                agent_cwd = os.readlink(pdir + '/cwd')
+            except Exception:
+                pass
+        elif not agent_argv:
+            agent_pid = pid
+            agent_argv = argv
+            try:
+                agent_cwd = os.readlink(pdir + '/cwd')
+            except Exception:
+                pass
+
+sys.stdout.write(json.dumps({
+    'found': True,
+    'pane_pid': pane_pid,
+    'pane_dead': pane_dead,
+    'pane_path': pane_path,
+    'is_interactive_shell': is_inter_shell,
+    'fg_pgid': fg_pgid,
+    'agent_pid': agent_pid,
+    'agent_kind': agent_kind,
+    'fg_non_shell': fg_non_shell,
+    'argv': agent_argv,
+    'cwd': agent_cwd,
+}))
+`
+
+func parseTmuxRestartPaneInspect(raw []byte) *tmuxRestartPaneInspect {
+	var res tmuxRestartPaneInspect
+	if json.Unmarshal(raw, &res) != nil {
+		return nil
+	}
+	return &res
+}
+
 // killPaneFgGroupCommand sends SIGTERM then SIGKILL to -fgPGID ONLY after
 // verifying fgPGID > 1, shellPID > 1, fgPGID != shellPID, and that /proc/fgPGID
-// is owned by the current SSH user.
+// is owned by the current SSH user. Uses POSIX `kill -SIG "-$pgid"` without
+// `--` so Debian/Ubuntu dash never fails with `Illegal number: -`.
 func killPaneFgGroupCommand(shellPID, fgPGID int) string {
 	script := `spid=$1 pgid=$2
 case "$spid" in ''|*[!0-9]*) exit 1;; esac
 case "$pgid" in ''|*[!0-9]*) exit 1;; esac
 [ "$spid" -gt 1 ] && [ "$pgid" -gt 1 ] && [ "$pgid" -ne "$spid" ] || exit 1
 [ -O "/proc/$pgid" ] || exit 0
-kill -TERM -- "-$pgid" 2>/dev/null || true
+kill -TERM "-$pgid" 2>/dev/null || true
 sleep 0.5
-if kill -0 -- "-$pgid" 2>/dev/null; then
-  kill -KILL -- "-$pgid" 2>/dev/null || true
+if kill -0 "-$pgid" 2>/dev/null; then
+  kill -KILL "-$pgid" 2>/dev/null || true
 fi`
 	return "/bin/sh -c " + sshx.QuoteShell(script) + " corral " + strconv.Itoa(shellPID) + " " + strconv.Itoa(fgPGID)
 }
 
 // tmuxRestartPaneCommand builds an atomic POSIX shell script that restarts a
 // running agent in place inside verified tmux pane %N without closing the pane
-// or altering split layout. All arguments are strictly validated and quoted.
-func tmuxRestartPaneCommand(sock, tmuxSID, tmuxName, pane, cwd, kind, home string, how agentStart) string {
+// or altering split layout. Distinguishes true interactive shells from
+// non-interactive `/bin/sh -c` wrappers (taking `respawn-pane -k` for wrappers
+// and direct-exec panes), verifies no foreground process remains before
+// send-keys, and uses dash-safe `kill -SIG "-$fg_pgid"` syntax (no `--`).
+func tmuxRestartPaneCommand(sock, tmuxSID, tmuxName, pane, cwd, kind, home string, how agentStart, expectedPanePID, expectedFgPGID int) string {
 	q := sshx.QuoteShell
 	sock = sanitizeTmuxSocketArg(sock)
 	cmdBin := kind
@@ -1064,12 +1560,23 @@ func tmuxRestartPaneCommand(sock, tmuxSID, tmuxName, pane, cwd, kind, home strin
 		target = tmuxName
 	}
 
+	expPaneStr := ""
+	if expectedPanePID > 0 {
+		expPaneStr = strconv.Itoa(expectedPanePID)
+	}
+	expFgStr := ""
+	if expectedFgPGID > 0 {
+		expFgStr = strconv.Itoa(expectedFgPGID)
+	}
+
 	outer := agentExtraPathSh + "\nexport PATH\nunset TMUX TMUX_PANE\ntsock=" + q(sock) + "\n" + tmuxCmdHelperSh + `
 target=` + q(target) + `
 pane=` + q(pane) + `
 want_cwd=` + q(cwd) + `
 shell_cmd=` + q(shellLine) + `
 respawn_cmd=` + q(respawnInner) + `
+exp_pane_pid=` + q(expPaneStr) + `
+exp_fg_pgid=` + q(expFgStr) + `
 
 info=$(tcmd display-message -p -t "$pane" '#{session_id}	#{pane_id}	#{pane_pid}	#{pane_tty}	#{pane_current_command}	#{pane_current_path}	#{pane_dead}' 2>/dev/null) || { echo pane_not_found; exit 2; }
 IFS='	' read -r got_sid got_pane pane_pid pane_tty pane_cmd pane_path pane_dead <<EOF
@@ -1081,6 +1588,10 @@ if [ -n "$target" ]; then
     '$'[0-9]*) [ "$got_sid" = "$target" ] || { echo pane_not_found; exit 2; } ;;
   esac
 fi
+if [ -n "$exp_pane_pid" ] && [ "$pane_pid" != "$exp_pane_pid" ]; then
+  echo agent_changed
+  exit 5
+fi
 
 dir="$want_cwd"
 [ -n "$dir" ] || dir="$pane_path"
@@ -1090,11 +1601,17 @@ pane_comm=$(cat "/proc/$pane_pid/comm" 2>/dev/null | tr -d '\n' || true)
 [ -n "$pane_comm" ] || pane_comm="$pane_cmd"
 is_shell=0
 case "${pane_comm#-}" in
-  sh|bash|zsh|fish|dash|ash|ksh|csh|tcsh|nu) is_shell=1 ;;
+  sh|bash|zsh|fish|dash|ash|ksh|csh|tcsh|nu)
+    is_shell=1
+    if [ -r "/proc/$pane_pid/cmdline" ]; then
+      if tr '\0' '\n' <"/proc/$pane_pid/cmdline" 2>/dev/null | grep -Eq '^(-c|-lc|-cl|-[^-]*c[^-]*)$|_corral_run'; then
+        is_shell=0
+      fi
+    fi
+    ;;
 esac
 
-if [ "$pane_dead" != "1" ] && [ "$is_shell" = "1" ]; then
-  fg_pgid=
+find_fg_pgid() {
   for d in /proc/[0-9]*; do
     [ -O "$d" ] || continue
     tty_link=$(readlink "$d/fd/0" 2>/dev/null || true)
@@ -1105,23 +1622,46 @@ if [ "$pane_dead" != "1" ] && [ "$is_shell" = "1" ]; then
     tp=$(printf '%s' "$rest" | cut -d' ' -f6)
     case "$tp" in ''|*[!0-9]*) continue;; esac
     if [ "$tp" -gt 1 ] && [ "$pg" = "$tp" ] && [ "$tp" -ne "$pane_pid" ]; then
-      fg_pgid=$tp
-      break
+      printf '%s\n' "$tp"
+      return 0
     fi
   done
+  return 1
+}
+
+if [ "$pane_dead" != "1" ] && [ "$is_shell" = "1" ]; then
+  fg_pgid=$(find_fg_pgid || true)
+  if [ -n "$exp_fg_pgid" ] && [ -n "$fg_pgid" ] && [ "$fg_pgid" != "$exp_fg_pgid" ]; then
+    echo agent_changed
+    exit 5
+  fi
+  if [ -z "$exp_fg_pgid" ] && [ -n "$exp_pane_pid" ] && [ -n "$fg_pgid" ]; then
+    echo agent_changed
+    exit 5
+  fi
   if [ -n "$fg_pgid" ]; then
-    kill -INT -- "-$fg_pgid" 2>/dev/null || true
+    case "$fg_pgid" in ''|*[!0-9]*) echo bad_pgid; exit 5;; esac
+    [ "$fg_pgid" -gt 1 ] && [ "$fg_pgid" -ne "$pane_pid" ] || { echo bad_pgid; exit 5; }
+    kill -INT "-$fg_pgid" 2>/dev/null || true
     i=0
     while [ "$i" -lt 8 ]; do
       sleep 0.25
-      kill -0 -- "-$fg_pgid" 2>/dev/null || break
+      kill -0 "-$fg_pgid" 2>/dev/null || break
       i=$((i + 1))
     done
-    if kill -0 -- "-$fg_pgid" 2>/dev/null; then
-      kill -TERM -- "-$fg_pgid" 2>/dev/null || true
+    if kill -0 "-$fg_pgid" 2>/dev/null; then
+      kill -TERM "-$fg_pgid" 2>/dev/null || true
       sleep 0.4
-      kill -KILL -- "-$fg_pgid" 2>/dev/null || true
+      if kill -0 "-$fg_pgid" 2>/dev/null; then
+        kill -KILL "-$fg_pgid" 2>/dev/null || true
+        sleep 0.2
+      fi
     fi
+  fi
+  still_fg=$(find_fg_pgid || true)
+  if [ -n "$still_fg" ]; then
+    echo quit_timeout
+    exit 6
   fi
   line="cd -- '$(printf '%s' "$dir" | sed "s/'/'\\\\''/g")' && $shell_cmd"
   tcmd send-keys -l -t "$pane" -- "$line" || exit 3

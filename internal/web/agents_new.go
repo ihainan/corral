@@ -528,33 +528,33 @@ type agentStart struct {
 	forkSrc              string // pre-resolved log path from forkSource in apiNewAgent
 	at                   string
 	worktree             bool
-	worktreeBranch       string // optional custom branch for Herdr worktree.create
-	herdrWorktree        bool   // true when Herdr already created the git worktree workspace
-	back                 int    // (a Codex's copy: rewound to before the person's message back-th from the last — codexRewind)
-	atText               string // (its words)
-	atImages             int    // (how many images the rewound message itself had)
-	hasAtImages          bool   // (false when an older client omitted at_images)
-	clear                bool   // (its input emptied once seen holding them)
-	parentPane           string // (optional herdr parent pane for corral_spawn lineage)
-	placement            string // ("workspace" or "split")
-	prompt               string // (optional initial prompt for new Devin sessions, delivered via gated pane paste after startup)
-	model                string // (optional validated startup model, passed via modelFlag[kind])
-	effort               string // (optional validated startup effort for claude/codex/agy)
-	mode                 string // (optional validated startup --mode for agy)
-	sandbox              bool   // (optional startup --sandbox for agy)
-	key                  string // (idempotency key, reused as spawn evidence_key)
-	intentID             string // (optional persistent write-ahead launch_intent id)
-	noExitRecord         bool   // (when CORRAL_EXITED_AGENTS=off, launch with bare exec without exit-code capture)
-	exitTok              string // (pre-generated launch token when CORRAL_EXITED_AGENTS=on)
-	claudeVersion        string // host's Claude Code version (empty: unknown -> keep inline ask hook)
-	permHookBin          string // absolute host corrald binary path when host advertises permission_hook
-	permHookSocket       string // host corrald unix socket path when host advertises permission_hook
-	permHookLaunch       string // random URL-safe launch token routing hook requests back to this owner/session/pane
-	permHookSubagent     bool   // host corrald advertises permission_hook_subagent
-	permHookSubagentHold int    // per-user subagent hold seconds (0..600) passed via --subagent-hold when permHookSubagent is true
-	devinLiveVersion     string // live-probed Devin CLI version right before launch (P1-02)
-	devinLiveBin         string // exact resolved Devin CLI absolute path probed right before launch (Round 3 §2)
-	devinConfigHash      string // live-probed ~/.config/devin/config.json hash right before launch
+	worktreeBranch       string   // optional custom branch for Herdr worktree.create
+	herdrWorktree        bool     // true when Herdr already created the git worktree workspace
+	back                 int      // (a Codex's copy: rewound to before the person's message back-th from the last — codexRewind)
+	atText               string   // (its words)
+	atImages             int      // (how many images the rewound message itself had)
+	hasAtImages          bool     // (false when an older client omitted at_images)
+	clear                bool     // (its input emptied once seen holding them)
+	parentPane           string   // (optional herdr parent pane for corral_spawn lineage)
+	placement            string   // ("workspace" or "split")
+	prompt               string   // (optional initial prompt for new Devin sessions, delivered via gated pane paste after startup)
+	model                string   // (optional validated startup model, passed via modelFlag[kind])
+	effort               string   // (optional validated startup effort for claude/codex/agy)
+	mode                 string   // (optional validated startup --mode for agy)
+	sandbox              bool     // (optional startup --sandbox for agy)
+	key                  string   // (idempotency key, reused as spawn evidence_key)
+	intentID             string   // (optional persistent write-ahead launch_intent id)
+	noExitRecord         bool     // (when CORRAL_EXITED_AGENTS=off, launch with bare exec without exit-code capture)
+	exitTok              string   // (pre-generated launch token when CORRAL_EXITED_AGENTS=on)
+	claudeVersion        string   // host's Claude Code version (empty: unknown -> keep inline ask hook)
+	permHookBin          string   // absolute host corrald binary path when host advertises permission_hook
+	permHookSocket       string   // host corrald unix socket path when host advertises permission_hook
+	permHookLaunch       string   // random URL-safe launch token routing hook requests back to this owner/session/pane
+	permHookSubagent     bool     // host corrald advertises permission_hook_subagent
+	permHookSubagentHold int      // per-user subagent hold seconds (0..600) passed via --subagent-hold when permHookSubagent is true
+	devinLiveVersion     string   // live-probed Devin CLI version right before launch (P1-02)
+	devinLiveBin         string   // exact resolved Devin CLI absolute path probed right before launch (Round 3 §2)
+	devinConfigHash      string   // live-probed ~/.config/devin/config.json hash right before launch
 	inSession            bool     // tmux: launch in a new window of targetTmuxSession instead of creating a new tmux session
 	targetTmuxSession    string   // validated tmux session ID or name when inSession is true
 	extraFlags           []string // validated preserved CLI flags for in-place agent restart (agents_restart.go)

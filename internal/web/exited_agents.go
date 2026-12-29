@@ -907,7 +907,7 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 	if m == nil || in.InstanceID == "" {
 		return in, false, false
 	}
-	if m.s != nil && in.PaneID != "" && m.s.isIntentionalRestart(in.OwnerID, in.HostID, in.ServerKey, in.PaneID) {
+	if m.s != nil && in.PaneID != "" && m.s.isIntentionalRestart(in.OwnerID, in.HostID, in.ServerKey, in.PaneID, in.ProcPID) {
 		return in, false, false
 	}
 	nowMs := exitedNow().UnixMilli()

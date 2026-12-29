@@ -776,6 +776,18 @@ func (h *herdrSockets) setExitScope(sessionID string, ownerID, hostID int64, ser
 	h.mu.Unlock()
 }
 
+func (h *herdrSockets) exitServerKey(sessionID string) string {
+	if h == nil || sessionID == "" {
+		return ""
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if t := h.exitTrack[sessionID]; t != nil {
+		return t.scope.serverKey
+	}
+	return ""
+}
+
 func (t *herdrExitTracker) allocRoundLocked(minRound int64) int64 {
 	if minRound > t.roundSeq {
 		t.roundSeq = minRound
@@ -1172,7 +1184,17 @@ func (h *herdrSockets) recordExitEvent(s *Server, sessionID, paneID, termID stri
 
 	h.mu.Lock()
 	t := h.trackerLocked(sessionID)
-	if s != nil && s.isIntentionalRestart(t.scope.ownerID, t.scope.hostID, t.scope.serverKey, paneID) {
+	var activePID int64
+	if termID != "" {
+		if act := t.active["term:"+termID]; act != nil {
+			activePID = act.procPID
+		}
+	} else if mapped, ok := t.paneToStable[paneID]; ok {
+		if act := t.active[mapped]; act != nil {
+			activePID = act.procPID
+		}
+	}
+	if s != nil && s.isIntentionalRestart(t.scope.ownerID, t.scope.hostID, t.scope.serverKey, paneID, activePID) {
 		if termID != "" {
 			delete(t.active, "term:"+termID)
 		} else if mapped, ok := t.paneToStable[paneID]; ok {
@@ -2099,7 +2121,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			if act == nil || !sameProcess {
 				// A different agent/process took over the same terminal directly: finalize the previous one.
 				if act != nil {
-					if s == nil || !s.isIntentionalRestart(t.scope.ownerID, t.scope.hostID, t.scope.serverKey, act.paneID) {
+					if s == nil || !s.isIntentionalRestart(t.scope.ownerID, t.scope.hostID, t.scope.serverKey, act.paneID, act.procPID) {
 						wasActive := act.status == herdr.StatusWorking || act.status == herdr.StatusBlocked
 						abnormal, failKind, conf := classifyAgentExitDetailed(nil, "", "", wasActive)
 						agCopy := act.lastAgent
@@ -2163,7 +2185,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 				continue
 			}
 			delete(t.active, stable)
-			if s != nil && s.isIntentionalRestart(t.scope.ownerID, t.scope.hostID, t.scope.serverKey, act.paneID) {
+			if s != nil && s.isIntentionalRestart(t.scope.ownerID, t.scope.hostID, t.scope.serverKey, act.paneID, act.procPID) {
 				continue
 			}
 			retShell := shellStable[stable] || shellStable["pane:"+act.paneID]

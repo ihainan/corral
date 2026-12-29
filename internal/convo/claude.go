@@ -51,22 +51,22 @@ import (
 // Everything else (file snapshots, API bookkeeping) is skipped.
 // Feed it whole lines in order.
 type Claude struct {
-	sub        bool              // (a subagent's own log: its side-chain rows are its own)
-	peers      map[string]string // other sessions that wrote to this one: address → display name only (for SendMessage)
-	hasPeers   bool              // any EventPeer or queued item carries its own verified (PeerPID, PeerStart)
-	entries    []*Entry
-	tools      map[string]toolRef
+	sub          bool              // (a subagent's own log: its side-chain rows are its own)
+	peers        map[string]string // other sessions that wrote to this one: address → display name only (for SendMessage)
+	hasPeers     bool              // any EventPeer or queued item carries its own verified (PeerPID, PeerStart)
+	entries      []*Entry
+	tools        map[string]toolRef
 	rev          int
 	seq          int
 	aiTitle      string
-	myTitle      string // (the person's, over Claude Code's)
-	summaryTitle string // (fallback from "summary" rows, below custom/ai title)
-	firstPrompt  string // (fallback from first substantive user prompt)
+	myTitle      string     // (the person's, over Claude Code's)
+	summaryTitle string     // (fallback from "summary" rows, below custom/ai title)
+	firstPrompt  string     // (fallback from first substantive user prompt)
 	tasks        []taskItem // the task list as it stands
-	meta       Meta
-	seenAuto   bool
-	seenBypass bool
-	queue      []queuedItem // what waits to be taken in, oldest first
+	meta         Meta
+	seenAuto     bool
+	seenBypass   bool
+	queue        []queuedItem // what waits to be taken in, oldest first
 	// imaged: the person's latest messages with pictures, by row, while
 	// their pictures may yet be told where they came from; attachedRows:
 	// the rows of attachments between (see imageSources).

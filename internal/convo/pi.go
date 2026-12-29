@@ -30,8 +30,8 @@ type Pi struct {
 	seedTitle string // fallback title supplied via SetTitle from head of a long log
 	named     bool   // true when title came from session_info.name
 	meta      Meta
-	trimmed bool
-	Skipped int
+	trimmed   bool
+	Skipped   int
 
 	// Compact tree nodes kept for branch tracing and incremental branch-switch detection.
 	nodes     []*piNode
