@@ -772,4 +772,74 @@ const listDir = async (p) => {
   assert.equal(h.activeElement.label, 'projects', 'Backspace must highlight the folder just exited')
 }
 
+// ============================================================================
+// Scenario H: P1-1 preferHostApi uses /api/hosts/{id}/files* even when stale sessionId is passed,
+//             and P2-11 stale mkdir completion does NOT navigate after user moves away!
+// ============================================================================
+{
+  const apiUrls = []
+  let resolveSlowMkdir
+  globalThis.__dpApi = (method, url) => {
+    apiUrls.push(`${method} ${url}`)
+    if (method === 'GET' && url === '/api/hosts/77/files?path=') {
+      return Promise.resolve({
+        path: '/home/dev',
+        entries: [{ name: 'repo-a', type: 'dir' }, { name: 'repo-b', type: 'dir' }],
+      })
+    }
+    if (method === 'GET' && url === '/api/hosts/77/files?path=%2Fhome%2Fdev%2Frepo-a') {
+      return Promise.resolve({ path: '/home/dev/repo-a', entries: [] })
+    }
+    if (method === 'POST' && url === '/api/hosts/77/files/mkdir') {
+      return new Promise((resolve) => {
+        resolveSlowMkdir = () => resolve({ ok: true })
+      })
+    }
+    throw new Error(`unexpected api call (must prefer host API, not stale session): ${method} ${url}`)
+  }
+  const h = createHarness()
+  const props = {
+    sessionId: 'stale-sess-on-old-host',
+    hostId: 77,
+    preferHostApi: true,
+    initialPath: '',
+    onSelect: () => {},
+    onClose: () => {},
+  }
+  h.render(RemoteDirPickerDialog, props)
+  await flush()
+  let tree = h.render(RemoteDirPickerDialog, props)
+  assert.equal(apiUrls[0], 'GET /api/hosts/77/files?path=', 'preferHostApi must call /api/hosts/{id}/files')
+
+  // Start mkdir in /home/dev and submit (stays pending)
+  const newBtn = findAll(tree, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('dir-picker-mkdir-btn'))[0]
+  newBtn.props.onClick()
+  tree = h.render(RemoteDirPickerDialog, props)
+  let mkInput = findAll(tree, (n) => n.type === 'input' && n.props?.className === 'dir-picker-mkdir-input')[0]
+  mkInput.props.onChange({ target: { value: 'slow-dir' } })
+  tree = h.render(RemoteDirPickerDialog, props)
+  mkInput = findAll(tree, (n) => n.type === 'input' && n.props?.className === 'dir-picker-mkdir-input')[0]
+  mkInput.props.onKeyDown({ key: 'Enter', nativeEvent: { isComposing: false }, preventDefault() {}, stopPropagation() {} })
+  await flush()
+  assert.equal(apiUrls[1], 'POST /api/hosts/77/files/mkdir', 'preferHostApi mkdir must call /api/hosts/{id}/files/mkdir')
+
+  // User navigates into /home/dev/repo-a BEFORE slow mkdir resolves
+  const repoABtn = findAll(
+    tree,
+    (n) => n.type === 'button' && String(n.props?.className ?? '').includes('dir-picker-row') && textOf(n).includes('repo-a'),
+  )[0]
+  assert.ok(repoABtn)
+  repoABtn.props.onClick()
+  await flush()
+  tree = h.render(RemoteDirPickerDialog, props)
+  assert.ok(textOf(tree).includes('/home/dev/repo-a'))
+
+  // Now slow mkdir resolves -> must NOT hijack user back into /home/dev/slow-dir!
+  resolveSlowMkdir()
+  await flush()
+  tree = h.render(RemoteDirPickerDialog, props)
+  assert.ok(textOf(tree).includes('/home/dev/repo-a'), 'stale mkdir must not override subsequent navigation')
+  assert.equal(apiUrls.some((u) => u.includes('slow-dir')), false, 'stale mkdir must not trigger load(createdPath)')
+}
+
 console.log('remote dir picker tests: ok')

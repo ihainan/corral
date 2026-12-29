@@ -942,6 +942,12 @@ export function NewAgentDialog({
   // and 0-session cold hosts (using /api/hosts/{id}/files & /git/worktrees when
   // the host is not legacy interactive-ask-only).
   const canBrowseRemote = Boolean(hostHelperSess || (activeHostId > 0 && currentHost?.auth !== 'ask'))
+  // When creating a new session/agent for a selected host (activeHostId > 0), prefer
+  // the host-scoped API (which verifies host config / ConnVersion on the backend) instead
+  // of blindly borrowing an old running session that may point to a pre-edit IP.
+  const preferHostBrowseApi = activeHostId > 0 && currentHost?.auth !== 'ask'
+  const browseSessionId = preferHostBrowseApi ? undefined : hostHelperSess?.id
+  const browseHostId = activeHostId > 0 ? activeHostId : hostHelperSess?.host_id
   // (Kept with the host it was asked for: for one render after a host switch it is
   // still the other host's answer, and must not decide what this host offers.)
   const [launchInfoRec, setLaunchInfoRec] = useState<{ hostId: number; data: AgentLaunchInfoResponse } | null>(null)
@@ -1257,7 +1263,7 @@ export function NewAgentDialog({
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
     setWtPopLoadingKey(reqKey)
     setWtPopErrRec(null)
-    void fetchHostWorktrees(hostHelperSess?.id, activeHostId, checkDir, ctl ? { signal: ctl.signal } : undefined)
+    void fetchHostWorktrees(browseSessionId, activeHostId, checkDir, ctl ? { signal: ctl.signal } : undefined)
       .then((res) => {
         if (!mountedRef.current || wtPopReqSeqRef.current !== seq) return
         setWtPopRec({ key: reqKey, data: res })
@@ -1276,7 +1282,7 @@ export function NewAgentDialog({
     return () => {
       ctl?.abort()
     }
-  }, [wtMenuOpen, canBrowseRemote, hostHelperSess, activeHostId, dir, wtTargetKey])
+  }, [wtMenuOpen, canBrowseRemote, browseSessionId, activeHostId, dir, wtTargetKey])
   useEffect(() => {
     if (!wtMenuOpen) return
     const onKey = (e: globalThis.KeyboardEvent) => {
@@ -6872,8 +6878,9 @@ export function NewAgentDialog({
           }}
         >
           <RemoteDirPickerDialog
-            sessionId={hostHelperSess?.id}
-            hostId={hostHelperSess?.host_id ?? (activeHostId > 0 ? activeHostId : undefined)}
+            sessionId={browseSessionId}
+            hostId={browseHostId}
+            preferHostApi={preferHostBrowseApi}
             initialPath={dir}
             onSelect={(pickedDir) => {
               setWtMenuOpen(false)
@@ -6884,7 +6891,7 @@ export function NewAgentDialog({
           />
         </LazyDialogSlot>
       )}
-      {wtPickerOpen && canBrowseRemote && (hostHelperSess?.host_id ?? activeHostId) > 0 && (
+      {wtPickerOpen && canBrowseRemote && (browseHostId ?? 0) > 0 && (
         <LazyDialogSlot
           reset={WorktreePickerDialog.reset}
           onError={() => {
@@ -6893,8 +6900,9 @@ export function NewAgentDialog({
           }}
         >
           <WorktreePickerDialog
-            sessionId={hostHelperSess?.id}
-            hostId={hostHelperSess?.host_id ?? activeHostId}
+            sessionId={browseSessionId}
+            hostId={browseHostId ?? activeHostId}
+            preferHostApi={preferHostBrowseApi}
             initialDir={dir}
             runningAgents={hostRunningAgents}
             onSelect={(pickedDir) => {

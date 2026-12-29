@@ -342,6 +342,53 @@ func TestHostFilesColdGitWorktrees(t *testing.T) {
 	if n := execCount.Load(); n != 1 {
 		t.Fatalf("concurrent cold worktree calls ran %d times on host, want 1", n)
 	}
+	if accepts := srv.AcceptCount(); accepts != 1 {
+		t.Fatalf("concurrent cold worktree calls dialed SSH %d times, want 1", accepts)
+	}
+
+	// Cache hit must NOT dial SSH or acquire a host connection even after the
+	// pooled SSH connection drops and the server refuses new dials.
+	srv.SetRejectDials(true)
+	srv.DropConnections()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		h.srv.fwd.mu.Lock()
+		pooled := h.srv.fwd.conns[[2]int64{aliceID, hostID}]
+		h.srv.fwd.mu.Unlock()
+		if pooled == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("pooled connection was not cleaned up after DropConnections")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cached := alice.do("GET", endpoint, nil)
+	mustStatus(t, cached, http.StatusOK, "cached worktree hit without SSH dial")
+	if j := cached.json(); j["repo"] != true || j["main_path"] != repo {
+		t.Fatalf("unexpected cached payload: %s", cached.Body)
+	}
+	if accepts := srv.AcceptCount(); accepts != 1 {
+		t.Fatalf("cache hit triggered SSH dial (accepts=%d, want 1)", accepts)
+	}
+	if n := execCount.Load(); n != 1 {
+		t.Fatalf("cache hit executed git command (execCount=%d, want 1)", n)
+	}
+
+	// Editing host settings bumps ConnVersion and invalidates the cached key.
+	srv.SetRejectDials(false)
+	mustStatus(t, alice.do("PUT", fmt.Sprintf("/api/hosts/%d", hostID), map[string]any{
+		"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+	}), http.StatusOK, "edit host to bump ConnVersion")
+	refreshed := alice.do("GET", endpoint, nil)
+	mustStatus(t, refreshed, http.StatusOK, "worktrees after ConnVersion bump")
+	if n := execCount.Load(); n != 2 {
+		t.Fatalf("post-edit worktree call execCount=%d, want 2 (ConnVersion cache miss)", n)
+	}
+	if accepts := srv.AcceptCount(); accepts != 2 {
+		t.Fatalf("post-edit worktree call accepts=%d, want 2", accepts)
+	}
 }
 
 func TestHostFilesCSRFDisabledUserAndCleanupUnderRace(t *testing.T) {
@@ -550,4 +597,386 @@ func TestHostFilesBorrowsRunningSessionAndPermissionDenied(t *testing.T) {
 	if remaining != 0 {
 		t.Fatalf("hostSFTPLimiter left %d entries after release", remaining)
 	}
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", desc)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestHostFilesInFlightRevocationAndConnVersionInvalidation(t *testing.T) {
+	t.Run("sftp_host_edit_conn_version_bump", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		alice := h.member(admin, "alice")
+		aliceID := currentUserID(t, alice)
+
+		root := t.TempDir()
+		srv := h.sshServer(root)
+		hostID := h.hostFor(alice, srv.Addr.Port)
+		pinTestSSHServerKey(t, h, aliceID, hostID, srv)
+
+		var blockSFTP atomic.Bool
+		blockSFTP.Store(true)
+		sftpStarted := make(chan struct{})
+		sftpClosed := make(chan struct{})
+		var startOnce, closeOnce sync.Once
+		srv.HandleChannel(func(nc ssh.NewChannel) bool {
+			if !blockSFTP.Load() || nc.ChannelType() != "session" {
+				return false
+			}
+			ch, creqs, err := nc.Accept()
+			if err != nil {
+				return true
+			}
+			go func() {
+				defer ch.Close()
+				for req := range creqs {
+					if req.Type == "subsystem" && len(req.Payload) >= 4 && string(req.Payload[4:]) == "sftp" {
+						_ = req.Reply(true, nil)
+						startOnce.Do(func() { close(sftpStarted) })
+						_, _ = io.Copy(io.Discard, ch)
+						closeOnce.Do(func() { close(sftpClosed) })
+						return
+					}
+					if req.WantReply {
+						_ = req.Reply(false, nil)
+					}
+				}
+			}()
+			return true
+		})
+
+		beforeHost, err := h.store.Host(context.Background(), aliceID, hostID)
+		if err != nil {
+			t.Fatalf("Host before edit: %v", err)
+		}
+
+		filesPath := fmt.Sprintf("/api/hosts/%d/files", hostID)
+		respCh := make(chan resp, 1)
+		go func() {
+			respCh <- alice.do("GET", filesPath, nil)
+		}()
+
+		select {
+		case <-sftpStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("in-flight SFTP request did not reach server")
+		}
+
+		key := [2]int64{aliceID, hostID}
+		h.srv.fwd.mu.Lock()
+		pooledBefore := h.srv.fwd.conns[key]
+		h.srv.fwd.mu.Unlock()
+		if pooledBefore == nil {
+			t.Fatal("expected active pooled connection while SFTP is in flight")
+		}
+		connClosed := make(chan struct{})
+		go func() {
+			_ = pooledBefore.client.Wait()
+			close(connClosed)
+		}()
+
+		// Rotate credential & edit host while GET /api/hosts/{id}/files is actively blocked mid-SFTP.
+		srv.SetPassword("alice-pass-v2")
+		mustStatus(t, alice.do("PUT", fmt.Sprintf("/api/hosts/%d", hostID), map[string]any{
+			"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port,
+			"username": "alice", "auth": "password", "password": "alice-pass-v2",
+		}), http.StatusOK, "edit host while SFTP in flight")
+
+		select {
+		case r := <-respCh:
+			if r.Status == http.StatusOK {
+				t.Fatalf("expected cancelled in-flight SFTP request to fail, got 200: %s", r.Body)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("in-flight SFTP request was not promptly cancelled on host edit")
+		}
+		select {
+		case <-sftpClosed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("server-side SFTP channel was not closed on host edit")
+		}
+		select {
+		case <-connClosed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("old pooled SSH connection was not closed on host edit")
+		}
+
+		afterHost, err := h.store.Host(context.Background(), aliceID, hostID)
+		if err != nil {
+			t.Fatalf("Host after edit: %v", err)
+		}
+		if afterHost.ConnVersion <= beforeHost.ConnVersion {
+			t.Fatalf("ConnVersion did not bump on edit (%d -> %d)", beforeHost.ConnVersion, afterHost.ConnVersion)
+		}
+
+		waitUntil(t, 2*time.Second, "old conn/streams/sftp slots released after host edit", func() bool {
+			h.srv.fwd.mu.Lock()
+			noConn := h.srv.fwd.conns[key] == nil
+			noStreams := len(h.srv.fwd.streams) == 0
+			oldUsersZero := pooledBefore.users == 0
+			h.srv.fwd.mu.Unlock()
+			h.srv.hostSFTPs.mu.Lock()
+			noSlots := len(h.srv.hostSFTPs.active) == 0
+			h.srv.hostSFTPs.mu.Unlock()
+			return noConn && noStreams && oldUsersZero && noSlots
+		})
+
+		// Unblock SFTP and verify a subsequent request establishes a fresh pooled conn at the new ConnVersion.
+		blockSFTP.Store(false)
+		mustStatus(t, alice.do("GET", filesPath, nil), http.StatusOK, "list after ConnVersion bump")
+		h.srv.fwd.mu.Lock()
+		pooledAfter := h.srv.fwd.conns[key]
+		afterVer := int64(0)
+		if pooledAfter != nil {
+			afterVer = pooledAfter.version
+		}
+		h.srv.fwd.mu.Unlock()
+		if pooledAfter == nil || pooledAfter == pooledBefore || afterVer != afterHost.ConnVersion {
+			t.Fatalf("expected fresh pooled conn at ConnVersion %d, got conn=%p (old=%p) ver=%d", afterHost.ConnVersion, pooledAfter, pooledBefore, afterVer)
+		}
+	})
+
+	t.Run("sftp_host_delete_and_user_disable", func(t *testing.T) {
+		for _, mode := range []string{"delete_host", "disable_user"} {
+			t.Run(mode, func(t *testing.T) {
+				h := newHarness(t)
+				admin := h.admin()
+				alice := h.member(admin, "alice")
+				aliceID := currentUserID(t, alice)
+
+				root := t.TempDir()
+				srv := h.sshServer(root)
+				hostID := h.hostFor(alice, srv.Addr.Port)
+				pinTestSSHServerKey(t, h, aliceID, hostID, srv)
+
+				sftpStarted := make(chan struct{})
+				sftpClosed := make(chan struct{})
+				var startOnce, closeOnce sync.Once
+				srv.HandleChannel(func(nc ssh.NewChannel) bool {
+					if nc.ChannelType() != "session" {
+						return false
+					}
+					ch, creqs, err := nc.Accept()
+					if err != nil {
+						return true
+					}
+					go func() {
+						defer ch.Close()
+						for req := range creqs {
+							if req.Type == "subsystem" && len(req.Payload) >= 4 && string(req.Payload[4:]) == "sftp" {
+								_ = req.Reply(true, nil)
+								startOnce.Do(func() { close(sftpStarted) })
+								_, _ = io.Copy(io.Discard, ch)
+								closeOnce.Do(func() { close(sftpClosed) })
+								return
+							}
+							if req.WantReply {
+								_ = req.Reply(false, nil)
+							}
+						}
+					}()
+					return true
+				})
+
+				filesPath := fmt.Sprintf("/api/hosts/%d/files", hostID)
+				respCh := make(chan resp, 1)
+				go func() {
+					respCh <- alice.do("GET", filesPath, nil)
+				}()
+
+				select {
+				case <-sftpStarted:
+				case <-time.After(3 * time.Second):
+					t.Fatal("in-flight SFTP request did not reach server")
+				}
+
+				key := [2]int64{aliceID, hostID}
+				h.srv.fwd.mu.Lock()
+				pooledBefore := h.srv.fwd.conns[key]
+				h.srv.fwd.mu.Unlock()
+				if pooledBefore == nil {
+					t.Fatal("expected pooled connection while SFTP is in flight")
+				}
+				connClosed := make(chan struct{})
+				go func() {
+					_ = pooledBefore.client.Wait()
+					close(connClosed)
+				}()
+
+				if mode == "delete_host" {
+					mustStatus(t, alice.do("DELETE", fmt.Sprintf("/api/hosts/%d", hostID), map[string]any{}), http.StatusOK, "delete host mid-SFTP")
+				} else {
+					mustStatus(t, admin.do("PUT", fmt.Sprintf("/api/admin/users/%d", aliceID), map[string]any{"disabled": true}), http.StatusOK, "disable user mid-SFTP")
+				}
+
+				select {
+				case r := <-respCh:
+					if r.Status == http.StatusOK {
+						t.Fatalf("expected cancelled SFTP request to fail on %s, got 200: %s", mode, r.Body)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatalf("in-flight SFTP request was not promptly cancelled on %s", mode)
+				}
+				select {
+				case <-sftpClosed:
+				case <-time.After(3 * time.Second):
+					t.Fatalf("SFTP channel was not closed on %s", mode)
+				}
+				select {
+				case <-connClosed:
+				case <-time.After(3 * time.Second):
+					t.Fatalf("old pooled SSH connection was not closed on %s", mode)
+				}
+
+				waitUntil(t, 2*time.Second, "cleanup after "+mode, func() bool {
+					h.srv.fwd.mu.Lock()
+					noConn := h.srv.fwd.conns[key] == nil
+					noStreams := len(h.srv.fwd.streams) == 0
+					oldUsersZero := pooledBefore.users == 0
+					h.srv.fwd.mu.Unlock()
+					h.srv.hostSFTPs.mu.Lock()
+					noSlots := len(h.srv.hostSFTPs.active) == 0
+					h.srv.hostSFTPs.mu.Unlock()
+					return noConn && noStreams && oldUsersZero && noSlots
+				})
+			})
+		}
+	})
+
+	t.Run("worktrees_leader_and_follower_cancelled_on_host_edit", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		alice := h.member(admin, "alice")
+		aliceID := currentUserID(t, alice)
+
+		root := t.TempDir()
+		srv := h.sshServer(root)
+		hostID := h.hostFor(alice, srv.Addr.Port)
+		pinTestSSHServerKey(t, h, aliceID, hostID, srv)
+
+		execStarted := make(chan struct{})
+		execClosed := make(chan struct{})
+		var startOnce, closeOnce sync.Once
+		srv.HandleChannel(func(nc ssh.NewChannel) bool {
+			if nc.ChannelType() != "session" {
+				return false
+			}
+			ch, creqs, err := nc.Accept()
+			if err != nil {
+				return true
+			}
+			go func() {
+				defer ch.Close()
+				for req := range creqs {
+					if req.Type == "exec" && strings.Contains(string(req.Payload), "worktree list --porcelain") {
+						_ = req.Reply(true, nil)
+						startOnce.Do(func() { close(execStarted) })
+						// Wait for SSH channel/connection close (not stdin EOF).
+						for r := range creqs {
+							if r.WantReply {
+								_ = r.Reply(false, nil)
+							}
+						}
+						closeOnce.Do(func() { close(execClosed) })
+						return
+					}
+					if req.WantReply {
+						_ = req.Reply(false, nil)
+					}
+				}
+			}()
+			return true
+		})
+
+		wtPath := fmt.Sprintf("/api/hosts/%d/git/worktrees?dir=%s", hostID, url.QueryEscape(root))
+		resp1 := make(chan resp, 1)
+		go func() {
+			resp1 <- alice.do("GET", wtPath, nil)
+		}()
+
+		select {
+		case <-execStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("in-flight git worktrees exec did not reach server")
+		}
+
+		// Launch a second concurrent request that coalesces onto the in-flight singleflight call.
+		resp2 := make(chan resp, 1)
+		go func() {
+			resp2 <- alice.do("GET", wtPath, nil)
+		}()
+
+		waitUntil(t, 2*time.Second, "both leader and follower streams registered", func() bool {
+			h.srv.fwd.mu.Lock()
+			n := h.srv.fwd.perUser[aliceID]
+			h.srv.fwd.mu.Unlock()
+			return n == 2
+		})
+
+		// Verify only a single host SSH connection reference was acquired across leader + follower.
+		key := [2]int64{aliceID, hostID}
+		h.srv.fwd.mu.Lock()
+		pooledBefore := h.srv.fwd.conns[key]
+		usersInFlight := 0
+		if pooledBefore != nil {
+			usersInFlight = pooledBefore.users
+		}
+		h.srv.fwd.mu.Unlock()
+		if pooledBefore == nil {
+			t.Fatal("expected pooled connection while worktrees exec is in flight")
+		}
+		if usersInFlight != 1 {
+			t.Fatalf("pooled connection users = %d while leader+follower in flight, want 1", usersInFlight)
+		}
+
+		connClosed := make(chan struct{})
+		go func() {
+			_ = pooledBefore.client.Wait()
+			close(connClosed)
+		}()
+
+		// Edit host settings (ConnVersion bump) while both leader and follower are blocked.
+		mustStatus(t, alice.do("PUT", fmt.Sprintf("/api/hosts/%d", hostID), map[string]any{
+			"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port,
+			"username": "alice", "auth": "password", "password": "alice-pass",
+		}), http.StatusOK, "edit host while worktrees in flight")
+
+		for i, ch := range []chan resp{resp1, resp2} {
+			select {
+			case r := <-ch:
+				if r.Status != http.StatusConflict || r.code() != "connection_revoked" {
+					t.Fatalf("in-flight worktrees req %d: status %d body %s, want 409 connection_revoked", i+1, r.Status, r.Body)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("in-flight worktrees req %d was not promptly cancelled on host edit", i+1)
+			}
+		}
+		select {
+		case <-execClosed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("server-side git worktrees exec channel was not closed on host edit")
+		}
+		select {
+		case <-connClosed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("old pooled SSH connection was not closed on host edit")
+		}
+
+		waitUntil(t, 2*time.Second, "worktrees pooled conn and streams cleaned up", func() bool {
+			h.srv.fwd.mu.Lock()
+			noConn := h.srv.fwd.conns[key] == nil
+			noStreams := len(h.srv.fwd.streams) == 0
+			oldUsersZero := pooledBefore.users == 0
+			h.srv.fwd.mu.Unlock()
+			return noConn && noStreams && oldUsersZero
+		})
+	})
 }

@@ -5,7 +5,7 @@ export type QuotaDisplayMode = 'used' | 'remaining'
 export type QuotaTone = 'normal' | 'warn' | 'danger'
 
 export const QUOTA_DISPLAY_MODE_KEY = 'corral.quotaDisplayMode'
-export const DEFAULT_QUOTA_DISPLAY_MODE: QuotaDisplayMode = 'used'
+export const DEFAULT_QUOTA_DISPLAY_MODE: QuotaDisplayMode = 'remaining'
 export const QUOTA_WARN_THRESHOLD = 80
 export const QUOTA_DANGER_THRESHOLD = 95
 
@@ -31,7 +31,7 @@ export interface VisibleStatusProvidersResult<T extends StatusQuotaProviderLike>
 }
 
 export function parseQuotaDisplayMode(raw: unknown): QuotaDisplayMode {
-  return raw === 'remaining' ? 'remaining' : 'used'
+  return raw === 'used' ? 'used' : 'remaining'
 }
 
 export function toggleQuotaDisplayMode(mode: QuotaDisplayMode): QuotaDisplayMode {

@@ -1269,6 +1269,7 @@ export interface ArrivingAgentState<S extends ProvisionalSessionRef = Provisiona
   until: number
   late?: boolean
   openInSplit?: boolean
+  hasInitialPrompt?: boolean
   parentKey?: string
   kind?: StartableAgentKind
   label?: string

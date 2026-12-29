@@ -123,6 +123,7 @@ export function Dock({
   of,
   ident,
   pane,
+  hostId,
   tab: tabAsked,
   onTab,
   info,
@@ -146,6 +147,7 @@ export function Dock({
 }: {
   of: string // (the conversation: "<session> <pane>")
   pane: string // (its pane: of's, or a tmux session's conversation's own)
+  hostId?: number
   ident: string // (the agent there now — its process and session: another, /resume or a new one in the pane, is shown anew)
   tab: DockTab
   onTab: (t: DockTab) => void
@@ -279,7 +281,7 @@ export function Dock({
       {/* (Files kept once shown — its folder, an upload going — while another tab is: hidden, not gone.) */}
       {filesShown && (
         <div className="convo-tray-body" role="tabpanel" id={uid + 'panel-files'} aria-labelledby={uid + 'tab-files'} hidden={tab !== 'files'}>
-          <DockFiles key={of + ' ' + ident} of={of} mem={of + ' ' + ident} sid={sid} pane={pane} ask={ask} onInsert={onInsert} onQuoteSelection={onQuoteSelection} onUploadingChange={onUploadingChange} active={active && tab === 'files'} />
+          <DockFiles key={of + ' ' + ident} of={of} mem={of + ' ' + ident} sid={sid} hostId={hostId} pane={pane} ask={ask} onInsert={onInsert} onQuoteSelection={onQuoteSelection} onUploadingChange={onUploadingChange} active={active && tab === 'files'} />
         </div>
       )}
       <div className="convo-tray-body" role="tabpanel" id={tab === 'files' ? undefined : uid + 'panel-' + tab} aria-labelledby={tab === 'files' ? undefined : uid + 'tab-' + tab} hidden={tab === 'files'}>
@@ -601,8 +603,8 @@ function normalizeGitStatus(raw: string | undefined): GitFileStatus | null {
 
 function joinGitRoot(root: string, rel: string): string {
   const r = root.replace(/\/+$/, '')
-  const p = rel.replace(/^\/+/, '')
-  return r ? `${r}/${p}` : `/${p}`
+  const p = rel.replace(/^\/+/, '').replace(/\/+$/, '')
+  return r ? (p ? `${r}/${p}` : r) : `/${p}`
 }
 
 // The Files tab: supports pinning the current browsed directory across refreshes
@@ -613,6 +615,7 @@ function DockFiles({
   of,
   mem,
   sid,
+  hostId,
   pane,
   ask,
   onInsert,
@@ -623,6 +626,7 @@ function DockFiles({
   of: string
   mem: string
   sid: string
+  hostId?: number
   pane: string
   ask?: FilesAsk
   onInsert: (path: string) => void
@@ -728,6 +732,7 @@ function DockFiles({
         {unknown && <p className="convo-tray-hint">{t('dock.noCwd')}</p>}
         <FilesBrowser
           sessionId={sid}
+          hostId={hostId}
           start={view.start ?? pinnedDir ?? cwd}
           reveal={view.reveal}
           insertTarget="composer"
@@ -789,6 +794,7 @@ function DockFiles({
           size={view.file.size}
           lines={view.file.lines}
           asked={view.asked}
+          initialRaw={Boolean(view.file.asSource)}
           docked
           onClose={back}
           onReveal={() => setView((v) => ({ start: null, reveal: v.file!.path, file: undefined, n: v.n + 1, asked: v.asked }))}

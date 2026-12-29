@@ -323,6 +323,7 @@ function FilesPanel({
   const [rowMenu, setRowMenu] = useState<RowMenuState | null>(null)
   const [mkdirDraft, setMkdirDraft] = useState<InlineMkdirDraft | null>(null)
   const mkdirSeqRef = useRef(0)
+  const mkdirScrolledSeqRef = useRef(0)
   // (A file looked at: a picture as one, anything else as text — the host says if it is.)
   const look = (dir: string, e: FileEntry) => {
     const full = join(dir, e.name)
@@ -756,6 +757,17 @@ function FilesPanel({
     },
     [flatRows.length, offsets, viewH],
   )
+
+  // Keep the virtualized inline mkdir row scrolled into view even when started
+  // inside a deeply nested subfolder below the current virtual window so
+  // InlineMkdirRow mounts and receives focus reliably.
+  useLayoutEffect(() => {
+    if (!mkdirDraft || mkdirScrolledSeqRef.current === mkdirDraft.opSeq) return
+    const idx = flatRows.findIndex((r) => r.kind === 'mkdir')
+    if (idx < 0) return
+    mkdirScrolledSeqRef.current = mkdirDraft.opSeq
+    scrollRowIntoView(idx, 'nearest')
+  }, [mkdirDraft, flatRows, scrollRowIntoView])
 
   const focusRow = useCallback(
     (idx: number, block: 'nearest' | 'center' = 'nearest') => {

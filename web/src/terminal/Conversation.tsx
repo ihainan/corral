@@ -3245,7 +3245,10 @@ export function ConversationView({
   }
   useEffect(() => {
     if (!dockSink || !dockHere) return
-    dockSink.set({ file: (path, lines) => toFiles.current({ kind: 'file', path, lines }), files: (path, dir) => toFiles.current({ kind: dir ? 'open' : 'reveal', path }) })
+    dockSink.set({
+      file: (path, lines, opts) => toFiles.current({ kind: 'file', path, lines, group: opts?.group }),
+      files: (path, dir) => toFiles.current({ kind: dir ? 'open' : 'reveal', path }),
+    })
     return () => dockSink.set(null)
   }, [dockSink, dockHere])
   const setDockOpen = (v: boolean) => {
@@ -5308,6 +5311,7 @@ export function ConversationView({
           of={convo.of}
           ident={bindIdent}
           pane={convo.of.split(' ')[1] || convo.bind?.pane || ''}
+          hostId={agent?.hostId}
           tab={dockTab}
           onTab={setDockTab}
           info={sessionCardData ? { data: sessionCardData, acts: sessionCardActs, quota: dockCardQuota } : undefined}
@@ -7675,7 +7679,7 @@ const QUOTA_EVERY = 60000
 const QUOTA_MODE_EVENT = 'corral:quota-mode'
 function useQuotaDisplayMode(): [QuotaDisplayMode, (next: QuotaDisplayMode) => void] {
   const [mode, setMode] = useState<QuotaDisplayMode>(() =>
-    typeof readQuotaDisplayMode === 'function' ? readQuotaDisplayMode() : 'used',
+    typeof readQuotaDisplayMode === 'function' ? readQuotaDisplayMode() : 'remaining',
   )
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
@@ -12476,9 +12480,9 @@ const ListItem = memo(
           />
         )
       case 'answer':
-        return <Answer it={it} onCopy={copy} onShow={onShow ?? noShow} />
+        return <Answer it={it} onCopy={copy} onShow={onShow && onShow !== noShow ? onShow : undefined} />
       case 'turnFooter':
-        return <TurnFooter it={it} onShow={onShow ?? noShow} />
+        return <TurnFooter it={it} onShow={onShow && onShow !== noShow ? onShow : undefined} />
       case 'text':
         return (
           <div className={'convo-md convo-mid' + (brief(it.text) ? ' is-brief' : '')}>
@@ -13143,7 +13147,7 @@ function SubPanel({ of, sub, parentAgent, depth, ancestors, live, nav, onOpen, o
             <SubReadOnlyHint.Provider value={cliNestedHint}>
             <WordsAsWritten.Provider value={true}>
             {list.map((it) => (
-              <ListItem key={itemKey(it)} it={it} copy={copy} open={it.kind === 'work' ? !!opened[it.key] : false} onToggle={toggle} onShow={noShow} />
+              <ListItem key={itemKey(it)} it={it} copy={copy} open={it.kind === 'work' ? !!opened[it.key] : false} onToggle={toggle} onShow={undefined} />
             ))}
             </WordsAsWritten.Provider>
             {report && (
@@ -13476,7 +13480,7 @@ function Gone({ it, copy }: { it: Extract<Item, { kind: 'gone' }>; copy: (s: str
       {open && (
         <div className="convo-gone-body">
           {inner.map((x) => (
-            <ListItem key={itemKey(x)} it={x} copy={copy} open={!!opened[itemKey(x)]} onToggle={toggle} onShow={noShow} />
+            <ListItem key={itemKey(x)} it={x} copy={copy} open={!!opened[itemKey(x)]} onToggle={toggle} onShow={undefined} />
           ))}
         </div>
       )}
@@ -13973,23 +13977,71 @@ function splitFilePathParts(path: string): { name: string; dir: string } {
 
 const TURN_EDITS_INIT_LIMIT = 5
 
-function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: string; onShow: (key: string, path?: string) => void }) {
+function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: string; onShow?: (key: string, path?: string) => void }) {
   const [open, setOpen] = useState(false)
   const [showAllFiles, setShowAllFiles] = useState(false)
+  const [openFiles, setOpenFiles] = useState<Record<string, boolean>>({})
+  const canOpenDock = Boolean(onShow && onShow !== noShow)
   const { totalFiles, allDeletedUncounted, uncountedNote } = describeEditsBadge(edits, t)
+  const toggleFile = (path: string) => setOpenFiles((prev) => ({ ...prev, [path]: !prev[path] }))
+
+  const renderInlineDiff = (f: Edits['files'][number]) => (
+    <div className="convo-inline-diff" data-inline-diff={f.path}>
+      {f.tools.map((tl, idx) => {
+        const h = tl.patch ?? created(tl)
+        return (
+          <div key={tl.id ? `${tl.id}-${idx}` : idx} className={'convo-panel-edit' + (madeFile(tl) ? ' is-new' : '')}>
+            {f.tools.length > 1 && <div className="convo-hunk-gap">{t('convo.editN', { n: idx + 1 })}</div>}
+            {tl.same ? (
+              <div className="convo-hunk-gap">{t('convo.noChange')}</div>
+            ) : h?.length ? (
+              <Hunks hunks={h} cut={tl.patch_cut} />
+            ) : isDeleteWithoutLines(tl) ? (
+              <div className="convo-hunk-gap">{t('convo.deletedNoLines')}</div>
+            ) : tl.patch_cut ? (
+              <div className="convo-hunk-gap">{t('convo.patchCut')}</div>
+            ) : (
+              <Diff old={tl.old ?? ''} new={tl.new ?? ''} />
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
 
   // Single-file turn (with no truncated overflow): sleek 1-line direct-jump strip
-  // opening Right Dock Changes focused straight on that file.
+  // opening Right Dock Changes focused straight on that file when dock is available;
+  // falls back to inline diff expansion when dock is unavailable (subagent/gone views).
   if (edits.files.length === 1 && !(edits.more ?? 0)) {
     const f = edits.files[0]
     const { name, dir } = splitFilePathParts(f.path)
     const omitCounts = !!f.uncounted && f.add === 0 && f.del === 0
+    if (canOpenDock && onShow) {
+      return (
+        <div className="convo-edits-wrap is-single" data-turn-edits={turnKey}>
+          <button
+            type="button"
+            className="convo-edits-pill is-single-direct"
+            onClick={() => onShow(turnKey, f.deleted ? undefined : f.path)}
+            title={f.path}
+          >
+            <FilePen size={13} className="convo-edits-ic" aria-hidden="true" />
+            <span className="convo-edits-fname">{name}</span>
+            {dir && <span className="convo-edits-dir">{dir}</span>}
+            {f.deleted && <span className="convo-del-tag">{t('convo.deletedFile')}</span>}
+            {!omitCounts && <LineCounts add={f.add} del={f.del} />}
+            <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
+          </button>
+        </div>
+      )
+    }
     return (
-      <div className="convo-edits-wrap is-single" data-turn-edits={turnKey}>
+      <div className={'convo-edits-wrap is-single' + (open ? ' is-open' : '')} data-turn-edits={turnKey}>
         <button
           type="button"
           className="convo-edits-pill is-single-direct"
-          onClick={() => onShow(turnKey, f.deleted ? undefined : f.path)}
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
           title={f.path}
         >
           <FilePen size={13} className="convo-edits-ic" aria-hidden="true" />
@@ -13999,6 +14051,7 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
           {!omitCounts && <LineCounts add={f.add} del={f.del} />}
           <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
         </button>
+        {open && <div className="convo-changes convo-edits-drawer">{renderInlineDiff(f)}</div>}
       </div>
     )
   }
@@ -14009,12 +14062,50 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
 
   return (
     <div className={'convo-edits-wrap' + (open ? ' is-open' : '')} data-turn-edits={turnKey}>
-      <div className="convo-edits-pill is-multi">
+      {canOpenDock && onShow ? (
+        <div className="convo-edits-pill is-multi">
+          <button
+            type="button"
+            className="convo-edits-jump"
+            onClick={() => onShow(turnKey)}
+            title={t('turnEdits.openDiff')}
+          >
+            <FilePen size={13} className="convo-edits-ic" aria-hidden="true" />
+            <span className="convo-edits-count">
+              {t(totalFiles === 1 ? 'turnEdits.summaryOne' : 'turnEdits.summary', { n: totalFiles })}
+            </span>
+            {allDeletedUncounted ? (
+              <span className="convo-del-tag">{t('convo.deletedFile')}</span>
+            ) : (
+              showLines && <LineCounts add={edits.add} del={edits.del} />
+            )}
+            {uncountedNote && <span className="convo-edits-uncounted">· {uncountedNote}</span>}
+          </button>
+          <span className="convo-edits-sep" aria-hidden="true" />
+          <button
+            type="button"
+            className="convo-edits-open-btn"
+            onClick={() => onShow(turnKey)}
+          >
+            {t('turnEdits.openDiff')}
+          </button>
+          <button
+            type="button"
+            className="convo-edits-toggle"
+            aria-expanded={open}
+            aria-label={t(open ? 'turnEdits.collapse' : 'turnEdits.expand')}
+            title={t(open ? 'turnEdits.collapse' : 'turnEdits.expand')}
+            onClick={() => setOpen((v) => !v)}
+          >
+            <ChevronDown size={14} className="convo-chev" aria-hidden="true" />
+          </button>
+        </div>
+      ) : (
         <button
           type="button"
-          className="convo-edits-jump"
-          onClick={() => onShow(turnKey)}
-          title={t('turnEdits.openDiff')}
+          className="convo-edits-pill"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
         >
           <FilePen size={13} className="convo-edits-ic" aria-hidden="true" />
           <span className="convo-edits-count">
@@ -14026,56 +14117,61 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
             showLines && <LineCounts add={edits.add} del={edits.del} />
           )}
           {uncountedNote && <span className="convo-edits-uncounted">· {uncountedNote}</span>}
+          <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
         </button>
-        <span className="convo-edits-sep" aria-hidden="true" />
-        <button
-          type="button"
-          className="convo-edits-open-btn"
-          onClick={() => onShow(turnKey)}
-        >
-          {t('turnEdits.openDiff')}
-        </button>
-        <button
-          type="button"
-          className="convo-edits-toggle"
-          aria-expanded={open}
-          aria-label={t(open ? 'turnEdits.collapse' : 'turnEdits.expand')}
-          title={t(open ? 'turnEdits.collapse' : 'turnEdits.expand')}
-          onClick={() => setOpen((v) => !v)}
-        >
-          <ChevronDown size={14} className="convo-chev" aria-hidden="true" />
-        </button>
-      </div>
+      )}
       {open && (
         <div className="convo-changes convo-edits-drawer">
           {visibleFiles.map((f) => {
             const { name, dir } = splitFilePathParts(f.path)
             const omitCounts = !!f.uncounted && f.add === 0 && f.del === 0
-            if (f.deleted) {
+            if (canOpenDock && onShow) {
+              if (f.deleted) {
+                return (
+                  <div key={f.path} className="convo-changes-file is-deleted" title={f.path}>
+                    <span className="convo-edits-fname">{name}</span>
+                    {dir && <span className="convo-edits-dir">{dir}</span>}
+                    <span className="convo-edits-spacer" />
+                    <span className="convo-del-tag">{t('convo.deletedFile')}</span>
+                    {!omitCounts && <LineCounts add={f.add} del={f.del} />}
+                  </div>
+                )
+              }
               return (
-                <div key={f.path} className="convo-changes-file is-deleted" title={f.path}>
+                <button
+                  key={f.path}
+                  type="button"
+                  className="convo-changes-file is-direct"
+                  onClick={() => onShow(turnKey, f.path)}
+                  title={f.path}
+                >
                   <span className="convo-edits-fname">{name}</span>
                   {dir && <span className="convo-edits-dir">{dir}</span>}
                   <span className="convo-edits-spacer" />
-                  <span className="convo-del-tag">{t('convo.deletedFile')}</span>
                   {!omitCounts && <LineCounts add={f.add} del={f.del} />}
-                </div>
+                  <ChevronRight size={13} className="convo-chev" aria-hidden="true" />
+                </button>
               )
             }
+            const fileOpen = !!openFiles[f.path]
             return (
-              <button
-                key={f.path}
-                type="button"
-                className="convo-changes-file is-direct"
-                onClick={() => onShow(turnKey, f.path)}
-                title={f.path}
-              >
-                <span className="convo-edits-fname">{name}</span>
-                {dir && <span className="convo-edits-dir">{dir}</span>}
-                <span className="convo-edits-spacer" />
-                {!omitCounts && <LineCounts add={f.add} del={f.del} />}
-                <ChevronRight size={13} className="convo-chev" aria-hidden="true" />
-              </button>
+              <div key={f.path} className={'convo-changes-file-wrap' + (fileOpen ? ' is-open' : '')}>
+                <button
+                  type="button"
+                  className={'convo-changes-file is-direct' + (f.deleted ? ' is-deleted' : '')}
+                  aria-expanded={fileOpen}
+                  onClick={() => toggleFile(f.path)}
+                  title={f.path}
+                >
+                  <ChevronRight size={13} className="convo-chev" aria-hidden="true" />
+                  <span className="convo-edits-fname">{name}</span>
+                  {dir && <span className="convo-edits-dir">{dir}</span>}
+                  <span className="convo-edits-spacer" />
+                  {f.deleted && <span className="convo-del-tag">{t('convo.deletedFile')}</span>}
+                  {!omitCounts && <LineCounts add={f.add} del={f.del} />}
+                </button>
+                {fileOpen && renderInlineDiff(f)}
+              </div>
             )
           })}
           {hiddenLocalCount > 0 && (
@@ -14083,7 +14179,7 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
               {t('convo.moreFiles', { n: hiddenLocalCount })}
             </button>
           )}
-          {(edits.more ?? 0) > 0 && (
+          {(edits.more ?? 0) > 0 && canOpenDock && onShow && (
             <button type="button" className="convo-changes-file convo-changes-more" onClick={() => onShow(turnKey)}>
               {t('convo.moreFiles', { n: edits.more ?? 0 })}
             </button>
@@ -14104,7 +14200,7 @@ function WorkedDivider({ span }: { span: number }) {
   )
 }
 
-function TurnFooter({ it, onShow }: { it: Extract<Item, { kind: 'turnFooter' }>; onShow: (key: string, path?: string) => void }) {
+function TurnFooter({ it, onShow }: { it: Extract<Item, { kind: 'turnFooter' }>; onShow?: (key: string, path?: string) => void }) {
   return (
     <div className="convo-answer convo-turn-footer">
       {it.edits && <TurnEditsBadge edits={it.edits} turnKey={it.key} onShow={onShow} />}
@@ -14113,7 +14209,7 @@ function TurnFooter({ it, onShow }: { it: Extract<Item, { kind: 'turnFooter' }>;
   )
 }
 
-function Answer({ it, onCopy, onShow }: { it: Extract<Item, { kind: 'answer' }>; onCopy: (s: string) => void; onShow: (key: string, path?: string) => void }) {
+function Answer({ it, onCopy, onShow }: { it: Extract<Item, { kind: 'answer' }>; onCopy: (s: string) => void; onShow?: (key: string, path?: string) => void }) {
   const apiErr = useMemo(() => parseApiError(it.text), [it.text])
   return (
     <div className="convo-answer">

@@ -499,6 +499,13 @@ func (s *Server) apiGitWorktrees(w http.ResponseWriter, r *http.Request) {
 	writeGitWorktreesResult(w, r, dir, v, err)
 }
 
+type hostConnError struct {
+	err error
+}
+
+func (e *hostConnError) Error() string { return e.err.Error() }
+func (e *hostConnError) Unwrap() error { return e.err }
+
 // GET /api/hosts/{id}/git/worktrees?dir=<dir>
 // Lists git worktrees on a host even when no terminal session is open, using
 // the shared host SSH connection pool (hostSSHConn) and the same reviewed
@@ -513,22 +520,38 @@ func (s *Server) apiHostGitWorktrees(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_folder", "a folder's full path (or one under ~/) is required")
 		return
 	}
-	ctx, fc, cleanup, ok := s.acquireHostConnForRequest(w, r, h)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	st, ok := s.fwd.startStream(fwdUse{
+		userID:    h.OwnerID,
+		loginHash: loginHash(r),
+		ownerID:   h.OwnerID,
+		hostID:    h.ID,
+	}, cancel)
 	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "busy", "too many connections are open; try again in a moment")
 		return
 	}
-	defer cleanup()
-	_ = fc
-	wctx, cancel := context.WithTimeout(ctx, gitWorktreesWaitTime)
-	defer cancel()
+	defer s.fwd.endStream(st)
+
+	wctx, cancelWait := context.WithTimeout(ctx, gitWorktreesWaitTime)
+	defer cancelWait()
 	w.Header().Set("Cache-Control", "no-store")
 	key := fmt.Sprintf("hwt\x00%d\x00%d\x00%d\x00%s", h.OwnerID, h.ID, h.ConnVersion, normalizeWorktreeCacheDir(dir))
 	v, err := s.listGitWorktrees(wctx, key, dir, func(gctx context.Context) (*ssh.Client, func(), error) {
-		fc2, err := s.hostSSHConn(gctx, h.OwnerID, h.ID, false)
+		fc, err := s.hostSSHConn(gctx, h.OwnerID, h.ID, false)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, &hostConnError{err: err}
 		}
-		return fc2.client, func() { s.fwd.release(fc2) }, nil
+		return fc.client, func() { s.fwd.release(fc) }, nil
 	})
-	writeGitWorktreesResult(w, r, dir, v, err)
+	var connErr *hostConnError
+	switch {
+	case errors.As(err, &connErr):
+		s.writeHostConnectError(w, r, h, connErr.err)
+	case err != nil && errors.Is(ctx.Err(), context.Canceled) && r.Context().Err() == nil:
+		s.writeHostConnectError(w, r, h, errFwdRevoked)
+	default:
+		writeGitWorktreesResult(w, r, dir, v, err)
+	}
 }

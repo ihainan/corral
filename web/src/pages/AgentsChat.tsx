@@ -107,7 +107,7 @@ const PictureDialog = lazyRetry(() => import('../terminal/picture').then((m) => 
 const TextPreview = lazyRetry(() => import('../terminal/textPreview').then((m) => ({ default: m.TextPreview })))
 const SessionOpDialog = lazyRetry(() => import('../terminal/sessionOps').then((m) => ({ default: m.SessionOpDialog })))
 import { isLogPic, logPic, lookAt, useDownload } from '../terminal/pictureMeta'
-import { IMAGE_EXT, isDockImagePath } from '../terminal/filePreviewMeta'
+import { IMAGE_EXT, isDockImagePath, isSvgPath } from '../terminal/filePreviewMeta'
 import { CORRAL_FILE_DRAG_MIME, decodeCorralFileDrag, hasCorralFileDrag } from '../terminal/fileDragPayload'
 import { popReopenableTab, pushClosedTabs, type ClosedTabEntry } from '../terminal/closedTabsStack'
 import { isConfirmedLineageSource } from '../terminal/waitingSubagents'
@@ -116,6 +116,7 @@ import {
   getWorkerSplitBannerView,
   getWorkerSplitEntry,
   isActiveWorkerStatus,
+  isSettledWorkerStatus,
   keepWorkerSplitOpen,
   registerWorkerSplit,
   removeWorkerSplitEntry,
@@ -1051,6 +1052,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return () => void (carried.left = Date.now())
   }, [])
   const [gone, setGone] = useState<ReadonlySet<string>>(() => new Set(carry().gone))
+  const goneRef = useRef(gone)
+  goneRef.current = gone
+  const sessionsRef = useRef(sessions)
+  sessionsRef.current = sessions
   useEffect(() => void (carry().gone = [...gone]), [gone])
   // (Once herdr no longer has it, it is let go: a pane's id may come again
   // in a herdr session made anew, another agent's then.)
@@ -1252,6 +1257,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const pinTabByKey = (key: string) => {
     const res = pinTabByKeyInWorkspace(workspaceRef.current, key)
     if (res.changed) putWorkspace(res.state)
+    setWorkerSplitState((prev) => {
+      let next = prev
+      for (const entry of Object.values(prev.entries)) {
+        if (entry.identity.childKey === key && !entry.keptOpen) {
+          next = keepWorkerSplitOpen(next, entry.identity)
+        }
+      }
+      return next
+    })
   }
   // Gone to: as said by how — a new pinned tab ('tab'), pinned in place or
   // newly opened ('pin'), beside the one shown ('split'), else in the focused
@@ -1653,9 +1667,22 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (stack) return
     const ws = workspaceRef.current
     const openKeys = new Set(flattenWorkspaceTabs(ws).map((x) => x.key))
-    const validKeys = new Set(entriesRef.current.map((e) => e.key))
+    const liveKeys = new Set(entriesRef.current.map((e) => e.key))
+    const sList = sessionsRef.current
+    const sMissing = !sList || sList.some(summaryMissing)
+    const sById = new Map((sList ?? []).map((x) => [x.id, x]))
+    // Distinguish confirmed-gone sessions from hosts that are currently reconnecting
+    // or loading summaries so temporarily offline tabs are never discarded from stack (P1-7).
+    const isReopenableEntry = (entry: ClosedTabEntry<AgentTab>): boolean => {
+      if (goneRef.current.has(entry.tab.key)) return false
+      if (liveKeys.has(entry.tab.key)) return true
+      if (sMissing) return true
+      const sess = sById.get(entry.tab.s)
+      if (sess && (sess.state === 'reconnecting' || summaryMissing(sess))) return true
+      return false
+    }
     const pop = popReopenableTab(closedTabsRef.current, openKeys, {
-      validSessionKeys: validKeys.size > 0 ? validKeys : undefined,
+      validSessionKeys: isReopenableEntry,
       groups: ws.groups.map((g) => ({
         id: g.id,
         tabs: g.tabs.map((x) => ({ key: x.key, pinned: !x.preview, preview: x.preview })),
@@ -2028,10 +2055,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const primaryFront = primaryGroup.tabs.find((x) => x.id === primaryGroup.front)
     const parentKey = opts?.parentKey ?? primaryFront?.key ?? ''
     if (!parentKey || parentKey === childEntry.key) return
-    const childStatus =
+    const liveChildStatus =
       liveStatusesRef.current[childEntry.key]?.agentStatus ??
       childEntry.row?.status ??
-      (opts?.armedOnOpenWhileRunning ? 'working' : 'idle')
+      ''
+    const isRunningNow = isActiveWorkerStatus(liveChildStatus)
+    const shouldArmOnOpen = Boolean(opts?.armedOnOpenWhileRunning) || isRunningNow
+    const childStatus = liveChildStatus || (opts?.armedOnOpenWhileRunning ? 'working' : 'idle')
     const childParentKey =
       childEntry.row && !childEntry.row.lost && childEntry.row.a.parent_pane
         ? agentKey(childEntry.s, childEntry.row.a.parent_pane)
@@ -2039,8 +2069,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const isConfirmedChild =
       Boolean(opts?.armedOnOpenWhileRunning) ||
       (childParentKey === parentKey && isConfirmedLineageSource(childEntry.row?.a.lineage_source))
-    const autoCloseEligible =
-      isConfirmedChild && (isActiveWorkerStatus(childStatus) || Boolean(opts?.armedOnOpenWhileRunning))
+    const autoCloseEligible = isConfirmedChild && shouldArmOnOpen
     const lost = Boolean(
       childEntry.row?.lost || childEntry.row?.reconnecting || childEntry.s.state === 'reconnecting',
     )
@@ -2049,7 +2078,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         identity: { tabId, groupId: secondaryGroup.id, childKey: childEntry.key, parentKey },
         autoCloseEligible,
         status: childStatus,
-        armedOnOpenWhileRunning: opts?.armedOnOpenWhileRunning,
+        armedOnOpenWhileRunning: Boolean(opts?.armedOnOpenWhileRunning),
         isBlockedOnInput: Boolean(workerBlockedTabsRef.current[tabId]) || lost,
         nowMs: Date.now(),
       }),
@@ -2148,6 +2177,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       startedAt,
       until: startedAt + 30000,
       openInSplit: autoFocusAtStart ? openInSplit : false,
+      hasInitialPrompt: Boolean(first.trim()),
       parentKey: autoFocusAtStart ? parentKey : undefined,
       kind: meta?.kind,
       label: meta?.label,
@@ -2510,7 +2540,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           continue
         }
         if (asSplit) {
-          openSplit(e, undefined, { armedOnOpenWhileRunning: true, parentKey: item.parentKey })
+          const liveNow = liveStatusesRef.current[e.key]?.agentStatus ?? e.row?.status ?? ''
+          const shouldArm = Boolean(item.hasInitialPrompt) || isActiveWorkerStatus(liveNow)
+          openSplit(e, undefined, { armedOnOpenWhileRunning: shouldArm, parentKey: item.parentKey })
         } else if (cur?.key !== e.key || (focusedKey !== e.key && e.key !== item.key)) {
           choose(e, 'tab')
         }
@@ -4649,8 +4681,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const secondaryFront = secondaryGroup.tabs.find((x) => x.id === secondaryGroup.front)
     if (!primaryFront || !secondaryFront) return
     const secEntry = entries.find((e) => e.key === secondaryFront.key)
-    const liveSt = liveStatuses[secondaryFront.key]?.agentStatus ?? secEntry?.row?.status ?? 'idle'
-    const lost = Boolean(secEntry?.row?.lost || secEntry?.row?.reconnecting || secEntry?.s.state === 'reconnecting')
+    const liveSt = secEntry ? (liveStatuses[secondaryFront.key]?.agentStatus ?? secEntry.row?.status ?? '') : ''
+    const lost = Boolean(!secEntry || secEntry.row?.lost || secEntry.row?.reconnecting || secEntry.s.state === 'reconnecting')
     const blockedInput = Boolean(workerBlockedTabs[secondaryFront.id]) || lost
     setWorkerSplitState((prev) =>
       syncWorkerSplitStatus(prev, {
@@ -4668,8 +4700,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }, [isSplitVisible, visibleGroups, entries, liveStatuses, workerBlockedTabs])
 
   // Lightweight 1s timer running ONLY while an active secondary split countdown
-  // is armed and the page is visible. Re-validates workspace state via
-  // shouldCommitWorkerSplitClose before committing frontend tab close (never /end).
+  // is armed and the page is visible. Re-validates workspace state AND live child
+  // status synchronously right before commit (P1-4), calling frontend closeTabs only.
   const activeSecondaryCountdown = (() => {
     if (!active || !isSplitVisible || visibleGroups.length !== 2) return null
     const g1 = visibleGroups[1]
@@ -4680,7 +4712,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       return null
     }
     const secEntry = entries.find((e) => e.key === secFront.key)
-    const lost = Boolean(secEntry?.row?.lost || secEntry?.row?.reconnecting || secEntry?.s.state === 'reconnecting')
+    const lost = Boolean(!secEntry || secEntry.row?.lost || secEntry.row?.reconnecting || secEntry.s.state === 'reconnecting')
     if (workerBlockedTabs[secFront.id] || lost) return null
     return entry
   })()
@@ -4703,7 +4735,30 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const entry = getWorkerSplitEntry(workerSplitStateRef.current, secFront.id, secFront.key)
       if (!entry || entry.deadlineMs === null || now < entry.deadlineMs) return
       const secEntry = entriesRef.current.find((e) => e.key === secFront.key)
-      const lost = Boolean(secEntry?.row?.lost || secEntry?.row?.reconnecting || secEntry?.s.state === 'reconnecting')
+      const liveChildStatus = secEntry
+        ? (liveStatusesRef.current[secFront.key]?.agentStatus ?? secEntry.row?.status ?? '')
+        : ''
+      const lost = Boolean(!secEntry || secEntry.row?.lost || secEntry.row?.reconnecting || secEntry.s.state === 'reconnecting')
+      const isBlockedOnInput = Boolean(workerBlockedTabsRef.current[secFront.id]) || lost
+      // If child resumed working/blocked or became unknown before the status-sync effect ran,
+      // immediately suspend instead of closing (P1-4).
+      if (!isSettledWorkerStatus(liveChildStatus)) {
+        const primaryFront = vis[0].tabs.find((x) => x.id === vis[0].front)
+        setWorkerSplitState((prev) =>
+          syncWorkerSplitStatus(prev, {
+            identity: {
+              tabId: secFront.id,
+              groupId: vis[1].id,
+              childKey: secFront.key,
+              parentKey: primaryFront?.key ?? entry.identity.parentKey,
+            },
+            status: liveChildStatus,
+            isBlockedOnInput,
+            nowMs: now,
+          }),
+        )
+        return
+      }
       const snapshot: WorkerSplitWorkspaceSnapshot = {
         visibleGroups: vis.map((vg) => ({
           id: vg.id,
@@ -4711,7 +4766,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           tabs: vg.tabs.map((t) => ({ id: t.id, key: t.key })),
         })),
         primaryGroupId: vis[0].id,
-        isBlockedOnInput: Boolean(workerBlockedTabsRef.current[secFront.id]) || lost,
+        isBlockedOnInput,
+        currentChildStatus: liveChildStatus,
       }
       if (shouldCommitWorkerSplitClose(entry, snapshot, now)) {
         setWorkerSplitState((prev) => removeWorkerSplitEntry(prev, entry.identity.tabId, entry.identity.childKey))
@@ -5237,12 +5293,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         onOpenTab={stack ? undefined : (e) => choose(e, 'tab')}
         previewTabKey={stack ? null : previewTabKey}
         onPinTab={stack ? undefined : pinTabByKey}
-        onInteract={() => {
-          pinTabByKey(k)
-          if (secondaryWorkerEntry && !secondaryWorkerEntry.keptOpen) {
-            setWorkerSplitState((prev) => keepWorkerSplitOpen(prev, secondaryWorkerEntry.identity))
-          }
-        }}
+        onInteract={() => pinTabByKey(k)}
         active={active}
         keysActive={active && isFocused}
         isSecondary={!ownsSidebar}
@@ -6680,7 +6731,8 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
       )
     }
     // (Looked at: when a right dock exists and not tailing/log-image, route all file previews —
-    // including raster images & SVGs — into the non-blocking right dock; fall back to modal on mobile/narrow.)
+    // including raster images & SVGs — into the non-blocking right dock; on narrow/mobile without dock,
+    // route .svg to TextPreview so it never hits /files/view 415, and preserve :line jumps for SVG source.)
     const look = (q: string, end = false, group?: string[], at?: LineSpan) =>
       !isLogPic(q) && dock.current && !end
         ? dock.current.file(q, at, group && group.length > 1 ? { group } : undefined)
@@ -6691,13 +6743,18 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
     const showPic = (q: string, group?: string[]) =>
       !isLogPic(q) && dock.current
         ? dock.current.file(q, undefined, group && group.length > 1 ? { group } : undefined)
-        : (setReading(null), setViewSet(group && group.length > 1 ? group : null), setViewing(q))
+        : isSvgPath(q)
+          ? (setViewing(null), setReadingEnd(false), setReadingAt(undefined), setReading(q))
+          : (setReading(null), setViewSet(group && group.length > 1 ? group : null), setViewing(q))
     return {
       logPic: (from) => logPic(cur.pane ?? '', from),
       reveal: (p) => whole(p, (q) => (dock.current ? dock.current.files(q, false) : (setFilesIn(false), setFilesAt(q)))),
       open: (p) => whole(p, (q) => (dock.current ? dock.current.files(q, true) : (setFilesIn(true), setFilesAt(q)))),
       download: (p) => (isLogPic(p) ? download(sid, p) : whole(p, (q) => download(sid, q))),
-      view: (p, group, at) => (isLogPic(p) ? showPic(p, group) : whole(p, (q) => (isDockImagePath(q) ? showPic(q, group) : look(q, false, group, at)))),
+      view: (p, group, at) =>
+        isLogPic(p)
+          ? showPic(p, group)
+          : whole(p, (q) => (isSvgPath(q) && at ? look(q, false, group, at) : isDockImagePath(q) ? showPic(q, group) : look(q, false, group, at))),
       tail: (p) => whole(p, (q) => look(q, true)),
       thumb: (p, signal) => lookAt(sid, p, { signal }),
     }
@@ -11011,8 +11068,7 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
   const stableCopied = useCallback(() => toastRef.current(t('common.copied')), [])
 
   // (Files dropped on the conversation go up as picked ones do; disabled for read-only agents.)
-  const dropping = (e: React.DragEvent) =>
-    !pi && !hasCorralFileDrag(e.dataTransfer) && e.dataTransfer.types.includes('Files')
+  const dropping = (e: React.DragEvent) => !pi && !hasCorralFileDrag(e.dataTransfer) && e.dataTransfer.types.includes('Files')
   const showStarting = shouldShowStartingCanvas({
     starting: !!starting,
     hasRow: !!row,

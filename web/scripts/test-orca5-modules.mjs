@@ -466,12 +466,12 @@ const i18n = await import(i18nUrl)
     getItem: (k) => storeMap.get(k) ?? null,
     setItem: (k, v) => storeMap.set(k, v),
   }
-  assert.equal(q.readQuotaDisplayMode(mockStore), 'used')
-  q.writeQuotaDisplayMode('remaining', mockStore)
   assert.equal(q.readQuotaDisplayMode(mockStore), 'remaining')
-  assert.equal(q.toggleQuotaDisplayMode('remaining'), 'used')
-  mockStore.setItem(q.QUOTA_DISPLAY_MODE_KEY, 'corrupt')
+  q.writeQuotaDisplayMode('used', mockStore)
   assert.equal(q.readQuotaDisplayMode(mockStore), 'used')
+  assert.equal(q.toggleQuotaDisplayMode('used'), 'remaining')
+  mockStore.setItem(q.QUOTA_DISPLAY_MODE_KEY, 'corrupt')
+  assert.equal(q.readQuotaDisplayMode(mockStore), 'remaining')
 
   // Non-finite / null / undefined NEVER fabricate 100% remaining.
   for (const bad of [null, undefined, NaN, Infinity, -Infinity]) {
@@ -786,6 +786,50 @@ export const allSchemes = [corralDark, corralLight]
       assert.ok(typeof val === 'string' && val.length > 0 && val !== key, `${lang} missing or untranslated key: ${key}`)
     }
   }
+}
+
+// ============================================================================
+// 8. Round-1 Review P1-2 & P1-4: worker lifecycle normalization & commit-time status guard
+// ============================================================================
+{
+  const ws = await import(loadTs('../src/terminal/workerSplitAutoClose.ts'))
+  assert.equal(ws.normalizeWorkerLifecycleStatus('busy'), 'active')
+  assert.equal(ws.normalizeWorkerLifecycleStatus('working'), 'active')
+  assert.equal(ws.normalizeWorkerLifecycleStatus('waiting'), 'blocked')
+  assert.equal(ws.normalizeWorkerLifecycleStatus('blocked'), 'blocked')
+  assert.equal(ws.normalizeWorkerLifecycleStatus('done'), 'settled')
+  assert.equal(ws.normalizeWorkerLifecycleStatus('idle'), 'settled')
+  assert.equal(ws.normalizeWorkerLifecycleStatus('failed'), 'settled')
+  assert.equal(ws.normalizeWorkerLifecycleStatus(''), 'unknown')
+  assert.equal(ws.normalizeWorkerLifecycleStatus(undefined), 'unknown')
+  assert.equal(ws.normalizeWorkerLifecycleStatus(null), 'unknown')
+
+  const id = { tabId: 't-sec', groupId: 'g-2', childKey: 'child-1', parentKey: 'parent-1' }
+  let st = ws.createWorkerSplitAutoCloseState()
+  // Live session status 'busy' must arm as active, and 'waiting' must keep suspended.
+  st = ws.registerWorkerSplit(st, { identity: id, autoCloseEligible: true, status: 'busy', nowMs: 1000 })
+  assert.equal(ws.getWorkerSplitEntry(st, 't-sec', 'child-1')?.observedActive, true)
+  st = ws.syncWorkerSplitStatus(st, { identity: id, status: 'waiting', nowMs: 2000 })
+  assert.equal(ws.getWorkerSplitEntry(st, 't-sec', 'child-1')?.deadlineMs, null)
+  // Settling into 'idle' starts grace countdown.
+  st = ws.syncWorkerSplitStatus(st, { identity: id, status: 'idle', nowMs: 3000 })
+  const armed = ws.getWorkerSplitEntry(st, 't-sec', 'child-1')
+  assert.equal(armed?.deadlineMs, 3000 + ws.GRACE_MS)
+
+  const snapBase = {
+    visibleGroups: [
+      { id: 'g-1', frontTabId: 't-pri', tabs: [{ id: 't-pri', key: 'parent-1' }] },
+      { id: 'g-2', frontTabId: 't-sec', tabs: [{ id: 't-sec', key: 'child-1' }] },
+    ],
+    primaryGroupId: 'g-1',
+    isBlockedOnInput: false,
+  }
+  // P1-4: if live child status flipped back to 'busy', 'waiting', or '' (missing) right at expiry,
+  // shouldCommitWorkerSplitClose MUST return false even before sync effect updates entry.lastStatus!
+  assert.equal(ws.shouldCommitWorkerSplitClose(armed, { ...snapBase, currentChildStatus: 'busy' }, 3000 + ws.GRACE_MS + 1), false)
+  assert.equal(ws.shouldCommitWorkerSplitClose(armed, { ...snapBase, currentChildStatus: 'waiting' }, 3000 + ws.GRACE_MS + 1), false)
+  assert.equal(ws.shouldCommitWorkerSplitClose(armed, { ...snapBase, currentChildStatus: '' }, 3000 + ws.GRACE_MS + 1), false)
+  assert.equal(ws.shouldCommitWorkerSplitClose(armed, { ...snapBase, currentChildStatus: 'idle' }, 3000 + ws.GRACE_MS + 1), true)
 }
 
 console.log('orca5 modules unit & render tests: all passed')

@@ -4,7 +4,18 @@
 export const GRACE_MS = 120_000
 export const WORKER_SPLIT_GRACE_MS = GRACE_MS
 
-export type WorkerSplitStatus = 'working' | 'blocked' | 'done' | 'idle' | 'ended' | string
+export type WorkerSplitStatus = 'working' | 'busy' | 'blocked' | 'waiting' | 'done' | 'idle' | 'ended' | 'failed' | string
+export type NormalizedWorkerLifecycleStatus = 'active' | 'blocked' | 'settled' | 'unknown'
+
+export function normalizeWorkerLifecycleStatus(
+  raw: WorkerSplitStatus | null | undefined,
+): NormalizedWorkerLifecycleStatus {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (s === 'working' || s === 'busy') return 'active'
+  if (s === 'blocked' || s === 'waiting') return 'blocked'
+  if (s === 'done' || s === 'idle' || s === 'ended' || s === 'failed') return 'settled'
+  return 'unknown'
+}
 
 export interface WorkerSplitIdentity {
   tabId: string
@@ -39,6 +50,8 @@ export interface WorkerSplitWorkspaceSnapshot {
   visibleGroups: readonly WorkerSplitGroupSnapshot[]
   primaryGroupId?: string
   isBlockedOnInput?: boolean
+  /** Live child status read synchronously right before commit (P1-4). */
+  currentChildStatus?: WorkerSplitStatus | null
 }
 
 export interface WorkerSplitBannerView {
@@ -51,12 +64,13 @@ export function workerSplitEntryKey(tabId: string, childKey: string): string {
   return `${tabId}\0${childKey}`
 }
 
-export function isActiveWorkerStatus(status: WorkerSplitStatus): boolean {
-  return status === 'working' || status === 'blocked'
+export function isActiveWorkerStatus(status: WorkerSplitStatus | null | undefined): boolean {
+  const norm = normalizeWorkerLifecycleStatus(status)
+  return norm === 'active' || norm === 'blocked'
 }
 
-export function isSettledWorkerStatus(status: WorkerSplitStatus): boolean {
-  return status === 'done' || status === 'idle' || status === 'ended'
+export function isSettledWorkerStatus(status: WorkerSplitStatus | null | undefined): boolean {
+  return normalizeWorkerLifecycleStatus(status) === 'settled'
 }
 
 export function createWorkerSplitAutoCloseState(): WorkerSplitAutoCloseState {
@@ -303,10 +317,11 @@ export function getWorkerSplitBannerView(
   isBlockedOnInput = false,
 ): WorkerSplitBannerView | null {
   if (!entry || !entry.autoCloseEligible || entry.keptOpen || !entry.observedActive) return null
-  if (isActiveWorkerStatus(entry.lastStatus)) {
+  const norm = normalizeWorkerLifecycleStatus(entry.lastStatus)
+  if (norm === 'active' || norm === 'blocked') {
     return { mode: 'running', remainingMs: null, countdownText: null }
   }
-  if (isBlockedOnInput || entry.deadlineMs === null) {
+  if (norm === 'unknown' || isBlockedOnInput || entry.deadlineMs === null) {
     return { mode: 'suspended', remainingMs: null, countdownText: null }
   }
   const remainingMs = Math.max(0, entry.deadlineMs - nowMs)
@@ -327,7 +342,8 @@ export function shouldCommitWorkerSplitClose(
   if (!entry.autoCloseEligible || !entry.observedActive || entry.keptOpen) return false
   if (entry.deadlineMs === null || !Number.isFinite(nowMs) || nowMs < entry.deadlineMs) return false
   if (snapshot.isBlockedOnInput) return false
-  if (!isSettledWorkerStatus(entry.lastStatus)) return false
+  const effectiveStatus = snapshot.currentChildStatus !== undefined ? snapshot.currentChildStatus : entry.lastStatus
+  if (!isSettledWorkerStatus(effectiveStatus)) return false
   if (snapshot.visibleGroups.length !== 2) return false
 
   const childGroup = snapshot.visibleGroups.find((g) => g.id === entry.identity.groupId)

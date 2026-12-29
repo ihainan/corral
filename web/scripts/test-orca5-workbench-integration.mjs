@@ -178,4 +178,49 @@ const termCss = readSrc('../src/styles/terminal.css')
   assert.match(paletteSrc, /key:\s*'c reopen-closed-tab'[\s\S]*?title:\s*t\('tabs\.reopenClosed'\)/)
 }
 
+// ============================================================================
+// 7. Round-1 Review P1-1..P1-7 & Table-2 P2-8..P2-14 Regression Guards
+// ============================================================================
+{
+  const newAgentSrc = readSrc('../src/terminal/newAgent.tsx')
+  const wtPickerSrc = readSrc('../src/terminal/WorktreePickerDialog.tsx')
+  // P1-1: New agent pickers prefer host-scoped API (never blindly borrow stale session on edited host).
+  assert.match(newAgentSrc, /const preferHostBrowseApi = activeHostId > 0 && currentHost\?\.auth !== 'ask'/)
+  assert.match(newAgentSrc, /<RemoteDirPickerDialog[\s\S]*?preferHostApi=\{preferHostBrowseApi\}/)
+  assert.match(newAgentSrc, /<WorktreePickerDialog[\s\S]*?preferHostApi=\{preferHostBrowseApi\}/)
+  assert.match(wtPickerSrc, /preferHostApi && hostId > 0 \? undefined : sessionId/)
+
+  // P1-3: Blank unstarted child subagent must NOT arm auto-close unconditionally.
+  assert.match(agentsChatSrc, /hasInitialPrompt:\s*Boolean\(first\.trim\(\)\)/)
+  assert.match(agentsChatSrc, /const shouldArm = Boolean\(item\.hasInitialPrompt\) \|\| isActiveWorkerStatus\(liveNow\)/)
+
+  // P1-4: checkTick synchronously reads liveChildStatus & passes currentChildStatus into shouldCommitWorkerSplitClose.
+  assert.match(agentsChatSrc, /if \(!isSettledWorkerStatus\(liveChildStatus\)\) \{[\s\S]*?syncWorkerSplitStatus/)
+  assert.match(agentsChatSrc, /currentChildStatus:\s*liveChildStatus/)
+
+  // P1-5a & P1-5b: Mobile/narrow SVG falls back to TextPreview (no 415 PictureDialog), and :line jumps preserve lines.
+  assert.match(agentsChatSrc, /isSvgPath\(q\)\s*\?\s*\(setViewing\(null\), setReadingEnd\(false\), setReadingAt\(undefined\), setReading\(q\)\)/)
+  assert.match(agentsChatSrc, /isSvgPath\(q\) && at \? look\(q, false, group, at\)/)
+
+  // P1-6: TurnEditsBadge falls back to inline diff when onShow is absent/noShow (subagent & rewound views).
+  assert.match(convoSrc, /const canOpenDock = Boolean\(onShow && onShow !== noShow\)/)
+  assert.match(convoSrc, /renderInlineDiff\(f\)/)
+  assert.match(convoSrc, /case 'answer':\s*return <Answer it=\{it\} onCopy=\{copy\} onShow=\{onShow && onShow !== noShow \? onShow : undefined\} \/>/)
+  assert.match(convoSrc, /case 'turnFooter':\s*return <TurnFooter it=\{it\} onShow=\{onShow && onShow !== noShow \? onShow : undefined\} \/>/)
+
+  // P1-7: Reopen closed tab preserves tabs whose host/session is reconnecting or loading summaries.
+  assert.match(agentsChatSrc, /if \(sMissing\) return true/)
+  assert.match(agentsChatSrc, /if \(sess && \(sess\.state === 'reconnecting' \|\| summaryMissing\(sess\)\)\) return true/)
+
+  // P2-8 & P2-10: dockSink forwards opts.group; LazyDock receives hostId.
+  assert.match(convoSrc, /file:\s*\(path, lines, opts\) => toFiles\.current\(\{ kind: 'file', path, lines, group: opts\?\.group \}\)/)
+  assert.match(convoSrc, /<LazyDock[\s\S]*?hostId=\{agent\?\.hostId\}/)
+
+  // P2-13 & P2-14: Coarse touch >= 44px hit areas & accessible deleted file row (no opacity: 0.78).
+  assert.match(termCss, /@media \(pointer: coarse\), \(any-pointer: coarse\)[\s\S]*?\.composer-env-cwd\s*\{[^}]*min-height:\s*44px;/s)
+  assert.match(termCss, /@media \(pointer: coarse\), \(any-pointer: coarse\)[\s\S]*?\.convo-edits-toggle\s*\{[^}]*min-width:\s*44px;\s*min-height:\s*44px;/s)
+  assert.match(appCss, /@media \(pointer: coarse\), \(any-pointer: coarse\)[\s\S]*?\.wb-quota-mode-btn\s*\{[^}]*min-width:\s*44px;\s*min-height:\s*44px;/s)
+  assert.doesNotMatch(termCss, /\.convo-changes-file\.is-deleted\s*\{[^}]*opacity:\s*0\.78/s)
+}
+
 console.log('test-orca5-workbench-integration: PASS')

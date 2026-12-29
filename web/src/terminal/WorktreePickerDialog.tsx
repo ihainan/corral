@@ -19,6 +19,7 @@ import {
 export interface WorktreePickerDialogProps {
   sessionId?: string
   hostId: number
+  preferHostApi?: boolean
   initialDir: string
   runningAgents: readonly RunningAgentRef[]
   onSelect: (path: string) => void
@@ -108,6 +109,7 @@ function formatFailure(kind: WorktreeErrorKind, rawErr?: unknown): PickerErrorSt
 export function WorktreePickerDialog({
   sessionId,
   hostId,
+  preferHostApi = false,
   initialDir,
   runningAgents,
   onSelect,
@@ -131,7 +133,7 @@ export function WorktreePickerDialog({
       try {
         const res = loadWorktrees
           ? await loadWorktrees(dir, { force })
-          : await fetchHostWorktrees(sessionId, hostId, dir, { force })
+          : await fetchHostWorktrees(preferHostApi && hostId > 0 ? undefined : sessionId, hostId, dir, { force })
         if (n !== seq.current) return
         if (!res.repo) {
           setData(null)

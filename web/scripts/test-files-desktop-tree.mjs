@@ -367,6 +367,16 @@ const toDataUrl = (code) => `data:text/javascript;base64,${Buffer.from(code).toS
   assert.match(dockSrc, /opts\?:\s*\{\s*group\?:\s*string\[\]\s*\}/, 'DockSink.file must accept optional opts.group')
   assert.match(dockSrc, /<DockImagePreview/, 'DockFiles must render DockImagePreview for raster/SVG images')
   assert.match(dockSrc, /lazyRetry\(\(\) => import\('\.\/picture'\)/, 'dock.tsx must lazy-load PictureDialog lightbox')
+  assert.match(dockSrc, /rel\.replace\(\/\^\\\/\+\/, ''\)\.replace\(\/\\\/\+\$\/, ''\)/, 'P2-12: joinGitRoot must strip trailing slashes from untracked directories')
+  assert.match(dockSrc, /<FilesBrowser[\s\S]*?hostId=\{hostId\}/, 'P2-10: DockFiles must pass hostId to FilesBrowser for cross-session same-host drag')
+  assert.match(dockSrc, /initialRaw=\{Boolean\(view\.file\.asSource\)\}/, 'P1-5c: DockFiles must pass initialRaw when toggling SVG to source view')
+
+  const filesDialogSrc = readSrc('../src/terminal/FilesDialog.tsx')
+  assert.match(filesDialogSrc, /flatRows\.findIndex\(\(r\) => r\.kind === 'mkdir'\)[\s\S]*?scrollRowIntoView\(idx, 'nearest'\)/, 'P2-9: virtualized inline mkdir row must scroll into view')
+
+  const textPreviewSrc = readSrc('../src/terminal/textPreview.tsx')
+  assert.match(textPreviewSrc, /initialRaw\s*=\s*false/, 'P1-5c: TextPreview must support initialRaw prop')
+  assert.match(textPreviewSrc, /const defaultSource = Boolean\(initialRaw\) \|\| at !== undefined \|\| isHtml/, 'P1-5c: initialRaw must open SVG/Markdown directly in source mode')
 }
 
 console.log('files desktop tree & dock preview tests: ok')

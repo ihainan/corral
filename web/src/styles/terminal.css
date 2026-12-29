@@ -12119,7 +12119,28 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   align-items: center;
   gap: 6px;
   cursor: default;
-  opacity: 0.78;
+  color: var(--term-fg-2);
+}
+.convo-changes-file.is-deleted .convo-edits-fname {
+  color: var(--term-fg-2);
+  text-decoration: line-through;
+}
+@media (pointer: coarse), (any-pointer: coarse) {
+  .composer-env-cwd {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 8px;
+  }
+  .convo-edits-jump,
+  .convo-edits-open-btn {
+    min-height: 44px;
+  }
+  .convo-edits-toggle {
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
+  }
 }
 
 .convo-subwait.is-running-pill {
@@ -12235,6 +12256,5 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
     padding: 0 10px;
   }
 }
-
 
 

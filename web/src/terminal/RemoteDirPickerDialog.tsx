@@ -18,6 +18,8 @@ import {
 export interface RemoteDirPickerDialogProps {
   sessionId?: string
   hostId?: number
+  /** Prefer /api/hosts/{hostId}/files* over /api/sessions/{sessionId}/files* so edited host configs are never bypassed via a stale session. */
+  preferHostApi?: boolean
   initialPath: string
   onSelect: (path: string) => void
   onClose: () => void
@@ -80,6 +82,7 @@ function formatMkdirErr(e: unknown): string {
 export function RemoteDirPickerDialog({
   sessionId,
   hostId,
+  preferHostApi = false,
   initialPath,
   onSelect,
   onClose,
@@ -90,6 +93,11 @@ export function RemoteDirPickerDialog({
   const fetchListing = useCallback(
     (p: string) => {
       if (listDir) return listDir(p)
+      if (preferHostApi && hostId && hostId > 0) {
+        return api<FileListing>('GET', `/api/hosts/${hostId}/files?path=${encodeURIComponent(p)}`, undefined, {
+          timeoutMs: 30000,
+        })
+      }
       if (sessionId) {
         return api<FileListing>('GET', `/api/sessions/${sessionId}/files?path=${encodeURIComponent(p)}`, undefined, {
           timeoutMs: 30000,
@@ -102,12 +110,15 @@ export function RemoteDirPickerDialog({
       }
       return Promise.reject(new ApiError(400, 'missing_target', 'no session or host selected'))
     },
-    [hostId, listDir, sessionId],
+    [hostId, listDir, preferHostApi, sessionId],
   )
 
   const createFolder = useCallback(
     (dir: string, name: string) => {
       if (mkdirDir) return mkdirDir(dir, name)
+      if (preferHostApi && hostId && hostId > 0) {
+        return api('POST', `/api/hosts/${hostId}/files/mkdir`, { dir, name }, { timeoutMs: 20000 })
+      }
       if (sessionId) {
         return api('POST', `/api/sessions/${sessionId}/files/mkdir`, { dir, name }, { timeoutMs: 20000 })
       }
@@ -116,7 +127,7 @@ export function RemoteDirPickerDialog({
       }
       return Promise.reject(new ApiError(400, 'missing_target', 'no session or host selected'))
     },
-    [hostId, mkdirDir, sessionId],
+    [hostId, mkdirDir, preferHostApi, sessionId],
   )
 
   const [path, setPath] = useState<string | null>(null)
@@ -425,14 +436,17 @@ export function RemoteDirPickerDialog({
       return
     }
     const { parentDir, opSeq } = cur
+    const navSeqAtStart = seq.current
     setMkdirDraft((d) => (d && d.opSeq === opSeq ? { ...d, busy: true, error: '' } : d))
     try {
       await createFolder(parentDir, name)
+      if (seq.current !== navSeqAtStart || mkdirSeq.current !== opSeq) return
       const createdPath = joinDirPath(parentDir, name)
       setMkdirDraft((d) => (d && d.opSeq === opSeq ? null : d))
       highlightChildRef.current = null
       await load(createdPath, false)
     } catch (e) {
+      if (seq.current !== navSeqAtStart || mkdirSeq.current !== opSeq) return
       setMkdirDraft((d) => (d && d.opSeq === opSeq ? { ...d, busy: false, error: formatMkdirErr(e) } : d))
     }
   }, [createFolder, load, mkdirDraft])

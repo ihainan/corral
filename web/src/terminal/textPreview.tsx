@@ -137,7 +137,7 @@ function countLines(text: string): number {
 // as its source, where its lines are (not with tail: its lines are not counted).
 // docked: in the dock's Files tab, its frame the tab's (its close: back to the folder).
 // (asked: each ask of it, counted — the same lines asked again are scrolled to again.)
-export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose, onReveal, onQuoteSelection, docked = false, asked = 0 }: { sid: string; path: string; size?: number; tail?: boolean; lines?: LineSpan; onClose: () => void; onReveal?: () => void; onQuoteSelection?: (formattedQuote: string) => void; docked?: boolean; asked?: number }) {
+export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose, onReveal, onQuoteSelection, docked = false, asked = 0, initialRaw = false }: { sid: string; path: string; size?: number; tail?: boolean; lines?: LineSpan; onClose: () => void; onReveal?: () => void; onQuoteSelection?: (formattedQuote: string) => void; docked?: boolean; asked?: number; initialRaw?: boolean }) {
   usePrefs() // (its colours follow the theme)
   const download = useDownload()
   const [read, setRead] = useState<Read | null>(null)
@@ -171,8 +171,8 @@ export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose
   // (Another file, refresh, or lines asked for in the same view: reset immediately on
   // render so an HTML preview iframe never flashes for the new path; returning from a
   // background tab keeps the same key and preserves the user's mode — review 6.)
-  const modeKey = [sid, path, atFrom ?? '', atTo ?? '', asked, again].join('\0')
-  const defaultSource = at !== undefined || isHtml
+  const modeKey = [sid, path, atFrom ?? '', atTo ?? '', asked, again, initialRaw ? '1' : '0'].join('\0')
+  const defaultSource = Boolean(initialRaw) || at !== undefined || isHtml
   const [mode, setMode] = useState<{ key: string; source: boolean }>(() => ({ key: modeKey, source: defaultSource }))
   const source = mode.key === modeKey ? mode.source : defaultSource
   const [htmlTry, setHtmlTry] = useState(0)

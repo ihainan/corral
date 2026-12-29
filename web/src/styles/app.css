@@ -537,6 +537,13 @@ html.has-corrald-banner .wb-rail { padding-top: 0; }
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 .wb-quota-mode-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .wb-quota-mode-btn {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 12px;
+  }
+}
 .wb-quota-wrap { position: relative; display: inline-flex; align-items: center; }
 .wb-quota-pop {
   position: fixed;
