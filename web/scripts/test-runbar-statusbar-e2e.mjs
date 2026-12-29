@@ -665,12 +665,14 @@ function createMockServer() {
     if (p === '/api/sessions/sess-runbar') return sendJson(res, makeSessions()[0])
     if (p === '/api/sessions/sess-runbar/conversation') return sendJson(res, makeConversation(url.searchParams.get('pane') || 'w1:p1'))
     if (p === '/api/sessions/sess-runbar/conversation/quota') {
+      const nowSec = Math.floor(Date.now() / 1000)
       const resetInSec = 5 * 86400 + 2 * 3600 + 20
       return sendJson(res, {
         known: true,
         plan: 'pro',
-        weekly: { used: 38, resets_at: Math.floor(Date.now() / 1000) + resetInSec, at: Math.floor(Date.now() / 1000) - 30 },
-        updated_at: Math.floor(Date.now() / 1000) - 30,
+        five_hour: { used: 20, resets_at: nowSec + 3 * 3600 + 20, at: nowSec - 30 },
+        weekly: { used: 38, resets_at: nowSec + resetInSec, at: nowSec - 30 },
+        updated_at: nowSec - 30,
       })
     }
     if (p === '/api/sessions/sess-runbar/conversation/git') {
@@ -957,8 +959,17 @@ try {
   assert.equal(sbHealthyZh.firstHasSep, false)
   assert.equal(sbHealthyZh.sepInsideSession, false)
   assert.equal(sbHealthyZh.sepInsideQuota, false)
-  assert.ok(sbHealthyZh.quotaText.includes('本周剩余 62%'), `unexpected zh quota text: ${sbHealthyZh.quotaText}`)
+  assert.ok(
+    sbHealthyZh.quotaText.includes('5 小时剩余 80%') && sbHealthyZh.quotaText.includes('本周剩余 62%'),
+    `unexpected dual-window zh quota text: ${sbHealthyZh.quotaText}`,
+  )
   assert.ok(sbHealthyZh.quotaAria.includes('Claude') && sbHealthyZh.quotaAria.includes('本周已用 38%') && sbHealthyZh.quotaAria.includes('5 天 2 小时后重置'))
+  const composerDupCheck = await evalJson(`(() => ({
+    hasEnvHost: !!document.querySelector('.composer-env-host'),
+    hasEnvCwd: !!document.querySelector('.composer-env-cwd'),
+  }))()`)
+  assert.equal(composerDupCheck.hasEnvHost, false, 'single-pane desktop composer-env-footer must not duplicate host already in StatusBar')
+  assert.equal(composerDupCheck.hasEnvCwd, true, 'composer-env-footer must still show working directory')
   await snap('agents-1440-zh-light.png')
 
   // Expand the collapsed work group and confirm active step IS visible inside the expanded body.
@@ -1056,10 +1067,16 @@ try {
       }
       if (cfg.width === 1440) {
         if (cfg.lang === 'en') {
-          assert.ok(sb.quotaText.includes('Weekly left 62%'), `unexpected en quota: ${sb.quotaText}`)
+          assert.ok(
+            sb.quotaText.includes('5h left 80%') && sb.quotaText.includes('Weekly left 62%'),
+            `unexpected dual-window en quota: ${sb.quotaText}`,
+          )
           assert.ok(sb.quotaAria.includes('Claude') && sb.quotaAria.includes('38% used this week') && sb.quotaAria.includes('resets in 5d 2h'), `unexpected en quota aria: ${sb.quotaAria}`)
         } else {
-          assert.ok(sb.quotaText.includes('本周剩余 62%'), `unexpected zh quota: ${sb.quotaText}`)
+          assert.ok(
+            sb.quotaText.includes('5 小时剩余 80%') && sb.quotaText.includes('本周剩余 62%'),
+            `unexpected dual-window zh quota: ${sb.quotaText}`,
+          )
           assert.ok(sb.quotaAria.includes('Claude') && sb.quotaAria.includes('本周已用 38%') && sb.quotaAria.includes('后重置'), `unexpected zh quota aria: ${sb.quotaAria}`)
         }
       } else if (cfg.width === 820) {
@@ -1848,6 +1865,99 @@ try {
   await waitFor('!document.querySelector(".wb-quota-pop")', 'global quota pop close on Escape')
   const subFetches = await (await fetch(`${baseUrl}/api/_test/sub-fetches`)).json()
   assert.equal(subFetches.count, 1, `GlobalQuotaOverviewChip must fetch /api/subscriptions at most once on mount, got ${subFetches.count}`)
+
+  // 7c. Compact GlobalQuotaOverviewChip on right of StatusBar deduplicates active QuotaChip provider
+  //     (shows only Codex while viewing Claude session, and hides completely when only Claude exists).
+  await setServerState({
+    emptySessions: false,
+    resetSubFetchCount: true,
+    subItems: [
+      {
+        provider: 'claude',
+        account_key: 'claude-1',
+        plan: 'pro',
+        host_id: 1,
+        host_name: 'dev-box',
+        hosts: [{ host_id: 1, host_name: 'dev-box', seen_at: Math.floor(Date.now() / 1000) }],
+        quota: {
+          known: true,
+          plan: 'pro',
+          five_hour: { used: 20, resets_at: Math.floor(Date.now() / 1000) + 7200, at: Math.floor(Date.now() / 1000) - 60 },
+          weekly: { used: 38, resets_at: futureReset, at: Math.floor(Date.now() / 1000) - 60 },
+        },
+        updated_at: Math.floor(Date.now() / 1000) - 60,
+        seen_at: Math.floor(Date.now() / 1000) - 60,
+        can_refresh: false,
+      },
+      {
+        provider: 'codex',
+        account_key: 'codex-1',
+        plan: 'plus',
+        host_id: 1,
+        host_name: 'dev-box',
+        hosts: [{ host_id: 1, host_name: 'dev-box', seen_at: Math.floor(Date.now() / 1000) }],
+        quota: {
+          known: true,
+          plan: 'plus',
+          five_hour: { used: 32, resets_at: Math.floor(Date.now() / 1000) + 7200, at: Math.floor(Date.now() / 1000) - 60 },
+        },
+        updated_at: Math.floor(Date.now() / 1000) - 60,
+        seen_at: Math.floor(Date.now() / 1000) - 60,
+        can_refresh: false,
+      },
+    ],
+  })
+  await openPage('/agents?s=sess-runbar&pane=w1%3Ap1', {
+    width: 1440,
+    height: 900,
+    lang: 'en',
+    theme: 'light',
+    corraldMode: 'healthy',
+    convoMode: 'mixed',
+  })
+  await waitFor('Boolean(document.querySelector(".wb-status-left .wb-quota") && document.querySelector(".wb-status-right .wb-quota-overview"))', 'dual quota + compact right overview')
+  const rightCompact = await evalJson(`(() => ({
+    leftText: document.querySelector('.wb-status-left .wb-quota').innerText.replace(/\\s+/g, ' ').trim(),
+    rightText: document.querySelector('.wb-status-right .wb-quota-overview').innerText.replace(/\\s+/g, ' ').trim(),
+  }))()`)
+  assert.ok(rightCompact.leftText.includes('5h left 80%') && rightCompact.leftText.includes('Weekly left 62%'), `left dual quota: ${rightCompact.leftText}`)
+  assert.ok(rightCompact.rightText.includes('Codex') && !rightCompact.rightText.includes('Claude'), `right compact overview must omit active Claude provider: ${rightCompact.rightText}`)
+
+  // When only Claude is configured in subscriptions, right compact overview hides completely
+  await setServerState({
+    emptySessions: false,
+    subItems: [
+      {
+        provider: 'claude',
+        account_key: 'claude-1',
+        plan: 'pro',
+        host_id: 1,
+        host_name: 'dev-box',
+        hosts: [{ host_id: 1, host_name: 'dev-box', seen_at: Math.floor(Date.now() / 1000) }],
+        quota: {
+          known: true,
+          plan: 'pro',
+          five_hour: { used: 20, resets_at: Math.floor(Date.now() / 1000) + 7200, at: Math.floor(Date.now() / 1000) - 60 },
+          weekly: { used: 38, resets_at: futureReset, at: Math.floor(Date.now() / 1000) - 60 },
+        },
+        updated_at: Math.floor(Date.now() / 1000) - 60,
+        seen_at: Math.floor(Date.now() / 1000) - 60,
+        can_refresh: false,
+      },
+    ],
+  })
+  await openPage('/agents?s=sess-runbar&pane=w1%3Ap1', {
+    width: 1440,
+    height: 900,
+    lang: 'en',
+    theme: 'light',
+    corraldMode: 'healthy',
+    convoMode: 'mixed',
+  })
+  await waitFor('Boolean(document.querySelector(".wb-status-left .wb-quota"))', 'left quota when only claude configured')
+  await new Promise((r) => setTimeout(r, 200))
+  const rightHidden = await evalJson('document.querySelector(".wb-status-right .wb-quota-overview") === null')
+  assert.equal(rightHidden, true, 'compact right GlobalQuotaOverviewChip must hide completely when active provider is the only configured provider')
 
   console.log('test-runbar-statusbar-e2e: PASS')
 } finally {

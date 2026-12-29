@@ -2239,6 +2239,15 @@ func TestCorraldGatedAgyNewFeatureFlagsMixedVersionFallback(t *testing.T) {
 			},
 		},
 		{
+			name:        "asurvey_choice_1_requires_FeatureAgySurveyChoiceV2",
+			dropFeature: proto.FeatureAgySurveyChoiceV2,
+			req: gatedReq{
+				Gate: "asurvey:" + dig16, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				Keys: []string{"1"}, Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
 			name:        "afree_requires_FeatureAgySurveyGateV1",
 			dropFeature: proto.FeatureAgySurveyGateV1,
 			req: gatedReq{
@@ -2336,6 +2345,56 @@ func TestCorraldGatedAgyNewFeatureFlagsMixedVersionFallback(t *testing.T) {
 			}
 		})
 	}
+
+	// Verify mixed-version FeatureAgySurveyChoiceV2 fallback behavior:
+	// a daemon with FeatureAgySurveyGateV1 but WITHOUT FeatureAgySurveyChoiceV2
+	// still handles Keys=["0"] over corrald while Keys=["1"|"2"|"3"] fall back to SSH.
+	t.Run("asurvey_v1_daemon_uses_corrald_for_0_and_ssh_fallback_for_ratings", func(t *testing.T) {
+		var v1Features []string
+		for _, f := range proto.DefaultFeatures() {
+			if f != proto.FeatureAgySurveyChoiceV2 {
+				v1Features = append(v1Features, f)
+			}
+		}
+		var rpcSendCount atomic.Int32
+		envV1 := newFakeGatedEnvWithFeatures(t, v1Features, func(conn net.Conn, req proto.Request) {
+			if req.Method == proto.MethodPaneSend {
+				rpcSendCount.Add(1)
+			}
+			resBytes, _ := json.Marshal(proto.PaneSendResult{Exit: 0, Out: []byte("corrald-ok")})
+			_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+		})
+
+		baseReq := gatedReq{
+			Gate: "asurvey:" + dig16, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+			PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+			Agent: "agy", MaxOut: 4096,
+		}
+
+		// Choice "0" still uses corrald (1 RPC, 0 SSH).
+		req0 := baseReq
+		req0.Keys = []string{"0"}
+		out0, err0 := envV1.srv.runGated(context.Background(), envV1.sess, req0)
+		if err0 != nil || strings.TrimSpace(string(out0)) != "corrald-ok" {
+			t.Fatalf("v1 daemon choice 0: got (%q, %v), want corrald-ok", string(out0), err0)
+		}
+		if envV1.sshCount.Load() != 0 || rpcSendCount.Load() != 1 {
+			t.Fatalf("v1 daemon choice 0 should use corrald: ssh=%d rpc=%d", envV1.sshCount.Load(), rpcSendCount.Load())
+		}
+
+		// Rating choices "1", "2", "3" cleanly fall back to SSH (0 new RPCs).
+		for i, choice := range []string{"1", "2", "3"} {
+			reqR := baseReq
+			reqR.Keys = []string{choice}
+			outR, errR := envV1.srv.runGated(context.Background(), envV1.sess, reqR)
+			if errR != nil || strings.TrimSpace(string(outR)) != "ssh-fallback-ok" {
+				t.Fatalf("v1 daemon choice %q: got (%q, %v), want ssh-fallback-ok", choice, string(outR), errR)
+			}
+			if envV1.sshCount.Load() != int32(i+1) || rpcSendCount.Load() != 1 {
+				t.Fatalf("v1 daemon choice %q should fall back to SSH without calling corrald: ssh=%d rpc=%d", choice, envV1.sshCount.Load(), rpcSendCount.Load())
+			}
+		}
+	})
 }
 
 // TestCorraldGatedAgyPhase2FeatureFallback verifies P0-3: when a connected

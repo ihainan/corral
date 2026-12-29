@@ -2000,12 +2000,18 @@ func (r *gatedRun) agyVerifySurveyScreen(wantDigest string) (int, string) {
 }
 
 // runAgySurveyGate implements asurvey:<16-hex>: under the host pane lock,
-// verifies foreground (pid, start) is still agy, enforces keys == ["0"] (never
-// '1'/'2'/'3'), performs a short-interval double-read digest & anti-quote &
-// non-approval check, sends a single '0', and polls up to ~600ms until the
-// survey disappears.
+// verifies foreground (pid, start) is still agy, enforces keys is a single
+// explicit survey choice ("0", "1", "2", or "3"), performs a short-interval
+// double-read digest & anti-quote & non-approval check, sends that choice key,
+// and polls up to ~600ms until the survey disappears.
 func (r *gatedRun) runAgySurveyGate() proto.PaneSendResult {
-	if !r.ls.isKeys || len(r.p.Keys) != 1 || r.p.Keys[0] != "0" {
+	if !r.ls.isKeys || len(r.p.Keys) != 1 {
+		return r.refusalResult(4, "pre_submit", 0, 0, "bad_gate", nil)
+	}
+	choice := r.p.Keys[0]
+	switch choice {
+	case "0", "1", "2", "3":
+	default:
 		return r.refusalResult(4, "pre_submit", 0, 0, "bad_gate", nil)
 	}
 	if code, reason := r.agyVerifySurveyScreen(r.pg.agy); code != 0 {
@@ -2027,9 +2033,9 @@ func (r *gatedRun) runAgySurveyGate() proto.PaneSendResult {
 	}
 	var serr error
 	if r.p.Mode == "tmux" {
-		serr = r.tmuxSendKey(r.ctx, "0")
+		serr = r.tmuxSendKey(r.ctx, choice)
 	} else {
-		serr = r.herdrSendText(r.ctx, "0")
+		serr = r.herdrSendText(r.ctx, choice)
 	}
 	if serr != nil {
 		return r.refusalResult(6, "before_key", 1, 0, "send_failed", nil)

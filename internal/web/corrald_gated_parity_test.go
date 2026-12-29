@@ -1967,7 +1967,7 @@ func TestConvoGatedHerdrParityAgyPhase1(t *testing.T) {
 					} else if simMode == "bang_flip" && strings.HasPrefix(txt, "\x1b[200~") && nextScr != "" {
 						screen = nextScr
 						nextScr = ""
-					} else if simMode == "recover_survey" && txt == "0" && nextScr != "" {
+					} else if simMode == "recover_survey" && (txt == "0" || txt == "1" || txt == "2" || txt == "3") && nextScr != "" {
 						screen = nextScr
 						nextScr = ""
 					} else if (simMode == "recover_bang" || simMode == "recover_colon" || simMode == "recover_survey") && strings.HasPrefix(txt, "\x1b[200~") && strings.HasSuffix(txt, "\x1b[201~") {
@@ -2500,13 +2500,31 @@ while True:
 		mu.Unlock()
 	}, "asurvey:"+survey48Dig16, "keys", []string{"0"}, "", 0)
 
-	// Reject rating keys '1'/'2'/'3' on asurvey: (exit 4, 0 keys).
-	runPair("agy_asurvey_rejects_rating_key_1", func() {
-		mu.Lock()
-		screen, nextScr, simMode = survey80Scr, emptyScr, "recover_survey"
-		mu.Unlock()
-	}, "asurvey:"+survey80Dig16, "keys", []string{"1"}, "", 4)
-	assertZeroKeys("asurvey rating 1")
+	// Accept explicit rating choices '1'/'2'/'3' on asurvey: with exact key parity across SSH and corrald!
+	for _, choice := range []string{"1", "2", "3"} {
+		runPair("agy_asurvey_80col_explicit_"+choice, func() {
+			mu.Lock()
+			screen, nextScr, simMode = survey80Scr, emptyScr, "recover_survey"
+			mu.Unlock()
+		}, "asurvey:"+survey80Dig16, "keys", []string{choice}, "", 0)
+	}
+
+	// Reject out-of-range / non-choice keys ('4', 'Enter', multi-key) on asurvey: (exit 4, 0 keys).
+	for _, tc := range []struct {
+		name string
+		keys []string
+	}{
+		{"agy_asurvey_rejects_key_4", []string{"4"}},
+		{"agy_asurvey_rejects_key_Enter", []string{"Enter"}},
+		{"agy_asurvey_rejects_multi_key", []string{"0", "0"}},
+	} {
+		runPair(tc.name, func() {
+			mu.Lock()
+			screen, nextScr, simMode = survey80Scr, emptyScr, "recover_survey"
+			mu.Unlock()
+		}, "asurvey:"+survey80Dig16, "keys", tc.keys, "", 4)
+		assertZeroKeys(tc.name)
+	}
 
 	// Fail closed with exit 5 if pressing '0' fails to dismiss the survey.
 	runPair("agy_asurvey_stuck_fail_5", func() {

@@ -485,7 +485,7 @@ function makeInput(overrides = {}) {
     mkTreeItem('a-parent-2', 1, 'alpha', '/repo/api', 'Second Task', 'idle', { createdAt: 2000, since: NOW - 10_000 }),
     mkTreeItem('a-parent-1', 1, 'alpha', '/repo/api', 'First Task', 'working', { createdAt: 1000, since: NOW - 3_000 }),
     mkTreeItem('a-child-1', 1, 'alpha', '/repo/api', 'Child Approver', 'blocked', { parentKey: 'a-parent-1', createdAt: 1500, since: NOW - 2_000 }),
-    mkTreeItem('a-old-idle', 1, 'alpha', '/repo/api', 'Ancient Idle', 'idle', { createdAt: 500, since: NOW - 2 * 3600_000 }),
+    mkTreeItem('a-old-idle', 1, 'alpha', '/repo/api', 'Ancient Idle', 'idle', { createdAt: 500, since: NOW - 8 * 3600_000 }),
   ]
 
   const t1 = tree.buildHostProjectTree(baseItems, { filter: 'all', nowMs: NOW })
@@ -927,7 +927,7 @@ function makeInput(overrides = {}) {
     cmdsCount: 2,
     bgCmdCount: 2,
     bgNote: '2 个后台命令运行中 · vite dev',
-    since: NOW - 2 * 3600_000, // older than 30m LONG_IDLE_AGE_MS
+    since: NOW - 8 * 3600_000, // older than 6h LONG_IDLE_AGE_MS
   })
   const itemBgStale = mkTreeItem('bg-stale', 1, 'dev', '/work/corral', 'Long Bg Task', 'idle', {
     bg: 'stale',
@@ -1180,16 +1180,18 @@ function makeInput(overrides = {}) {
     'pinned: 0 must be treated as pinned and ordered before pinned: 1 and unpinned rows',
   )
 
-  // 12c. Long idle / exited strictly sorted newest-to-oldest (9m -> 44m -> 1h -> 3d -> 10d) in BOTH modes!
+  // 12c. Long idle / exited strictly sorted newest-to-oldest (9m -> 7h -> 12h -> 3d -> 10d) in BOTH modes!
   const MIN = 60_000
   const HOUR = 60 * MIN
   const DAY = 24 * HOUR
+  assert.equal(tree.LONG_IDLE_AGE_MS, 6 * HOUR, 'LONG_IDLE_AGE_MS must be 6 hours')
+  assert.equal(tree.DORMANT_PROJECT_AGE_MS, 3 * DAY, 'DORMANT_PROJECT_AGE_MS must be 72 hours (3 days)')
   const idleOrderItems = [
     mkTreeItem('active-anchor', { status: 'working', since: NOW - 1_000 }),
     mkTreeItem('idle-10d', { status: 'idle', exited: true, since: NOW - 10 * DAY }),
-    mkTreeItem('idle-1h', { status: 'idle', since: NOW - 1 * HOUR }),
+    mkTreeItem('idle-12h', { status: 'idle', since: NOW - 12 * HOUR }),
     mkTreeItem('idle-3d', { status: 'idle', exited: true, since: NOW - 3 * DAY }),
-    mkTreeItem('idle-44m', { status: 'idle', since: NOW - 44 * MIN }),
+    mkTreeItem('idle-7h', { status: 'idle', since: NOW - 7 * HOUR }),
     mkTreeItem('idle-9m', { status: 'idle', exited: true, since: NOW - 9 * MIN }),
   ]
   for (const mode of ['recent', 'name']) {
@@ -1205,18 +1207,18 @@ function makeInput(overrides = {}) {
       .map((n) => n.key)
     assert.deepEqual(
       idleKeys,
-      ['idle-9m', 'idle-44m', 'idle-1h', 'idle-3d', 'idle-10d'],
+      ['idle-9m', 'idle-7h', 'idle-12h', 'idle-3d', 'idle-10d'],
       `idle_group must strictly sort newest-to-oldest in ${mode} mode`,
     )
   }
 
-  // 12d. A2 dormant_group: pure idle dirs collected into default-collapsed drawer; expanding drawer shows
-  //      single-line collapsed dirs at depth 1; expanding a dormant dir directly lists sessions with NO inner idle_group!
+  // 12d. A2 dormant_group: pure idle dirs >= 72h old collected into default-collapsed drawer;
+  //      expanding drawer shows single-line collapsed dirs at depth 1; expanding a dormant dir directly lists sessions with NO inner idle_group!
   const dormantMixItems = [
     mkTreeItem('act-1', { cwd: '/repo/active-app', status: 'working', since: NOW - 5_000 }),
-    mkTreeItem('dorm-a-1', { cwd: '/repo/old-alpha', status: 'idle', since: NOW - 2 * HOUR }),
-    mkTreeItem('dorm-a-2', { cwd: '/repo/old-alpha', status: 'idle', exited: true, since: NOW - 1 * HOUR }),
-    mkTreeItem('dorm-b-1', { cwd: '/repo/old-beta', status: 'idle', exited: true, since: NOW - 3 * DAY }),
+    mkTreeItem('dorm-a-1', { cwd: '/repo/old-alpha', status: 'idle', since: NOW - 5 * DAY }),
+    mkTreeItem('dorm-a-2', { cwd: '/repo/old-alpha', status: 'idle', exited: true, since: NOW - 4 * DAY }),
+    mkTreeItem('dorm-b-1', { cwd: '/repo/old-beta', status: 'idle', exited: true, since: NOW - 6 * DAY }),
   ]
   const tDormCollapsed = tree.buildHostProjectTree(dormantMixItems, { filter: 'all', nowMs: NOW, totalHosts: 1 })
   const dg = tDormCollapsed.nodes.find((n) => n.kind === 'dormant_group')
@@ -1229,6 +1231,38 @@ function makeInput(overrides = {}) {
     ['active-app'],
     'dormant dirs hidden while dormant_group is collapsed',
   )
+
+  // 12d-2. Relaxed dormancy threshold (72h): 2h-old and 24h-old idle projects stay in the main tree
+  //        with their latest session visible (NOT in dormant_group), while a 4d-old (96h) project enters dormant_group!
+  const thresholdItems = [
+    mkTreeItem('now-work', { cwd: '/repo/active-now', status: 'working', since: NOW - 5_000 }),
+    mkTreeItem('idle-2h', { cwd: '/repo/recent-2h', status: 'idle', since: NOW - 2 * HOUR }),
+    mkTreeItem('idle-24h-older', { cwd: '/repo/recent-24h', status: 'idle', since: NOW - 30 * HOUR }),
+    mkTreeItem('idle-24h-latest', { cwd: '/repo/recent-24h', status: 'idle', since: NOW - 24 * HOUR }),
+    mkTreeItem('idle-24h-exited', { cwd: '/repo/recent-24h', status: 'idle', exited: true, since: NOW - 12 * HOUR }),
+    mkTreeItem('idle-96h', { cwd: '/repo/stale-4d', status: 'idle', since: NOW - 96 * HOUR }),
+  ]
+  const tThreshold = tree.buildHostProjectTree(thresholdItems, { filter: 'all', nowMs: NOW, totalHosts: 1 })
+  const visibleDirs = tThreshold.nodes.filter((n) => n.kind === 'dir')
+  assert.deepEqual(
+    visibleDirs.map((d) => [d.dirLabel, d.isDormant]),
+    [
+      ['active-now', false],
+      ['recent-2h', false],
+      ['recent-24h', false],
+    ],
+    '2h-old and 24h-old idle projects must remain in main project tree (not dormant)',
+  )
+  const visibleSessions2h = tThreshold.nodes.filter((n) => n.kind === 'session' && n.dirPath === '/repo/recent-2h').map((n) => n.key)
+  assert.deepEqual(visibleSessions2h, ['idle-2h'], '2h-old idle session must stay directly visible')
+  const visibleSessions24h = tThreshold.nodes.filter((n) => n.kind === 'session' && n.dirPath === '/repo/recent-24h').map((n) => n.key)
+  assert.deepEqual(
+    visibleSessions24h,
+    ['idle-24h-latest'],
+    '24h-old project (<72h) must promote its most recently active non-exited session directly into active list',
+  )
+  const thresholdDg = tThreshold.nodes.find((n) => n.kind === 'dormant_group')
+  assert.ok(thresholdDg && thresholdDg.dirCount === 1 && thresholdDg.sessionCount === 1, 'only the 96h-old project enters dormant_group')
 
   // Expand dormant_group -> dormant dirs appear at depth 1 and default single-line collapsed (isDormant === true)
   const tDormOpen = tree.buildHostProjectTree(dormantMixItems, {
@@ -1269,8 +1303,8 @@ function makeInput(overrides = {}) {
 
   // 12e. Worktree family unified ownership + no child worktree pollution
   const wtFamilyItems = [
-    // Dormant main repo
-    mkTreeItem('main-old', { cwd: '/repo/corral', status: 'idle', since: NOW - 4 * HOUR }),
+    // Dormant main repo (>= 72h old)
+    mkTreeItem('main-old', { cwd: '/repo/corral', status: 'idle', since: NOW - 4 * DAY }),
     // Active linked worktree -> keeps entire family in active area!
     mkTreeItem('wt-active', {
       cwd: '/repo/corral-wt',

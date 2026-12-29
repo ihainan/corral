@@ -30,7 +30,7 @@ import { trimPlainLines } from './ansi'
 import { foldCommandLines, formatReceiptText, receiptMatchesActivePrompt, resolveAuthoritativeCommand } from './approvalReceiptLogic'
 import { ReadonlyApprovalCard } from './ReadonlyApprovalCard'
 import { shouldShowReadonlyApproval, type ReadonlyApprovalSummary } from './readonlyApprovalLogic'
-import { AgyProactiveFeedbackCard, AgyWorkspaceTrustCard, StartupUpdateSkipCard } from './AgyNativeCards'
+import { AgyProactiveFeedbackCard, AgyWorkspaceTrustCard, StartupUpdateSkipCard, type AgySurveyChoice } from './AgyNativeCards'
 import { extractAgySecurityWarning, isAgyIntermediateReply, isAgySteerChoice, isAgyWriteInOpen } from './agySlash'
 import type { PushApprovalReceipt } from './pushEventsLogic'
 import { relTime } from '../i18n'
@@ -247,6 +247,13 @@ function ScreenText({ lines }: { lines: string[] }) {
 // conversation shows (tmux too: the gateway checks on the host that it
 // still waits, on the screen shown). key: what it is known by (drafts,
 // and what is read anew when it changes).
+function screenProc(s?: { pid?: number; start?: number } | null): { pid?: number; start?: number } {
+  return {
+    ...(typeof s?.pid === 'number' && s.pid > 0 ? { pid: s.pid } : {}),
+    ...(typeof s?.start === 'number' && s.start > 0 ? { start: s.start } : {}),
+  }
+}
+
 export interface ReplyTarget {
   key: string
   agent?: string // (whose: claude, codex…)
@@ -260,7 +267,7 @@ export interface ReplyTarget {
   fill?: (body: { digest: string; text: string; instance_id?: string }) => Promise<unknown>
   hasProc?: boolean
   agyTrust?: (body: { workspace_path: string; trust_digest: string; action: 'trust' | 'exit'; pid?: number; start?: number }) => Promise<{ ok?: boolean; action?: 'trust' | 'exit' }>
-  agyDismissSurvey?: (body: { survey_digest: string; pid?: number; start?: number }) => Promise<{ ok?: boolean }>
+  agyDismissSurvey?: (body: { survey_digest: string; choice?: AgySurveyChoice; pid?: number; start?: number }) => Promise<{ ok?: boolean }>
   agyCloseDialog?: (body: { screen_digest: string; pid?: number; start?: number }) => Promise<unknown>
   skipUpdate?: (body: { update_digest: string; pid?: number; start?: number }) => Promise<{ ok?: boolean }>
   host?: { id: number; name: string } // (the host it runs on, where known: for AskHookHint)
@@ -898,12 +905,8 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
       {agyProactiveSurvey && screen?.survey_digest ? (
         <AgyProactiveFeedbackCard
           surveyDigest={screen.survey_digest}
-          onDismiss={async () => {
-            await target.agyDismissSurvey?.({
-              survey_digest: screen.survey_digest!,
-              ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
-              ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
-            })
+          onSubmitChoice={async (choice) => {
+            await target.agyDismissSurvey?.({ survey_digest: screen.survey_digest!, choice, ...screenProc(screen) })
             readSessionsNow()
             await load()
           }}
@@ -920,13 +923,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
           workspacePath={screen.workspace_path}
           trustDigest={screen.trust_digest}
           onSubmit={async (action) => {
-            await target.agyTrust?.({
-              workspace_path: screen.workspace_path!,
-              trust_digest: screen.trust_digest!,
-              action,
-              ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
-              ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
-            })
+            await target.agyTrust?.({ workspace_path: screen.workspace_path!, trust_digest: screen.trust_digest!, action, ...screenProc(screen) })
             readSessionsNow()
             onClose()
           }}
@@ -943,11 +940,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
           updateTitle={screen.update_title}
           updateDigest={screen.update_digest}
           onSkip={async () => {
-            await target.skipUpdate?.({
-              update_digest: screen.update_digest!,
-              ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
-              ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
-            })
+            await target.skipUpdate?.({ update_digest: screen.update_digest!, ...screenProc(screen) })
             readSessionsNow()
             onClose()
           }}
@@ -2437,13 +2430,9 @@ export function InlineReply({
     return (
       <AgyProactiveFeedbackCard
         surveyDigest={screen.survey_digest}
-        onDismiss={async () => {
+        onSubmitChoice={async (choice) => {
           act?.()
-          await target.agyDismissSurvey?.({
-            survey_digest: screen.survey_digest!,
-            ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
-            ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
-          })
+          await target.agyDismissSurvey?.({ survey_digest: screen.survey_digest!, choice, ...screenProc(screen) })
           onRefreshStatus?.()
           onRefreshConvo?.()
           await load()
@@ -2470,13 +2459,7 @@ export function InlineReply({
         trustDigest={screen.trust_digest}
         onSubmit={async (action) => {
           act?.()
-          await target.agyTrust?.({
-            workspace_path: screen.workspace_path!,
-            trust_digest: screen.trust_digest!,
-            action,
-            ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
-            ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
-          })
+          await target.agyTrust?.({ workspace_path: screen.workspace_path!, trust_digest: screen.trust_digest!, action, ...screenProc(screen) })
           onRefreshStatus?.()
           onRefreshConvo?.()
           onNotWaiting?.()
@@ -2500,11 +2483,7 @@ export function InlineReply({
         updateDigest={screen.update_digest}
         onSkip={async () => {
           act?.()
-          await target.skipUpdate?.({
-            update_digest: screen.update_digest!,
-            ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
-            ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
-          })
+          await target.skipUpdate?.({ update_digest: screen.update_digest!, ...screenProc(screen) })
           onRefreshStatus?.()
           onRefreshConvo?.()
           onNotWaiting?.()

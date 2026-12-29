@@ -72,7 +72,7 @@ import type { DockSink } from '../terminal/dock'
 import { useCompletion } from '../terminal/Completion'
 import { PanelWindow } from '../terminal/PanelWindow'
 import { DraftCard } from '../terminal/DraftCard'
-import { AgyProactiveFeedbackCard, AgyWorkspaceTrustCard } from '../terminal/AgyNativeCards'
+import { AgyProactiveFeedbackCard, AgyWorkspaceTrustCard, type AgySurveyChoice } from '../terminal/AgyNativeCards'
 import { convoTarget, herdrTarget, InlineReply } from '../terminal/ReplyDialog'
 import { classifyAgySlashCommand, type AgyRunsKind } from '../terminal/agySlash'
 import { resolveOpenTerminalPane } from '../terminal/readonlyApprovalLogic'
@@ -5425,10 +5425,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           }}
         />
       ) : undefined
+    const statusBarShowsCurHost = Boolean(wbOn && cur && !(sidebarView === 'inbox' && wbStatusSummary.isGlobalReady))
+    const splitCrossHost =
+      isSplitVisible &&
+      new Set(visibleGroups.map((vg) => groupEntries.get(vg.id)?.s.host_id).filter((id): id is number => id !== undefined)).size > 1
     return (
       <AgentChat
         key={ident.view + ' ' + gEntry.s.id}
         cur={gEntry}
+        statusBarHostId={statusBarShowsCurHost ? cur!.s.host_id : undefined}
+        splitCrossHost={splitCrossHost}
         tabId={chatProtectId}
         workerTabId={chatTabId}
         onWorkerInputBlockChange={handleWorkerInputBlockChange}
@@ -6727,11 +6733,13 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
+function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
   cur: Entry
+  statusBarHostId?: number
+  splitCrossHost?: boolean
   tabId?: string
   workerTabId?: string
   onWorkerInputBlockChange?: (tabId: string, blocked: boolean) => void
@@ -9029,7 +9037,7 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
         if (alive.current && authGen() === startAccount && bindKeyNow.current === startBind) setDraftActionBusy('')
       })
   }
-  const dismissAgySurvey = async () => {
+  const dismissAgySurvey = async (choice: AgySurveyChoice = '0') => {
     const b = convo.bind
     const curBlocker = activeBlockerNow.current
     if (!b || !curBlocker || !curBlocker.surveyDigest) return
@@ -9040,7 +9048,7 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
     await api<{ ok?: boolean }>(
       'POST',
       `/api/sessions/${sid}/conversation/agy-dismiss-survey`,
-      { ...pressBody(), survey_digest: curBlocker.surveyDigest },
+      { ...pressBody(), survey_digest: curBlocker.surveyDigest, choice },
       { timeoutMs: PRESS_MS },
     )
     if (!stillHere()) return
@@ -9052,11 +9060,16 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
     checkBlockerNow.current?.()
     setTimeout(() => {
       if (stillHere()) {
+        checkBlockerNow.current?.()
+      }
+    }, 150)
+    setTimeout(() => {
+      if (stillHere()) {
         convo.refresh()
         readSessionsNow()
         checkBlockerNow.current?.()
       }
-    }, 400)
+    }, 450)
   }
   const submitAgyTrust = async (action: 'trust' | 'exit') => {
     const b = convo.bind
@@ -9822,6 +9835,7 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
         check()
       })
 
+    let didInitialRebind = false
     const attemptSend = (b: ConvoBind, sentBind: string, autoContinued: boolean): Promise<ConversationSendOutcome> =>
       postConversationSend({
         sessionId: sid,
@@ -10013,6 +10027,7 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
                 after: nextLast ? nextLast.seq : 0,
                 afterTs: nextLast?.ts,
               })
+              didInitialRebind = true
               return attemptSend(rebound.bind, nextBindKey, true)
             }
             drop()
@@ -10109,7 +10124,9 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
           return { ok: false, status: 'rejected', error: msg, errorCode: errCode }
         })
 
-    return attemptSend(b, sentBind, !!opts?._autoContinued || (!!opts?.requireInitialSession && b.session !== NO_SESSION)).finally(() => {
+    return attemptSend(b, sentBind, !!opts?._autoContinued || (!!opts?.requireInitialSession && b.session !== NO_SESSION))
+      .then((res) => (!res.ok && didInitialRebind ? { ...res, initialRebound: true } : res))
+      .finally(() => {
       setSending(false)
       // (Back to the box only from it, and only if the focus went nowhere meanwhile.)
       if (focused) composerRef.current?.focusIfUnfocused()
@@ -10130,7 +10147,7 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
           text,
         ),
     )
-  const restoreAutoSendDraftIfNeeded = (text: string) => {
+  const persistAutoSendRetryDraft = (text: string) => {
     const k = draftKeyNow.current
     const curDraft = getDraft(k)
     if (curDraft === text) return
@@ -10138,6 +10155,15 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
       if (composerRef.current) composerRef.current.setDraft(text)
       else keepDraft(k, text)
     }
+  }
+  const restoreCanceledAutoSendDraft = (text: string) => {
+    const k = draftKeyNow.current
+    const curDraft = getDraft(k)
+    if (curDraft === text) return
+    const next = curDraft.trim() ? mergeResendDraft(curDraft, text) : text
+    if (next === curDraft) return
+    if (composerRef.current) composerRef.current.setDraft(next)
+    else keepDraft(k, next)
   }
   const clearAutoSendDraftIfMatched = (text: string) => {
     if (getDraft(draftKeyNow.current) === text) {
@@ -10166,7 +10192,7 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
         return c ?? null
       })
       if (expired && !autoSendEntriesContain(liveSendCtxRef.current.entries, rec.text)) {
-        restoreAutoSendDraftIfNeeded(rec.text)
+        restoreCanceledAutoSendDraft(rec.text)
       }
     }
     const rem = AUTO_SEND_ACTIVE_WINDOW_MS - (Date.now() - rec.createdAt)
@@ -10184,7 +10210,7 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
     if (!isPendingAutoSendActive(rec)) {
       onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
       if (!autoSendEntriesContain(convo.entries, rec.text)) {
-        restoreAutoSendDraftIfNeeded(rec.text)
+        restoreCanceledAutoSendDraft(rec.text)
       }
       return
     }
@@ -10197,18 +10223,28 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
       return
     }
     const curBind = convo.bind
-    if (!bound || !curBind || blocked || waits || activeBlocker || panelOpen || sending) return
-    if (!matchesPinnedAutoSendBind(rec, curBind)) {
-      onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
-      restoreAutoSendDraftIfNeeded(rec.text)
-      return
+    if (curBind && curBind.pid > 0) {
+      if (rec.pinnedPid !== undefined && !matchesPinnedAutoSendBind(rec, curBind)) {
+        onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
+        restoreCanceledAutoSendDraft(rec.text)
+        return
+      }
+      if (rec.pinnedPid === undefined && (!bound || blocked || waits || activeBlocker || panelOpen || sending)) {
+        onUpdatePendingAutoSend(cur.key, rec.reqId, (c) =>
+          c?.reqId === rec.reqId && c.pinnedPid === undefined
+            ? { ...c, pinnedPid: curBind.pid, pinnedStart: curBind.start, pinnedAgent: curBind.agent }
+            : (c ?? null),
+        )
+        return
+      }
     }
+    if (!bound || !curBind || blocked || waits || activeBlocker || panelOpen || sending) return
     if (convo.entries.length > 0) {
       onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
       if (autoSendEntriesContain(convo.entries, rec.text)) {
         clearAutoSendDraftIfMatched(rec.text)
       } else {
-        restoreAutoSendDraftIfNeeded(rec.text)
+        restoreCanceledAutoSendDraft(rec.text)
       }
       return
     }
@@ -10252,15 +10288,17 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
           ...claimedRec,
           inFlight: false,
           nextAttemptAt: Date.now() + AUTO_SEND_RETRY_DELAY_MS,
-          ...(outcome.errorCode === 'initial_session_rebind' ? { requireInitialSession: true } : {}),
+          ...(claimedRec.requireInitialSession || outcome.initialRebound || outcome.errorCode === 'initial_session_rebind'
+            ? { requireInitialSession: true }
+            : {}),
         }
         onUpdatePendingAutoSend(targetKey, rec.reqId, (c) => (c?.reqId === rec.reqId ? nextRec : (c ?? null)))
-        restoreAutoSendDraftIfNeeded(rec.text)
+        persistAutoSendRetryDraft(rec.text)
         return
       }
       onUpdatePendingAutoSend(targetKey, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
       if (!outcome.uncertain) {
-        restoreAutoSendDraftIfNeeded(rec.text)
+        restoreCanceledAutoSendDraft(rec.text)
         if (alive.current && isTransientAutoSendStartupError(outcome.errorCode) && outcome.error) {
           reportSendError(bindKeyNow.current, outcome.error)
         }
@@ -11552,6 +11590,8 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
     row?.a.worktree?.branch ||
     (row?.a.cwd ? getCachedWorktreeForDir(cur.s.host_id, row.a.cwd, cur.s.id)?.branch : undefined) ||
     undefined
+  const envHostName = statusBarHostId !== undefined && cur.s.host_id === statusBarHostId && !splitCrossHost ? undefined : cur.s.host_name
+  const envGitBranch = externalSide && kActive && !isInSplit && convo.status === 'ready' && convo.meta?.branch ? undefined : paneGitBranch
   const composer = pi ? (
     <div className="composer is-readonly">
       <div className="composer-readonly" role="note">
@@ -11566,8 +11606,8 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
       controllerRef={composerRef}
       sid={sid}
       hostId={cur.s.host_id}
-      hostName={cur.s.host_name}
-      gitBranch={paneGitBranch}
+      hostName={envHostName}
+      gitBranch={envGitBranch}
       curKey={cur.key}
       curPane={cur.pane}
       boundPane={convo.bind?.pane}
@@ -12325,7 +12365,7 @@ interface ComposerBoxProps {
   onBlockerScreenObs: (b?: ScreenBlocker | null) => void
   onActOnDraft: (action: 'send' | 'clear') => void
   onClearDraftAndSend: () => void
-  onDismissAgySurvey: () => Promise<void>
+  onDismissAgySurvey: (choice?: AgySurveyChoice) => Promise<void>
   onSubmitAgyTrust: (action: 'trust' | 'exit') => Promise<void>
   onHostHistoryOpenChange: (open: boolean) => void
   onOpenAttachment: (a: { path: string; image: boolean }) => void
@@ -13072,7 +13112,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
       {showSurveyCard && activeBlocker?.surveyDigest && (
         <AgyProactiveFeedbackCard
           surveyDigest={activeBlocker.surveyDigest}
-          onDismiss={onDismissAgySurvey}
+          onSubmitChoice={onDismissAgySurvey}
           onOpenTerminal={onOpenTerminal}
           onRefresh={onLiveSettled}
           aboveComposer

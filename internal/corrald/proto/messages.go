@@ -186,6 +186,10 @@ const (
 	// after double-read + upward anti-quote + non-approval verification) and has
 	// retired implicit '?' -> '0' auto-recovery on afree:/amode.
 	FeatureAgySurveyGateV1 = "agy_survey_gate_v1"
+	// FeatureAgySurveyChoiceV2 indicates the daemon's asurvey:<16-hex> gate
+	// accepts an explicit single choice key ("0", "1", "2", or "3") after
+	// double-read digest, upward anti-quote, and non-approval verification.
+	FeatureAgySurveyChoiceV2 = "agy_survey_choice_v2"
 	// FeatureAgyTrustGateV1 indicates the daemon supports explicit
 	// atrust:<16-hex>:<trust|exit> startup confirmation gates for
 	// WorkspaceTrustModel using Up/Enter/Esc (never digits '1'/'2').
@@ -223,7 +227,7 @@ const (
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2, FeatureAgySurveyGateV1, FeatureAgyTrustGateV1, FeatureAgyModeDigestV1, FeatureAgyStopStrictV1, FeatureAgyPanelGuardV1, FeatureAgyClassfixV3, FeatureAgyClassfixV4, FeatureRawBoxGate}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2, FeatureAgySurveyGateV1, FeatureAgySurveyChoiceV2, FeatureAgyTrustGateV1, FeatureAgyModeDigestV1, FeatureAgyStopStrictV1, FeatureAgyPanelGuardV1, FeatureAgyClassfixV3, FeatureAgyClassfixV4, FeatureRawBoxGate}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

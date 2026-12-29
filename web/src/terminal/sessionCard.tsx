@@ -501,7 +501,7 @@ function Counts({ add, del }: { add: number; del: number }) {
   )
 }
 
-export function CardBody({ data, acts, quota, close }: { data: CardData; acts: CardActs; quota?: ReactNode; close: () => void }) {
+export function CardBody({ data, acts, quota, close, docked = false }: { data: CardData; acts: CardActs; quota?: ReactNode; close: () => void; docked?: boolean }) {
   const toast = useToast()
   const { git, pr, error, retry } = useGit(data.sid, data.pane, data.hostId, {
     pid: data.pid,
@@ -697,26 +697,31 @@ export function CardBody({ data, acts, quota, close }: { data: CardData; acts: C
                   </span>
                   {acts.onGitChanges && <ChevronRight size={16} className="scard-chev" aria-hidden="true" />}
                 </span>
-                <span className="scard-hint">{t('card.vsBaseHint')}</span>
+                {!docked && <span className="scard-hint">{t('card.vsBaseHint')}</span>}
               </>
             )
             // (Its counts open the Changes view, against the base.)
             return acts.onGitChanges ? (
-              <button type="button" className="scard-kv is-act" onClick={act(() => acts.onGitChanges!('base', git.base))} title={t('card.seeChanges')}>
+              <button
+                type="button"
+                className="scard-kv is-act"
+                onClick={act(() => acts.onGitChanges!('base', git.base))}
+                title={docked ? `${t('card.seeChanges')} — ${t('card.vsBaseHint')}` : t('card.seeChanges')}
+              >
                 {body}
               </button>
             ) : (
-              <div className="scard-kv">{body}</div>
+              <div className="scard-kv" title={docked ? t('card.vsBaseHint') : undefined}>{body}</div>
             )
           })()}
           {data.edits && files.length > 0 && (
             <>
-              <div className="scard-kv">
+              <div className="scard-kv" title={docked ? t('card.byLogHint') : undefined}>
                 <span>{t('card.byLog')}</span>
                 <span>
                   {t('card.filesN', { n: files.length })} <Counts add={data.edits.add} del={data.edits.del} />
                 </span>
-                <span className="scard-hint">{t('card.byLogHint')}</span>
+                {!docked && <span className="scard-hint">{t('card.byLogHint')}</span>}
               </div>
               <ul className="scard-files">
                 {files.slice(0, FILES_SHOWN).map((f) => (

@@ -8380,6 +8380,12 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
       quotaWindowCapturedAt(w!.at, shown?.updated_at),
       groupName,
     ] as const)
+  const activeProvider: ActiveQuotaProvider = codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'agy' : 'claude'
+  const hasWins = wins.length > 0
+  useEffect(() => {
+    if (!hasWins) return
+    return registerActiveQuotaChip(activeProvider)
+  }, [hasWins, activeProvider])
   if (!wins.length) return failed ? <StatusItem title={t('quota.failed')}>{t('wb.quotaNone')}</StatusItem> : null
   const at = failed ? (seen?.lastAt ?? 0) / 1000 : shown?.updated_at
   const lang = getLang()
@@ -8405,12 +8411,11 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     const resetText = !isExpired && end > now ? t('wb.quotaResetsIn', { d: untilShort(end - now) }) : ''
     return { name, kind, used, pct, remainingPct, fmt, isExpired, end, tone, fcText, usedText, remainingText, displayText, altText, resetText, groupName }
   })
-  const primaryWin = winViews[0]
   const agentProgram = codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'antigravity' : 'claude'
   const agentName = agentProgram === 'codex' ? 'Codex' : agentProgram === 'antigravity' ? 'Antigravity' : 'Claude'
   const ariaSummary = [
     agentName,
-    primaryWin.displayText,
+    winViews.map((w) => w.displayText).join(' · '),
     ...winViews.map(({ usedText, resetText }) => (resetText ? `${usedText} · ${resetText}` : usedText)),
   ].join(' · ')
   const title = [
@@ -8443,8 +8448,13 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
   return (
     <span className="wb-quota-wrap" ref={wrapRef}>
       <StatusItem title={title} ariaLabel={ariaSummary} onClick={() => setPopOpen((v) => !v)}>
-        <span className={'wb-quota' + (failed ? ' is-stale' : '') + (primaryWin.tone ? ' is-' + primaryWin.tone : '')}>
-          <span className="wb-quota-win-quiet">{primaryWin.displayText}</span>
+        <span className={'wb-quota' + (failed ? ' is-stale' : '')}>
+          {winViews.map((w, idx) => (
+            <Fragment key={w.name}>
+              {idx > 0 && <span className="wb-quota-win-sep" aria-hidden="true">·</span>}
+              <span className={'wb-quota-win-quiet' + (w.tone ? ' is-' + w.tone : '')}>{w.displayText}</span>
+            </Fragment>
+          ))}
         </span>
       </StatusItem>
       {popOpen &&
@@ -8502,6 +8512,27 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
         )}
     </span>
   )
+}
+
+type ActiveQuotaProvider = 'agy' | 'claude' | 'codex'
+const activeQuotaChipCounts = new Map<ActiveQuotaProvider, number>()
+let activeQuotaChipVer = 0
+const activeQuotaChipListeners = new Set<() => void>()
+const subscribeActiveQuotaChips = (fn: () => void) => {
+  activeQuotaChipListeners.add(fn)
+  return () => { activeQuotaChipListeners.delete(fn) }
+}
+const getActiveQuotaChipVer = () => activeQuotaChipVer
+function registerActiveQuotaChip(provider: ActiveQuotaProvider): () => void {
+  const bump = (d: number) => {
+    const n = (activeQuotaChipCounts.get(provider) ?? 0) + d
+    if (n > 0) activeQuotaChipCounts.set(provider, n)
+    else activeQuotaChipCounts.delete(provider)
+    activeQuotaChipVer++
+    for (const fn of activeQuotaChipListeners) fn()
+  }
+  bump(1)
+  return () => bump(-1)
 }
 
 // Low-frequency module cache for global multi-platform subscription overview
@@ -8730,6 +8761,7 @@ export function GlobalQuotaOverviewChip({ compact = false }: { compact?: boolean
   useRedraw(60000)
   const [quotaMode, setQuotaMode] = useQuotaDisplayMode()
   const ver = useSyncExternalStore(subscribeGlobalSubs, getGlobalSubsVersion, getGlobalSubsVersion)
+  const activeChipVer = useSyncExternalStore(subscribeActiveQuotaChips, getActiveQuotaChipVer, getActiveQuotaChipVer)
   const [popOpen, setPopOpen] = useState(false)
   const [popPos, setPopPos] = useState<{ left: number; bottom: number } | null>(null)
   const [winW, setWinW] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1440))
@@ -8841,21 +8873,27 @@ export function GlobalQuotaOverviewChip({ compact = false }: { compact?: boolean
     return list
   }, [ver, nowSec])
 
-  if (platforms.length === 0) return null
+  const shownPlatforms = useMemo(() => {
+    void activeChipVer
+    if (!compact) return platforms
+    return platforms.filter((p) => (activeQuotaChipCounts.get(p.provider as ActiveQuotaProvider) ?? 0) === 0)
+  }, [compact, platforms, activeChipVer])
 
-  const maxSlots = compact ? (winW < 1120 ? 2 : 3) : winW < 1040 ? 3 : platforms.length
+  if (shownPlatforms.length === 0) return null
+
+  const maxSlots = compact ? (winW < 1120 ? 2 : 3) : winW < 1040 ? 3 : shownPlatforms.length
   const providerSelection = selectVisibleStatusProviders(
-    platforms.map((p) => ({ ...p, usedPct: p.primary.used, limited: p.primary.used >= 100 })),
+    shownPlatforms.map((p) => ({ ...p, usedPct: p.primary.used, limited: p.primary.used >= 100 })),
     maxSlots,
   )
 
-  const overallTone: '' | 'warn' | 'danger' = platforms.some((p) => p.tone === 'danger')
+  const overallTone: '' | 'warn' | 'danger' = shownPlatforms.some((p) => p.tone === 'danger')
     ? 'danger'
-    : platforms.some((p) => p.tone === 'warn')
+    : shownPlatforms.some((p) => p.tone === 'warn')
       ? 'warn'
       : ''
 
-  const ariaSummary = platforms
+  const ariaSummary = shownPlatforms
     .map((p) => {
       const fmt = formatQuotaPercent(p.primary.used, quotaMode, { limited: p.primary.used >= 100 })
       const modeText = quotaMode === 'remaining' ? p.primary.remainingText : p.primary.usedText
@@ -8866,7 +8904,7 @@ export function GlobalQuotaOverviewChip({ compact = false }: { compact?: boolean
 
   const title = [
     t('wb.quotaOverviewTitle'),
-    ...platforms.map((p) => {
+    ...shownPlatforms.map((p) => {
       const parts = p.windows.map((w) => {
         const primaryStr = quotaMode === 'remaining' ? w.remainingText : w.usedText
         return w.resetText ? `${t(w.nameKey)} ${primaryStr} · ${w.resetText}` : `${t(w.nameKey)} ${primaryStr}`

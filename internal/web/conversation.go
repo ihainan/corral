@@ -8508,7 +8508,8 @@ END {
 	if isAgySurveyGate {
 		subAgySurveyTrust = `if [ "$gate" = asurvey ]; then
   [ "$kind" = agy ] || exit 3
-  [ "$len" = keys ] && [ "$#" -eq 1 ] && [ "$1" = 0 ] || exit 4
+  [ "$len" = keys ] && [ "$#" -eq 1 ] || exit 4
+  case "$1" in 0|1|2|3) ;; *) exit 4 ;; esac
   case $agy in ''|*[!0-9a-f]*) exit 4 ;; esac
   [ "${#agy}" -eq 16 ] || exit 4
   command -v sha256sum >/dev/null 2>&1 || exit 11
@@ -8529,9 +8530,9 @@ END {
   typing=1
   if [ "$mode" = tmux ]; then
     check_tmux_pane || exit 22
-    tcmd send-keys -t "$p" -l '0' 9>&- || exit 6
+    tcmd send-keys -t "$p" -l "$1" 9>&- || exit 6
   else
-    HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" '0' >/dev/null 2>&1 9>&- || exit 6
+    HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "$1" >/dev/null 2>&1 9>&- || exit 6
   fi
   _asurvey_i=0
   while [ "$_asurvey_i" -lt 6 ]; do

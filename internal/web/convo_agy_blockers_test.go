@@ -733,6 +733,124 @@ func TestAgyBlockersContractNuxResizeAndSubagentGuard(t *testing.T) {
 		if resSurveyNoStart.Status != http.StatusBadRequest {
 			t.Fatalf("agy-dismiss-survey without start: status=%d body=%s, want 400", resSurveyNoStart.Status, string(resSurveyNoStart.Body))
 		}
+
+		// Survey endpoint accepts explicit choice "1", "2", "3", defaults "" -> "0", and rejects invalid "4".
+		t.Run("agy_dismiss_survey_4_choices_and_validation", func(t *testing.T) {
+			surveyScr := strings.Join([]string{
+				"How's the CLI experience so far? Help us improve:",
+				"[1] Good  [2] Fine  [3] Bad  [0] Skip",
+				"",
+				"? for shortcuts   auto · Gemini Carbon · high",
+			}, "\n") + "\n"
+			surveyDig16 := agyScreenDigest16([]byte(surveyScr))
+
+			hS := newHarness(t)
+			adminS := hS.admin()
+			hdS := newFakeHerdr(t)
+			hdS.setScreen(surveyScr)
+			hdS.setRecent(surveyScr)
+			hdS.mu.Lock()
+			hdS.paneCols = 80
+			hdS.panes = []any{map[string]any{"pane_id": "w1:p1", "tab_id": "t1", "workspace_id": "w1", "agent": "agy", "agent_status": "idle", "cwd": "/repo"}}
+			hdS.agents = hdS.panes
+			hdS.procInfo = map[string]herdr.PaneProcessInfoResult{
+				"w1:p1": {
+					PaneID:              "w1:p1",
+					ShellPID:            50,
+					ForegroundProcesses: []herdr.ProcessEntry{{PID: 501, Name: "agy", Cmdline: "agy"}},
+				},
+			}
+			hdS.mu.Unlock()
+
+			locateOut := convoRec(
+				"pid=501", "start=601", "fg=1", "procstart=601", "sid="+convoNoSession,
+				"anc=50:zsh,40:herdr,", "agent=agy",
+				"HERDR_PANE_ID=w1:p1", "HERDR_SOCKET_PATH="+hdS.path,
+			)
+			var sentChoices []string
+			idS := herdrExecEnv(t, hS, adminS, hdS, t.TempDir(), func(cmd string) func(ssh.Channel) {
+				if strings.Contains(cmd, "'tree:50:501'") || strings.HasSuffix(cmd, ` corral 'herdr' '' '' '' ''`) {
+					return sshExecReply(locateOut, 0)
+				}
+				if strings.Contains(cmd, "'asurvey:"+surveyDig16+"'") {
+					return func(ch ssh.Channel) {
+						// Extract trailing key arg ('0'|'1'|'2'|'3') from shell invocation.
+						for _, chKey := range []string{"0", "1", "2", "3"} {
+							if strings.HasSuffix(strings.TrimSpace(cmd), " '"+chKey+"'") {
+								hdS.mu.Lock()
+								sentChoices = append(sentChoices, chKey)
+								hdS.mu.Unlock()
+								_ = ch.CloseWrite()
+								_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+								return
+							}
+						}
+						_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 4})
+					}
+				}
+				return nil
+			})
+			eventually(t, "herdr agy survey pane discovered", func() bool {
+				hp, ok := hS.srv.herdrSocks.paneOf(idS, "w1:p1")
+				return ok && hp.Agent == "agy"
+			})
+
+			for _, tc := range []struct {
+				name       string
+				choice     string
+				omitChoice bool
+				wantChoice string
+			}{
+				{"explicit_good_1", "1", false, "1"},
+				{"explicit_fine_2", "2", false, "2"},
+				{"explicit_bad_3", "3", false, "3"},
+				{"empty_defaults_to_0", "", false, "0"},
+				{"omitted_defaults_to_0", "", true, "0"},
+			} {
+				hdS.mu.Lock()
+				sentChoices = nil
+				hdS.mu.Unlock()
+				payload := map[string]any{
+					"pane": "w1:p1", "pid": 501, "start": 601, "survey_digest": surveyDig16,
+				}
+				if !tc.omitChoice {
+					payload["choice"] = tc.choice
+				}
+				res := adminS.do("POST", "/api/sessions/"+idS+"/conversation/agy-dismiss-survey", payload)
+				if res.Status != http.StatusOK {
+					t.Fatalf("%s: status=%d body=%s, want 200", tc.name, res.Status, string(res.Body))
+				}
+				body := res.json()
+				if body["ok"] != true || body["choice"] != tc.wantChoice {
+					t.Fatalf("%s: body=%v, want ok=true choice=%q", tc.name, body, tc.wantChoice)
+				}
+				hdS.mu.Lock()
+				got := append([]string(nil), sentChoices...)
+				hdS.mu.Unlock()
+				if len(got) != 1 || got[0] != tc.wantChoice {
+					t.Fatalf("%s: sentChoices=%v, want [%q]", tc.name, got, tc.wantChoice)
+				}
+			}
+
+			// Invalid choice "4", "y", and "00" MUST return 400 Bad Request with 0 keys sent.
+			for _, badChoice := range []string{"4", "y", "00"} {
+				hdS.mu.Lock()
+				sentChoices = nil
+				hdS.mu.Unlock()
+				resBad := adminS.do("POST", "/api/sessions/"+idS+"/conversation/agy-dismiss-survey", map[string]any{
+					"pane": "w1:p1", "pid": 501, "start": 601, "survey_digest": surveyDig16, "choice": badChoice,
+				})
+				if resBad.Status != http.StatusBadRequest || resBad.code() != "bad_request" {
+					t.Fatalf("invalid choice %q: status=%d code=%q body=%s, want 400 bad_request", badChoice, resBad.Status, resBad.code(), string(resBad.Body))
+				}
+				hdS.mu.Lock()
+				got := append([]string(nil), sentChoices...)
+				hdS.mu.Unlock()
+				if len(got) != 0 {
+					t.Fatalf("invalid choice %q must send 0 keys, got %v", badChoice, got)
+				}
+			}
+		})
 	})
 
 	t.Run("convoHerdrPanelKey_rejects_subagent_approval_and_pid_mismatch", func(t *testing.T) {

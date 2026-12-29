@@ -166,11 +166,12 @@ function transpile(rel, replacements = {}) {
   assert.deepEqual([...draftPolicy.FIRST_MSG_REFRESH_DELAYS_MS], [650, 1500, 2800, 4500])
   assert.deepEqual([...draftPolicy.FIRST_MSG_SESSION_REFRESH_DELAYS_MS], [1200, 3000])
 
-  // P1-1 wiring: pin {pid, start, agent}, reject mismatched bind before claiming, enforce requireInitialSession on retry after initial_session_rebind
+  // P1-1 / R3-1 wiring: pin {pid, start, agent} on first valid bind BEFORE blocked gate without incrementing attempts,
+  // reject mismatched bind before claiming, enforce requireInitialSession on retry after initial_session_rebind or internal rebind
   assert.match(
     chatSrc,
-    /if \(!matchesPinnedAutoSendBind\(rec, curBind\)\) \{[\s\S]*?onUpdatePendingAutoSend\([\s\S]*?restoreAutoSendDraftIfNeeded\(rec\.text\)/,
-    'P1-1: mismatched pinned bind must cancel pendingAutoSend and restore draft without sending',
+    /const curBind = convo\.bind\s*if \(curBind && curBind\.pid > 0\) \{\s*if \(rec\.pinnedPid !== undefined && !matchesPinnedAutoSendBind\(rec, curBind\)\) \{[\s\S]*?onUpdatePendingAutoSend\([\s\S]*?restoreCanceledAutoSendDraft\(rec\.text\)[\s\S]*?return\s*\}\s*if \(rec\.pinnedPid === undefined && \(!bound \|\| blocked \|\| waits \|\| activeBlocker \|\| panelOpen \|\| sending\)\) \{[\s\S]*?pinnedPid: curBind\.pid, pinnedStart: curBind\.start, pinnedAgent: curBind\.agent[\s\S]*?return\s*\}\s*\}\s*if \(!bound \|\| !curBind \|\| blocked \|\| waits \|\| activeBlocker \|\| panelOpen \|\| sending\) return/,
+    'R3-1: must pin {pid, start, agent} on first valid bind before blocked gate (without incrementing attempts) and cancel on mismatch before readiness gate',
   )
   assert.match(
     chatSrc,
@@ -179,8 +180,13 @@ function transpile(rel, replacements = {}) {
   )
   assert.match(
     chatSrc,
-    /outcome\.errorCode === 'initial_session_rebind' \? \{ requireInitialSession: true \} : \{\}/,
-    'P1-1: retry after initial_session_rebind must set requireInitialSession: true',
+    /let didInitialRebind = false[\s\S]*?didInitialRebind = true\s*return attemptSend\(rebound\.bind, nextBindKey, true\)[\s\S]*?\.then\(\(res\) => \(!res\.ok && didInitialRebind \? \{ \.\.\.res, initialRebound: true \} : res\)\)/,
+    'R3-2: sendMessage must mark initialRebound when internal rebind succeeded before step-2 failure',
+  )
+  assert.match(
+    chatSrc,
+    /claimedRec\.requireInitialSession \|\| outcome\.initialRebound \|\| outcome\.errorCode === 'initial_session_rebind'\s*\? \{ requireInitialSession: true \}\s*: \{\}/,
+    'R3-2: retry must preserve requireInitialSession after initial_session_rebind or internal rebind step-2 transient failure',
   )
   assert.match(
     chatSrc,
@@ -205,32 +211,52 @@ function transpile(rel, replacements = {}) {
     'P1-2: auto-send effect dependency array must include convo.bind and blocked',
   )
 
-  // P1-3 wiring: restore draft during retry wait, on otherEntry cancellation, on PID-change cancellation, and on expiry; clear on alreadyMatched & claim
+  // P1-3 / R3-3 wiring: persistAutoSendRetryDraft keeps retry backup only when empty;
+  // restoreCanceledAutoSendDraft merges concurrent user draft B with unsent original prompt A via mergeResendDraft
   assert.match(
     chatSrc,
-    /if \(expired && !autoSendEntriesContain\(liveSendCtxRef\.current\.entries, rec\.text\)\) \{\s*restoreAutoSendDraftIfNeeded\(rec\.text\)/,
-    'P1-3: expiry timer must restore draft when entries do not already contain rec.text',
+    /const persistAutoSendRetryDraft = \(text: string\) => \{[\s\S]*?if \(!curDraft\.trim\(\)\) \{[\s\S]*?setDraft\(text\)/,
+    'R3-3: persistAutoSendRetryDraft must only persist retry backup when draft is empty',
   )
   assert.match(
     chatSrc,
-    /if \(!isPendingAutoSendActive\(rec\)\) \{[\s\S]*?if \(!autoSendEntriesContain\(convo\.entries, rec\.text\)\) \{\s*restoreAutoSendDraftIfNeeded\(rec\.text\)/,
-    'P1-3: inactive window guard must restore draft when entries do not already contain rec.text',
+    /const restoreCanceledAutoSendDraft = \(text: string\) => \{[\s\S]*?if \(curDraft === text\) return\s*const next = curDraft\.trim\(\) \? mergeResendDraft\(curDraft, text\) : text/,
+    'R3-3: restoreCanceledAutoSendDraft must merge concurrent user draft B with unsent prompt A via mergeResendDraft',
   )
   assert.match(
     chatSrc,
-    /if \(autoSendEntriesContain\(convo\.entries, rec\.text\)\) \{\s*clearAutoSendDraftIfMatched\(rec\.text\)\s*\} else \{\s*restoreAutoSendDraftIfNeeded\(rec\.text\)\s*\}/,
-    'P1-3: non-empty entries must clear draft on alreadyMatched and restore draft on otherEntry cancellation',
+    /if \(expired && !autoSendEntriesContain\(liveSendCtxRef\.current\.entries, rec\.text\)\) \{\s*restoreCanceledAutoSendDraft\(rec\.text\)/,
+    'P1-3: expiry timer must restore/merge draft when entries do not already contain rec.text',
   )
   assert.match(
     chatSrc,
-    /onUpdatePendingAutoSend\(targetKey, rec\.reqId, \(c\) => \(c\?\.reqId === rec\.reqId \? nextRec : \(c \?\? null\)\)\)\s*restoreAutoSendDraftIfNeeded\(rec\.text\)/,
-    'P1-3: retry scheduling must restore backup draft into DRAFT_STORE during retry wait',
+    /if \(!isPendingAutoSendActive\(rec\)\) \{[\s\S]*?if \(!autoSendEntriesContain\(convo\.entries, rec\.text\)\) \{\s*restoreCanceledAutoSendDraft\(rec\.text\)/,
+    'P1-3: inactive window guard must restore/merge draft when entries do not already contain rec.text',
+  )
+  assert.match(
+    chatSrc,
+    /if \(autoSendEntriesContain\(convo\.entries, rec\.text\)\) \{\s*clearAutoSendDraftIfMatched\(rec\.text\)\s*\} else \{\s*restoreCanceledAutoSendDraft\(rec\.text\)\s*\}/,
+    'P1-3: non-empty entries must clear draft on alreadyMatched and restore/merge draft on otherEntry cancellation',
+  )
+  assert.match(
+    chatSrc,
+    /onUpdatePendingAutoSend\(targetKey, rec\.reqId, \(c\) => \(c\?\.reqId === rec\.reqId \? nextRec : \(c \?\? null\)\)\)\s*persistAutoSendRetryDraft\(rec\.text\)/,
+    'P1-3: retry scheduling must persist backup draft into DRAFT_STORE during retry wait',
+  )
+  assert.match(
+    chatSrc,
+    /if \(!outcome\.uncertain\) \{\s*restoreCanceledAutoSendDraft\(rec\.text\)/,
+    'R3-3: terminal non-uncertain failure must restore/merge draft via restoreCanceledAutoSendDraft',
   )
   assert.match(
     chatSrc,
     /clearAutoSendDraftIfMatched\(rec\.text\)\s*const accountAtDispatch = authGen\(\)/,
     'P1-3: claiming auto-send must clear backup draft so outcome.ok leaves draft clean',
   )
+  // Behavioral check: mergeResendDraft preserves both concurrent draft B and unsent prompt A without duplicating A
+  const rewindMod = await import(toDataUrl(transpile('../src/terminal/rewindFiles.ts')))
+  assert.equal(rewindMod.mergeResendDraft('user typed B', 'initial prompt A'), 'user typed B\ninitial prompt A')
+  assert.equal(rewindMod.mergeResendDraft('initial prompt A', 'initial prompt A'), 'initial prompt A')
 }
 
 // ============================================================================

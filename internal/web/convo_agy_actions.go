@@ -65,6 +65,7 @@ type agyDismissSurveyReq struct {
 	ClaudeSession string    `json:"claude_session"`
 	Session       string    `json:"session"`
 	SurveyDigest  string    `json:"survey_digest"`
+	Choice        string    `json:"choice,omitempty"`
 }
 
 type agyTrustReq struct {
@@ -417,9 +418,10 @@ func collectAgyRowStrings(v any, out *strings.Builder) {
 }
 
 // POST /api/sessions/{id}/conversation/agy-dismiss-survey
-// Explicitly dismisses Antigravity CLI's ProactiveFeedbackModel survey via the
-// asurvey:<16-hex> gate (sends ONLY a single '0' after foreground, double-read,
-// upward anti-quote, transcript anti-echo, and non-approval checks).
+// Explicitly submits a choice ("1" Good / "2" Fine / "3" Bad / "0" Skip;
+// empty defaults to "0") on Antigravity CLI's ProactiveFeedbackModel survey
+// via the asurvey:<16-hex> gate (after foreground, double-read, upward
+// anti-quote, transcript anti-echo, and non-approval checks).
 func (s *Server) apiConversationAgyDismissSurvey(w http.ResponseWriter, r *http.Request) {
 	sess, ok := s.runningSession(w, r)
 	if !ok {
@@ -444,6 +446,14 @@ func (s *Server) apiConversationAgyDismissSurvey(w http.ResponseWriter, r *http.
 	}
 	if req.PID <= 0 || int64(req.Start) <= 0 {
 		writeError(w, http.StatusBadRequest, "bad_request", "pid and start are required")
+		return
+	}
+	choice := strings.TrimSpace(req.Choice)
+	if choice == "" {
+		choice = "0"
+	}
+	if choice != "0" && choice != "1" && choice != "2" && choice != "3" {
+		writeError(w, http.StatusBadRequest, "bad_request", "choice must be 0, 1, 2, or 3")
 		return
 	}
 
@@ -543,7 +553,7 @@ func (s *Server) apiConversationAgyDismissSurvey(w http.ResponseWriter, r *http.
 		Start:     front.start,
 		SID:       sid,
 		LenSpec:   "keys",
-		Keys:      []string{"0"},
+		Keys:      []string{choice},
 		Read:      0,
 		MaxOut:    16 << 10,
 		Release:   ended.Done,
@@ -555,7 +565,7 @@ func (s *Server) apiConversationAgyDismissSurvey(w http.ResponseWriter, r *http.
 	switch {
 	case gerr == nil:
 		s.notePaneInput(sess.ID, req.Pane)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "choice": choice})
 	case errors.Is(gerr, gw.ErrUnknownResult):
 		writeCorraldUnknownResult(w)
 	case errors.Is(gerr, sshx.ErrBusy):

@@ -11,7 +11,8 @@ import type { TitleSource } from './tmuxRow'
 // virtualized viewport windowing.
 
 export const VIRTUAL_TREE_THRESHOLD = 100
-export const LONG_IDLE_AGE_MS = 30 * 60 * 1000 // 30m
+export const LONG_IDLE_AGE_MS = 6 * 60 * 60 * 1000 // 6h
+export const DORMANT_PROJECT_AGE_MS = 3 * 24 * 60 * 60 * 1000 // 72h (3 days)
 export const ACTIVE_DIR_PREVIEW_LIMIT = 8
 
 export type HostTreeFilter = 'all' | 'needs' | 'outcomes'
@@ -191,6 +192,7 @@ export interface BuildHostTreeOptions {
   expandedIdleGroups?: ReadonlySet<string>
   expandedChildIdleGroups?: ReadonlySet<string>
   longIdleAgeMs?: number
+  dormantProjectAgeMs?: number
   orderLatch?: HostTreeOrderLatch | null
 }
 
@@ -836,10 +838,28 @@ function buildHostProjectTreeInternal(
 
   // Basename-first directory labels within each host, falling back to
   // parent/base only when >= 2 directories on the same host collide.
+  const dormantProjectAgeMs = opts.dormantProjectAgeMs ?? DORMANT_PROJECT_AGE_MS
   for (const hb of sortedHosts) {
     const baseCounts = new Map<string, number>()
     for (const db of hb.dirs.values()) {
-      db.isDormant = db.active.length === 0 && db.idle.length > 0
+      const hasOnlyIdle = db.active.length === 0 && db.idle.length > 0
+      db.isDormant = hasOnlyIdle && (db.allActivityAt <= 0 || opts.nowMs - db.allActivityAt >= dormantProjectAgeMs)
+      if (!db.isDormant && hasOnlyIdle) {
+        let bestIdx = 0
+        for (let i = 1; i < db.idle.length; i++) {
+          const a = db.idle[i], b = db.idle[bestIdx]
+          const aEx = !!a.item.exited, bEx = !!b.item.exited
+          if (aEx !== bEx ? !aEx : a.activityAt !== b.activityAt ? a.activityAt > b.activityAt : a.createdAtMs !== b.createdAtMs ? a.createdAtMs > b.createdAtMs : compareKeyStrict(a.item.key, b.item.key) < 0) {
+            bestIdx = i
+          }
+        }
+        const [promoted] = db.idle.splice(bestIdx, 1)
+        db.active.push(promoted)
+        if (promoted.activityAt > db.activeActivityAt) db.activeActivityAt = promoted.activityAt
+        if (!(latch && latch.parentBucketByKey.get(promoted.item.key) === 'idle')) {
+          nextParentBucketByKey.set(promoted.item.key, 'active')
+        }
+      }
       const b = treeDirBaseName(db.dirPath).toLowerCase()
       baseCounts.set(b, (baseCounts.get(b) ?? 0) + 1)
     }

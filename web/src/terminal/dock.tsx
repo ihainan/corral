@@ -9,6 +9,7 @@ import { isDark, refreshChromeColor, usePrefs } from '../prefs'
 import { useToast } from '../components/ui'
 import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
 import { ChangesBody, useChanges, type ChangesActs, type ChangesAgainst, type ChangesReviewSend } from './changesView'
+import type { ConvoHunk } from './conversation'
 import { DockImagePreview } from './DockImagePreview'
 import { FilesBrowser, type GitFileStatus } from './FilesDialog'
 import { isRasterImagePath, isSvgPath } from './filePreviewMeta'
@@ -288,8 +289,8 @@ export function Dock({
         {tab === 'files' ? null : tab === 'info' ? (
           info ? (
             <div className="convo-tray-info">
-              <div className="scard">
-                <CardBody key={of + ' ' + ident} data={info.data} acts={info.acts} quota={info.quota} close={() => {}} />
+              <div className="scard is-docked">
+                <CardBody key={of + ' ' + ident} data={info.data} acts={info.acts} quota={info.quota} close={() => {}} docked />
               </div>
             </div>
           ) : null
@@ -327,32 +328,47 @@ export function Dock({
   )
 }
 
+function splitDiffLines(text: string): string[] {
+  if (!text) return []
+  const normalized = text.endsWith('\n') ? text.slice(0, -1) : text
+  return normalized.split('\n')
+}
+
+function formatCompactDiffPath(rawPath: string, root?: string): { name: string; dir: string } {
+  let rel = rawPath
+  const cleanRoot = (root ?? '').replace(/\/+$/, '')
+  if (cleanRoot && rel.startsWith(cleanRoot + '/')) {
+    rel = rel.slice(cleanRoot.length + 1)
+  }
+  const slash = rel.lastIndexOf('/')
+  if (slash < 0) return { name: rel, dir: '' }
+  const name = rel.slice(slash + 1)
+  const rawDir = rel.slice(0, slash)
+  if (!rawDir) return { name, dir: rel.startsWith('/') ? '/' : '' }
+  const parts = rawDir.split('/').filter(Boolean)
+  if (rawDir.startsWith('/') && parts.length > 2) {
+    return { name, dir: '…/' + parts.slice(-2).join('/') }
+  }
+  if (!rawDir.startsWith('/') && parts.length > 3) {
+    return { name, dir: '…/' + parts.slice(-2).join('/') }
+  }
+  return { name, dir: rawDir }
+}
+
 function TurnToolDiffBlock({ tl }: { tl: TurnDiffToolEdit }) {
   if (tl.same) return <div className="convo-hunk-gap">{t('convo.noChange')}</div>
   if (tl.patch?.length) return <Hunks hunks={tl.patch} cut={tl.patch_cut} className="is-whole" />
   if (tl.deleted) return <div className="convo-hunk-gap">{t('convo.deletedNoLines')}</div>
   if (tl.patch_cut) return <div className="convo-hunk-gap">{t('convo.patchCut')}</div>
-  const oldLines = (tl.old ?? '').split('\n')
-  const newLines = (tl.new ?? '').split('\n')
   if (!tl.old && !tl.new) return <div className="convo-hunk-gap">{t('gch.noLines')}</div>
-  return (
-    <div className="convo-hunks is-whole">
-      {tl.old &&
-        oldLines.map((line, i) => (
-          <div key={'d' + i} className="convo-diff-line is-del">
-            <span className="convo-diff-sig">−</span>
-            <span className="convo-diff-code">{line}</span>
-          </div>
-        ))}
-      {tl.new &&
-        newLines.map((line, i) => (
-          <div key={'a' + i} className="convo-diff-line is-add">
-            <span className="convo-diff-sig">+</span>
-            <span className="convo-diff-code">{line}</span>
-          </div>
-        ))}
-    </div>
-  )
+  const oldLines = splitDiffLines(tl.old ?? '')
+  const newLines = splitDiffLines(tl.new ?? '')
+  const syntheticHunk: ConvoHunk = {
+    old_start: oldLines.length ? 1 : 0,
+    new_start: newLines.length ? 1 : 0,
+    lines: [...oldLines.map((line) => '-' + line), ...newLines.map((line) => '+' + line)],
+  }
+  return <Hunks hunks={[syntheticHunk]} cut={tl.patch_cut} className="is-whole" />
 }
 
 // The Changes tab: genuine 3-scope diff (本轮改动 turn | 工作区 work | 对比 base).
@@ -524,7 +540,7 @@ function DockChanges({
             <>
               {turnEdits.files.map((f) => {
                 const isOpen = turnOpen[f.path] ?? (turnEdits.files.length <= 5)
-                const slash = f.path.lastIndexOf('/')
+                const { name, dir } = formatCompactDiffPath(f.path, c.read?.root)
                 return (
                   <section
                     key={f.path}
@@ -541,9 +557,9 @@ function DockChanges({
                       >
                         <ChevronRight size={14} className="gch-chev" aria-hidden="true" />
                         <span className={'gch-st ' + (f.deleted ? 'is-D' : 'is-M')}>{f.deleted ? 'D' : 'M'}</span>
-                        <span className="gch-path">
-                          {slash >= 0 && <span className="gch-dir">{f.path.slice(0, slash + 1)}</span>}
-                          <span className="gch-name">{f.path.slice(slash + 1)}</span>
+                        <span className="gch-path is-name-first">
+                          <span className="gch-name">{name}</span>
+                          {dir && <span className="gch-dir">{dir}</span>}
                         </span>
                         <span className="gch-counts">
                           <span className="gch-add">+{f.add}</span>{' '}

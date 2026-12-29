@@ -994,11 +994,24 @@ export function ChangesBody({
                   <button type="button" className="gch-file-btn" aria-expanded={open} onClick={() => put(setFolded, f.path, open)} title={f.from ? f.from + ' → ' + f.path : f.path}>
                     <ChevronRight size={14} className="gch-chev" aria-hidden="true" />
                     <span className={'gch-st is-' + f.status} title={t(stKey)}>{STATUS.has(f.status) ? f.status : 'M'}</span>
-                    <span className="gch-path">
-                      {slash >= 0 && <span className="gch-dir">{f.path.slice(0, slash + 1)}</span>}
-                      <span className="gch-name">{f.path.slice(slash + 1)}</span>
-                      {f.from && <span className="gch-from">{t('gch.renamed', { from: f.from })}</span>}
-                    </span>
+                    {className && /\bis-docked\b/.test(className) ? (() => {
+                      const rawDir = slash >= 0 ? f.path.slice(0, slash) : ''
+                      const parts = rawDir.split('/').filter(Boolean)
+                      const shortDirLabel = parts.length > 3 ? '…/' + parts.slice(-2).join('/') : rawDir
+                      return (
+                        <span className="gch-path is-name-first">
+                          <span className="gch-name">{f.path.slice(slash + 1)}</span>
+                          {shortDirLabel && <span className="gch-dir">{shortDirLabel}</span>}
+                          {f.from && <span className="gch-from">{t('gch.renamed', { from: f.from })}</span>}
+                        </span>
+                      )
+                    })() : (
+                      <span className="gch-path">
+                        {slash >= 0 && <span className="gch-dir">{f.path.slice(0, slash + 1)}</span>}
+                        <span className="gch-name">{f.path.slice(slash + 1)}</span>
+                        {f.from && <span className="gch-from">{t('gch.renamed', { from: f.from })}</span>}
+                      </span>
+                    )}
                     {fileComments.length > 0 && (
                       <span className="gch-file-cmts" title={t('gch.review.fileCount', { n: fileComments.length })}>
                         <MessageSquare size={12} aria-hidden="true" />

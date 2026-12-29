@@ -632,9 +632,9 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   }
 
   const who = live?.who || t('panel.whoTerminal')
-  // (The keys as buttons: on a touch screen, and by a live screen everywhere — an
-  // approval answered without the screen focused, nor its keys learnt.)
-  const keyBar = isCoarse() || !!live
+  // (The keys as buttons: on a touch screen, and by an inline live screen — never
+  // on a desktop fine-pointer Right Dock bare terminal where a physical keyboard is used.)
+  const keyBar = isCoarse() || (!!live && !live.bare)
   const keyStatus = (
     <span className={'convo-panelwin-stat' + (keySaid?.bad ? ' is-bad' : '')} role="status">
       {keySaid?.text ?? ''}
@@ -761,8 +761,10 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
           onPress={(k) => send(k)}
           status={keyStatus}
         />
-      ) : (
+      ) : keySaid?.text ? (
         <p className="convo-panelwin-note convo-panelwin-statline">{keyStatus}</p>
+      ) : (
+        <span className="sr-only" role="status" />
       )}
     </div>
   )

@@ -111,7 +111,7 @@ func TestPaneSendAgySurveyTrustStrictStopAndSubagentGuard(t *testing.T) {
 		t.Fatal("expected idleBox digest")
 	}
 
-	t.Run("asurvey_explicit_0_only_and_rejects_ratings_or_quotes", func(t *testing.T) {
+	t.Run("asurvey_explicit_choices_and_rejects_invalid_or_quotes", func(t *testing.T) {
 		surveyWithCancel := strings.Join([]string{
 			"Run (gh pr merge 214) (ctrl+o to expand)",
 			"",
@@ -122,38 +122,42 @@ func TestPaneSendAgySurveyTrustStrictStopAndSubagentGuard(t *testing.T) {
 		}, "\n")
 		dig := agyScreenDigest16([]byte(surveyWithCancel))
 
-		// Reject rating keys '1'/'2'/'3' with exit 4 and 0 keys sent.
-		for _, badKey := range []string{"1", "2", "3"} {
+		// Reject invalid keys and multi-key payloads with exit 4 and 0 keys sent.
+		for _, badKeys := range [][]string{{"4"}, {"9"}, {"y"}, {"Enter"}, {""}, {"0", "0"}, {}} {
 			setState(surveyWithCancel, nil)
-			res := send("asurvey:"+dig, "keys", []string{badKey}, "")
+			res := send("asurvey:"+dig, "keys", badKeys, "")
 			sk, st := getSent()
 			if res.Exit != 4 || len(st) != 0 || len(sk) != 0 {
-				t.Fatalf("asurvey key=%q: got res=%+v text=%v keys=%v, want exit 4 + 0 keys", badKey, res, st, sk)
+				t.Fatalf("asurvey keys=%q: got res=%+v text=%v keys=%v, want exit 4 + 0 keys", badKeys, res, st, sk)
 			}
 		}
 
-		// Valid '0' dismisses survey and polls until screen clears.
-		setState(surveyWithCancel, func() { curScreen = idleBox })
-		res := send("asurvey:"+dig, "keys", []string{"0"}, "")
-		_, st := getSent()
-		if res.Exit != 0 || len(st) != 1 || st[0] != "0" {
-			t.Fatalf("asurvey valid 0: got res=%+v text=%v, want exit 0 + '0'", res, st)
+		// Valid choices '0', '1', '2', '3' submit that exact choice and poll until screen clears.
+		for _, choice := range []string{"0", "1", "2", "3"} {
+			setState(surveyWithCancel, func() { curScreen = idleBox })
+			res := send("asurvey:"+dig, "keys", []string{choice}, "")
+			sk, st := getSent()
+			if res.Exit != 0 || len(sk) != 0 || len(st) != 1 || st[0] != choice {
+				t.Fatalf("asurvey valid %q: got res=%+v text=%v keys=%v, want exit 0 + %q", choice, res, st, sk, choice)
+			}
 		}
 
-		// Assistant-quoted survey MUST be refused with 0 keys.
+		// Assistant-quoted survey MUST be refused with 0 keys (for both Skip and ratings).
 		quoted := "● Example:\n  How's the CLI experience so far? Help us improve:\n  [1] Good  [2] Fine  [3] Bad  [0] Skip\n\n? for shortcuts\n"
 		qDig := agyScreenDigest16([]byte(quoted))
-		setState(quoted, nil)
-		resQ := send("asurvey:"+qDig, "keys", []string{"0"}, "")
-		sk, st := getSent()
-		if resQ.Exit == 0 || len(st) != 0 || len(sk) != 0 {
-			t.Fatalf("asurvey on assistant quote must refuse with 0 keys: res=%+v text=%v keys=%v", resQ, st, sk)
+		for _, choice := range []string{"0", "1"} {
+			setState(quoted, nil)
+			resQ := send("asurvey:"+qDig, "keys", []string{choice}, "")
+			sk, st := getSent()
+			if resQ.Exit == 0 || len(st) != 0 || len(sk) != 0 {
+				t.Fatalf("asurvey choice=%q on assistant quote must refuse with 0 keys: res=%+v text=%v keys=%v", choice, resQ, st, sk)
+			}
 		}
 
 		// Wrong digest MUST refuse with 0 keys.
 		setState(surveyWithCancel, nil)
-		resBad := send("asurvey:0000000000000000", "keys", []string{"0"}, "")
-		_, st = getSent()
+		resBad := send("asurvey:0000000000000000", "keys", []string{"1"}, "")
+		_, st := getSent()
 		if resBad.Exit != 10 || len(st) != 0 {
 			t.Fatalf("asurvey wrong digest: res=%+v text=%v, want exit 10 + 0 keys", resBad, st)
 		}
@@ -358,6 +362,7 @@ func TestPaneSendAgySurveyTrustStrictStopAndSubagentGuard(t *testing.T) {
 			keys []string
 		}{
 			{"asurvey:" + sDig, []string{"0"}},
+			{"asurvey:" + sDig, []string{"1"}},
 			{"look:" + lDig, []string{"1"}},
 			{"astop", []string{"esc"}},
 		} {

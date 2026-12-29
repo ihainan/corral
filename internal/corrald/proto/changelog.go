@@ -28,9 +28,11 @@ var defaultChangelog = []ChangelogEntry{
 		Version: "2026-12-29",
 		Zh: []string{
 			"在持续观测模式下读取 JSONL 会话日志的最后一条记录时间，避免 Claude Code 定期刷新空闲日志文件时间戳时将历史闲置会话误标为刚活跃。",
+			"支持在 Antigravity 体验评价卡片中直接提交「好 / 一般 / 差 / 跳过」四个选项，而不仅限于跳过。",
 		},
 		En: []string{
 			"Read the last record timestamp of JSONL session logs during continuous watch scans so periodic idle file timestamp touches by Claude Code no longer mark old idle sessions as newly active.",
+			"Support submitting all four Antigravity experience feedback choices (Good, Fine, Bad, and Skip) directly from the feedback card instead of skip-only.",
 		},
 	},
 	{

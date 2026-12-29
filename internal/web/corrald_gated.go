@@ -1483,8 +1483,13 @@ func corraldSupportsGate(cl *gw.Client, req gatedReq, lenSpec string, isCallGate
 		if strings.HasPrefix(req.Gate, "asendnow:") && !hello.HasFeature(proto.FeatureAgySurveyGateV1) {
 			return false, true
 		}
-		if strings.HasPrefix(req.Gate, "asurvey:") && !hello.HasFeature(proto.FeatureAgySurveyGateV1) {
-			return false, true
+		if strings.HasPrefix(req.Gate, "asurvey:") {
+			if !hello.HasFeature(proto.FeatureAgySurveyGateV1) {
+				return false, true
+			}
+			if (len(req.Keys) != 1 || req.Keys[0] != "0") && !hello.HasFeature(proto.FeatureAgySurveyChoiceV2) {
+				return false, true
+			}
 		}
 		if strings.HasPrefix(req.Gate, "atrust:") && !hello.HasFeature(proto.FeatureAgyTrustGateV1) {
 			return false, true

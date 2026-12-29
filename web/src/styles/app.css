@@ -489,9 +489,9 @@ html.has-corrald-banner .wb-rail { padding-top: 0; }
 .wb-quota.is-stale { opacity: 0.6; }
 .wb-quota-win.is-warn { color: var(--wb-warn, var(--warn)); }
 .wb-quota-win.is-danger { color: var(--wb-danger, var(--danger)); font-weight: 500; }
-.wb-quota.is-warn .wb-quota-win-quiet { color: var(--wb-warn, var(--warn)); }
-.wb-quota.is-danger .wb-quota-win-quiet { color: var(--wb-danger, var(--danger)); font-weight: 500; }
 .wb-quota-win-quiet { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.wb-quota-win-quiet.is-warn { color: var(--wb-warn, var(--warn)); }
+.wb-quota-win-quiet.is-danger { color: var(--wb-danger, var(--danger)); font-weight: 500; }
 .wb-quota-overview { gap: 6px; }
 .wb-quota-ov-item { display: inline-flex; align-items: center; gap: 4px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .wb-quota-ov-item.is-warn { color: var(--wb-warn, var(--warn)); }
@@ -2913,6 +2913,24 @@ details.adv > .form { margin-top: 16px; }
 .scard-proc-cmd { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); color: var(--fg-2); }
 .scard-inspect-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 2px; }
 .scard-inspect-acts .btn { gap: 6px; }
+
+/* Compact desktop inspector mode inside the Right Dock Info tab */
+.scard.is-docked .scard-sec { gap: 2px; padding: 6px 0; }
+.scard.is-docked .scard-head { margin: 0 8px 4px; font-size: var(--fs-note); line-height: var(--lh-note); }
+.scard.is-docked .scard-row { gap: 8px; padding: 4px 8px; min-height: 28px; align-items: center; }
+.scard.is-docked .scard-ic { margin-top: 0; }
+.scard.is-docked .scard-main { font-size: var(--fs-sub); line-height: var(--lh-sub); }
+.scard.is-docked .scard-sub { font-size: var(--fs-note); line-height: var(--lh-note); }
+.scard.is-docked .scard-note { padding: 4px 8px; font-size: var(--fs-note); line-height: var(--lh-note); }
+.scard.is-docked .scard-kv { padding: 4px 8px; min-height: 28px; align-items: center; gap: 2px 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
+.scard.is-docked .scard-file { padding: 4px 8px; min-height: 28px; align-items: center; gap: 8px; }
+.scard.is-docked .scard-file-name { font-size: var(--fs-note); line-height: var(--lh-note); }
+.scard.is-docked .scard-id-row { padding: 4px 8px; min-height: 28px; gap: 6px; font-size: var(--fs-note); line-height: var(--lh-note); }
+.scard.is-docked .scard-id-val { font-size: var(--fs-note); line-height: var(--lh-note); }
+.scard.is-docked .scard-wt-copy { min-height: 24px; padding: 2px 8px; font-size: var(--fs-note); line-height: var(--lh-note); }
+.scard.is-docked .scard-toggle { padding: 4px 8px; min-height: 28px; gap: 6px; font-size: var(--fs-note); line-height: var(--lh-note); }
+.scard.is-docked .scard-asks { padding: 8px 8px 2px; gap: 6px; }
+.scard.is-docked .scard-quota { padding: 6px 8px; font-size: var(--fs-note); line-height: var(--lh-note); }
 
 /* Thinking translation configuration modal & live Chat Mode preview */
 .tr-dialog-form { display: flex; flex-direction: column; flex: 1; min-height: 0; }
