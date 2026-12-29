@@ -378,7 +378,7 @@ const NOW = 1_750_000_000_000
       title: 'Old Cleanup',
       titleSource: 'session',
       status: 'idle',
-      since: Math.floor((NOW - 2 * 3600_000) / 1000),
+      since: Math.floor((NOW - 8 * 3600_000) / 1000),
       createdAt: 3600,
     }),
   ]
@@ -402,7 +402,7 @@ const NOW = 1_750_000_000_000
   assert.equal(byKey.get('short-tech')?.inlineDetail, 'UI · PR · Go · V2')
 
   // Unix seconds old idle row folds into idle_group!
-  assert.equal(byKey.has('sec-idle'), false, 'unix-seconds idle row >30m must fold into idle_group')
+  assert.equal(byKey.has('sec-idle'), false, 'unix-seconds idle row >6h must fold into idle_group')
   const aiIdleGroup = built.nodes.find((n) => n.kind === 'idle_group' && n.dirPath === '/home/dev/Projects/AI')
   assert.ok(aiIdleGroup && aiIdleGroup.count === 1)
 }

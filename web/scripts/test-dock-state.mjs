@@ -60,4 +60,24 @@ assert.match(convoSrc, /onClose=\{requestCloseDock\}/)
 assert.match(convoSrc, /onUploadingChange=\{setDockUploads\}/)
 assert.match(convoSrc, /title=\{t\('files\.leaveTitle'\)\}/)
 
+// 6. R4 P1-2 + P2-3: docked diff .no-lineno keeps 2-column grid (never overridden to 3 columns)
+//    and TurnToolDiffBlock synthetic hunks use old_start: 0, new_start: 0 (no fabricated line numbers).
+const termCss = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
+const dockSrc = readFileSync(fileURLToPath(new URL('../src/terminal/dock.tsx', import.meta.url)), 'utf8')
+assert.match(
+  termCss,
+  /\.convo-tray \.convo-hunk-line:not\(\.no-lineno\)\s*\{\s*grid-template-columns:\s*2\.8em 1\.3em minmax\(0, 1fr\);/,
+  'docked 3-column hunk rule must exclude .no-lineno so 2-column diffs keep full text width',
+)
+assert.doesNotMatch(
+  termCss,
+  /\.convo-tray \.convo-hunk-line\s*\{/,
+  'must not override .convo-hunk-line.no-lineno with a 3-column grid inside .convo-tray',
+)
+assert.match(
+  dockSrc,
+  /const syntheticHunk: ConvoHunk = \{\s*old_start:\s*0,\s*new_start:\s*0,/,
+  'TurnToolDiffBlock synthetic hunk must set old_start: 0, new_start: 0 instead of fabricating line 1',
+)
+
 console.log('dock state tests: ok')

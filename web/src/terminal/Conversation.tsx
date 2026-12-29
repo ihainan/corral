@@ -816,6 +816,7 @@ export function ConversationView({
   reviving,
   dictationActive,
   workerAutoCloseBanner,
+  statusSlotActive,
 }: {
   convo: Convo
   agent: ConvoAgent | null
@@ -899,6 +900,7 @@ export function ConversationView({
   reviving?: boolean
   dictationActive?: boolean
   workerAutoCloseBanner?: ReactNode
+  statusSlotActive?: boolean
 }) {
   const kActive = keysActive ?? active
   const { working, waits } = resolveWorkRunningState(agent?.status, Boolean(awaitingApproval))
@@ -911,6 +913,7 @@ export function ConversationView({
   const isPhone = usePhoneScreen()
   const [wbSlot, setWbSlot] = useState<Element | null>(null)
   const [wbSideSlot, setWbSideSlot] = useState<Element | null>(null)
+  const slotDisconnected = Boolean(wbSlot && !wbSlot.isConnected)
   useLayoutEffect(() => {
     const page = root.current?.closest('.term-root')
     const on = !!page?.classList.contains('wb-on')
@@ -918,7 +921,7 @@ export function ConversationView({
     const sideSlot = on && side && !externalSide ? page!.querySelector('.wb-side-slot') : null
     setWbSlot((was) => (was === slot ? was : slot))
     setWbSideSlot((was) => (was === sideSlot ? was : sideSlot))
-  }, [wbWide, Boolean(side), Boolean(externalSide), active])
+  }, [wbWide, Boolean(side), Boolean(externalSide), active, statusSlotActive, slotDisconnected])
   const inWb = wbWide && !!wbSlot
   const wbWideNow = useRef(wbWide)
   wbWideNow.current = wbWide

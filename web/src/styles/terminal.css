@@ -2704,7 +2704,7 @@ button.gch-ut:hover { background: var(--term-hover); }
 .gch.is-docked .gch-file-head { top: -6px; min-height: 28px; } /* (its padding above, as .gch's 12 in the dialog) */
 .gch.is-docked .gch-file-btn { padding: 4px 8px; gap: 6px; font-size: var(--fs-note); line-height: var(--lh-note); }
 .gch.is-docked .gch-file .convo-hunks { font-size: var(--fs-note); line-height: var(--lh-note); border-left: 0; border-right: 0; border-bottom: 0; border-radius: 0; }
-.convo-tray .convo-hunk-line { grid-template-columns: 2.8em 1.3em minmax(0, 1fr); }
+.convo-tray .convo-hunk-line:not(.no-lineno) { grid-template-columns: 2.8em 1.3em minmax(0, 1fr); }
 .convo-tray .convo-hunk-no { padding-right: 6px; margin-right: 4px; border-right: 1px solid var(--term-line); }
 .convo-tray .convo-hunk-sign { text-align: center; }
 /* (Expanded: over the whole of the thread's column.) */

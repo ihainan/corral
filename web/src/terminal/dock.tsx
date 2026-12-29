@@ -364,8 +364,8 @@ function TurnToolDiffBlock({ tl }: { tl: TurnDiffToolEdit }) {
   const oldLines = splitDiffLines(tl.old ?? '')
   const newLines = splitDiffLines(tl.new ?? '')
   const syntheticHunk: ConvoHunk = {
-    old_start: oldLines.length ? 1 : 0,
-    new_start: newLines.length ? 1 : 0,
+    old_start: 0,
+    new_start: 0,
     lines: [...oldLines.map((line) => '-' + line), ...newLines.map((line) => '+' + line)],
   }
   return <Hunks hunks={[syntheticHunk]} cut={tl.patch_cut} className="is-whole" />

@@ -9037,73 +9037,47 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
         if (alive.current && authGen() === startAccount && bindKeyNow.current === startBind) setDraftActionBusy('')
       })
   }
+  const settleAgyBlocker = (startBind: string, stillHere: () => boolean, quickCheckMs?: number) => {
+    if (!stillHere()) return
+    dismissedLiveRef.current.delete(startBind)
+    setBlocker((prev) => (prev && prev.bind === startBind ? null : prev))
+    setSendErr((prev) => (prev && prev.bind === startBind ? null : prev))
+    convo.refresh()
+    readSessionsNow()
+    checkBlockerNow.current?.()
+    if (quickCheckMs) setTimeout(() => { if (stillHere()) checkBlockerNow.current?.() }, quickCheckMs)
+    setTimeout(() => {
+      if (!stillHere()) return
+      convo.refresh()
+      readSessionsNow()
+      checkBlockerNow.current?.()
+    }, 450)
+  }
   const dismissAgySurvey = async (choice: AgySurveyChoice = '0') => {
-    const b = convo.bind
     const curBlocker = activeBlockerNow.current
-    if (!b || !curBlocker || !curBlocker.surveyDigest) return
-    const startBind = bindKey
-    const startAccount = authGen()
-    const stillHere = () => mountedVisible.current && alive.current && authGen() === startAccount && bindKeyNow.current === startBind
+    if (!convo.bind || !curBlocker?.surveyDigest) return
+    const startBind = bindKey, startAccount = authGen()
     onInteract?.()
     await api<{ ok?: boolean }>(
       'POST',
       `/api/sessions/${sid}/conversation/agy-dismiss-survey`,
-      { ...pressBody(), survey_digest: curBlocker.surveyDigest, choice },
+      { ...pressBody(), survey_digest: curBlocker.surveyDigest, ...(choice && choice !== '0' ? { choice } : {}) },
       { timeoutMs: PRESS_MS },
     )
-    if (!stillHere()) return
-    dismissedLiveRef.current.delete(startBind)
-    setBlocker((prev) => (prev && prev.bind === startBind ? null : prev))
-    setSendErr((prev) => (prev && prev.bind === startBind ? null : prev))
-    convo.refresh()
-    readSessionsNow()
-    checkBlockerNow.current?.()
-    setTimeout(() => {
-      if (stillHere()) {
-        checkBlockerNow.current?.()
-      }
-    }, 150)
-    setTimeout(() => {
-      if (stillHere()) {
-        convo.refresh()
-        readSessionsNow()
-        checkBlockerNow.current?.()
-      }
-    }, 450)
+    settleAgyBlocker(startBind, () => mountedVisible.current && alive.current && authGen() === startAccount && bindKeyNow.current === startBind, 150)
   }
   const submitAgyTrust = async (action: 'trust' | 'exit') => {
-    const b = convo.bind
     const curBlocker = activeBlockerNow.current
-    if (!b || !curBlocker || !curBlocker.workspacePath || !curBlocker.trustDigest) return
-    const startBind = bindKey
-    const startAccount = authGen()
-    const stillHere = () => mountedVisible.current && alive.current && authGen() === startAccount && bindKeyNow.current === startBind
+    if (!convo.bind || !curBlocker?.workspacePath || !curBlocker.trustDigest) return
+    const startBind = bindKey, startAccount = authGen()
     onInteract?.()
     await api<{ ok?: boolean; action?: 'trust' | 'exit' }>(
       'POST',
       `/api/sessions/${sid}/conversation/agy-trust`,
-      {
-        ...pressBody(),
-        workspace_path: curBlocker.workspacePath,
-        trust_digest: curBlocker.trustDigest,
-        action,
-      },
+      { ...pressBody(), workspace_path: curBlocker.workspacePath, trust_digest: curBlocker.trustDigest, action },
       { timeoutMs: PRESS_MS },
     )
-    if (!stillHere()) return
-    dismissedLiveRef.current.delete(startBind)
-    setBlocker((prev) => (prev && prev.bind === startBind ? null : prev))
-    setSendErr((prev) => (prev && prev.bind === startBind ? null : prev))
-    convo.refresh()
-    readSessionsNow()
-    checkBlockerNow.current?.()
-    setTimeout(() => {
-      if (stillHere()) {
-        convo.refresh()
-        readSessionsNow()
-        checkBlockerNow.current?.()
-      }
-    }, 450)
+    settleAgyBlocker(startBind, () => mountedVisible.current && alive.current && authGen() === startAccount && bindKeyNow.current === startBind)
   }
   useEffect(() => {
     if (shouldClearLiveTerminal({ waits, panelOpen })) {
@@ -9836,6 +9810,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
       })
 
     let didInitialRebind = false
+    let reboundSession = ''
     const attemptSend = (b: ConvoBind, sentBind: string, autoContinued: boolean): Promise<ConversationSendOutcome> =>
       postConversationSend({
         sessionId: sid,
@@ -10028,6 +10003,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
                 afterTs: nextLast?.ts,
               })
               didInitialRebind = true
+              reboundSession = rebound.bind.session
               return attemptSend(rebound.bind, nextBindKey, true)
             }
             drop()
@@ -10125,7 +10101,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
         })
 
     return attemptSend(b, sentBind, !!opts?._autoContinued || (!!opts?.requireInitialSession && b.session !== NO_SESSION))
-      .then((res) => (!res.ok && didInitialRebind ? { ...res, initialRebound: true } : res))
+      .then((res) => (!res.ok && didInitialRebind ? { ...res, initialRebound: true, reboundSession } : res))
       .finally(() => {
       setSending(false)
       // (Back to the box only from it, and only if the focus went nowhere meanwhile.)
@@ -10207,8 +10183,9 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
     if (!pendingAutoSend || pendingAutoSend.inFlight || !onUpdatePendingAutoSend) return
     if (autoSendClaimedReqRef.current === `${pendingAutoSend.reqId}:${pendingAutoSend.attempts}`) return
     const rec = pendingAutoSend
+    const clearRec = (k: string) => onUpdatePendingAutoSend(k, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
     if (!isPendingAutoSendActive(rec)) {
-      onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
+      clearRec(cur.key)
       if (!autoSendEntriesContain(convo.entries, rec.text)) {
         restoreCanceledAutoSendDraft(rec.text)
       }
@@ -10223,6 +10200,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
       return
     }
     const curBind = convo.bind
+    const realSid = curBind?.session && curBind.session !== NO_SESSION ? curBind.session : undefined
     if (curBind && curBind.pid > 0) {
       if (rec.pinnedPid !== undefined && !matchesPinnedAutoSendBind(rec, curBind)) {
         onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
@@ -10232,7 +10210,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
       if (rec.pinnedPid === undefined && (!bound || blocked || waits || activeBlocker || panelOpen || sending)) {
         onUpdatePendingAutoSend(cur.key, rec.reqId, (c) =>
           c?.reqId === rec.reqId && c.pinnedPid === undefined
-            ? { ...c, pinnedPid: curBind.pid, pinnedStart: curBind.start, pinnedAgent: curBind.agent }
+            ? { ...c, pinnedPid: curBind.pid, pinnedStart: curBind.start, pinnedAgent: curBind.agent, ...(realSid ? { pinnedSession: realSid } : {}) }
             : (c ?? null),
         )
         return
@@ -10240,7 +10218,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
     }
     if (!bound || !curBind || blocked || waits || activeBlocker || panelOpen || sending) return
     if (convo.entries.length > 0) {
-      onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
+      clearRec(cur.key)
       if (autoSendEntriesContain(convo.entries, rec.text)) {
         clearAutoSendDraftIfMatched(rec.text)
       } else {
@@ -10255,6 +10233,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
       pinnedPid: rec.pinnedPid ?? curBind.pid,
       pinnedStart: rec.pinnedStart ?? curBind.start,
       pinnedAgent: rec.pinnedAgent ?? curBind.agent,
+      pinnedSession: rec.pinnedSession ?? realSid,
     }
     autoSendClaimedReqRef.current = `${rec.reqId}:${rec.attempts}`
     onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => (c?.reqId === rec.reqId ? claimedRec : (c ?? null)))
@@ -10268,12 +10247,8 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
       silentTransientStartup: true,
       requireInitialSession: !!claimedRec.requireInitialSession && curBind.session !== NO_SESSION,
     }).then((outcome) => {
-      if (authGen() !== accountAtDispatch) {
-        onUpdatePendingAutoSend(targetKey, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
-        return
-      }
-      if (outcome.ok) {
-        onUpdatePendingAutoSend(targetKey, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
+      if (authGen() !== accountAtDispatch || outcome.ok) {
+        clearRec(targetKey)
         return
       }
       if (
@@ -10288,6 +10263,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
           ...claimedRec,
           inFlight: false,
           nextAttemptAt: Date.now() + AUTO_SEND_RETRY_DELAY_MS,
+          ...(outcome.reboundSession && !claimedRec.pinnedSession ? { pinnedSession: outcome.reboundSession } : {}),
           ...(claimedRec.requireInitialSession || outcome.initialRebound || outcome.errorCode === 'initial_session_rebind'
             ? { requireInitialSession: true }
             : {}),
@@ -10296,7 +10272,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
         persistAutoSendRetryDraft(rec.text)
         return
       }
-      onUpdatePendingAutoSend(targetKey, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
+      clearRec(targetKey)
       if (!outcome.uncertain) {
         restoreCanceledAutoSendDraft(rec.text)
         if (alive.current && isTransientAutoSendStartupError(outcome.errorCode) && outcome.error) {
@@ -11735,6 +11711,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
     >
     {dragOver && <div className="term-drop">{t('term.dropHint')}</div>}
     <ConversationView
+      statusSlotActive={statusBarHostId !== undefined}
       onHostHistory={canHostHistory ? () => setHostHistory(true) : undefined}
       openRunsRequest={openRunsReq}
       convo={shownConvo}

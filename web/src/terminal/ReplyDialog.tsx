@@ -899,6 +899,10 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
         void load()
       })
   }
+  const refreshDialog = () => {
+    readSessionsNow()
+    void load()
+  }
   return (
     <Dialog title={t('reply.title', { agent: title })} onClose={onClose} className="reply-dialog" icon={<MessageCircleReply size={18} />} dialogProps={{ 'aria-busy': busy }}>
       {agent.title && <p className="hint reply-sub">{agent.title}</p>}
@@ -906,15 +910,12 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
         <AgyProactiveFeedbackCard
           surveyDigest={screen.survey_digest}
           onSubmitChoice={async (choice) => {
-            await target.agyDismissSurvey?.({ survey_digest: screen.survey_digest!, choice, ...screenProc(screen) })
+            await target.agyDismissSurvey?.({ survey_digest: screen.survey_digest!, ...(choice && choice !== '0' ? { choice } : {}), ...screenProc(screen) })
             readSessionsNow()
             await load()
           }}
           onOpenTerminal={openTerminal}
-          onRefresh={() => {
-            readSessionsNow()
-            void load()
-          }}
+          onRefresh={refreshDialog}
           inDialog
         />
       ) : agyWorkspaceTrustReady && screen?.workspace_path && screen?.trust_digest ? (
@@ -928,10 +929,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
             onClose()
           }}
           onOpenTerminal={openTerminal}
-          onRefresh={() => {
-            readSessionsNow()
-            void load()
-          }}
+          onRefresh={refreshDialog}
           inDialog
         />
       ) : startupUpdateReady && screen?.update_digest ? (
@@ -945,10 +943,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
             onClose()
           }}
           onOpenTerminal={openTerminal}
-          onRefresh={() => {
-            readSessionsNow()
-            void load()
-          }}
+          onRefresh={refreshDialog}
           inDialog
         />
       ) : readonlyApproval ? (
@@ -2426,13 +2421,18 @@ export function InlineReply({
     }
     return <ApprovalStatusRow text={t('convo.answeredHere')} />
   }
+  const refreshInline = () => {
+    onRefreshStatus?.()
+    onRefreshConvo?.()
+    void load()
+  }
   if (agyProactiveSurvey && screen?.survey_digest) {
     return (
       <AgyProactiveFeedbackCard
         surveyDigest={screen.survey_digest}
         onSubmitChoice={async (choice) => {
           act?.()
-          await target.agyDismissSurvey?.({ survey_digest: screen.survey_digest!, choice, ...screenProc(screen) })
+          await target.agyDismissSurvey?.({ survey_digest: screen.survey_digest!, ...(choice && choice !== '0' ? { choice } : {}), ...screenProc(screen) })
           onRefreshStatus?.()
           onRefreshConvo?.()
           await load()
@@ -2442,11 +2442,7 @@ export function InlineReply({
           }, 350)
         }}
         onOpenTerminal={showTerminal}
-        onRefresh={() => {
-          onRefreshStatus?.()
-          onRefreshConvo?.()
-          void load()
-        }}
+        onRefresh={refreshInline}
         fresh={fresh}
       />
     )
@@ -2466,11 +2462,7 @@ export function InlineReply({
           void load()
         }}
         onOpenTerminal={showTerminal}
-        onRefresh={() => {
-          onRefreshStatus?.()
-          onRefreshConvo?.()
-          void load()
-        }}
+        onRefresh={refreshInline}
         fresh={fresh}
       />
     )
@@ -2490,11 +2482,7 @@ export function InlineReply({
           void load()
         }}
         onOpenTerminal={showTerminal}
-        onRefresh={() => {
-          onRefreshStatus?.()
-          onRefreshConvo?.()
-          void load()
-        }}
+        onRefresh={refreshInline}
         fresh={fresh}
       />
     )

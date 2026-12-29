@@ -383,6 +383,7 @@ export interface PendingAutoSendRecord {
   pinnedPid?: number
   pinnedStart?: number
   pinnedAgent?: string
+  pinnedSession?: string
   requireInitialSession?: boolean
 }
 
@@ -416,13 +417,14 @@ const AUTO_SEND_BLOCKER_CODES = new Set([
 
 export function matchesPinnedAutoSendBind(
   rec: PendingAutoSendRecord,
-  bind: { pid: number; start: number; agent?: string },
+  bind: { pid: number; start: number; agent?: string; session?: string },
 ): boolean {
   if (rec.pinnedPid === undefined) return true
   return (
     bind.pid === rec.pinnedPid &&
     bind.start === rec.pinnedStart &&
-    (!rec.pinnedAgent || bind.agent === rec.pinnedAgent)
+    (!rec.pinnedAgent || bind.agent === rec.pinnedAgent) &&
+    (!rec.pinnedSession || bind.session === rec.pinnedSession)
   )
 }
 

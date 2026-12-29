@@ -111,6 +111,23 @@ function transpile(rel, replacements = {}) {
     true,
     'omitted pinnedAgent matches when pid & start match',
   )
+  // P1-1 (R4): once a real session ID is pinned, an in-process session switch (/new or /clear) must be rejected
+  const pinnedWithSession = { ...pinnedRec, pinnedSession: '11111111-1111-1111-1111-111111111111' }
+  assert.equal(
+    draftPolicy.matchesPinnedAutoSendBind(pinnedWithSession, { pid: 42, start: 1000, agent: 'codex', session: '11111111-1111-1111-1111-111111111111' }),
+    true,
+    'matching pinnedSession allows retry on same session',
+  )
+  assert.equal(
+    draftPolicy.matchesPinnedAutoSendBind(pinnedWithSession, { pid: 42, start: 1000, agent: 'codex', session: '22222222-2222-2222-2222-222222222222' }),
+    false,
+    'in-process session switch onto a different session ID must be rejected',
+  )
+  assert.equal(
+    draftPolicy.matchesPinnedAutoSendBind(pinnedRec, { pid: 42, start: 1000, agent: 'codex', session: '11111111-1111-1111-1111-111111111111' }),
+    true,
+    'unpinned pinnedSession still permits NO_SESSION -> real session upgrade on same {pid, start, agent}',
+  )
   // Uncertain outcomes NEVER retry (prevent double-send)
   assert.equal(
     draftPolicy.shouldRetryAutoSend({ rec: baseRec, errorCode: 'no_input', uncertain: true, nowMs: 105_000 }),
@@ -170,18 +187,23 @@ function transpile(rel, replacements = {}) {
   // reject mismatched bind before claiming, enforce requireInitialSession on retry after initial_session_rebind or internal rebind
   assert.match(
     chatSrc,
-    /const curBind = convo\.bind\s*if \(curBind && curBind\.pid > 0\) \{\s*if \(rec\.pinnedPid !== undefined && !matchesPinnedAutoSendBind\(rec, curBind\)\) \{[\s\S]*?onUpdatePendingAutoSend\([\s\S]*?restoreCanceledAutoSendDraft\(rec\.text\)[\s\S]*?return\s*\}\s*if \(rec\.pinnedPid === undefined && \(!bound \|\| blocked \|\| waits \|\| activeBlocker \|\| panelOpen \|\| sending\)\) \{[\s\S]*?pinnedPid: curBind\.pid, pinnedStart: curBind\.start, pinnedAgent: curBind\.agent[\s\S]*?return\s*\}\s*\}\s*if \(!bound \|\| !curBind \|\| blocked \|\| waits \|\| activeBlocker \|\| panelOpen \|\| sending\) return/,
-    'R3-1: must pin {pid, start, agent} on first valid bind before blocked gate (without incrementing attempts) and cancel on mismatch before readiness gate',
+    /const curBind = convo\.bind\s*const realSid = curBind\?\.session && curBind\.session !== NO_SESSION \? curBind\.session : undefined\s*if \(curBind && curBind\.pid > 0\) \{\s*if \(rec\.pinnedPid !== undefined && !matchesPinnedAutoSendBind\(rec, curBind\)\) \{[\s\S]*?onUpdatePendingAutoSend\([\s\S]*?restoreCanceledAutoSendDraft\(rec\.text\)[\s\S]*?return\s*\}\s*if \(rec\.pinnedPid === undefined && \(!bound \|\| blocked \|\| waits \|\| activeBlocker \|\| panelOpen \|\| sending\)\) \{[\s\S]*?pinnedPid: curBind\.pid, pinnedStart: curBind\.start, pinnedAgent: curBind\.agent, \.\.\.\(realSid \? \{ pinnedSession: realSid \} : \{\}\)[\s\S]*?return\s*\}\s*\}\s*if \(!bound \|\| !curBind \|\| blocked \|\| waits \|\| activeBlocker \|\| panelOpen \|\| sending\) return/,
+    'R3-1/R4: must pin {pid, start, agent, pinnedSession?} on first valid bind before blocked gate and cancel on mismatch before readiness gate',
   )
   assert.match(
     chatSrc,
-    /pinnedPid:\s*rec\.pinnedPid \?\? curBind\.pid,\s*pinnedStart:\s*rec\.pinnedStart \?\? curBind\.start,\s*pinnedAgent:\s*rec\.pinnedAgent \?\? curBind\.agent,/,
-    'P1-1: claimedRec must pin {pid, start, agent} on first dispatch',
+    /pinnedPid:\s*rec\.pinnedPid \?\? curBind\.pid,\s*pinnedStart:\s*rec\.pinnedStart \?\? curBind\.start,\s*pinnedAgent:\s*rec\.pinnedAgent \?\? curBind\.agent,\s*pinnedSession:\s*rec\.pinnedSession \?\? realSid,/,
+    'P1-1: claimedRec must pin {pid, start, agent, pinnedSession} on first dispatch',
   )
   assert.match(
     chatSrc,
-    /let didInitialRebind = false[\s\S]*?didInitialRebind = true\s*return attemptSend\(rebound\.bind, nextBindKey, true\)[\s\S]*?\.then\(\(res\) => \(!res\.ok && didInitialRebind \? \{ \.\.\.res, initialRebound: true \} : res\)\)/,
-    'R3-2: sendMessage must mark initialRebound when internal rebind succeeded before step-2 failure',
+    /let didInitialRebind = false\s*let reboundSession = ''[\s\S]*?didInitialRebind = true\s*reboundSession = rebound\.bind\.session\s*return attemptSend\(rebound\.bind, nextBindKey, true\)[\s\S]*?\.then\(\(res\) => \(!res\.ok && didInitialRebind \? \{ \.\.\.res, initialRebound: true, reboundSession \} : res\)\)/,
+    'R3-2/R4: sendMessage must mark initialRebound and reboundSession when internal rebind succeeded before step-2 failure',
+  )
+  assert.match(
+    chatSrc,
+    /\.\.\.\(outcome\.reboundSession && !claimedRec\.pinnedSession \? \{ pinnedSession: outcome\.reboundSession \} : \{\}\),/,
+    'R4: retry must persist outcome.reboundSession into pinnedSession',
   )
   assert.match(
     chatSrc,
