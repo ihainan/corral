@@ -109,7 +109,7 @@ const SessionOpDialog = lazyRetry(() => import('../terminal/sessionOps').then((m
 import { isLogPic, logPic, lookAt, useDownload } from '../terminal/pictureMeta'
 import { IMAGE_EXT, isDockImagePath, isSvgPath } from '../terminal/filePreviewMeta'
 import { CORRAL_FILE_DRAG_MIME, decodeCorralFileDrag, hasCorralFileDrag } from '../terminal/fileDragPayload'
-import { popReopenableTab, pushClosedTabs, type ClosedTabEntry } from '../terminal/closedTabsStack'
+import { popReopenableTab, pushClosedTabs, type ClosedTabEntry, type ClosedTabStatus } from '../terminal/closedTabsStack'
 import { isConfirmedLineageSource } from '../terminal/waitingSubagents'
 import {
   createWorkerSplitAutoCloseState,
@@ -118,6 +118,7 @@ import {
   isActiveWorkerStatus,
   isSettledWorkerStatus,
   keepWorkerSplitOpen,
+  reconcileWorkerLifecycleStatus,
   registerWorkerSplit,
   removeWorkerSplitEntry,
   shouldCommitWorkerSplitClose,
@@ -1671,18 +1672,23 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const sList = sessionsRef.current
     const sMissing = !sList || sList.some(summaryMissing)
     const sById = new Map((sList ?? []).map((x) => [x.id, x]))
-    // Distinguish confirmed-gone sessions from hosts that are currently reconnecting
-    // or loading summaries so temporarily offline tabs are never discarded from stack (P1-7).
-    const isReopenableEntry = (entry: ClosedTabEntry<AgentTab>): boolean => {
-      if (goneRef.current.has(entry.tab.key)) return false
-      if (liveKeys.has(entry.tab.key)) return true
-      if (sMissing) return true
+    const nowMs = Date.now()
+    // Distinguish confirmed-gone sessions from hosts that are currently reconnecting,
+    // loading summaries, empty during gateway restart, or within the 15s grace window.
+    // Uncertain entries are skipped for this pop but PRESERVED in nextStack (P1-7).
+    const classifyClosedEntry = (entry: ClosedTabEntry<AgentTab>): ClosedTabStatus => {
+      if (goneRef.current.has(entry.tab.key)) return 'confirmed_gone'
+      if (liveKeys.has(entry.tab.key)) return 'valid'
+      if (sMissing || entriesRef.current.length === 0) return 'uncertain'
       const sess = sById.get(entry.tab.s)
-      if (sess && (sess.state === 'reconnecting' || summaryMissing(sess))) return true
-      return false
+      if (sess && (sess.state === 'reconnecting' || summaryMissing(sess))) return 'uncertain'
+      const missAt = missingSince.current.get(entry.tab.key)
+      if (missAt !== undefined && nowMs - missAt < MISSING_MS) return 'uncertain'
+      if (nowMs - entry.closedAt < MISSING_MS) return 'uncertain'
+      return 'confirmed_gone'
     }
     const pop = popReopenableTab(closedTabsRef.current, openKeys, {
-      validSessionKeys: isReopenableEntry,
+      classifyEntry: classifyClosedEntry,
       groups: ws.groups.map((g) => ({
         id: g.id,
         tabs: g.tabs.map((x) => ({ key: x.key, pinned: !x.preview, preview: x.preview })),
@@ -2055,13 +2061,23 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const primaryFront = primaryGroup.tabs.find((x) => x.id === primaryGroup.front)
     const parentKey = opts?.parentKey ?? primaryFront?.key ?? ''
     if (!parentKey || parentKey === childEntry.key) return
-    const liveChildStatus =
-      liveStatusesRef.current[childEntry.key]?.agentStatus ??
-      childEntry.row?.status ??
-      ''
-    const isRunningNow = isActiveWorkerStatus(liveChildStatus)
+    const reconciledChildStatus = reconcileWorkerLifecycleStatus(
+      liveStatusesRef.current[childEntry.key]?.agentStatus,
+      childEntry.row?.status,
+      true,
+    )
+    const isRunningNow = isActiveWorkerStatus(reconciledChildStatus)
     const shouldArmOnOpen = Boolean(opts?.armedOnOpenWhileRunning) || isRunningNow
-    const childStatus = liveChildStatus || (opts?.armedOnOpenWhileRunning ? 'working' : 'idle')
+    const childStatus =
+      reconciledChildStatus === 'active'
+        ? 'working'
+        : reconciledChildStatus === 'blocked'
+          ? 'blocked'
+          : reconciledChildStatus === 'settled'
+            ? 'idle'
+            : opts?.armedOnOpenWhileRunning
+              ? 'working'
+              : ''
     const childParentKey =
       childEntry.row && !childEntry.row.lost && childEntry.row.a.parent_pane
         ? agentKey(childEntry.s, childEntry.row.a.parent_pane)
@@ -2177,7 +2193,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       startedAt,
       until: startedAt + 30000,
       openInSplit: autoFocusAtStart ? openInSplit : false,
-      hasInitialPrompt: Boolean(first.trim()),
+      hasInitialPrompt: Boolean(meta?.initialPromptSent),
       parentKey: autoFocusAtStart ? parentKey : undefined,
       kind: meta?.kind,
       label: meta?.label,
@@ -2540,8 +2556,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           continue
         }
         if (asSplit) {
-          const liveNow = liveStatusesRef.current[e.key]?.agentStatus ?? e.row?.status ?? ''
-          const shouldArm = Boolean(item.hasInitialPrompt) || isActiveWorkerStatus(liveNow)
+          const reconciledNow = reconcileWorkerLifecycleStatus(
+            liveStatusesRef.current[e.key]?.agentStatus,
+            e.row?.status,
+            true,
+          )
+          const shouldArm = Boolean(item.hasInitialPrompt) || isActiveWorkerStatus(reconciledNow)
           openSplit(e, undefined, { armedOnOpenWhileRunning: shouldArm, parentKey: item.parentKey })
         } else if (cur?.key !== e.key || (focusedKey !== e.key && e.key !== item.key)) {
           choose(e, 'tab')
@@ -4681,7 +4701,19 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const secondaryFront = secondaryGroup.tabs.find((x) => x.id === secondaryGroup.front)
     if (!primaryFront || !secondaryFront) return
     const secEntry = entries.find((e) => e.key === secondaryFront.key)
-    const liveSt = secEntry ? (liveStatuses[secondaryFront.key]?.agentStatus ?? secEntry.row?.status ?? '') : ''
+    const reconciledSync = reconcileWorkerLifecycleStatus(
+      liveStatuses[secondaryFront.key]?.agentStatus,
+      secEntry?.row?.status,
+      Boolean(secEntry),
+    )
+    const liveSt =
+      reconciledSync === 'active'
+        ? 'working'
+        : reconciledSync === 'blocked'
+          ? 'blocked'
+          : reconciledSync === 'settled'
+            ? 'idle'
+            : ''
     const lost = Boolean(!secEntry || secEntry.row?.lost || secEntry.row?.reconnecting || secEntry.s.state === 'reconnecting')
     const blockedInput = Boolean(workerBlockedTabs[secondaryFront.id]) || lost
     setWorkerSplitState((prev) =>
@@ -4735,9 +4767,19 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const entry = getWorkerSplitEntry(workerSplitStateRef.current, secFront.id, secFront.key)
       if (!entry || entry.deadlineMs === null || now < entry.deadlineMs) return
       const secEntry = entriesRef.current.find((e) => e.key === secFront.key)
-      const liveChildStatus = secEntry
-        ? (liveStatusesRef.current[secFront.key]?.agentStatus ?? secEntry.row?.status ?? '')
-        : ''
+      const reconciledCommit = reconcileWorkerLifecycleStatus(
+        liveStatusesRef.current[secFront.key]?.agentStatus,
+        secEntry?.row?.status,
+        Boolean(secEntry),
+      )
+      const liveChildStatus =
+        reconciledCommit === 'active'
+          ? 'working'
+          : reconciledCommit === 'blocked'
+            ? 'blocked'
+            : reconciledCommit === 'settled'
+              ? 'idle'
+              : ''
       const lost = Boolean(!secEntry || secEntry.row?.lost || secEntry.row?.reconnecting || secEntry.s.state === 'reconnecting')
       const isBlockedOnInput = Boolean(workerBlockedTabsRef.current[secFront.id]) || lost
       // If child resumed working/blocked or became unknown before the status-sync effect ran,

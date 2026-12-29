@@ -104,6 +104,7 @@ import {
   resolveHistorySelection,
   resolveHostAgentKinds,
   resolveHostOptionDirHint,
+  resolveNewAgentBrowseTarget,
   resolveNewAgentDraft,
   resolveNewAgentLaunchParams,
   resolveNewAgentLaunchStages,
@@ -942,12 +943,19 @@ export function NewAgentDialog({
   // and 0-session cold hosts (using /api/hosts/{id}/files & /git/worktrees when
   // the host is not legacy interactive-ask-only).
   const canBrowseRemote = Boolean(hostHelperSess || (activeHostId > 0 && currentHost?.auth !== 'ask'))
-  // When creating a new session/agent for a selected host (activeHostId > 0), prefer
-  // the host-scoped API (which verifies host config / ConnVersion on the backend) instead
-  // of blindly borrowing an old running session that may point to a pre-edit IP.
-  const preferHostBrowseApi = activeHostId > 0 && currentHost?.auth !== 'ask'
-  const browseSessionId = preferHostBrowseApi ? undefined : hostHelperSess?.id
-  const browseHostId = activeHostId > 0 ? activeHostId : hostHelperSess?.host_id
+  // Align picker/worktree browsing 1-to-1 with the actual launch target (P1-1):
+  // explicitly chosen existing session -> session API; new session on host -> host API.
+  const browseTarget = resolveNewAgentBrowseTarget({
+    chosenSessionId: sess?.id,
+    chosenSessionHostId: sess?.host_id,
+    activeHostId,
+    hostAuth: currentHost?.auth,
+    helperSessionId: hostHelperSess?.id,
+    helperSessionHostId: hostHelperSess?.host_id,
+  })
+  const preferHostBrowseApi = browseTarget.preferHostApi
+  const browseSessionId = browseTarget.sessionId
+  const browseHostId = browseTarget.hostId
   // (Kept with the host it was asked for: for one render after a host switch it is
   // still the other host's answer, and must not decide what this host offers.)
   const [launchInfoRec, setLaunchInfoRec] = useState<{ hostId: number; data: AgentLaunchInfoResponse } | null>(null)
@@ -1246,7 +1254,7 @@ export function NewAgentDialog({
     if (!wtMenuOpen) return
     const checkDir = dir.trim() || '~/'
     const reqKey = wtTargetKey
-    const cached = activeHostId > 0 ? peekCachedWorktrees(activeHostId, checkDir) : null
+    const cached = activeHostId > 0 ? peekCachedWorktrees(activeHostId, checkDir, browseSessionId) : null
     if (cached) {
       setWtPopRec({ key: reqKey, data: cached })
       setWtPopErrRec(null)
@@ -1313,9 +1321,9 @@ export function NewAgentDialog({
     [activeHostId, dir, wtCacheVer],
   )
   const cachedWtList = useMemo(
-    () => (activeHostId > 0 ? peekCachedWorktrees(activeHostId, dir) : null),
+    () => (activeHostId > 0 ? peekCachedWorktrees(activeHostId, dir, browseSessionId) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [activeHostId, dir, wtCacheVer],
+    [activeHostId, dir, browseSessionId, wtCacheVer],
   )
   useEffect(() => {
     mountedRef.current = true
@@ -3012,10 +3020,11 @@ export function NewAgentDialog({
     if (useKind === 'devin' && (r.prompt_sent === false || r.prompt_unknown === true)) {
       toast(t(r.prompt_unknown ? 'newAgent.devinPromptUnknown' : said ? 'newAgent.devinPromptDraft' : 'newAgent.devinPromptManual'))
     }
+    const initialPromptSent = Boolean(launchFirst.trim()) && r.prompt_sent === true
     if (r.tmux) {
       if (r.in_session) {
         submittingRef.current = false
-        onDone(targetSess, r.pane ?? '', said, parent, { kind: useKind, label: launchLabel || undefined, dir: useDir || undefined })
+        onDone(targetSess, r.pane ?? '', said, parent, { kind: useKind, label: launchLabel || undefined, dir: useDir || undefined, initialPromptSent })
         return
       }
       let opened: SessionInfo
@@ -3041,11 +3050,11 @@ export function NewAgentDialog({
       }
       if (isStale()) return
       submittingRef.current = false
-      onDone(opened, '', said, parent, { kind: useKind, label: launchLabel || undefined, dir: useDir || undefined })
+      onDone(opened, '', said, parent, { kind: useKind, label: launchLabel || undefined, dir: useDir || undefined, initialPromptSent })
       return
     }
     submittingRef.current = false
-    onDone(targetSess, r.pane ?? '', said, parent, { kind: useKind, label: launchLabel || undefined, dir: useDir || undefined })
+    onDone(targetSess, r.pane ?? '', said, parent, { kind: useKind, label: launchLabel || undefined, dir: useDir || undefined, initialPromptSent })
   }
 
   const recheckUncertain = async (rec: UncertainNewAgentRef, fromDup = false) => {

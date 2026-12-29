@@ -179,22 +179,61 @@ const termCss = readSrc('../src/styles/terminal.css')
 }
 
 // ============================================================================
-// 7. Round-1 Review P1-1..P1-7 & Table-2 P2-8..P2-14 Regression Guards
+// 7. Round-1 & Round-2 Review P1-1..P1-7 & Table-2 P2-8..P2-14 Regression Guards
 // ============================================================================
 {
   const newAgentSrc = readSrc('../src/terminal/newAgent.tsx')
   const wtPickerSrc = readSrc('../src/terminal/WorktreePickerDialog.tsx')
-  // P1-1: New agent pickers prefer host-scoped API (never blindly borrow stale session on edited host).
-  assert.match(newAgentSrc, /const preferHostBrowseApi = activeHostId > 0 && currentHost\?\.auth !== 'ask'/)
+  const nap = await loadPureTs('../src/terminal/newAgentPolicy.ts')
+  const wsMod = await loadPureTs('../src/terminal/workerSplitAutoClose.ts')
+
+  // P1-1: Runtime test of resolveNewAgentBrowseTarget + newAgent wiring + target-scoped worktreeCache.
+  assert.equal(
+    nap.resolveNewAgentBrowseTarget({ chosenSessionId: 's-1', chosenSessionHostId: 5, activeHostId: 5, hostAuth: 'key' }).preferHostApi,
+    false,
+  )
+  assert.equal(
+    nap.resolveNewAgentBrowseTarget({ chosenSessionId: undefined, activeHostId: 5, hostAuth: 'key', helperSessionId: 's-old' }).preferHostApi,
+    true,
+  )
+  assert.match(newAgentSrc, /resolveNewAgentBrowseTarget\(\{/)
   assert.match(newAgentSrc, /<RemoteDirPickerDialog[\s\S]*?preferHostApi=\{preferHostBrowseApi\}/)
   assert.match(newAgentSrc, /<WorktreePickerDialog[\s\S]*?preferHostApi=\{preferHostBrowseApi\}/)
   assert.match(wtPickerSrc, /preferHostApi && hostId > 0 \? undefined : sessionId/)
 
-  // P1-3: Blank unstarted child subagent must NOT arm auto-close unconditionally.
-  assert.match(agentsChatSrc, /hasInitialPrompt:\s*Boolean\(first\.trim\(\)\)/)
-  assert.match(agentsChatSrc, /const shouldArm = Boolean\(item\.hasInitialPrompt\) \|\| isActiveWorkerStatus\(liveNow\)/)
+  // P1-1 worktreeCache target-scoped isolation: host:42 and sess:old-1 MUST NOT pollute each other!
+  const wtCacheSrc = readSrc('../src/terminal/worktreeCache.ts')
+    .replace(/^import \{ api \} from '\.\.\/api'\r?\n/m, 'const api = (...a) => globalThis.__wtIntApi(...a);\n')
+    .replace(
+      /^import \{[\s\S]*?\} from '\.\/worktreeLogic'\r?\n/m,
+      'const normalizeDirPath = (p) => String(p || "").replace(/\\/+$/, "") || "/";\n',
+    )
+  const wtCacheOut = ts.transpileModule(wtCacheSrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  const wtCache = await import(`data:text/javascript;base64,${Buffer.from(wtCacheOut).toString('base64')}`)
+  const wtCalls = []
+  globalThis.__wtIntApi = async (_m, url) => {
+    wtCalls.push(url)
+    return url.includes('/sessions/')
+      ? { repo: true, main_path: '/home/dev/old-host', worktrees: [{ path: '/home/dev/old-host', main: true, branch: 'old' }] }
+      : { repo: true, main_path: '/home/dev/new-host', worktrees: [{ path: '/home/dev/new-host', main: true, branch: 'new' }] }
+  }
+  const fromSess = await wtCache.fetchHostWorktrees('sess-old', 42, '/home/dev/repo')
+  const fromHost = await wtCache.fetchHostWorktrees(undefined, 42, '/home/dev/repo')
+  assert.equal(fromSess.main_path, '/home/dev/old-host')
+  assert.equal(fromHost.main_path, '/home/dev/new-host', 'host:42 must not receive stale cached entry from sess:sess-old')
+  assert.equal(wtCalls.length, 2)
 
-  // P1-4: checkTick synchronously reads liveChildStatus & passes currentChildStatus into shouldCommitWorkerSplitClose.
+  // P1-3: Initial prompt sent flag derived strictly from r.prompt_sent === true (never unsent composer draft).
+  assert.match(newAgentSrc, /const initialPromptSent = Boolean\(launchFirst\.trim\(\)\) && r\.prompt_sent === true/)
+  assert.match(agentsChatSrc, /hasInitialPrompt:\s*Boolean\(meta\?\.initialPromptSent\)/)
+
+  // P1-4: Runtime test of reconcileWorkerLifecycleStatus + checkTick wiring.
+  assert.equal(wsMod.reconcileWorkerLifecycleStatus('idle', 'working', true), 'active')
+  assert.equal(wsMod.reconcileWorkerLifecycleStatus('idle', 'blocked', true), 'blocked')
+  assert.equal(wsMod.reconcileWorkerLifecycleStatus('idle', 'idle', false), 'unknown')
+  assert.match(agentsChatSrc, /reconcileWorkerLifecycleStatus\(/)
   assert.match(agentsChatSrc, /if \(!isSettledWorkerStatus\(liveChildStatus\)\) \{[\s\S]*?syncWorkerSplitStatus/)
   assert.match(agentsChatSrc, /currentChildStatus:\s*liveChildStatus/)
 
@@ -208,19 +247,21 @@ const termCss = readSrc('../src/styles/terminal.css')
   assert.match(convoSrc, /case 'answer':\s*return <Answer it=\{it\} onCopy=\{copy\} onShow=\{onShow && onShow !== noShow \? onShow : undefined\} \/>/)
   assert.match(convoSrc, /case 'turnFooter':\s*return <TurnFooter it=\{it\} onShow=\{onShow && onShow !== noShow \? onShow : undefined\} \/>/)
 
-  // P1-7: Reopen closed tab preserves tabs whose host/session is reconnecting or loading summaries.
-  assert.match(agentsChatSrc, /if \(sMissing\) return true/)
-  assert.match(agentsChatSrc, /if \(sess && \(sess\.state === 'reconnecting' \|\| summaryMissing\(sess\)\)\) return true/)
+  // P1-7: Reopen closed tab uses classifyEntry with 15s grace / empty-list / reconnecting protection.
+  assert.match(agentsChatSrc, /classifyEntry:\s*classifyClosedEntry/)
+  assert.match(agentsChatSrc, /if \(sMissing \|\| entriesRef\.current\.length === 0\) return 'uncertain'/)
+  assert.match(agentsChatSrc, /if \(nowMs - entry\.closedAt < MISSING_MS\) return 'uncertain'/)
 
   // P2-8 & P2-10: dockSink forwards opts.group; LazyDock receives hostId.
   assert.match(convoSrc, /file:\s*\(path, lines, opts\) => toFiles\.current\(\{ kind: 'file', path, lines, group: opts\?\.group \}\)/)
   assert.match(convoSrc, /<LazyDock[\s\S]*?hostId=\{agent\?\.hostId\}/)
 
-  // P2-13 & P2-14: Coarse touch >= 44px hit areas & accessible deleted file row (no opacity: 0.78).
+  // P2-13 & P2-14: Coarse touch >= 44px hit areas & accessible deleted label contrast (light #991b1b >= 6.5:1, no opacity: 0.78).
   assert.match(termCss, /@media \(pointer: coarse\), \(any-pointer: coarse\)[\s\S]*?\.composer-env-cwd\s*\{[^}]*min-height:\s*44px;/s)
   assert.match(termCss, /@media \(pointer: coarse\), \(any-pointer: coarse\)[\s\S]*?\.convo-edits-toggle\s*\{[^}]*min-width:\s*44px;\s*min-height:\s*44px;/s)
   assert.match(appCss, /@media \(pointer: coarse\), \(any-pointer: coarse\)[\s\S]*?\.wb-quota-mode-btn\s*\{[^}]*min-width:\s*44px;\s*min-height:\s*44px;/s)
   assert.doesNotMatch(termCss, /\.convo-changes-file\.is-deleted\s*\{[^}]*opacity:\s*0\.78/s)
+  assert.match(termCss, /\.convo-del-tag\s*\{[^}]*color:\s*color-mix\(in srgb, var\(--term-danger-text\) 72%, var\(--term-fg\)\);/s)
 }
 
 console.log('test-orca5-workbench-integration: PASS')

@@ -33,8 +33,14 @@ export type ValidSessionKeysFilter<T extends ClosedTabLike = ClosedTabLike> =
   | ReadonlySet<string>
   | ((entry: ClosedTabEntry<T>) => boolean)
 
+export type ClosedTabStatus = 'valid' | 'confirmed_gone' | 'uncertain'
+
 export interface PopReopenableOptions<T extends ClosedTabLike = ClosedTabLike> {
   validSessionKeys?: ValidSessionKeysFilter<T>
+  /** Fine-grained entry classifier: 'uncertain' entries are skipped for this pop but preserved in nextStack (P1-7). */
+  classifyEntry?: (entry: ClosedTabEntry<T>) => ClosedTabStatus
+  /** Fine-grained key classifier: 'uncertain' keys are skipped for this pop but preserved in nextStack (P1-7). */
+  classifyKey?: (key: string) => ClosedTabStatus
   groups?: readonly TabGroupRestoreSnapshot[]
   activeGroupId?: string | null
   /** Identifies tabs belonging to the leading pinned-tab run in a group. Defaults to `Boolean(tab.pinned)`. */
@@ -158,7 +164,9 @@ function isOptionsObject<T extends ClosedTabLike>(
 }
 
 // Atomically pop the most recent closed tab not already open in openTabKeys
-// (and accepted by optional validSessionKeys), returning the exact restore target.
+// (and accepted by optional classifyEntry / classifyKey / validSessionKeys),
+// preserving 'uncertain' entries in nextStack so temporary host reconnects
+// or partial session lists never wipe closed tab history (P1-7).
 export function popReopenableTab<T extends ClosedTabLike>(
   stack: readonly ClosedTabEntry<T>[],
   openTabKeys: ReadonlySet<string> | readonly string[],
@@ -169,23 +177,37 @@ export function popReopenableTab<T extends ClosedTabLike>(
     ? validSessionKeysOrOpts
     : { validSessionKeys: validSessionKeysOrOpts }
 
+  const keptUncertain: ClosedTabEntry<T>[] = []
   for (let i = 0; i < stack.length; i++) {
     const candidate = stack[i]
     if (!candidate?.tab?.key || isDraftTabKey(candidate.tab.key)) continue
     if (openSet.has(candidate.tab.key)) continue
-    if (!isValidEntry(candidate, opts.validSessionKeys)) continue
+
+    const verdict: ClosedTabStatus = opts.classifyEntry
+      ? opts.classifyEntry(candidate)
+      : opts.classifyKey
+        ? opts.classifyKey(candidate.tab.key)
+        : isValidEntry(candidate, opts.validSessionKeys)
+          ? 'valid'
+          : 'confirmed_gone'
+
+    if (verdict === 'confirmed_gone') continue
+    if (verdict === 'uncertain') {
+      keptUncertain.push(candidate)
+      continue
+    }
 
     const target = computeRestoreTarget(candidate, opts.groups, opts.activeGroupId, opts.isPinnedTab)
     return {
       entry: candidate,
-      nextStack: stack.slice(i + 1),
+      nextStack: [...keptUncertain, ...stack.slice(i + 1)],
       ...target,
     }
   }
 
   return {
     entry: null,
-    nextStack: [],
+    nextStack: keptUncertain,
     targetGroupId: null,
     insertIndex: 0,
     fellBackToActiveGroup: false,

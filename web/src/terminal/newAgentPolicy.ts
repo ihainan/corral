@@ -1230,8 +1230,63 @@ export interface NewAgentStartMeta {
   kind?: StartableAgentKind
   label?: string
   dir?: string
+  initialPromptSent?: boolean
   originFocusedKey?: string | null
   originOnPhoneList?: boolean
+}
+
+export interface NewAgentBrowseTarget {
+  sessionId?: string
+  hostId?: number
+  preferHostApi: boolean
+}
+
+// Align directory & worktree browsing 1-to-1 with the actual launch target (P1-1):
+// - Launching into an explicitly selected existing session -> use that exact session's API.
+// - Creating a new session on a selected host -> use host-scoped /api/hosts/{hostId}/* API
+//   (which verifies host config / ConnVersion on the backend), never blindly borrowing an
+//   unrelated running session that may still point to a pre-edit IP.
+// - Interactive-ask-only hosts without a chosen session fall back to helperSessionId if present.
+export function resolveNewAgentBrowseTarget(opts: {
+  chosenSessionId?: string | null
+  chosenSessionHostId?: number | null
+  activeHostId?: number | null
+  hostAuth?: string | null
+  helperSessionId?: string | null
+  helperSessionHostId?: number | null
+}): NewAgentBrowseTarget {
+  const chosenId = (opts.chosenSessionId ?? '').trim()
+  if (chosenId) {
+    const hid =
+      typeof opts.chosenSessionHostId === 'number' && opts.chosenSessionHostId > 0
+        ? opts.chosenSessionHostId
+        : typeof opts.activeHostId === 'number' && opts.activeHostId > 0
+          ? opts.activeHostId
+          : undefined
+    return {
+      sessionId: chosenId,
+      hostId: hid,
+      preferHostApi: false,
+    }
+  }
+  const activeHostId = typeof opts.activeHostId === 'number' && opts.activeHostId > 0 ? opts.activeHostId : undefined
+  if (activeHostId && opts.hostAuth !== 'ask') {
+    return {
+      sessionId: undefined,
+      hostId: activeHostId,
+      preferHostApi: true,
+    }
+  }
+  const helperId = (opts.helperSessionId ?? '').trim() || undefined
+  const helperHostId =
+    typeof opts.helperSessionHostId === 'number' && opts.helperSessionHostId > 0
+      ? opts.helperSessionHostId
+      : activeHostId
+  return {
+    sessionId: helperId,
+    hostId: helperHostId,
+    preferHostApi: false,
+  }
 }
 
 export interface ProvisionalSessionRef {

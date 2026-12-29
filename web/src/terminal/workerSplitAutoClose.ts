@@ -17,6 +17,22 @@ export function normalizeWorkerLifecycleStatus(
   return 'unknown'
 }
 
+// Reconcile both live pane status and polled row status so a stale liveStatus='idle'
+// can NEVER mask an active row.status='working'|'blocked' (P1-4).
+export function reconcileWorkerLifecycleStatus(
+  liveRaw: WorkerSplitStatus | null | undefined,
+  rowRaw: WorkerSplitStatus | null | undefined,
+  hasEntry: boolean,
+): NormalizedWorkerLifecycleStatus {
+  if (!hasEntry) return 'unknown'
+  const a = normalizeWorkerLifecycleStatus(liveRaw)
+  const b = normalizeWorkerLifecycleStatus(rowRaw)
+  if (a === 'blocked' || b === 'blocked') return 'blocked'
+  if (a === 'active' || b === 'active') return 'active'
+  if (a === 'settled' || b === 'settled') return 'settled'
+  return 'unknown'
+}
+
 export interface WorkerSplitIdentity {
   tabId: string
   groupId: string

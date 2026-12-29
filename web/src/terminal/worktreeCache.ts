@@ -32,6 +32,14 @@ function cacheKey(hostId: number, dir: string): string {
   return `${hostId}\x00${normalizeDirPath(dir)}`
 }
 
+// Namespace list/inflight worktree cache entries by actual transport target
+// ("host:<id>" vs "sess:<id>") so an edited host's old session and new host
+// config never pollute each other's cached worktrees (P1-1).
+function listCacheKey(sessionId: string | undefined, hostId: number, dir: string): string {
+  const scope = sessionId ? `sess:${sessionId}` : `host:${hostId}`
+  return `${scope}\x00${normalizeDirPath(dir)}`
+}
+
 function notifyStateChange() {
   stateVersion++
   for (const fn of listeners) fn()
@@ -199,11 +207,16 @@ export function recordCreatedWorktree(hostId: number | undefined, wtPath: string
   if (changed) notifyStateChange()
 }
 
-function storeWorktreeList(hostId: number, requestedDir: string, data: GitWorktreesResponse) {
+function storeWorktreeList(
+  hostId: number,
+  requestedDir: string,
+  data: GitWorktreesResponse,
+  sessionId?: string,
+) {
   if (data.reason === 'timeout') return
   const now = Date.now()
   const putList = (d: string) => {
-    const k = cacheKey(hostId, d)
+    const k = listCacheKey(sessionId, hostId, d)
     if (listCache.size >= LIST_MAX && !listCache.has(k)) {
       const oldest = listCache.keys().next().value
       if (oldest !== undefined) listCache.delete(oldest)
@@ -234,9 +247,9 @@ function storeWorktreeList(hostId: number, requestedDir: string, data: GitWorktr
   }
 }
 
-export function peekCachedWorktrees(hostId: number, dir: string): GitWorktreesResponse | null {
-  if (!hostId || !dir) return null
-  const k = cacheKey(hostId, dir)
+export function peekCachedWorktrees(hostId: number, dir: string, sessionId?: string): GitWorktreesResponse | null {
+  if (!dir || (!sessionId && !hostId)) return null
+  const k = listCacheKey(sessionId, hostId, dir)
   const hit = listCache.get(k)
   if (!hit) return null
   if (Date.now() - hit.at >= LIST_TTL_MS) {
@@ -246,10 +259,10 @@ export function peekCachedWorktrees(hostId: number, dir: string): GitWorktreesRe
   return hit.data
 }
 
-// fetchHostWorktrees returns a fresh cached worktree list for (hostId, dir) if
+// fetchHostWorktrees returns a fresh cached worktree list for (target, dir) if
 // available, coalesces concurrent callers, and queries GET
 // /api/sessions/{id}/git/worktrees?dir=... (or /api/hosts/{hostId}/git/worktrees?dir=...
-// when no active session exists yet) only on cache miss (or force refresh).
+// when no active session target is selected) only on cache miss (or force refresh).
 export async function fetchHostWorktrees(
   sessionId: string | undefined,
   hostId: number,
@@ -257,9 +270,9 @@ export async function fetchHostWorktrees(
   opts?: { force?: boolean; signal?: AbortSignal },
 ): Promise<GitWorktreesResponse> {
   const norm = normalizeDirPath(dir) || '~'
-  const k = cacheKey(hostId, norm)
+  const k = listCacheKey(sessionId, hostId, norm)
   if (!opts?.force) {
-    const cached = peekCachedWorktrees(hostId, norm)
+    const cached = peekCachedWorktrees(hostId, norm, sessionId)
     if (cached) return cached
     const inflight = listInFlight.get(k)
     if (inflight) return inflight
@@ -273,7 +286,7 @@ export async function fetchHostWorktrees(
     undefined,
     { timeoutMs: 20_000, signal: opts?.signal },
   ).then((res) => {
-    storeWorktreeList(hostId, norm, res)
+    storeWorktreeList(hostId, norm, res, sessionId)
     return res
   })
   listInFlight.set(k, p)

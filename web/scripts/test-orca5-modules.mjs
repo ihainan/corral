@@ -830,6 +830,117 @@ export const allSchemes = [corralDark, corralLight]
   assert.equal(ws.shouldCommitWorkerSplitClose(armed, { ...snapBase, currentChildStatus: 'waiting' }, 3000 + ws.GRACE_MS + 1), false)
   assert.equal(ws.shouldCommitWorkerSplitClose(armed, { ...snapBase, currentChildStatus: '' }, 3000 + ws.GRACE_MS + 1), false)
   assert.equal(ws.shouldCommitWorkerSplitClose(armed, { ...snapBase, currentChildStatus: 'idle' }, 3000 + ws.GRACE_MS + 1), true)
+
+  // Round-2 P1-4: reconcileWorkerLifecycleStatus prevents stale liveStatus='idle' from masking row.status='working'|'blocked'.
+  assert.equal(ws.reconcileWorkerLifecycleStatus('idle', 'working', true), 'active')
+  assert.equal(ws.reconcileWorkerLifecycleStatus('idle', 'blocked', true), 'blocked')
+  assert.equal(ws.reconcileWorkerLifecycleStatus('busy', 'idle', true), 'active')
+  assert.equal(ws.reconcileWorkerLifecycleStatus('waiting', 'working', true), 'blocked')
+  assert.equal(ws.reconcileWorkerLifecycleStatus('idle', 'done', true), 'settled')
+  assert.equal(ws.reconcileWorkerLifecycleStatus('idle', 'idle', false), 'unknown')
+  assert.equal(ws.reconcileWorkerLifecycleStatus(undefined, undefined, true), 'unknown')
+
+  // Round-2 P1-3: Unsent draft (armedOnOpenWhileRunning=false, reconciled status='settled'/'idle') MUST NOT arm auto-close!
+  let unsentState = ws.createWorkerSplitAutoCloseState()
+  unsentState = ws.registerWorkerSplit(unsentState, {
+    identity: id,
+    autoCloseEligible: false,
+    status: 'idle',
+    armedOnOpenWhileRunning: false,
+    nowMs: 10_000,
+  })
+  const unsentEntry = ws.getWorkerSplitEntry(unsentState, 't-sec', 'child-1')
+  assert.equal(unsentEntry?.deadlineMs, null)
+  assert.equal(ws.shouldCommitWorkerSplitClose(unsentEntry, { ...snapBase, currentChildStatus: 'idle' }, 10_000 + ws.GRACE_MS + 5000), false)
+}
+
+// ============================================================================
+// 9. Round-2 P1-1 & P1-7 Runtime Behavioral Tests
+// ============================================================================
+{
+  // P1-1: resolveNewAgentBrowseTarget matches actual launch target 1-to-1.
+  const nap = await import(loadTs('../src/terminal/newAgentPolicy.ts'))
+  // Explicitly selected existing session -> session API (preferHostApi: false).
+  assert.deepEqual(
+    nap.resolveNewAgentBrowseTarget({
+      chosenSessionId: 'sess-existing',
+      chosenSessionHostId: 10,
+      activeHostId: 10,
+      hostAuth: 'key',
+      helperSessionId: 'sess-existing',
+      helperSessionHostId: 10,
+    }),
+    { sessionId: 'sess-existing', hostId: 10, preferHostApi: false },
+  )
+  // Creating new session on host -> host API (sessionId: undefined, preferHostApi: true), even if helperSession exists.
+  assert.deepEqual(
+    nap.resolveNewAgentBrowseTarget({
+      chosenSessionId: undefined,
+      activeHostId: 10,
+      hostAuth: 'key',
+      helperSessionId: 'sess-stale-old-ip',
+      helperSessionHostId: 10,
+    }),
+    { sessionId: undefined, hostId: 10, preferHostApi: true },
+  )
+  // Interactive-ask-only host without chosen session -> falls back to helperSessionId.
+  assert.deepEqual(
+    nap.resolveNewAgentBrowseTarget({
+      chosenSessionId: undefined,
+      activeHostId: 10,
+      hostAuth: 'ask',
+      helperSessionId: 'sess-ask-helper',
+      helperSessionHostId: 10,
+    }),
+    { sessionId: 'sess-ask-helper', hostId: 10, preferHostApi: false },
+  )
+
+  // P1-7: popReopenableTab preserves 'uncertain' entries in nextStack (both empty list and partial list [A uncertain, B valid]).
+  const draftPolicyUrl = loadTs('../src/terminal/draftTabPolicy.ts')
+  const cts = await import(loadTs('../src/terminal/closedTabsStack.ts', { './draftTabPolicy': draftPolicyUrl }))
+  const entryA = {
+    tab: { id: 'tA', key: 'hostA|p1', s: 'sA', title: 'Host A' },
+    groupId: 'g1',
+    index: 0,
+    wasPinned: true,
+    closedAt: 1000,
+  }
+  const entryB = {
+    tab: { id: 'tB', key: 'hostB|p1', s: 'sB', title: 'Host B' },
+    groupId: 'g1',
+    index: 1,
+    wasPinned: true,
+    closedAt: 2000,
+  }
+  const entryGone = {
+    tab: { id: 'tX', key: 'hostX|p1', s: 'sX', title: 'Host X' },
+    groupId: 'g1',
+    index: 2,
+    wasPinned: true,
+    closedAt: 500,
+  }
+  // MRU stack: [entryA (uncertain), entryGone (confirmed_gone), entryB (valid)]
+  const stackPartial = [entryA, entryGone, entryB]
+  const popPartial = cts.popReopenableTab(stackPartial, new Set(), {
+    classifyKey: (k) => (k === 'hostA|p1' ? 'uncertain' : k === 'hostB|p1' ? 'valid' : 'confirmed_gone'),
+  })
+  assert.equal(popPartial.entry?.tab.key, 'hostB|p1', 'must skip uncertain A & confirmed_gone X to reopen valid B')
+  assert.deepEqual(
+    popPartial.nextStack.map((e) => e.tab.key),
+    ['hostA|p1'],
+    'must preserve uncertain A in nextStack while dropping confirmed_gone X',
+  )
+
+  // Empty/reconnecting host list -> all entries uncertain -> returns null entry but keeps stack intact!
+  const popAllUncertain = cts.popReopenableTab([entryA, entryB], new Set(), {
+    classifyKey: () => 'uncertain',
+  })
+  assert.equal(popAllUncertain.entry, null)
+  assert.deepEqual(
+    popAllUncertain.nextStack.map((e) => e.tab.key),
+    ['hostA|p1', 'hostB|p1'],
+    'empty/reconnecting list must preserve entire closed tab stack',
+  )
 }
 
 console.log('orca5 modules unit & render tests: all passed')
