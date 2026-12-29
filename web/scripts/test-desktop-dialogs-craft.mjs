@@ -123,6 +123,26 @@ const termCss = readRel('../src/styles/terminal.css')
   assert.match(dangerBody, /background-image:\s*linear-gradient\(180deg,/, '.dialog .btn-danger has tactile 180deg gradient')
   assert.match(dangerBody, /box-shadow:\s*inset 0 1px 0 rgba\(255,\s*255,\s*255,/, '.dialog .btn-danger has top inset bevel highlight')
   assert.match(dangerBody, /border-color:\s*color-mix\(/, '.dialog .btn-danger has deepened border-color')
+  assert.match(
+    appCss,
+    /\.dialog \.btn-danger:focus-visible\s*\{[^}]*box-shadow:[^;]*var\(--focus\);/,
+    '.dialog .btn-danger:focus-visible preserves var(--focus) ring',
+  )
+  assert.match(
+    appCss,
+    /\.dialog \.btn-danger:active:focus-visible\s*\{[^}]*box-shadow:[^;]*var\(--focus\);/,
+    '.dialog .btn-danger:active:focus-visible preserves var(--focus) ring',
+  )
+  assert.match(
+    appCss,
+    /:where\(:root\[data-theme='dark'\],\s*html\.term-dark \.overlay\) \.dialog \.btn:not\(\.btn-primary\)[^\{]*\{\s*background:\s*var\(--bg-control\);/,
+    'dark-mode secondary dialog buttons elevate with var(--bg-control)',
+  )
+  assert.match(
+    termCss,
+    /html\.term-dark \.overlay[\s\S]*?--bg-control:\s*#/,
+    'html.term-dark .overlay defines dark --bg-control token',
+  )
 }
 
 // 6. Alert box and picker dialog widths & craft checks.

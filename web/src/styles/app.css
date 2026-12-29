@@ -1362,10 +1362,16 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
   background-image: linear-gradient(180deg, color-mix(in srgb, #ffffff 8%, var(--danger-fill-hover)), var(--danger-fill-hover));
   border-color: color-mix(in srgb, #000000 20%, var(--danger-fill-hover));
 }
+.dialog .btn-danger:focus-visible {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 1px 2px rgba(15, 23, 42, 0.1), var(--focus);
+}
 .dialog .btn-danger:active:not(:disabled) {
   background-color: var(--danger-fill-hover);
   background-image: none;
   box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.2);
+}
+.dialog .btn-danger:active:focus-visible {
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.2), var(--focus);
 }
 .dialog .btn-danger:disabled, .dialog .btn-danger:disabled:hover {
   background-color: var(--bg-subtle);
@@ -1373,6 +1379,21 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
   border-color: var(--line);
   color: var(--fg-3);
   box-shadow: none;
+}
+/* Dark-mode secondary buttons inside dialogs lift off --surface rather than sinking into --bg. */
+:where(:root[data-theme='dark'], html.term-dark .overlay) .dialog .btn:not(.btn-primary):not(.btn-danger):not(.btn-danger-ghost):not(.btn-ghost):not([aria-disabled='true']):not([aria-pressed='true']):not(.is-on) {
+  background: var(--bg-control);
+}
+:where(:root[data-theme='dark'], html.term-dark .overlay) .dialog .btn:not(.btn-primary):not(.btn-danger):not(.btn-danger-ghost):not(.btn-ghost):not([aria-disabled='true']):not([aria-pressed='true']):not(.is-on):hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+@media (prefers-color-scheme: dark) {
+  :where(:root:not([data-theme='light'])) .dialog .btn:not(.btn-primary):not(.btn-danger):not(.btn-danger-ghost):not(.btn-ghost):not([aria-disabled='true']):not([aria-pressed='true']):not(.is-on) {
+    background: var(--bg-control);
+  }
+  :where(:root:not([data-theme='light'])) .dialog .btn:not(.btn-primary):not(.btn-danger):not(.btn-danger-ghost):not(.btn-ghost):not([aria-disabled='true']):not([aria-pressed='true']):not(.is-on):hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
 }
 .rewind-files { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: var(--r); background: var(--bg-subtle); border: 1px solid var(--line); }
 .rewind-files-label { font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--fg-2); }
@@ -8508,6 +8529,9 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
     background-image: linear-gradient(180deg, color-mix(in srgb, #ffffff 8%, var(--danger-fill)), var(--danger-fill));
     border-color: color-mix(in srgb, #000000 16%, var(--danger-fill));
   }
+  :where(:root[data-theme='dark'], html.term-dark .overlay) .dialog .btn:not(.btn-primary):not(.btn-danger):not(.btn-danger-ghost):not(.btn-ghost):not([aria-disabled='true']):not([aria-pressed='true']):not(.is-on):hover:not(:disabled):not(:active) {
+    background: var(--bg-control);
+  }
   .btn-danger-ghost:hover:where(:not(:active):not(:disabled)) { background: var(--bg); border-color: var(--line-strong); }
   .btn-ghost:hover:where(:not(:active):not(:disabled):not([aria-pressed='true']):not(.is-on)) { background: transparent; }
   .link-btn:hover:where(:not(:active)) { text-decoration: none; }
@@ -8528,5 +8552,8 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
     background-color: var(--accent);
     background-image: linear-gradient(180deg, var(--accent), color-mix(in srgb, #000000 12%, var(--accent)));
     border-color: color-mix(in srgb, #000000 24%, var(--accent));
+  }
+  :where(:root:not([data-theme='light'])) .dialog .btn:not(.btn-primary):not(.btn-danger):not(.btn-danger-ghost):not(.btn-ghost):not([aria-disabled='true']):not([aria-pressed='true']):not(.is-on):hover:not(:disabled):not(:active) {
+    background: var(--bg-control);
   }
 }

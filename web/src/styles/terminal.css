@@ -1226,7 +1226,7 @@ html.kb-open .keybar { padding-bottom: 6px; }
 
 /* Floating layers over a dark terminal use the dark tokens whatever the page theme. */
 html.term-dark .overlay, html.term-dark .menu, html.term-dark .toast {
-  --bg: #0f1115; --bg-subtle: #15181d; --bg-hover: #1c2026; --bg-active: #242830; --surface: #1a1d23;
+  --bg: #0f1115; --bg-subtle: #15181d; --bg-control: #21252e; --bg-hover: #272c36; --bg-active: #2e3440; --surface: #1a1d23;
   --fg: #e6e8ec; --fg-2: #a1a7b2; --fg-3: #858c98; --fg-4: #4e545e; --line: #23272e; --line-strong: #3d4350; --line-input: #616977;
   --accent: #3b68dc; --accent-hover: #4470e0; --accent-text: #8fadf7; --accent-soft: rgba(74, 120, 236, 0.16);
   --ok: #5cc28a; --warn: #e0a24a; --folder-ic: #E5A93B; --danger: #f07c73; --danger-soft: rgba(240, 124, 115, 0.12); --danger-fill: #c4423a; --danger-fill-hover: #cf4f47;
