@@ -880,13 +880,22 @@ function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string,
       const r = el.scrollLeft + el.clientWidth < el.scrollWidth - 1
       setFade((l ? ' fade-l' : '') + (r ? ' fade-r' : ''))
     }
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth + 1 || e.ctrlKey) return
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault()
+        el.scrollLeft += e.deltaY
+      }
+    }
     look()
     el.addEventListener('scroll', look, { passive: true })
+    el.addEventListener('wheel', onWheel, { passive: false })
     const ro = new ResizeObserver(look)
     ro.observe(el)
     for (const c of el.children) ro.observe(c)
     return () => {
       el.removeEventListener('scroll', look)
+      el.removeEventListener('wheel', onWheel)
       ro.disconnect()
     }
   }, [order])

@@ -1049,3 +1049,140 @@ func TestM2ObserverEpochFenceAndCloseNoRace(t *testing.T) {
 	h.srv.observer.Close()
 	wg.Wait()
 }
+
+func TestHostObserverHerdrPopulatesColdStartSinceFromLocate(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	ctx := t.Context()
+
+	kr := alice.do("POST", "/api/credentials", map[string]any{"name": "cs-k", "mode": "generate"})
+	mustStatus(t, kr, http.StatusCreated, "create key")
+	credID := int64(kr.json()["id"].(float64))
+
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "cold-herdr", "address": "127.0.0.1", "port": 2222, "username": "alice",
+		"auth": "key", "credential_id": credID, "auto_discover_agents": true,
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create host")
+	hostID := int64(rHost.json()["id"].(float64))
+	if err := h.store.PinHostKey(ctx, uid, hostID, &store.HostKey{
+		KeyType: "ssh-ed25519", KeyData: []byte("k"), Fingerprint: "SHA256:cs1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Gateway clock is 1700000100s; remote host clock is 5s ahead (1700000105s) to
+	// also exercise clock-offset calibration.
+	const gwNowSec int64 = 1700000100
+	const hostSkewSec int64 = 5
+	const hostNowSec int64 = gwNowSec + hostSkewSec
+
+	nowVal := time.Unix(gwNowSec, 0)
+	h.srv.observer.nowFn = func() time.Time { return nowVal }
+	h.srv.observer.dialFn = func(context.Context, int64, int64, *store.Host) (*ssh.Client, error) {
+		return nil, nil
+	}
+
+	const (
+		twoHoursSec  int64 = 2 * 3600
+		threeDaysSec int64 = 3 * 24 * 3600
+		tenSec       int64 = 10
+		sidIdle2h          = "11111111-2222-3333-4444-555555555551"
+		sidCand3d          = "11111111-2222-3333-4444-555555555552"
+		sidActive10s       = "11111111-2222-3333-4444-555555555553"
+		sockPath           = "/run/herdr/default.sock"
+	)
+
+	herdrJSON := `{"sessions":[{"name":"default","default":true,"running":true,"socket_path":"` + sockPath + `","session_dir":"/run/herdr/default"}]}`
+	herdrProcRec := func(pid int, pane, agent, cwd, sid string, logMtime int64) string {
+		return fmt.Sprintf(
+			"pid=%d\nstart=100\nbtime=%d\nhz=100\nfg=1\nprocstart=100\nsid=%s\nlog=/tmp/%s.jsonl\nlogmtime=%d\nlogts=0\ntty=/dev/pts/1\ncwd=%s\nanc=\nagent=%s\nvia=\nep=\nauth=\nac=\nprocstatus=idle\nwaitingfor=\nlogstate=\nHERDR_PANE_ID=%s\nHERDR_SOCKET_PATH=%s",
+			pid, hostNowSec-threeDaysSec-60, sid, sid, logMtime, cwd, agent, pane, sockPath,
+		)
+	}
+	candRec := fmt.Sprintf(
+		"cand=/home/alice/.codex/sessions/2023/11/10/rollout-2023-11-10T00-00-00-%s.jsonl\ncandcwd=/repo/old-codex\ncandts=2023-11-10T00:00:00Z\ncandmtime=%d\ncandfork=",
+		sidCand3d, hostNowSec-threeDaysSec,
+	)
+
+	probePayload := strings.Join([]string{
+		"obsherdr=" + herdrJSON,
+		fmt.Sprintf("hostnow=%d", hostNowSec),
+		// Pane p-idle-2h: idle Claude pane whose log was written 2h ago (from /proc logmtime).
+		herdrProcRec(401, "p-idle-2h", "claude", "/repo/old-claude", sidIdle2h, hostNowSec-twoHoursSec),
+		// Pane p-active-10s: active Claude pane written 10s ago.
+		herdrProcRec(402, "p-active-10s", "claude", "/repo/active", sidActive10s, hostNowSec-tenSec),
+		// Pane p-cand-3d has NO open logmtime in /proc (resumed Codex app-server daemon),
+		// matched solely via AgentSession -> located.cands!
+		candRec,
+	}, "\x00") + "\x00"
+
+	h.srv.observer.probeFn = func(context.Context, *ssh.Client, string) ([]byte, error) {
+		return []byte(probePayload), nil
+	}
+	h.srv.observer.herdrSnapFn = func(context.Context, *ssh.Client, string) (*herdr.Snapshot, error) {
+		panes := []herdr.Pane{
+			{ID: "p-idle-2h", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusIdle, Cwd: "/repo/old-claude", Title: "Old Claude", TerminalID: "t1"},
+			{ID: "p-cand-3d", WorkspaceID: "w2", Agent: "codex", AgentStatus: herdr.StatusIdle, Cwd: "/repo/old-codex", Title: "Old Codex", TerminalID: "t2",
+				AgentSession: &herdr.AgentSessionInfo{Value: sidCand3d, Source: "codex", Agent: "codex"}},
+			{ID: "p-active-10s", WorkspaceID: "w3", Agent: "claude", AgentStatus: herdr.StatusWorking, Cwd: "/repo/active", Title: "Active Task", TerminalID: "t3"},
+		}
+		return &herdr.Snapshot{
+			Version:  "0.9.5",
+			ServerID: "srv-cold-1",
+			Workspaces: []herdr.Workspace{
+				{ID: "w1", Label: "old-claude", Number: 1},
+				{ID: "w2", Label: "old-codex", Number: 2},
+				{ID: "w3", Label: "active", Number: 3, Focused: true},
+			},
+			Panes:  panes,
+			Agents: panes,
+		}, nil
+	}
+	h.srv.observer.gitLandedFn = func(context.Context, *ssh.Client, []string, time.Time) (map[string]*GitLandedInfo, error) {
+		return map[string]*GitLandedInfo{}, nil
+	}
+
+	if err := h.srv.observer.ObserveHostOnce(ctx, uid, hostID); err != nil {
+		t.Fatalf("ObserveHostOnce: %v", err)
+	}
+
+	sr := alice.do("GET", "/api/sessions", nil)
+	mustStatus(t, sr, http.StatusOK, "GET /api/sessions")
+	var sessions []term.Info
+	if err := json.Unmarshal([]byte(sr.Body), &sessions); err != nil {
+		t.Fatalf("unmarshal sessions: %v", err)
+	}
+	if len(sessions) != 1 {
+		t.Fatalf("expected 1 observed herdr session, got %d: %s", len(sessions), sr.Body)
+	}
+	var sum herdrSummary
+	if err := json.Unmarshal(sessions[0].Meta, &sum); err != nil {
+		t.Fatalf("unmarshal herdr summary: %v (%s)", err, string(sessions[0].Meta))
+	}
+
+	sinceByPane := map[string]int64{}
+	for _, w := range sum.Workspaces {
+		for _, ag := range w.Agents {
+			sinceByPane[ag.PaneID] = ag.Since
+		}
+	}
+	// hostNow = hostNowSec*1000 + 999, gwNow = gwNowSec*1000 => clockOff = hostSkewSec*1000 + 999.
+	// So calibrated Since for a log written `age` seconds before hostNowSec is:
+	// (hostNowSec - age)*1000 - (hostSkewSec*1000 + 999) = (gwNowSec - age)*1000 - 999.
+	wantAge := func(pane string, ageSec int64) {
+		t.Helper()
+		got := sinceByPane[pane]
+		if got <= 0 {
+			t.Fatalf("pane %s cold-start Since = %d, want non-zero calibrated timestamp", pane, got)
+		}
+		want := (gwNowSec-ageSec)*1000 - 999
+		if got != want {
+			t.Fatalf("pane %s cold-start Since = %d, want %d (delta %dms)", pane, got, want, got-want)
+		}
+	}
+	wantAge("p-idle-2h", twoHoursSec)
+	wantAge("p-cand-3d", threeDaysSec)
+	wantAge("p-active-10s", tenSec)
+}

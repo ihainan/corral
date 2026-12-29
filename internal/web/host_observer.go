@@ -1165,6 +1165,18 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 	forceGitCwds := map[string]struct{}{}
 	hasActive := false
 
+	// Pre-index candidate log last-write timestamps by session UUID once for all
+	// observed herdr instances (zero extra SSH calls).
+	candWroteBySID := map[string]int64{}
+	for _, c := range located.cands {
+		if c.wrote <= 0 {
+			continue
+		}
+		if sid := candLogSessionID(c.log); sid != "" && c.wrote > candWroteBySID[sid] {
+			candWroteBySID[sid] = c.wrote
+		}
+	}
+
 	// 1. Herdr instances.
 	type herdrBuild struct {
 		sess    *term.Session
@@ -1231,24 +1243,77 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 		}
 		o.mu.Unlock()
 
-		sum := summarize(muxSession, snap, times, false, false)
-		times.prime()
-
 		// Backfill missing Session IDs on observed herdr panes from located /proc
 		// processes (e.g. agy panes whose herdr snapshot omits AgentSession) so
-		// cold-start SQLite seeding and batch title lookup can match them.
+		// cold-start log timestamp lookup, SQLite seeding, and batch title lookup
+		// can match them.
 		procSIDByPane := map[string]string{}
+		at := map[string]int64{}
 		for _, lp := range located.procs {
-			if !herdrPane.MatchString(lp.herdrPane) || lp.sid == "" || isZeroSessionUUID(lp.sid) {
+			if !herdrPane.MatchString(lp.herdrPane) {
 				continue
 			}
 			if lp.herdrSocket != "" && lp.herdrSocket != hi.SocketPath {
 				continue
 			}
-			if _, exists := procSIDByPane[lp.herdrPane]; !exists {
-				procSIDByPane[lp.herdrPane] = lp.sid
+			sid := lp.sid
+			if sid == "" || isZeroSessionUUID(sid) {
+				if rsid := located.resumeOf[lp.pid]; rsid != "" && !isZeroSessionUUID(rsid) {
+					sid = rsid
+				}
+			}
+			if sid != "" && !isZeroSessionUUID(sid) {
+				if _, exists := procSIDByPane[lp.herdrPane]; !exists {
+					procSIDByPane[lp.herdrPane] = sid
+				}
+			}
+			w := procWrote(lp, located.cands)
+			if w == 0 && sid != "" && !isZeroSessionUUID(sid) {
+				w = candWroteBySID[strings.ToLower(sid)]
+			}
+			if w > at[lp.herdrPane] {
+				at[lp.herdrPane] = w
 			}
 		}
+		for _, list := range [][]herdr.Pane{snap.Panes, snap.Agents} {
+			for _, p := range list {
+				if p.ID == "" || at[p.ID] > 0 {
+					continue
+				}
+				sid := agentSession(p)
+				if sid == "" {
+					sid = procSIDByPane[p.ID]
+				}
+				if sid != "" && !isZeroSessionUUID(sid) {
+					if w := candWroteBySID[strings.ToLower(sid)]; w > 0 {
+						at[p.ID] = w
+					}
+				}
+			}
+		}
+		if len(at) > 0 {
+			if located.hostNow > 0 {
+				nowMs := now.UnixMilli()
+				clockOff := located.hostNow - nowMs
+				for pane, w := range at {
+					if w <= 0 {
+						continue
+					}
+					adj := w - clockOff
+					if adj <= 0 {
+						adj = 1
+					}
+					if adj > nowMs {
+						adj = nowMs
+					}
+					at[pane] = adj
+				}
+			}
+			times.found(at, now)
+		}
+
+		sum := summarize(muxSession, snap, times, false, false)
+		times.prime()
 
 		agentCount := 0
 		for wi := range sum.Workspaces {
@@ -2711,4 +2776,17 @@ func (s *Server) attachObservedUnderGate(ctx context.Context, w http.ResponseWri
 		"persistence": live.CurrentPersistence(),
 	})
 	writeJSON(w, http.StatusCreated, live.Info())
+}
+
+// candLogSessionID extracts the lowercased session UUID from a candidate log
+// path (Codex rollout-*.jsonl or Claude/AGY <uuid>.jsonl).
+func candLogSessionID(log string) string {
+	if sid := convoSessionOf(log); sid != "" {
+		return strings.ToLower(sid)
+	}
+	base := log[strings.LastIndexByte(log, '/')+1:]
+	if stem, ok := strings.CutSuffix(base, ".jsonl"); ok && convoUUID.MatchString(stem) {
+		return strings.ToLower(stem)
+	}
+	return ""
 }

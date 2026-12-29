@@ -273,14 +273,23 @@ export function AgentTabBar(p: {
         }
       }
     }
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth + 1 || e.ctrlKey) return
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault()
+        el.scrollLeft += e.deltaY
+      }
+    }
     look()
     el.addEventListener('scroll', look, { passive: true })
+    el.addEventListener('wheel', onWheel, { passive: false })
     const ro = new ResizeObserver(onResize)
     ro.observe(el)
     for (const c of el.children) ro.observe(c)
     return () => {
       cancelAnimationFrame(raf)
       el.removeEventListener('scroll', look)
+      el.removeEventListener('wheel', onWheel)
       ro.disconnect()
     }
   }, [order])
