@@ -118,6 +118,20 @@ for (const rel of TARGET_FILES) {
     assert.ok(src.includes(`'${key}'`), `PaneTerminal context menu must include ${key}`)
   }
   assert.match(src, /canTransmitPaneAction\(leaseRef\.current,\s*'input'\)/, 'PaneTerminal paste must check lease transmit permission')
+  const pasteIdx = src.indexOf("label: t('term.paste')")
+  const openTermIdx = src.indexOf("label: t('convo.openTerminal')", pasteIdx)
+  assert.ok(pasteIdx !== -1 && openTermIdx > pasteIdx, 'PaneTerminal must define term.paste menu item before convo.openTerminal')
+  const pasteBlock = src.slice(pasteIdx, openTermIdx)
+  assert.match(
+    pasteBlock,
+    /(?:term|termRef\.current\??)\.paste\(text\)/,
+    'PaneTerminal right-click paste must route clipboard text through xterm .paste(text) for bracketed paste support',
+  )
+  assert.doesNotMatch(
+    pasteBlock,
+    /sendBytesRef\.current\(\s*text\s*\)/,
+    'PaneTerminal right-click paste must not bypass xterm paste by calling sendBytesRef.current(text)',
+  )
 }
 
 // 9. Keys.tsx: desktop table row + compact row shell right-click

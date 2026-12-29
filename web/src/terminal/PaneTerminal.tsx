@@ -872,9 +872,11 @@ export function PaneTerminal({
                   .then((text) => {
                     if (!text) return
                     if (!canTransmitPaneAction(leaseRef.current, 'input')) return
+                    const term = termRef.current
+                    if (!term) return
                     onInputRef.current?.()
-                    sendBytesRef.current(text)
-                    termRef.current?.focus()
+                    term.paste(text)
+                    term.focus()
                   })
                   .catch(() => {
                     toastRef.current(t('term.pasteFailed'), true)
