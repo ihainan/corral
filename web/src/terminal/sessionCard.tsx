@@ -372,6 +372,48 @@ function endedTaskSub(x: RowTask): string {
 // Read-only list of an agent's background commands and background agents:
 // live items first, ended items after folded with the same IDLE_CHILDREN_KEEP
 // rule as AgentList. Reused by Dock Info / SessionCard and the phone bottom sheet.
+export function BgTasksSheetDialog({
+  title,
+  listKey,
+  live,
+  ended,
+  overflowCount = 0,
+  openTaskIds,
+  parentAgent,
+  onOpen,
+  onClose,
+}: {
+  title: string
+  listKey: string
+  live: readonly RowTask[]
+  ended: readonly RowTask[]
+  overflowCount?: number
+  openTaskIds?: ReadonlySet<string>
+  parentAgent?: string
+  onOpen: (task: RowTask) => void
+  onClose: () => void
+}) {
+  return (
+    <Dialog title={title} onClose={onClose} hideTitle className="dlg scard-dialog">
+      <DialogHead title={title} onClose={onClose} />
+      <div className="dlg-body scard" data-sec="running">
+        <section className="scard-sec">
+          <BgTasksList
+            key={listKey}
+            live={live}
+            ended={ended}
+            overflowCount={overflowCount}
+            openTaskIds={openTaskIds}
+            parentAgent={parentAgent}
+            onOpen={onOpen}
+            close={onClose}
+          />
+        </section>
+      </div>
+    </Dialog>
+  )
+}
+
 export function BgTasksList({
   live,
   ended,

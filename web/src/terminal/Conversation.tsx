@@ -51,7 +51,7 @@ import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
 const ConvoSearchPanel = lazyRetry(() => import('./convoSearchPanel').then((m) => ({ default: m.ConvoSearchPanel })))
 const ConvoTurnsPanel = lazyRetry(() => import('./convoTurnsPanel').then((m) => ({ default: m.ConvoTurnsPanel })))
 const LazySessionCard = lazyRetry(() => import('./sessionCard').then((m) => ({ default: m.SessionCard })))
-const LazyBgTasksList = lazyRetry(() => import('./sessionCard').then((m) => ({ default: m.BgTasksList })))
+const LazyBgTasksSheetDialog = lazyRetry(() => import('./sessionCard').then((m) => ({ default: m.BgTasksSheetDialog })))
 const LazyQuotaChipPopover = lazyRetry(() => import('./quotaPopover').then((m) => ({ default: m.QuotaChipPopover })))
 const LazyGlobalQuotaOverviewPopover = lazyRetry(() => import('./quotaPopover').then((m) => ({ default: m.GlobalQuotaOverviewPopover })))
 import { ConvoRail, railCell, type RailTurn } from './convoRail'
@@ -4759,31 +4759,25 @@ export function ConversationView({
         </LazyDialogSlot>
       )}
       {bgSheetOpen && (
-        <Dialog title={t('convo.bgListTitle')} onClose={() => setBgSheet(false)} hideTitle className="dlg scard-dialog">
-          <DialogHead title={t('convo.bgListTitle')} onClose={() => setBgSheet(false)} />
-          <div className="dlg-body scard" data-sec="running">
-            <section className="scard-sec">
-              <LazyDialogSlot
-                reset={LazyBgTasksList.reset}
-                onError={(err) => {
-                  toast(errorText(err), true)
-                  setBgSheet(false)
-                }}
-              >
-                <LazyBgTasksList
-                  key={convo.of ?? ''}
-                  live={bgSummary.live}
-                  ended={bgSummary.ended}
-                  overflowCount={bgOverflowCount}
-                  openTaskIds={openTaskIds}
-                  parentAgent={convoAgent}
-                  onOpen={openBgTask}
-                  close={() => setBgSheet(false)}
-                />
-              </LazyDialogSlot>
-            </section>
-          </div>
-        </Dialog>
+        <LazyDialogSlot
+          reset={LazyBgTasksSheetDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setBgSheet(false)
+          }}
+        >
+          <LazyBgTasksSheetDialog
+            title={t('convo.bgListTitle')}
+            listKey={convo.of ?? ''}
+            live={bgSummary.live}
+            ended={bgSummary.ended}
+            overflowCount={bgOverflowCount}
+            openTaskIds={openTaskIds}
+            parentAgent={convoAgent}
+            onOpen={openBgTask}
+            onClose={() => setBgSheet(false)}
+          />
+        </LazyDialogSlot>
       )}
       {gitChanges && convo.of && (
         <LazyChangesView

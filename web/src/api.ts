@@ -719,7 +719,9 @@ export function setMFARequiredHandler(fn: () => void) {
 // answer to a request of an earlier sign-in must not end the current one.
 let authGeneration = 0
 let requestAuthGeneration = 0
-export const authGen = () => authGeneration
+export const authGen: (() => number) & { req?: () => number } = Object.assign(() => authGeneration, {
+  req: () => requestAuthGeneration,
+})
 export const reqAuthGen = () => requestAuthGeneration
 // startup: who is signed in learnt as the page starts, which changes no
 // one: what was asked for early was asked as them, and is kept.

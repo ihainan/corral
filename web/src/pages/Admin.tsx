@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { ChevronRight, Download, KeyRound, KeySquare, LogOut, MoreHorizontal, Plus, RotateCw, ScrollText, Search, Send, Shield, Smartphone, Trash2, Unlink, UserCheck, UserPlus, UserX, X } from 'lucide-react'
-import { api, ApiError, authGen, errorText, onAuthChange, reqAuthGen, unauthorized, type AdminInvite, type AdminPersonalAccessToken, type AdminReplyRefusalsResponse, type AdminScreenFallbacksResponse, type AdminSession, type AdminUser, type AdminUserDetail, type AuditEntry, type ReplyRefusalRecord, type ScreenFallbackDetail, type ScreenFallbackSummary } from '../api'
+import { api, ApiError, authGen, errorText, onAuthChange, unauthorized, type AdminInvite, type AdminPersonalAccessToken, type AdminReplyRefusalsResponse, type AdminScreenFallbacksResponse, type AdminSession, type AdminUser, type AdminUserDetail, type AuditEntry, type ReplyRefusalRecord, type ScreenFallbackDetail, type ScreenFallbackSummary } from '../api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { filterAdminTokens, tokenScopeLabelKey, tokenStatusLabelKey } from './tokensLogic'
 import { getAdminCorraldPolicy, type CorraldAdminPolicy } from '../corraldApi'
@@ -2319,7 +2319,7 @@ export function AdminAuditPage() {
   const downloadRefusalFixture = async (r: ReplyRefusalRecord) => {
     if (exportingRefusalId !== null) return
     setExportingRefusalId(r.id)
-    const sentAt = reqAuthGen()
+    const sentAt = (authGen.req ?? authGen)()
     const endDownload = beginActiveDownload()
     try {
       const res = await fetch(`/api/admin/reply-refusals/${r.id}/export`, { credentials: 'same-origin' })
@@ -2555,7 +2555,7 @@ export function AdminAuditPage() {
   const exportFallbackJson = async (r: ScreenFallbackSummary) => {
     if (exportingFallbackHash !== null) return
     setExportingFallbackHash(r.shape_hash)
-    const sentAt = reqAuthGen()
+    const sentAt = (authGen.req ?? authGen)()
     const endDownload = beginActiveDownload()
     try {
       const res = await fetch(`/api/admin/screen-fallbacks/${encodeURIComponent(r.shape_hash)}/export`, { credentials: 'same-origin' })
@@ -2703,7 +2703,7 @@ export function AdminAuditPage() {
   const exportCsv = async () => {
     if (exporting) return
     setExporting(true)
-    const sentAt = reqAuthGen()
+    const sentAt = (authGen.req ?? authGen)()
     const endDownload = beginActiveDownload()
     try {
       const q = auditQueryParams(filter)
