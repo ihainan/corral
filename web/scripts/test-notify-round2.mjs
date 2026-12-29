@@ -725,19 +725,22 @@ async function runUnitRepros() {
     assert.equal(hit?.pane, '%1', 'P2-9: must open sender pane %1, not currently focused pane %2')
   })
 
-  // --- Round 2 #8 (REAL fromOther) + P3-10 (REAL openPeer) + P3-12 (REAL follow equality) ---
-  await check('P2-8 (storage) + P3-10 (openPeer) + P3-12 (follow pick equality): behavioral checks on real AgentsChat.tsx functions', async () => {
+  // --- Round 2 #8 (Model A per-window isolation) + P3-10 (REAL openPeer) + P3-12 (REAL follow equality) ---
+  await check('P2-8 (storage isolation) + P3-10 (openPeer) + P3-12 (follow pick equality): behavioral checks on real AgentsChat.tsx functions', async () => {
     const chatSrc = readSrc('../src/pages/AgentsChat.tsx')
     const chatAst = ts.createSourceFile('AgentsChat.tsx', chatSrc, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX)
     const agentsFn = chatAst.statements.find((s) => ts.isFunctionDeclaration(s) && s.name?.text === 'AgentsChat')
     assert.ok(agentsFn && agentsFn.body)
 
-    // 1. Extract real `fromOther.current = ...` statement and execute it.
-    let fromOtherStmt = null
+    // 1. Model A per-window workspace isolation: AgentsChat never listens to
+    // cross-window workspace storage events (`isTabsKey` / `fromOther.current`),
+    // so another window's tab edits can never overwrite an explicit deep link.
+    assert.equal(chatSrc.includes('isTabsKey'), false, 'P2-8 (Model A): AgentsChat must not overwrite workspace on cross-window storage events')
+    assert.equal(chatSrc.includes('fromOther.current'), false, 'P2-8 (Model A): removed cross-window workspace merge handler')
+
     let followDecl = null
     for (const st of agentsFn.body.statements) {
       const txt = st.getText(chatAst)
-      if (!fromOtherStmt && txt.startsWith('fromOther.current =')) fromOtherStmt = txt
       if (!followDecl && txt.includes('const follow = () =>') && txt.includes('setPick((was) =>')) {
         const visit = (n) => {
           if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === 'follow' && n.initializer) {
@@ -748,32 +751,7 @@ async function runUnitRepros() {
         visit(st)
       }
     }
-    assert.ok(fromOtherStmt, 'expected fromOther.current assignment in AgentsChat.tsx')
     assert.ok(followDecl, 'expected follow handler in AgentsChat.tsx')
-
-    // Run real fromOther.current: must NOT call syncPickToTab when pickRef.current.explicit is true.
-    let syncedTabs = []
-    const fromOther = { current: null }
-    const pickRef = { current: { s: 'gone-id', explicit: true } }
-    new Function('env', `with (env) {\n${transpile(fromOtherStmt)}\n}`)({
-      fromOther,
-      pickRef,
-      workspaceRef: { current: { focusedGroupId: 'g1', groups: [{ id: 'g1', tabs: [{ id: 't1', key: 'A', s: 's1' }], front: 't1' }] } },
-      getFocusedTab: (w) => w.groups[0].tabs[0],
-      mergeRemoteWorkspace: (_cur, inc) => inc,
-      fromRemoteUpdate: { current: false },
-      lastSharedSig: { current: null },
-      sharedWorkspaceSignature: () => 'sig',
-      user: 1,
-      putWorkspace: () => {},
-      syncPickToTab: (tab) => syncedTabs.push(tab),
-    })
-    const incomingWs = { focusedGroupId: 'g1', groups: [{ id: 'g1', tabs: [{ id: 't2', key: 'B', s: 's2' }], front: 't2' }] }
-    fromOther.current(incomingWs)
-    assert.equal(syncedTabs.length, 0, 'P2-8: fromOther must not call syncPickToTab while explicit deep link is active')
-    pickRef.current = { s: 's1', explicit: false }
-    fromOther.current(incomingWs)
-    assert.equal(syncedTabs.length, 1, 'P2-8: fromOther must still sync normally when pick is not explicit')
 
     // 2. Run real `follow` handler for P3-12: changing ONLY tmux_pid/tmux_sock/tmux_sid must update pick!
     let curPick = { s: 'old', pane: '%1', host: 5, mux: 'tmux', muxSession: 'dev', tmuxSock: '/tmp/tmux-1000/default', tmuxPid: '1001', tmuxSid: '$0', explicit: true }

@@ -19,6 +19,7 @@ export const USER_DATA_LOCAL_KEYS: readonly string[] = [
   'corral.bgAck',
   'corral.recentAgents',
   'corral.agentTabs',
+  'corral.agentWindows',
   'corral.agentsPick',
   'corral.tabsKept2',
   'corral.tabOrder2',
@@ -49,17 +50,23 @@ export const USER_DATA_LOCAL_PREFIXES: readonly string[] = [
   'corral.chime.',
   'corral.reviewComments.',
   'corral.diffViewed.',
+  'corral.agentWindow.',
+  'corral.winXferAck.',
 ]
 
 export const USER_DATA_SESSION_SCOPED_KEYS: readonly string[] = [
   'corral.agentFront',
   'corral.agentViewState',
+  'corral.agentWinId',
+  'corral.agentWindow',
 ]
 
 export const USER_DATA_SESSION_CLEAR_KEYS: readonly string[] = [
   'corral.drafts',
   'corral.agentFront',
   'corral.agentViewState',
+  'corral.agentWinId',
+  'corral.agentWindow',
 ]
 
 export const USER_DATA_SESSION_PREFIXES: readonly string[] = [

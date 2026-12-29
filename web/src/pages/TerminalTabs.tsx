@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { modalShown } from '../shown'
 import { ArrowLeftToLine, ArrowRightToLine, Bot, ChevronLeft, ChevronRight, CircleHelp, ExternalLink, Link2, Plus, Power, Server, SquareTerminal, TextCursorInput, TriangleAlert, X } from 'lucide-react'
 import { AgentsChat } from './AgentsChat'
+import { AgentsChatGate } from './agentTabs'
+import { useSession } from '../app'
 import { api, authGen, choiceOf, errorText, isActiveSessionState, onAuthChange, probeBootstrap, type DiscoveredShell, type Host, type OpenChoice, type SessionInfo } from '../api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
 import { canEndRemoteSession, endRemoteSessionKeys, sessionClosePolicy } from '../terminal/endSessionPolicy'
@@ -210,6 +212,7 @@ function moveTab(list: SessionInfo[], id: string, to: number) {
 // terminals connected and its conversation as it was, as the tabs did.
 // current: the session in front, "agents" (the agents page) or "terminals" (/t).
 export function TerminalTabs({ current }: { current: string }) {
+  const { me } = useSession()
   const agents = current === AGENTS
   const termId = agents || current === TERMINALS ? null : current // (the terminal in front, if one is)
   const [sessions, setSessions] = useState<SessionInfo[] | null>(null)
@@ -749,7 +752,11 @@ export function TerminalTabs({ current }: { current: string }) {
         />
       )}
       {/* (Kept once shown, as the terminals are: what it is sending, and what was sent, stay.) */}
-      {agentsSeen && <AgentsChat bar={bar} active={agents} />}
+      {agentsSeen && (
+        <AgentsChatGate userId={me?.id}>
+          <AgentsChat bar={bar} active={agents} />
+        </AgentsChatGate>
+      )}
       {newOpen && (
         <NewTabDialog
           busyHost={busyHost}

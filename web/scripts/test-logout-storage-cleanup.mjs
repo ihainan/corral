@@ -99,6 +99,11 @@ ls.setItem('corral.sessOpen.legacySess', JSON.stringify({ kind: 'tmux', name: 'o
 ls.setItem('corral.lastOpen.9', JSON.stringify({ kind: 'herdr', name: 'work' }))
 ls.setItem('corral.chime.legacy', String(Date.now()))
 ls.setItem('corral.thought_translate_default_notice_dismissed', '1')
+ls.setItem('corral.agentWindows', JSON.stringify({ v: 1, order: [{ id: 'w-legacy', lastFocusedAt: 1, updatedAt: 1 }] }))
+ls.setItem('corral.agentWindow.w-legacy', JSON.stringify({ v: 1, user: 101, winId: 'w-legacy', workspace: { v: 2, user: 101, groups: [] } }))
+ls.setItem('corral.winXferAck.legacy-x', JSON.stringify({ t: 'win-xfer-ack', xferId: 'legacy-x' }))
+ss.setItem('corral.agentWinId', 'w-legacy')
+ss.setItem('corral.agentWindow', JSON.stringify({ v: 1, user: 101, winId: 'w-legacy' }))
 
 // Plant another user's isolated data to confirm targeted cleanup does not wipe other accounts.
 ls.setItem('corral.prefs.202', JSON.stringify({ customKeys: [{ label: 'b', keys: 'ls' }] }))
@@ -111,6 +116,9 @@ paletteMod.noteRecentAgent('1|work|w1:p1', 2000)
 accessHintMod.dismissPlainHintHost(7)
 chimeMod.taken('s1:p1:done', 5000, ls)
 storageMod.local.set('corral.agentTabs', JSON.stringify({ v: 2, user: 101, groups: [] }))
+storageMod.local.set('corral.agentWindows', JSON.stringify({ v: 1, order: [{ id: 'w-101', lastFocusedAt: 10, updatedAt: 10 }] }))
+storageMod.local.set('corral.agentWindow.w-101', JSON.stringify({ v: 1, user: 101, winId: 'w-101', workspace: { v: 2, user: 101, groups: [] }, savedAt: 10 }))
+storageMod.local.set('corral.winXferAck.xf-101', JSON.stringify({ t: 'win-xfer-ack', xferId: 'xf-101', uid: 101, tabKey: '1||p1', targetWinId: 'w-2' }))
 storageMod.local.set('corral.newAgentDirs', JSON.stringify(['/home/alice/secret-repo']))
 storageMod.local.set('corral.sessOpen.s1', JSON.stringify({ kind: 'tmux', name: 'secret-mux' }))
 storageMod.local.set('corral.lastOpen.7', JSON.stringify({ kind: 'herdr', name: 'work' }))
@@ -118,6 +126,8 @@ storageMod.local.set('corral.thought_translate_default_notice_dismissed', '1')
 storageMod.keepNames('corral.convo.sideOpen', ['project:/home/alice/secret-repo'])
 storageMod.session.set('corral.agentFront', 'tab-1')
 storageMod.session.set('corral.agentViewState', JSON.stringify({ focusedGroupId: 'g-1', fronts: {} }))
+storageMod.session.set('corral.agentWinId', 'w-101')
+storageMod.session.set('corral.agentWindow', JSON.stringify({ v: 1, user: 101, winId: 'w-101', workspace: { v: 2, user: 101, groups: [] } }))
 
 // Verify every user-data key was written under corral.u.101.*
 assert.ok(ls.getItem('corral.u.101.agentReadTitles.v1')?.includes('修复生产数据库权限问题'))
@@ -126,6 +136,9 @@ assert.ok(ls.getItem('corral.u.101.recentAgents')?.includes('1|work|w1:p1'))
 assert.equal(ls.getItem('corral.u.101.plainHintDismissed'), '[7]')
 assert.equal(ls.getItem('corral.u.101.chime.s1:p1:done'), '5000')
 assert.ok(ls.getItem('corral.u.101.agentTabs'))
+assert.ok(ls.getItem('corral.u.101.agentWindows'))
+assert.ok(ls.getItem('corral.u.101.agentWindow.w-101'))
+assert.ok(ls.getItem('corral.u.101.winXferAck.xf-101'))
 assert.ok(ls.getItem('corral.u.101.newAgentDirs')?.includes('secret-repo'))
 assert.ok(ls.getItem('corral.u.101.sessOpen.s1')?.includes('secret-mux'))
 assert.ok(ls.getItem('corral.u.101.lastOpen.7')?.includes('work'))
@@ -133,13 +146,20 @@ assert.equal(ls.getItem('corral.u.101.thought_translate_default_notice_dismissed
 assert.ok(ls.getItem('corral.u.101.convo.sideOpen')?.includes('secret-repo'))
 assert.equal(ss.getItem('corral.u.101.agentFront'), 'tab-1')
 assert.ok(ss.getItem('corral.u.101.agentViewState'))
+assert.equal(ss.getItem('corral.u.101.agentWinId'), 'w-101')
+assert.ok(ss.getItem('corral.u.101.agentWindow'))
 
-// Verify User 202 cannot read User 101's scoped titles / tabs / recent agents.
+// Verify User 202 cannot read User 101's scoped titles / tabs / windows / recent agents.
 storageMod.setStorageUser(202)
 assert.equal(agentsMod.readPersistedAgentTitle('sess-101'), undefined, 'user 202 must not see user 101 titles')
 assert.equal(agentsMod.readPersistedAgentTitle('s-b'), 'User B title', 'user 202 sees own title')
 assert.deepEqual(paletteMod.readRecentAgents(), {}, 'user 202 must not see user 101 recent agents')
 assert.equal(storageMod.local.get('corral.agentTabs'), null, 'user 202 must not see user 101 tabs')
+assert.equal(storageMod.local.get('corral.agentWindows'), null, 'user 202 must not see user 101 window registry')
+assert.equal(storageMod.local.get('corral.agentWindow.w-101'), null, 'user 202 must not see user 101 window payload')
+assert.equal(storageMod.local.get('corral.winXferAck.xf-101'), null, 'user 202 must not see user 101 transfer ack')
+assert.equal(storageMod.session.get('corral.agentWinId'), null, 'user 202 must not see user 101 session winId')
+assert.equal(storageMod.session.get('corral.agentWindow'), null, 'user 202 must not see user 101 session window')
 assert.equal(storageMod.local.get('corral.thought_translate_default_notice_dismissed'), null, 'user 202 must not see user 101 translate notice dismissal')
 assert.deepEqual(storageMod.keptNames('corral.convo.sideOpen'), [], 'user 202 must not see user 101 sidebar folds')
 
@@ -169,6 +189,9 @@ for (const k of [
   'corral.u.101.plainHintDismissed',
   'corral.u.101.chime.s1:p1:done',
   'corral.u.101.agentTabs',
+  'corral.u.101.agentWindows',
+  'corral.u.101.agentWindow.w-101',
+  'corral.u.101.winXferAck.xf-101',
   'corral.u.101.newAgentDirs',
   'corral.u.101.sessOpen.s1',
   'corral.u.101.lastOpen.7',
@@ -180,6 +203,9 @@ for (const k of [
   'corral.lastOpen.9',
   'corral.chime.legacy',
   'corral.thought_translate_default_notice_dismissed',
+  'corral.agentWindows',
+  'corral.agentWindow.w-legacy',
+  'corral.winXferAck.legacy-x',
 ]) {
   assert.equal(ls.getItem(k), null, `localStorage key ${k} must be cleared on logout`)
 }
@@ -187,8 +213,12 @@ for (const k of [
 for (const k of [
   'corral.drafts',
   'corral.draft.legacy1',
+  'corral.agentWinId',
+  'corral.agentWindow',
   'corral.u.101.agentFront',
   'corral.u.101.agentViewState',
+  'corral.u.101.agentWinId',
+  'corral.u.101.agentWindow',
 ]) {
   assert.equal(ss.getItem(k), null, `sessionStorage key ${k} must be cleared on logout`)
 }

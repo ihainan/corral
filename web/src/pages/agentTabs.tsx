@@ -1,16 +1,24 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ArrowLeftRight, ArrowUpDown, BookmarkCheck, ChevronDown, Columns2, ExternalLink, Link2, ListPlus, RotateCcw, Rows2, X } from 'lucide-react'
+import { authGen } from '../api'
 import { t, type I18nKey } from '../i18n'
-import { local, session, userStorageKey } from '../storage'
+import { session } from '../storage'
 import { AgentIcon } from '../terminal/agentIcons'
 import type { AgentStatusMark } from '../terminal/sideState'
 import {
-  deserializeWorkspace,
   flattenWorkspaceTabs,
-  serializeWorkspace,
   type AgentWorkspaceState,
   type SplitDirection,
 } from '../terminal/agentTabPolicy'
+import {
+  appendNewWindowParams,
+  emitWorkspaceChanged,
+  ensureAgentWindowOwnership,
+  isAgentWindowReady,
+  readCurrentWindowWorkspace,
+  writeCurrentWindowWorkspace,
+  type PersistedDraftTabForm,
+} from '../terminal/agentWindow'
 import { isDraftTabKey } from '../terminal/draftTabPolicy'
 import { showFront, useTabDrag, useTabSlide } from '../terminal/tabDrag'
 import { copyText, isCoarse, MenuLayer, useToast, type MenuItem } from '../components/ui'
@@ -34,93 +42,57 @@ export type AgentTab = {
   preview?: boolean // (true for the single preview/unpinned tab in its group; omitted for normal tabs)
 }
 
-// Kept in the browser, of one account: the workspace shared by its windows, the
-// focused tab id also mirrored to sessionStorage for per-window restoration and
+// Kept per browser window (Model A: each window owns its own winId via
+// agentWindow.ts), with the focused tab id mirrored to sessionStorage for
 // command palette inspection.
-const TABS_KEY = 'corral.agentTabs'
 const FRONT_KEY = 'corral.agentFront'
 const VIEW_KEY = 'corral.agentViewState'
-const LEGACY_SPLIT_DIR_KEY = 'corral.convoSplitDir'
-const LEGACY_SPLIT_PCT_KEY = 'corral.convoSplitPct'
-const LEGACY_SPLIT_PCT_V_KEY = 'corral.convoSplitPctV'
 
 export const newTabId = () => Math.random().toString(36).slice(2, 10)
 export const newGroupId = () => 'g-' + Math.random().toString(36).slice(2, 8)
 export const readFront = (): string | null => session.get(FRONT_KEY)
 export const writeFront = (id: string | null) => (id ? session.set(FRONT_KEY, id) : session.remove(FRONT_KEY))
-export const isTabsKey = (k: string | null) => k === userStorageKey(TABS_KEY)
 
-type WindowViewState = {
-  focusedGroupId?: string
-  fronts?: Record<string, string | null>
-}
-
-function readWindowView(): WindowViewState | null {
-  try {
-    const raw = session.get(VIEW_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object') return null
-    return parsed as WindowViewState
-  } catch {
-    return null
-  }
+export function AgentsChatGate({ userId, children }: { userId?: number; children: ReactNode }) {
+  const ready = !userId || isAgentWindowReady(userId)
+  const [, setTick] = useState(0)
+  useEffect(() => {
+    if (!userId || isAgentWindowReady(userId)) return
+    let live = true
+    void ensureAgentWindowOwnership(userId, authGen()).then(() => {
+      if (live) setTick((n) => n + 1)
+    })
+    return () => {
+      live = false
+    }
+  }, [userId, ready])
+  return ready ? <>{children}</> : null
 }
 
 export function writeWindowView(state: AgentWorkspaceState<AgentTab>) {
   const fronts: Record<string, string | null> = {}
   for (const g of state.groups) fronts[g.id] = g.front
   const next = JSON.stringify({ focusedGroupId: state.focusedGroupId, fronts })
-  if (session.get(VIEW_KEY) !== next) session.set(VIEW_KEY, next)
+  if (session.get(VIEW_KEY) !== next) {
+    session.set(VIEW_KEY, next)
+    emitWorkspaceChanged()
+  }
 }
 
-// Read the persisted editor-group workspace for `user`, automatically migrating
-// legacy v1 flat tabs (including per-tab `split`/`focus`, direction, and ratios).
-// Returns null when nothing was ever persisted for this account.
+// Read the persisted editor-group workspace for `user` in this window (with
+// one-time legacy migration from corral.agentTabs handled by agentWindow.ts).
 export function readWorkspace(
   user: number,
-  opts?: { ignoreWindowView?: boolean },
-): { state: AgentWorkspaceState<AgentTab>; migrated: boolean } | null {
-  const raw = local.get(TABS_KEY)
-  if (!raw) return null
-  const view = opts?.ignoreWindowView ? null : readWindowView()
-  return deserializeWorkspace<AgentTab>(
-    raw,
-    user,
-    {
-      frontId: readFront(),
-      splitDir: local.get(LEGACY_SPLIT_DIR_KEY),
-      splitPctRow: local.get(LEGACY_SPLIT_PCT_KEY),
-      splitPctCol: local.get(LEGACY_SPLIT_PCT_V_KEY),
-      windowFocusedGroupId: view?.focusedGroupId ?? null,
-      windowGroupFronts: view?.fronts ?? null,
-    },
-    newTabId,
-  )
+): { state: AgentWorkspaceState<AgentTab>; migrated: boolean; draftTabs?: Record<string, PersistedDraftTabForm> } | null {
+  return readCurrentWindowWorkspace<AgentTab>(user)
 }
 
-export function writeWorkspace(user: number, state: AgentWorkspaceState<AgentTab>): boolean {
-  // Draft tabs ("新对话 ×") are ephemeral local-only tabs and must never be
-  // persisted as stale remote agent tabs in localStorage.
-  const filteredGroups = state.groups
-    .map((g) => {
-      const keptTabs = g.tabs.filter((t) => !isDraftTabKey(t.key))
-      const front = keptTabs.some((t) => t.id === g.front) ? g.front : (keptTabs[0]?.id ?? null)
-      return { ...g, tabs: keptTabs, front }
-    })
-    .filter((g, idx) => idx === 0 || g.tabs.length > 0)
-  const focusedGroupId = filteredGroups.some((g) => g.id === state.focusedGroupId)
-    ? state.focusedGroupId
-    : (filteredGroups[0]?.id ?? state.focusedGroupId)
-  const persistState: AgentWorkspaceState<AgentTab> = {
-    ...state,
-    groups: filteredGroups,
-    focusedGroupId,
-  }
-  const next = JSON.stringify(serializeWorkspace(user, persistState))
-  if (local.get(TABS_KEY) === next) return false
-  local.set(TABS_KEY, next)
-  return true
+export function writeWorkspace(
+  user: number,
+  state: AgentWorkspaceState<AgentTab>,
+  draftTabs?: Record<string, PersistedDraftTabForm>,
+): boolean {
+  return writeCurrentWindowWorkspace(user, state, draftTabs)
 }
 
 // Flat tab list across all groups (kept for consumers like palette.tsx).
@@ -219,6 +191,7 @@ export function AgentTabBar(p: {
   onSplitRight?: (tab: AgentTab) => void
   onSplitDown?: (tab: AgentTab) => void
   onMoveToOther?: (tab: AgentTab) => void
+  onMoveToNewWindow?: (tab: AgentTab) => void
   onExternalDragMove?: (info: { id: string; clientX: number; clientY: number; outsideBar: boolean }) => boolean
   onExternalDragEnd?: (info: { id: string; commit: boolean }) => boolean
   dropInsertIndex?: number | null
@@ -311,6 +284,7 @@ export function AgentTabBar(p: {
     const others = p.views.filter((x) => x.tab.id !== v.tab.id).map((x) => x.tab)
     const right = p.views.slice(at + 1).map((x) => x.tab)
     const url = location.origin + v.address
+    const newWinUrl = location.origin + appendNewWindowParams(v.address)
     const canSplitTab = p.views.length >= 2
     const splitItems: MenuItem[] = !canSplit
       ? []
@@ -349,7 +323,10 @@ export function AgentTabBar(p: {
     return [
       ...(v.tab.preview ? [{ label: t('agentTabs.pin'), icon: <BookmarkCheck size={16} />, onSelect: () => p.onPin(v.tab) }] : []),
       ...splitItems,
-      { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, separator: !!v.tab.preview || splitItems.length > 0, onSelect: () => openInNewTab(url) },
+      { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, separator: !!v.tab.preview || splitItems.length > 0, onSelect: () => openInNewTab(newWinUrl) },
+      ...(p.onMoveToNewWindow && !isDraftTabKey(v.tab.key)
+        ? [{ label: t('agentTabs.moveToNewWindow'), icon: <ArrowLeftRight size={16} />, onSelect: () => p.onMoveToNewWindow?.(v.tab) }]
+        : []),
       { label: t('tabs.menu.copyLink'), icon: <Link2 size={16} />, onSelect: () => void copyText(url).then((ok) => toast(ok ? t('tabs.menu.copied') : url)) },
       { label: t('agentTabs.close'), icon: <X size={16} />, separator: true, onSelect: () => p.onClose(v.tab) },
       { label: t('agentTabs.closeOthers', { n: others.length }), icon: <span className="menu-icon-space" />, disabled: !others.length, onSelect: () => p.onCloseMany(others) },

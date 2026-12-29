@@ -1,6 +1,6 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
 import { memo, useCallback, useContext, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, Check, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, RotateCw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink } from 'lucide-react'
+import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, Check, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, ExternalLink, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, RotateCw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink } from 'lucide-react'
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
 import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
@@ -32,11 +32,11 @@ import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptySta
 import { filterWorkbenchSessions } from './m1HostAccessLogic'
 import { classifyMissingAgentView } from '../terminal/agentMissingState'
 import { diagIssueKey, hostDiagnosticsHref, pickAgentsEmptyDiagHint, pickConvoUnsupportedDiagHint } from '../terminal/hostDiagnostics'
-import { AppLink } from '../components/AppLink'
+import { AppLink, openInNewTab } from '../components/AppLink'
 import { useSession } from '../app'
 import { getI18nRev, getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
 import { navigate, onNavigate } from '../router'
-import { consumeAlertAnswerError, heldOpen, onAlertAnswerError, onHeldOpen, onOpenRequest, takeHeld } from '../notifyopen'
+import { consumeAlertAnswerError, heldOpen, onAlertAnswerError, onHeldOpen, onOpenRequest, setAgentsWindowProbe, takeHeld } from '../notifyopen'
 import { offerAlerts } from '../push'
 import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePrefs, getPrefs } from '../prefs'
 import { isAgentsWorkbenchPath, primaryNavHref } from '../routePolicy'
@@ -89,7 +89,7 @@ import type { CodexRewind, LinkPane, RenameTarget, RewindTarget } from '../termi
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
 import { agentWho, ChimeCounter, chime, countsOf } from '../terminal/chime'
-import { AgentList, AgentSidePane, BROADCAST_AGENTS, GlobalQuotaOverviewChip, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerHiddenCtx, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, showConvoSidebar, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
+import { AgentList, AgentSidePane, BROADCAST_AGENTS, GlobalQuotaOverviewChip, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerHiddenCtx, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, readConvoSideFolded, showConvoSidebar, waitKindOfKept, writeConvoSideFolded, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
 import type { BroadcastTargetOption } from '../terminal/BroadcastDialog'
 import {
   broadcastIdentityFromBind,
@@ -269,7 +269,19 @@ import { PhoneTabBar } from '../app'
 import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
 import { isCorraldUnknownResult } from '../corraldLogic'
-import { AgentTabBar, isTabsKey, newGroupId, newTabId, OPEN_PICKER, readWorkspace, setClosedTabsCount, takePickInTabRequest, writeFront, writeWindowView, writeWorkspace, type AgentTab, type PickHow, type TabView } from './agentTabs'
+import { AgentTabBar, newGroupId, newTabId, OPEN_PICKER, readWorkspace, setClosedTabsCount, takePickInTabRequest, writeFront, writeWindowView, writeWorkspace, type AgentTab, type PickHow, type TabView } from './agentTabs'
+import {
+  appendNewWindowParams,
+  clearPendingWindowXferId,
+  draftFormToSnapshot,
+  emitWindowTabTransferAck,
+  getCurrentAgentWindow,
+  getCurrentWindowId,
+  snapshotToDraftForm,
+  startWindowTabTransfer,
+  writeCurrentWindowDraftTabs,
+  type PersistedDraftTabForm,
+} from '../terminal/agentWindow'
 import {
   AGENT_CLOSED_EVENT,
   activateTabInWorkspace,
@@ -290,7 +302,6 @@ import {
   getVisibleGroups,
   mapWorkspaceTabs,
   mergeGroupsInWorkspace,
-  mergeRemoteWorkspace,
   migrateWorkspaceKey,
   MIN_SPLIT_COL_PANE_HEIGHT,
   MIN_SPLIT_ROW_PANE_WIDTH,
@@ -305,9 +316,7 @@ import {
   resolveSplitEdgeZone,
   setSplitDirectionInWorkspace,
   setSplitRatioInWorkspace,
-  sharedWorkspaceSignature,
   shouldFocusGroupOnEvent,
-  shouldPersistWorkspace,
   splitAgentTab,
   swapGroupsInWorkspace,
   unpinTabInWorkspace,
@@ -828,6 +837,8 @@ export interface AgentsHead { title: string; program?: string; status: string }
 // (How long a tab's agent is missing from the list before the tab says it ended: as the one in front is waited for.)
 const MISSING_MS = 15000
 
+const openInNewAgentWindow = (address: string) => openInNewTab(location.origin + appendNewWindowParams(address))
+
 export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; active?: boolean; onHead?: (h: AgentsHead | null) => void }) {
   const toast = useToast()
   const prefs = usePrefs()
@@ -867,12 +878,19 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     initialPick: Pick | null
     pendingMigratedUrl: Pick | null
     syncMigratedUrl: boolean
+    initialUrlPinned: boolean
+    initialDraftForms: Record<string, PersistedDraftTabForm>
   } | null>(null)
   if (!init.current) {
+    const winBoot = getCurrentAgentWindow<AgentTab>(user)
     const saved = readWorkspace(user)
-    let ws = saved ? saved.state : createEmptyWorkspace<AgentTab>()
-    const migrated = !!saved?.migrated
+    const suppressLastPick = !!winBoot?.suppressLastPickFallback
+    let ws = saved ? saved.state : (winBoot?.workspace ?? createEmptyWorkspace<AgentTab>())
+    const migrated = !!(winBoot?.migrated || saved?.migrated)
+    const ever = !!(winBoot?.ever || saved !== null || suppressLastPick)
     const urlPick = readPick(null, exitedAgentsOn)
+    const initialUrlPinned = suppressLastPick && !!urlPick
+    const initialDraftForms = saved?.draftTabs ?? winBoot?.draftTabs ?? {}
     let initialPick: Pick | null = null
     let pendingMigratedUrl: Pick | null = null
     let syncMigratedUrl = false
@@ -895,27 +913,31 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const initFront = getFocusedTab(ws)
       const initInst = initFront ? instFromKey(initFront.key, exitedAgentsOn) : undefined
       initialPick = readPick(
-        initFront ? (initInst ? { s: initFront.s, pane: initFront.pane, key: initFront.key, inst: initInst } : { s: initFront.s, pane: initFront.pane, key: initFront.key }) : saved ? null : 'last',
+        initFront
+          ? (initInst ? { s: initFront.s, pane: initFront.pane, key: initFront.key, inst: initInst } : { s: initFront.s, pane: initFront.pane, key: initFront.key })
+          : ever || suppressLastPick
+            ? null
+            : 'last',
         exitedAgentsOn,
       )
     }
     init.current = {
       workspace: ws,
-      ever: saved !== null,
+      ever,
       migrated,
       initialPick,
       pendingMigratedUrl,
       syncMigratedUrl,
+      initialUrlPinned,
+      initialDraftForms,
     }
   }
   const [workspace, setWorkspace] = useState<AgentWorkspaceState<AgentTab>>(init.current.workspace)
   const workspaceRef = useRef(workspace)
   workspaceRef.current = workspace
   const migratedUrlPending = useRef<Pick | null>(init.current.pendingMigratedUrl)
-  const lastSharedSig = useRef<string | null>(
-    init.current.ever && !init.current.migrated ? sharedWorkspaceSignature(user, init.current.workspace) : null,
-  )
-  const fromRemoteUpdate = useRef(false)
+  const initialUrlPinnedRef = useRef(init.current.initialUrlPinned)
+  const pendingXferIdRef = useRef<string | null>(getCurrentAgentWindow(user)?.pendingXferId ?? null)
   // (Set at once, for what follows in the same act: the state comes with the next drawing.)
   const putWorkspace = (w: AgentWorkspaceState<AgentTab>) => {
     workspaceRef.current = w
@@ -937,13 +959,23 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const f = getFocusedTab(workspaceRef.current)
     return f ? tabPick(f) : hadTabs.current ? null : 'last'
   }
+  const draftMapRef = useRef(
+    new Map<string, { snap: DraftTabSnapshot; ask?: NewAgentAsk; originSessionId?: string; originDir?: string }>(
+      Object.entries(init.current.initialDraftForms).map(([k, form]) => [k, { snap: draftFormToSnapshot(form) }]),
+    ),
+  )
+  const collectDraftTabForms = (ws: AgentWorkspaceState<AgentTab>): Record<string, PersistedDraftTabForm> => {
+    const out: Record<string, PersistedDraftTabForm> = {}
+    for (const tab of flattenWorkspaceTabs(ws)) {
+      if (!isDraftTabKey(tab.key)) continue
+      const rec = draftMapRef.current.get(tab.key)
+      if (rec) out[tab.key] = snapshotToDraftForm(rec.snap)
+    }
+    return out
+  }
   useEffect(() => {
     if (!hadTabs.current) return
-    const fromRemote = fromRemoteUpdate.current
-    fromRemoteUpdate.current = false
-    const decision = shouldPersistWorkspace(lastSharedSig.current, user, workspace, fromRemote)
-    lastSharedSig.current = decision.nextSharedSig
-    if (decision.write) writeWorkspace(user, workspace)
+    writeWorkspace(user, workspace, collectDraftTabForms(workspace))
   }, [workspace, user])
   useEffect(() => {
     if (hadTabs.current) writeWindowView(workspace)
@@ -967,20 +999,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const ft = getFocusedTab(workspaceRef.current)
     if (ft && ft.s) runInternalNav(() => navigate(chatAddress(tabPick(ft), exitedAgentsOn, sessions?.find((x) => x.id === ft.s)), true, history.state))
   }, [active])
-  // Another window of this account changed the workspace: update local state
-  // without echoing back to localStorage, preserving this window's focused group
-  // and per-group active tabs when still present.
-  const fromOther = useRef<(w: AgentWorkspaceState<AgentTab>) => void>(() => {})
-  useEffect(() => {
-    const on = (e: StorageEvent) => {
-      if (!isTabsKey(e.key)) return
-      const res = readWorkspace(user, { ignoreWindowView: true })
-      if (res) fromOther.current(res.state)
-    }
-    window.addEventListener('storage', on)
-    return () => window.removeEventListener('storage', on)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user])
   const [pick, setPick] = useState<Pick | null>(() => init.current!.initialPick)
   const pickRef = useRef(pick)
   pickRef.current = pick
@@ -1015,6 +1033,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }, [])
   const vpInfo = { width: vp.width, height: vp.height, isPhone: stack, isCoarse: vp.isCoarse }
   const canSplit = !stack && canSplitViewport(vpInfo)
+  const canSplitRef = useRef(canSplit)
+  canSplitRef.current = canSplit
   const canSplitCol = !stack && canSplitColViewport(vpInfo)
   const visibleGroups = useMemo(() => getVisibleGroups(workspace, canSplit), [workspace, canSplit])
   const hasSplitGroups = workspace.groups.length === 2
@@ -1025,7 +1045,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   useEffect(() => {
     const onSide = () => {
       if (autoFoldingSideRef.current) return
-      if (workspaceRef.current.groups.length === 2 && local.get('corral.convoSide') === '1') {
+      if (workspaceRef.current.groups.length === 2 && !readConvoSideFolded()) {
         userExpandedSideInSplitRef.current = true
       }
     }
@@ -1042,11 +1062,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     })
     autoFoldedForSplitRef.current = d.nextAutoFolded
     userExpandedSideInSplitRef.current = d.nextUserExpanded
-    if (d.fold && local.get('corral.convoSide') !== '0') {
+    if (d.fold && !readConvoSideFolded()) {
       autoFoldingSideRef.current = true
       try {
-        local.set('corral.convoSide', '0')
-        window.dispatchEvent(new Event('corral:convo-side'))
+        writeConvoSideFolded(true, { windowOnly: true })
       } finally {
         autoFoldingSideRef.current = false
       }
@@ -1399,9 +1418,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // is gone to (or opened in split view when spawned under the active parent on desktop),
   // its first message waiting in its composer.
   const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent | NewAgentAsk>(false)
-  const draftMapRef = useRef(
-    new Map<string, { snap: DraftTabSnapshot; ask?: NewAgentAsk; originSessionId?: string; originDir?: string }>(),
-  )
   const discoveredShellCount = useDiscoveredShellCount()
   const openDraftTab = (groupId?: string, ask?: NewAgentAsk) => {
     if (stack) {
@@ -1603,7 +1619,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (pickKey.current?.key === f.key) pickKey.current = { ...pickKey.current, key: cur.key, pane: cur.pane ?? pickKey.current.pane }
       return
     }
-    const res = openAgentInWorkspace(ws, { key: cur.key, s: cur.s.id, pane: cur.pane }, 'preview', newTabId)
+    const openMode = initialUrlPinnedRef.current ? 'pinned' : 'preview'
+    initialUrlPinnedRef.current = false
+    const res = openAgentInWorkspace(ws, { key: cur.key, s: cur.s.id, pane: cur.pane }, openMode, newTabId)
     if (res.changed) putWorkspace(res.state)
     const activeTab = findTabInWorkspace(res.state, res.tabId)?.tab
     if (activeTab && res.existing) {
@@ -1619,6 +1637,52 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cur?.key, cur?.s.id, cur?.pane, screen])
+  // Emit Move-to-New-Window ACK once destination window owns its distinct winId
+  // and commits the transferred target tab into this window's workspace.
+  useEffect(() => {
+    const xferId = pendingXferIdRef.current
+    if (!xferId) return
+    const targetWinId = getCurrentWindowId(user)
+    if (!targetWinId) return
+    const committed = getFocusedTab(workspace)
+    if (!committed || isDraftTabKey(committed.key)) return
+    if (cur && committed.key !== cur.key) return
+    pendingXferIdRef.current = null
+    clearPendingWindowXferId(user)
+    emitWindowTabTransferAck({ xferId, uid: user, tabKey: committed.key, targetWinId })
+  }, [workspace, user, cur?.key])
+  // Smart SW notification click probe: rank how well this /agents window matches
+  // the incoming notification target (3 = visible pane, 2 = background tab,
+  // 1 = ready /agents window, 0 = inactive or blocked by modal).
+  useEffect(() => {
+    setAgentsWindowProbe((u: URL) => {
+      if (!activeRef.current || modalShown()) return { rank: 0 }
+      const q = u.searchParams
+      const s = q.get('s')?.trim() ?? ''
+      const pane = q.get('pane') ?? undefined
+      const inst = exitedAgentsOn ? (q.get('inst')?.trim() ?? '') : ''
+      const stable = parseStableSessionIdentity(q)
+      if (!s && !stable && !inst) return { rank: 1 }
+      const resolved = !inst
+        ? resolveAgentDeepLink(entriesRef.current, sessionsRef.current ?? [], { s, pane, ...stable }, { exitedAgentsOn, tmuxKey })
+        : entriesRef.current.find((e) => e.row?.a.instance_id === inst)
+      const matchesTab = (tab: AgentTab | undefined): boolean => {
+        if (!tab || isDraftTabKey(tab.key)) return false
+        if (resolved && tab.key === resolved.key) return true
+        if (inst && instFromKey(tab.key, exitedAgentsOn) === inst) return true
+        if (s && tab.s === s && (pane === undefined || (tab.pane ?? '') === pane)) return true
+        return false
+      }
+      const ws = workspaceRef.current
+      if (!stack || screenRef.current === 'chat') {
+        const vis = getVisibleGroups(ws, canSplitRef.current)
+        if (vis.some((g) => matchesTab(g.tabs.find((x) => x.id === g.front)))) return { rank: 3 }
+      }
+      if (flattenWorkspaceTabs(ws).some((tab) => matchesTab(tab))) return { rank: 2 }
+      return { rank: 1 }
+    })
+    return () => setAgentsWindowProbe(null)
+  }, [exitedAgentsOn, stack])
   // Activate a tab (focusing its group and syncing the browser address).
   const goTab = (x: AgentTab, groupId?: string) => {
     const ws = workspaceRef.current
@@ -1632,21 +1696,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (!res.changed) return
     putWorkspace(res.state)
     syncPickToTab(getFocusedTab(res.state))
-  }
-  fromOther.current = (incoming) => {
-    const curWs = workspaceRef.current
-    const wasFront = getFocusedTab(curWs)
-    const merged = mergeRemoteWorkspace(curWs, incoming)
-    fromRemoteUpdate.current = true
-    lastSharedSig.current = sharedWorkspaceSignature(user, incoming)
-    putWorkspace(merged)
-    if (pickRef.current?.explicit) return
-    const nextFront = getFocusedTab(merged)
-    if (nextFront && (!wasFront || nextFront.key !== wasFront.key || nextFront.id !== wasFront.id)) {
-      syncPickToTab(nextFront)
-    } else if (!nextFront && wasFront) {
-      syncPickToTab(null)
-    }
   }
   // Close one or more tabs (their agents go on): closing the last tab of a
   // split group collapses back to single-pane mode automatically.
@@ -1932,6 +1981,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       reopenClosedTab()
       return
     }
+    if (a.type === 'move-tab-to-new-window') {
+      const targetTab = (a.tabId ? findTabInWorkspace(ws, a.tabId)?.tab : null) ?? getFocusedTab(ws)
+      if (targetTab && !isDraftTabKey(targetTab.key)) moveTabToNewWindow(targetTab)
+      return
+    }
     if (a.type !== 'close-tab' && a.type !== 'close-other-tabs' && a.type !== 'pin-tab' && a.type !== 'unpin-tab') {
       return
     }
@@ -2065,6 +2119,23 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (!res.changed) return
     putWorkspace(res.state)
     syncPickToTab(getFocusedTab(res.state))
+  }
+  const moveTabToNewWindow = (tab: AgentTab) => {
+    if (isDraftTabKey(tab.key)) return
+    const sourceWinId = getCurrentWindowId(user) ?? ''
+    const liveEntry = resolveTabEntry(tab, entriesRef.current)
+    const address = chatAddress(liveEntry ?? tab, exitedAgentsOn, liveEntry ? undefined : sessionsRef.current?.find((x) => x.id === tab.s))
+    const { xferId } = startWindowTabTransfer({
+      uid: user,
+      tabId: tab.id,
+      tabKey: tab.key,
+      sourceWinId,
+      onValidAck: () => {
+        const curTab = findTabInWorkspace(workspaceRef.current, tab.id)?.tab
+        if (curTab && curTab.key === tab.key) closeTabs(new Set([tab.id]))
+      },
+    })
+    openInNewTab(location.origin + appendNewWindowParams(address, xferId))
   }
   const toggleSplitDir = () => {
     const curDir = effectiveSplitDirection(workspaceRef.current.direction, vpInfo)
@@ -2758,8 +2829,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (stack) {
       setScreen('list')
     } else if (window.innerWidth >= 900) {
-      local.set('corral.convoSide', '1')
-      window.dispatchEvent(new Event('corral:convo-side'))
+      writeConvoSideFolded(false)
     } else {
       window.dispatchEvent(new Event(OPEN_PICKER))
     }
@@ -3677,6 +3747,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         !stack && previewTabKey !== e.key
           ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') }
           : null,
+        !stack
+          ? { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, onSelect: () => openInNewAgentWindow(chatAddress(e, exitedAgentsOn)) }
+          : null,
         !e.s.standalone_exited
           ? {
               label: t('convo.showTerminal'),
@@ -3730,6 +3803,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       [
         !stack && previewTabKey !== e.key
           ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') }
+          : null,
+        !stack
+          ? { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, onSelect: () => openInNewAgentWindow(chatAddress(e, exitedAgentsOn)) }
           : null,
         revivePlan
           ? {
@@ -4959,6 +5035,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             const curRec = draftMapRef.current.get(tabKey)
             if (curRec) curRec.snap = nextSnap
             else draftMapRef.current.set(tabKey, { snap: nextSnap })
+            writeCurrentWindowDraftTabs(user, workspaceRef.current, collectDraftTabForms(workspaceRef.current))
           }}
           sessions={sessions ?? []}
           sessionsLoaded={sessions !== null}
@@ -5058,8 +5135,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         runInternalNav(() => navigate('/agents', true))
       }
       if (window.innerWidth >= 900) {
-        local.set('corral.convoSide', '1')
-        window.dispatchEvent(new Event('corral:convo-side'))
+        writeConvoSideFolded(false)
         requestAnimationFrame(() => {
           rootRef.current?.querySelector<HTMLElement>('.convo-side .convo-list-row, .convo-side .list-search input')?.focus()
         })
@@ -5174,8 +5250,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                       className="btn btn-ghost"
                       onClick={() => {
                         if (window.innerWidth >= 900) {
-                          local.set('corral.convoSide', '1')
-                          window.dispatchEvent(new Event('corral:convo-side'))
+                          writeConvoSideFolded(false)
                         } else {
                           window.dispatchEvent(new Event(OPEN_PICKER))
                         }
@@ -5464,6 +5539,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         onSplitClose={isSplitVisible && siblingFrontTab ? () => closeTabs(new Set([siblingFrontTab.id])) : undefined}
         onSplitSwap={isSplitVisible ? swapSplit : undefined}
         onSplitExpand={isSplitVisible ? () => expandSplit(gFrontTab?.id) : undefined}
+        onMoveToNewWindow={!stack && gFrontTab && !isDraftTabKey(gFrontTab.key) ? () => moveTabToNewWindow(gFrontTab) : undefined}
         onNewSubagent={(p) => setNewAgent(p)}
         onHead={isFocused ? onHead : undefined}
         onLiveMark={onLiveMark}
@@ -5745,6 +5821,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onSplitRight={(tab) => splitTab(tab, 'row')}
           onSplitDown={(tab) => splitTab(tab, 'col')}
           onMoveToOther={(tab) => moveTabToOther(tab)}
+          onMoveToNewWindow={moveTabToNewWindow}
           onExternalDragMove={(info) => handleExternalDragMove(g.id, info)}
           onExternalDragEnd={(info) => handleExternalDragEnd(g.id, info)}
           dropInsertIndex={dropInsertIndex}
@@ -6739,7 +6816,7 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
+function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onMoveToNewWindow, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
@@ -6800,6 +6877,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
   onSplitClose?: () => void
   onSplitSwap?: () => void
   onSplitExpand?: () => void
+  onMoveToNewWindow?: () => void
   onNewSubagent?: (parent: NewSubagentParent) => void
   toast: (s: string, error?: boolean, action?: ToastAction) => void
   composerEnter: string
@@ -10845,6 +10923,9 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
         onOpenTab && e.key !== cur.key && previewTabKey !== e.key
           ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => onOpenTab(e) }
           : null,
+        onOpenTab
+          ? { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, onSelect: () => openInNewAgentWindow(chatAddress(e, exitedAgentsOn)) }
+          : null,
         !e.s.standalone_exited ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: terminalOf(e) } : null,
         splitRowItem(e),
       ]
@@ -10853,6 +10934,9 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       [
         onOpenTab && e.key !== cur.key && previewTabKey !== e.key
           ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => onOpenTab(e) }
+          : null,
+        onOpenTab
+          ? { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, onSelect: () => openInNewAgentWindow(chatAddress(e, exitedAgentsOn)) }
           : null,
         reviveItem(e),
         pinItem(e.key),
@@ -10940,6 +11024,10 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
     reviveItem(cur),
     !isStandaloneExited
       ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, group: t('menu.group.agent'), separator: !!isInSplit && (!!onSplitSwap || !!onSplitExpand), onSelect: openTerminal }
+      : null,
+    { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, onSelect: () => openInNewAgentWindow(chatAddress(cur, exitedAgentsOn)) },
+    onMoveToNewWindow
+      ? { label: t('agentTabs.moveToNewWindow'), icon: <ArrowLeftRight size={16} />, onSelect: onMoveToNewWindow }
       : null,
     stopPlacement.inHeaderMenu
       ? {

@@ -540,6 +540,7 @@ export type PaletteAction =
   | { type: 'step-tab'; dir: -1 | 1 }
   | { type: 'toggle-split'; tabId?: string }
   | { type: 'focus-other-split' }
+  | { type: 'move-tab-to-new-window'; tabId?: string; targetKey?: string }
   | { type: 'open-dock'; tab: 'files' | 'changes'; toggle?: boolean; targetKey?: string }
   | { type: 'toggle-dock'; targetKey?: string }
   | { type: 'open-draft-tab' }

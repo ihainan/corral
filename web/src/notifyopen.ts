@@ -20,6 +20,24 @@ let tabTaker: ((url: URL) => boolean) | null = null
 export function takeTabs(f: ((url: URL) => boolean) | null) {
   tabTaker = f
 }
+export type AgentsWindowProbeRank = 0 | 1 | 2 | 3
+let agentsWindowProbe: ((url: URL) => { rank: AgentsWindowProbeRank }) | null = null
+export function setAgentsWindowProbe(f: ((url: URL) => { rank: AgentsWindowProbeRank }) | null) {
+  agentsWindowProbe = f
+}
+export function probeAgentsWindow(rawUrl: string): { rank: AgentsWindowProbeRank } {
+  if (typeof location === 'undefined' || location.pathname === '/login' || modalShown()) {
+    return { rank: 0 }
+  }
+  try {
+    const u = new URL(rawUrl, location.origin)
+    if (u.origin !== location.origin) return { rank: 0 }
+    if (agentsWindowProbe) return agentsWindowProbe(u)
+  } catch {
+    return { rank: 0 }
+  }
+  return { rank: 0 }
+}
 export const agentsAddress = (u: URL) => u.pathname === '/agents'
 const takeElsewhere = (u: URL) => {
   if (/^\/(t|w)\//.test(location.pathname) || location.pathname === '/t' || location.pathname === '/login' || modalShown()) return false
@@ -104,6 +122,10 @@ export function handleServiceWorkerNotificationMessage(d: { t?: string; url?: st
 if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('message', (e: MessageEvent) => {
     const d = e.data as { t?: string; url?: string; code?: string } | null
+    if (d?.t === 'probe-agent' && typeof d.url === 'string') {
+      e.ports[0]?.postMessage(probeAgentsWindow(d.url))
+      return
+    }
     if (d?.t === 'tab' && typeof d.url === 'string') {
       const u = new URL(d.url, location.origin)
       if (u.origin === location.origin && isAnswerErrOnlyUrl(u) && location.pathname === u.pathname) {

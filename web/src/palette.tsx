@@ -70,6 +70,9 @@ import { askNewAgent } from './terminal/newAgent'
 import { buildTerminalNewAgentAsk, NEW_AGENT_KEY } from './terminal/newAgentPolicy'
 import { openSettingsModal } from './pages/settingsModal'
 import { getClosedTabsCount, OPEN_PICKER, readFront, readTabs, readWorkspace } from './pages/agentTabs'
+import { WORKSPACE_CHANGED_EVENT } from './terminal/agentWindow'
+import { isDraftTabKey } from './terminal/draftTabPolicy'
+import { openInNewTab } from './components/AppLink'
 import { applyPrefsPatchWithUndo } from './terminal/SchemePicker'
 import { flattenWorkspaceTabs } from './terminal/agentTabPolicy'
 import { toggleConvoSidebar } from './terminal/Conversation'
@@ -332,9 +335,15 @@ function Palette({
   }, [])
 
   const userId = me?.id ?? 0
-  const workspace = useMemo(() => readWorkspace(userId)?.state ?? null, [userId])
-  const tabs = useMemo(() => (workspace ? flattenWorkspaceTabs(workspace) : (readTabs(userId) ?? [])), [workspace, userId])
-  const frontTabId = useMemo(() => readFront(), [])
+  const [wsVer, setWsVer] = useState(0)
+  useEffect(() => {
+    const onWs = () => setWsVer((n) => n + 1)
+    window.addEventListener(WORKSPACE_CHANGED_EVENT, onWs)
+    return () => window.removeEventListener(WORKSPACE_CHANGED_EVENT, onWs)
+  }, [])
+  const workspace = useMemo(() => readWorkspace(userId)?.state ?? null, [userId, wsVer])
+  const tabs = useMemo(() => (workspace ? flattenWorkspaceTabs(workspace) : (readTabs(userId) ?? [])), [workspace, userId, wsVer])
+  const frontTabId = useMemo(() => readFront(), [wsVer])
   const frontTab = useMemo(() => tabs.find((x) => x.id === frontTabId) ?? null, [tabs, frontTabId])
   const hasSplitGroups = (workspace?.groups.length ?? 0) > 1
   const focusedGroupTabs = useMemo(() => {
@@ -871,6 +880,22 @@ function Palette({
                 targetKey: currentAgentKey ?? undefined,
               }),
           })
+          if (!isDraftTabKey(activeTab.key)) {
+            pushCmd({
+              key: 'c move-tab-new-window',
+              icon: <ExternalLink size={15} strokeWidth={1.75} aria-hidden="true" />,
+              title: t('palette.moveTabToNewWindow'),
+              sub: catTab,
+              keywords: 'move tab new window detach popout 移到 移动 当前 标签 新窗口',
+              contextBoost: 1,
+              run: () =>
+                dispatchPaletteAction({
+                  type: 'move-tab-to-new-window',
+                  tabId: activeTab.id,
+                  targetKey: currentAgentKey ?? undefined,
+                }),
+            })
+          }
           if (hasMultiTabs) {
             pushCmd({
               key: 'c close-other-tabs',
@@ -1017,6 +1042,15 @@ function Palette({
         keywords: 'new agent create 新建 智能体',
         contextBoost: context === 'agents-list' || context === 'terminal' ? 0 : 1,
         run: () => openNewAgent(),
+      })
+      pushCmd({
+        key: 'c new-window',
+        icon: <ExternalLink size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.newWindow'),
+        sub: catTab,
+        keywords: 'new window open separate workspace 新建 窗口 新窗口',
+        contextBoost: isAgentsPage ? 1 : 2,
+        run: () => openInNewTab(location.origin + '/agents?new_win=1'),
       })
 
       if (isAgentsPage && wide700 && getClosedTabsCount() > 0) {
@@ -1471,6 +1505,7 @@ function Palette({
     hasSplitGroups,
     hasMultiTabs,
     hasMultiGroupTabs,
+    wsVer,
     prefs.theme,
     prefs.sidebarView,
     railShortcut,

@@ -24,6 +24,8 @@ import { AppLink, openInNewTab } from './components/AppLink'
 import { isPlainPrimaryClick } from './linkPolicy'
 import { disablePush, syncPush } from './push'
 import { AgentsChat } from './pages/AgentsChat'
+import { AgentsChatGate } from './pages/agentTabs'
+import { ensureAgentWindowOwnership } from './terminal/agentWindow'
 import { MobileTerminalsPage } from './pages/MobileTerminalsPage'
 import { isDesktopSettings, OPEN_SETTINGS, openSettingsModal, type SettingsCatId, type SettingsSubId } from './pages/settingsModal'
 import { buildSettingsPath, parseLegacyAdminSettingsTarget } from './pages/settingsNav'
@@ -318,6 +320,7 @@ export function App() {
       setPushEventsActive(false)
       return
     }
+    void ensureAgentWindowOwnership(me.id, authGen())
     setPushEventsActive(false)
     setPushEventsActive(true)
     const offSessionState = onPushSessionState(applySessionStatePush)
@@ -746,10 +749,10 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean, defa
   if ((m = match('/recordings/:id', path))) return <RecordingPlayerPage key={m.id} id={m.id} />
   if (path === '/recordings') return <Shell active="recordings"><RecordingsPage /></Shell>
   // (With tabs, in the frame the terminals' page has too: they stay open behind it.)
-  if (path === '/agents') return tabs ? <TerminalTabs current="agents" /> : <AgentsChat />
+  if (path === '/agents') return tabs ? <TerminalTabs current="agents" /> : <AgentsChatGate userId={me.id}><AgentsChat /></AgentsChatGate>
   if (path === '/') {
     if (resolveRootTarget(defaultHome) === 'hosts') return <Shell active="hosts"><HostsPage /></Shell>
-    return tabs ? <TerminalTabs current="agents" /> : <AgentsChat />
+    return tabs ? <TerminalTabs current="agents" /> : <AgentsChatGate userId={me.id}><AgentsChat /></AgentsChatGate>
   }
   if (path === '/hosts') return <Shell active="hosts"><HostsPage /></Shell>
   if (path === '/hosts/new') return <Shell active="hosts"><HostEditPage /></Shell>

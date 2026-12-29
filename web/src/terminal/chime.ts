@@ -111,6 +111,17 @@ export function chime(kind: ChimeKind, key: string) {
   // (Only a page let to play takes it: one not yet tapped would take it
   // from one that can — review585-8.)
   if (!ctx || ctx.state !== 'running') return
-  if (taken(kind + ' ' + key)) return
+  const token = kind + ' ' + key
+  if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+    void navigator.locks
+      .request('corral:chime', async () => {
+        if (document.visibilityState !== 'visible' || !ctx || ctx.state !== 'running') return
+        if (taken(token)) return
+        playChime(p.chimeTone, kind === 'needs')
+      })
+      .catch(() => {})
+    return
+  }
+  if (taken(token)) return
   playChime(p.chimeTone, kind === 'needs')
 }

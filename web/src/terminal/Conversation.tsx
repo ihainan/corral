@@ -339,14 +339,45 @@ function useVisibleOpenTaskIds(localIds?: ReadonlySet<string>): ReadonlySet<stri
     return merged
   }, [shared, localIds])
 }
+function readWinSessionPref(key: string): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.sessionStorage.getItem(key) : null
+  } catch {
+    return null
+  }
+}
+function writeWinSessionPref(key: string, value: string | null): void {
+  try {
+    if (typeof window === 'undefined') return
+    if (value === null) window.sessionStorage.removeItem(key)
+    else window.sessionStorage.setItem(key, value)
+  } catch {
+    /* unavailable or full */
+  }
+}
+export function readConvoSideFolded(): boolean {
+  return (readWinSessionPref(SIDE_KEY) ?? local.get(SIDE_KEY)) === '0'
+}
+export function writeConvoSideFolded(folded: boolean, opts?: { windowOnly?: boolean }): void {
+  const val = folded ? '0' : '1'
+  writeWinSessionPref(SIDE_KEY, val)
+  if (!opts?.windowOnly) local.set(SIDE_KEY, val)
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
+}
+export function readConvoSideWidth(): number {
+  return Number(readWinSessionPref(SIDE_W_KEY) ?? local.get(SIDE_W_KEY)) || SIDE_W
+}
+export function writeConvoSideWidth(v: number): void {
+  writeWinSessionPref(SIDE_W_KEY, String(v))
+  if (v === SIDE_W) local.remove(SIDE_W_KEY)
+  else local.set(SIDE_W_KEY, String(v))
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
+}
 export function toggleConvoSidebar() {
-  const folded = local.get(SIDE_KEY) === '0'
-  local.set(SIDE_KEY, folded ? '1' : '0')
-  window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
+  writeConvoSideFolded(!readConvoSideFolded())
 }
 export function showConvoSidebar() {
-  local.set(SIDE_KEY, '1')
-  window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
+  writeConvoSideFolded(false)
   if (typeof window !== 'undefined' && window.innerWidth < SIDE_MIN) {
     window.dispatchEvent(new Event(SIDE_SEARCH_EVENT))
   }
@@ -1054,7 +1085,7 @@ export function ConversationView({
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
   }, [kActive, canTermView])
-  const [sideW, setSideW] = useState(() => Number(local.get(SIDE_W_KEY)) || SIDE_W)
+  const [sideW, setSideW] = useState(readConvoSideWidth)
   const sideWidth = sideWidthOf(sideW, viewW || SIDE_MIN)
   const sideEl = useRef<HTMLElement>(null)
   const [splitPct, setSplitPct] = useState(() => {
@@ -1097,10 +1128,8 @@ export function ConversationView({
   const keepSideW = (w: number) => {
     const v = sideWidthOf(w, viewW || SIDE_MIN)
     setSideW(v)
-    if (v === SIDE_W) local.remove(SIDE_W_KEY)
-    else local.set(SIDE_W_KEY, String(v))
     if (sideEl.current) sideEl.current.style.width = v + 'px' // (as it is drawn: a drag sets it by hand)
-    window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
+    writeConvoSideWidth(v)
     return v
   }
   // (A drag sizes the list by its style, a frame at a time, and is told
@@ -1113,18 +1142,17 @@ export function ConversationView({
     cancelAnimationFrame(d.frame)
     keepSideW(keep ? d.to : d.w)
   }
-  const [folded, setFoldedState] = useState(() => local.get(SIDE_KEY) === '0')
+  const [folded, setFoldedState] = useState(readConvoSideFolded)
   const setFolded = (v: boolean) => {
     setFoldedState(v)
-    local.set(SIDE_KEY, v ? '0' : '1')
-    window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
+    writeConvoSideFolded(v)
   }
   // Keep sidebar width and folded state in sync across kept <Activity> tabs.
   useEffect(() => {
     const sync = () => {
-      const nextW = Number(local.get(SIDE_W_KEY)) || SIDE_W
+      const nextW = readConvoSideWidth()
       setSideW((curW) => (curW === nextW ? curW : nextW))
-      const nextF = local.get(SIDE_KEY) === '0'
+      const nextF = readConvoSideFolded()
       setFoldedState((curF) => (curF === nextF ? curF : nextF))
     }
     sync()
@@ -12010,8 +12038,8 @@ export function AgentSidePane({
 }) {
   const anchorEl = useRef<HTMLSpanElement>(null)
   const sideEl = useRef<HTMLElement>(null)
-  const [sideW, setSideW] = useState(() => Number(local.get(SIDE_W_KEY)) || SIDE_W)
-  const [folded, setFoldedState] = useState(() => local.get(SIDE_KEY) === '0')
+  const [sideW, setSideW] = useState(readConvoSideWidth)
+  const [folded, setFoldedState] = useState(readConvoSideFolded)
   const [wide, setWide] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= SIDE_MIN : true))
   const [viewW, setViewW] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : SIDE_MIN))
   const [searchAsked, setSearchAsked] = useState(0)
@@ -12034,9 +12062,9 @@ export function AgentSidePane({
 
   useEffect(() => {
     const sync = () => {
-      const nextW = Number(local.get(SIDE_W_KEY)) || SIDE_W
+      const nextW = readConvoSideWidth()
       setSideW((curW) => (curW === nextW ? curW : nextW))
-      const nextF = local.get(SIDE_KEY) === '0'
+      const nextF = readConvoSideFolded()
       setFoldedState((curF) => (curF === nextF ? curF : nextF))
     }
     sync()
@@ -12118,10 +12146,8 @@ export function AgentSidePane({
   const keepSideW = (w: number) => {
     const v = sideWidthOf(w, viewW || SIDE_MIN)
     setSideW(v)
-    if (v === SIDE_W) local.remove(SIDE_W_KEY)
-    else local.set(SIDE_W_KEY, String(v))
     if (sideEl.current) sideEl.current.style.width = v + 'px'
-    window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
+    writeConvoSideWidth(v)
     return v
   }
   const drag = useRef<{ id: number; x: number; w: number; to: number; frame: number } | null>(null)
