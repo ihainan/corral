@@ -36,6 +36,8 @@ export interface SubQuota {
   known: boolean
   updated_at?: number
   plan?: string
+  account?: string
+  remaining_credits?: number
   five_hour?: SubQuotaWindow
   daily?: SubQuotaWindow
   weekly?: SubQuotaWindow

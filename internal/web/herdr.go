@@ -5059,7 +5059,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 
 var (
 	agyActiveItemsStripRe     = regexp.MustCompile(`(?i)^[ \t]*(?:[·•▸►▶●◐○◌⏳⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*)?(?:\d+\s+(?:background(?:\s+tasks?)?|running|active|task\(s\)|subagents?)\b|background\s+tasks?\b|running\s+background\b|active\s+tasks?\b|[↑↓]\s+\d+\s+more\b|ctrl\+b\b|shift\+tab\b|\?\s+for\s+shortcuts\b)`)
-	agyActiveItemsRowRe       = regexp.MustCompile(`(?i)^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)))`)
+	agyActiveItemsRowRe       = regexp.MustCompile(`(?i)^(?:[ \t]*[●◐◑◒◓○◌▸►▶][ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)))|(?:[ \t]+●|[ \t]*[◐◑◒◓○◌▸►▶])[ \t]+agent\((?:[^)\n]+\)|[^)\n]*(?:\.\.\.|…)[ \t]*$))`)
 	agyFooterStatusBarRe      = regexp.MustCompile(`(?i)(?:^|\s{2,})(?:auto|plan|accept[- ]edits|default)\s+·|(?:^|\s{2,})(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*\s+·\s+(?:none|low|medium|high|xhigh|max|extra)(?:[\s·]|$)|\besc\s+to\s+cancel\b|\bpress\s+(?:up|↑)\s+to\s+edit\s+queued\b|\balt\+m\s+to\s+send\s+immediately\b|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b|\bAI(?:\s+Credits)?:\s*[0-9][0-9,.\s%kKmM]*\b`)
 	agyFooterStatusPairHeadRe = regexp.MustCompile(`(?i)(?:^|\s{2,})(?:(?:auto|plan|accept[- ]edits|default)|(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*)\s+·\s*$`)
 	agyFooterStatusPairTailRe = regexp.MustCompile(`(?i)^\s*(?:none|low|medium|high|xhigh|max|extra)(?:[\s·].*)?$`)

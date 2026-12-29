@@ -1,6 +1,6 @@
 import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
-import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react'
+import { createContext, Fragment, memo, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, ExternalLink, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquare, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, Wrench, X } from 'lucide-react'
 import { effortName, getI18nRev, getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
@@ -8,7 +8,7 @@ import { api, authGen, errorText, onAuthChange, type Forward } from '../api'
 import { useSession } from '../app'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/settingsModal'
-import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind, type SubscriptionItem, type SubscriptionsListResponse, type SubQuotaWindow } from './subscriptions'
+import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, providerIconProgram, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind, type SubQuotaCredits, type SubQuotaScopedLimit, type SubscriptionItem, type SubscriptionsListResponse, type SubQuotaWindow } from './subscriptions'
 import { dropPickInTab, OPEN_PICKER, type OpenPickerDetail } from '../pages/agentTabs'
 import { openPalette, PALETTE_CMD_KEY, PALETTE_KEY } from '../palette'
 import { NEW_AGENT_KEY } from './newAgentPolicy'
@@ -50,6 +50,8 @@ import { Code } from './Code'
 import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
 const ConvoSearchPanel = lazyRetry(() => import('./convoSearchPanel').then((m) => ({ default: m.ConvoSearchPanel })))
 const ConvoTurnsPanel = lazyRetry(() => import('./convoTurnsPanel').then((m) => ({ default: m.ConvoTurnsPanel })))
+const LazyQuotaChipPopover = lazyRetry(() => import('./quotaPopover').then((m) => ({ default: m.QuotaChipPopover })))
+const LazyGlobalQuotaOverviewPopover = lazyRetry(() => import('./quotaPopover').then((m) => ({ default: m.GlobalQuotaOverviewPopover })))
 import { ConvoRail, railCell, type RailTurn } from './convoRail'
 import { IMAGE_EXT, previewable } from './filePreviewMeta'
 import { readError, useObjectURL } from './pictureMeta'
@@ -7548,7 +7550,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
             {meta.answer && <AnswerPart answer={meta.answer} />}
           </section>
           )}
-          <QuotaSection quota={quota} where={where} />
+          {!statusAt && <QuotaSection quota={quota} where={where} />}
           {/* (No cost read yet: nothing said — a line saying "no usage" under the context's count read as if that count were none.) */}
           {meta.cost && <CostPart cost={meta.cost} />}
         </div>
@@ -7710,9 +7712,15 @@ interface Quota {
   known: boolean
   updated_at?: number // (unix seconds)
   plan?: string
+  account?: string
+  remaining_credits?: number
   five_hour?: { used: number; resets_at: number; at?: number }
+  daily?: { used: number; resets_at: number; at?: number }
   weekly?: { used: number; resets_at: number; at?: number }
+  monthly?: { used: number; resets_at: number; at?: number }
+  weekly_scoped?: SubQuotaScopedLimit[]
   groups?: QuotaGroup[]
+  credits?: SubQuotaCredits
   read_failed?: boolean
 }
 // (Whence it is: a Claude Code or agy session's, read from the host; a Codex
@@ -8232,7 +8240,8 @@ const quotaTone = (used: number) => (used >= 95 ? ' is-danger' : used >= 80 ? ' 
 // behind another tab. (A Codex's: as its log said it, nothing read; an agy's:
 // reads gateway cache first, then triggers a watched live refresh at most once
 // per 15 min per host only while visible and window-focused.)
-const QUOTA_POP_WIDTH = 340
+// .wb-quota-pop viewport placement constants
+const QUOTA_POP_WIDTH = 348
 const QUOTA_POP_EDGE = 12
 
 function computeQuotaPopPos(anchor: HTMLElement | null): { left: number; bottom: number } | null {
@@ -8439,23 +8448,13 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     const fcText = isExpired ? null : formatForecastSummary(fc, now, lang)
     const pct = Math.round(used)
     const remainingPct = isExpired ? 100 : Math.max(0, Math.min(100, 100 - pct))
-    const fmt =
-      typeof formatQuotaPercent === 'function'
-        ? formatQuotaPercent(isExpired ? 0 : used, quotaMode, { limited: !isExpired && used >= 100 })
-        : { text: `${quotaMode === 'remaining' ? remainingPct : pct}%`, usedRounded: pct, shownPct: quotaMode === 'remaining' ? remainingPct : pct, tone: baseTone || 'normal' }
     const usedText = isExpired
       ? t(kind === 'five_hour' ? 'wb.quotaResetFiveHour' : 'wb.quotaResetWeekly')
       : t(kind === 'five_hour' ? 'wb.quotaUsedFiveHour' : 'wb.quotaUsedWeekly', { n: pct })
     const remainingText = t(kind === 'five_hour' ? 'wb.quotaRemainingFiveHour' : 'wb.quotaRemainingWeekly', { n: remainingPct })
     const displayText = quotaMode === 'remaining' ? remainingText : usedText
-    const altText = quotaMode === 'remaining' ? usedText : remainingText
-    const popPctText = isExpired
-      ? t('wb.quotaOverviewReset')
-      : quotaMode === 'remaining'
-        ? t('wb.quotaOverviewRemaining', { n: remainingPct })
-        : t('wb.quotaOverviewUsed', { n: pct })
     const resetText = !isExpired && end > now ? t('wb.quotaResetsIn', { d: untilShort(end - now) }) : ''
-    return { name, kind, used, pct, remainingPct, fmt, isExpired, end, tone, fcText, usedText, remainingText, displayText, altText, popPctText, resetText, groupName }
+    return { name, used, end, tone, fcText, usedText, displayText, resetText, groupName }
   })
   const agentProgram = codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'antigravity' : 'claude'
   const agentName = agentProgram === 'codex' ? 'Codex' : agentProgram === 'antigravity' ? 'Antigravity' : 'Claude'
@@ -8495,6 +8494,9 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     <span className="wb-quota-wrap" ref={wrapRef}>
       <StatusItem title={title} ariaLabel={ariaSummary} onClick={() => setPopOpen((v) => !v)}>
         <span className={'wb-quota' + (failed ? ' is-stale' : '')}>
+          <span className="wb-quota-ico" aria-hidden="true">
+            <AgentIcon program={agentProgram} size={12} bare />
+          </span>
           {winViews.map((w, idx) => (
             <Fragment key={w.name}>
               {idx > 0 && <span className="wb-quota-win-sep" aria-hidden="true">·</span>}
@@ -8507,60 +8509,29 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
         popPos &&
         typeof document !== 'undefined' &&
         createPortal(
-          <div
-            ref={popRef}
-            className="wb-quota-pop"
-            role="dialog"
-            aria-label={quotaTitleText(t('quota.title'), shown?.plan)}
-            style={{ left: `${popPos.left}px`, bottom: `${popPos.bottom}px` }}
-          >
-            <div className="wb-quota-pop-head">
-              <span className="wb-quota-pop-title" title={quotaTitleText(agentName, shown?.plan)}>
-                {quotaTitleText(agentName, shown?.plan)}
-              </span>
-            </div>
-            <div className="wb-quota-pop-toolbar">
-              <QuotaModeToggle mode={quotaMode} onChange={setQuotaMode} />
-              <div className="wb-quota-pop-acts">
-                {!codex && (
-                  <button type="button" className="link-btn" disabled={refreshing} onClick={refreshNow}>
-                    {refreshing ? t('common.loading') : t('preview.reload')}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="link-btn"
-                  onClick={() => {
-                    setPopOpen(false)
-                    openSettingsModal('subscriptions')
-                  }}
-                >
-                  {t('nav.subscriptions')}
-                </button>
-              </div>
-            </div>
-            <div className="wb-quota-pop-rows">
-              {winViews.map(({ name, pct, popPctText, altText, resetText, tone, fcText, groupName }) => (
-                <div key={name} className={'wb-quota-pop-row' + (tone ? ' is-' + tone : '')}>
-                  <div className="wb-quota-pop-row-top">
-                    <span className="wb-quota-pop-name">
-                      <span className="wb-quota-pop-win">{t(name)}</span>
-                      {groupName && <span className="wb-quota-pop-model" title={groupName}>{groupName}</span>}
-                    </span>
-                    <span className="wb-quota-pop-pct">{popPctText}</span>
-                  </div>
-                  <div className="wb-quota-pop-track" aria-hidden="true">
-                    <div className="wb-quota-pop-fill" style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} />
-                  </div>
-                  <div className="wb-quota-pop-meta">
-                    <span>{altText}</span>
-                    {resetText && <span>{resetText}</span>}
-                  </div>
-                  {fcText && <div className="wb-quota-pop-fc">{fcText}</div>}
-                </div>
-              ))}
-            </div>
-          </div>,
+          <Suspense fallback={null}>
+            <LazyQuotaChipPopover
+              popRef={popRef}
+              popPos={popPos}
+              agentProgram={agentProgram}
+              agentName={agentName}
+              activeProvider={activeProvider}
+              hostId={hostId}
+              codex={codex}
+              shown={shown}
+              rawQuota={rawQuota}
+              globalSubs={globalSubsCache}
+              failed={failed}
+              at={at}
+              now={now}
+              lang={lang}
+              quotaMode={quotaMode}
+              setQuotaMode={setQuotaMode}
+              refreshing={refreshing}
+              refreshNow={refreshNow}
+              onClose={() => setPopOpen(false)}
+            />
+          </Suspense>,
           document.body,
         )}
     </span>
@@ -8639,6 +8610,8 @@ onSubscriptionQuotaSync((ev) => {
         ...item.quota,
         known: ev.quota.known,
         plan: ev.quota.plan ?? item.quota.plan,
+        account: ev.quota.account ?? item.quota.account,
+        remaining_credits: ev.quota.remaining_credits ?? item.quota.remaining_credits,
         five_hour: ev.quota.five_hour ?? item.quota.five_hour,
         weekly: ev.quota.weekly ?? item.quota.weekly,
         groups: ev.quota.groups ?? item.quota.groups,
@@ -8769,45 +8742,6 @@ function pickSubItemWindows(item: SubscriptionItem, nowSec: number): GlobalWinSu
     })
   }
   return out
-}
-
-function QuotaModeToggle({ mode, onChange }: { mode: QuotaDisplayMode; onChange: (next: QuotaDisplayMode) => void }) {
-  return (
-    <div
-      className="wb-quota-mode-seg"
-      role="group"
-      aria-label={t('quota.modeToggleLabel')}
-      onMouseDown={(e) => e.preventDefault()}
-      onPointerDown={(e) => e.stopPropagation()}
-    >
-      <button
-        type="button"
-        className={'wb-quota-mode-btn' + (mode === 'used' ? ' is-active' : '')}
-        aria-pressed={mode === 'used'}
-        onMouseDown={(e) => e.preventDefault()}
-        onClick={(e) => {
-          e.preventDefault()
-          e.stopPropagation()
-          onChange('used')
-        }}
-      >
-        {t('quota.modeUsed')}
-      </button>
-      <button
-        type="button"
-        className={'wb-quota-mode-btn' + (mode === 'remaining' ? ' is-active' : '')}
-        aria-pressed={mode === 'remaining'}
-        onMouseDown={(e) => e.preventDefault()}
-        onClick={(e) => {
-          e.preventDefault()
-          e.stopPropagation()
-          onChange('remaining')
-        }}
-      >
-        {t('quota.modeRemaining')}
-      </button>
-    </div>
-  )
 }
 
 export function GlobalQuotaOverviewChip({ compact = false }: { compact?: boolean } = {}) {
@@ -8977,6 +8911,9 @@ export function GlobalQuotaOverviewChip({ compact = false }: { compact?: boolean
               <Fragment key={p.provider}>
                 {idx > 0 && <span className="wb-quota-win-sep" aria-hidden="true">·</span>}
                 <span className={'wb-quota-ov-item' + (p.tone ? ' is-' + p.tone : '')}>
+                  <span className="wb-quota-ico" aria-hidden="true">
+                    <AgentIcon program={providerIconProgram(p.provider)} size={12} bare />
+                  </span>
                   <span className="wb-quota-ov-name">{shortLabel}</span>
                   <span className="wb-quota-ov-pct">{fmt.text}</span>
                 </span>
@@ -8997,69 +8934,17 @@ export function GlobalQuotaOverviewChip({ compact = false }: { compact?: boolean
         popPos &&
         typeof document !== 'undefined' &&
         createPortal(
-          <div
-            ref={popRef}
-            className="wb-quota-pop wb-quota-pop-global"
-            role="dialog"
-            aria-label={t('wb.quotaOverviewTitle')}
-            style={{ left: `${popPos.left}px`, bottom: `${popPos.bottom}px` }}
-          >
-            <div className="wb-quota-pop-head">
-              <span className="wb-quota-pop-title" title={t('wb.quotaOverviewTitle')}>
-                {t('wb.quotaOverviewTitle')}
-              </span>
-            </div>
-            <div className="wb-quota-pop-toolbar">
-              <QuotaModeToggle mode={quotaMode} onChange={setQuotaMode} />
-              <div className="wb-quota-pop-acts">
-                <button
-                  type="button"
-                  className="link-btn"
-                  onClick={() => {
-                    setPopOpen(false)
-                    openSettingsModal('subscriptions')
-                  }}
-                >
-                  {t('nav.subscriptions')}
-                </button>
-              </div>
-            </div>
-            <div className="wb-quota-pop-groups">
-              {platforms.map((p) => (
-                <div key={p.provider} className="wb-quota-pop-group">
-                  <div className="wb-quota-pop-group-title">{quotaTitleText(p.label, p.plan)}</div>
-                  <div className="wb-quota-pop-rows">
-                    {p.windows.map((w) => {
-                      const popPctText = w.isExpired
-                        ? t('wb.quotaOverviewReset')
-                        : quotaMode === 'remaining'
-                          ? t('wb.quotaOverviewRemaining', { n: w.remainingPct })
-                          : t('wb.quotaOverviewUsed', { n: w.pct })
-                      const secondaryText = quotaMode === 'remaining' ? w.usedText : w.remainingText
-                      return (
-                        <div key={w.kind} className={'wb-quota-pop-row' + (w.tone ? ' is-' + w.tone : '')}>
-                          <div className="wb-quota-pop-row-top">
-                            <span className="wb-quota-pop-name">
-                              <span className="wb-quota-pop-win">{t(w.nameKey)}</span>
-                              {w.groupName && <span className="wb-quota-pop-model" title={w.groupName}>{w.groupName}</span>}
-                            </span>
-                            <span className="wb-quota-pop-pct">{popPctText}</span>
-                          </div>
-                          <div className="wb-quota-pop-track" aria-hidden="true">
-                            <div className="wb-quota-pop-fill" style={{ width: `${Math.max(0, Math.min(100, w.pct))}%` }} />
-                          </div>
-                          <div className="wb-quota-pop-meta">
-                            <span>{secondaryText}</span>
-                            {w.resetText && <span>{w.resetText}</span>}
-                          </div>
-                        </div>
-                      )
-                    })}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>,
+          <Suspense fallback={null}>
+            <LazyGlobalQuotaOverviewPopover
+              popRef={popRef}
+              popPos={popPos}
+              platforms={platforms}
+              nowSec={nowSec}
+              quotaMode={quotaMode}
+              setQuotaMode={setQuotaMode}
+              onClose={() => setPopOpen(false)}
+            />
+          </Suspense>,
           document.body,
         )}
     </span>

@@ -1407,7 +1407,8 @@ function is_footer_or_decor(s,   t, tl) {
   if (t ~ /^(\||│|╭|╮|╰|╯|─|━|┌|┐|└|┘|├|┤|═|-)+$/) return 1
   if (t ~ /^(─)+[ \t]+[0-9]+%.*(─)+$/) return 1
   tl = tolower(t)
-  if (t ~ /^(●|◐|○|◌|▸|►|▶)[ \t]+(\[[0-9:]+\]|.*(running|working|queued|in progress))/) return 1
+  if (t ~ /^(●|◐|◑|◒|◓|○|◌|▸|►|▶)[ \t]+(\[[0-9:]+\]|.*(running|working|queued|in progress))/) return 1
+  if (tolower(s) ~ /^([ \t]+●|[ \t]*(◐|◑|◒|◓|○|◌|▸|►|▶))[ \t]+agent\(([^)]+\)|[^)]*(\.\.\.|…)[ \t]*$)/) return 1
   if (tl ~ /^(·[ \t]*)?[0-9]+[ \t]+(background[ \t]+tasks?|task\(s\))/) return 1
   if (tl ~ /(^|[ \t]{2,})(auto|plan|default|accept-edits)[ \t]+·/) return 1
   if (tl ~ /(press up to edit queued messages|alt\+m to send immediately)/) return 1

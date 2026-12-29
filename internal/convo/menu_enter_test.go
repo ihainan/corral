@@ -2627,6 +2627,29 @@ func TestParseChoiceMenuAgyActiveItemsBottomAnchored(t *testing.T) {
 		t.Fatalf("unexpected parsed agy menu = %+v", m)
 	}
 
+	// Approval menu above narrow-pane truncated ActiveItemsModel "  ● Agent(...) ..." rows MUST parse cleanly.
+	truncLines := []string{
+		"Requesting permission for:",
+		"Run this command?",
+		"  go test ./...",
+		"> 1. Allow once",
+		"  2. Allow always",
+		"  3. Deny",
+		"↑/↓ Navigate · enter Confirm · esc Skip",
+		rule,
+		"  ● [20:38:04] 4m timer running",
+		"  ● Agent(self: DingTalk Null CorpId Normalizer) ...",
+		"  ● Agent(self: DingTalk Null …",
+		"? for shortcuts          auto · Gemini Carbon · high",
+	}
+	tm, tok := ParseChoiceMenuFor("agy", strings.Join(truncLines, "\n"))
+	if !tok {
+		t.Fatalf("ParseChoiceMenuFor(agy) with truncated Agent(...) footer = false, want true")
+	}
+	if len(tm.Options) != 3 || tm.Selected != 0 || tm.Options[0].Label != "Allow once" {
+		t.Fatalf("unexpected parsed agy menu above truncated Agent footer = %+v", tm)
+	}
+
 	// Stale scrollback approval far above normal output + working footer MUST NOT parse as a live menu.
 	stale := strings.Join([]string{
 		"Requesting permission for:",

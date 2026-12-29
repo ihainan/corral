@@ -407,7 +407,7 @@ var (
 	agyOptionOneLineRe      = regexp.MustCompile(`^[ \t]*(?:[>›❯][ \t]*)?1\.[ \t]`)
 	agyFooterCheckboxLineRe = regexp.MustCompile(`^[ \t]*\[[ xX✓]\][ \t]`)
 	agyCol0AssistantRe      = regexp.MustCompile(`^●[ \t]`)
-	agyActiveItemRowRe      = regexp.MustCompile(`(?i)^(?:●[ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|(?:.*[ \t]+)?\((?:running|working|queued|in progress)\)[ \t]*$)|(?:[ \t]+●|[ \t]*[◐○◌▸►▶])[ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|.*[ \t]+(?:running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ \t]*$))`)
+	agyActiveItemRowRe      = regexp.MustCompile(`(?i)^(?:●[ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|(?:.*[ \t]+)?\((?:running|working|queued|in progress)\)[ \t]*$)|(?:[ \t]+●|[ \t]*[◐◑◒◓○◌▸►▶])[ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|agent\((?:[^)\n]+\)|[^)\n]*(?:\.\.\.|…)[ \t]*$)|.*[ \t]+(?:running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ \t]*$))`)
 	agyActiveSummaryRe      = regexp.MustCompile(`(?i)^[ \t]*(?:·[ \t]*)?[0-9]+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?)(?:[^a-z0-9_]|$)`)
 	agyFooterMoreRe         = regexp.MustCompile(`(?i)^[ \t]*[↑↓][ \t]+[0-9]+[ \t]+more(?:[ \t]+(?:lines?|items?|tasks?|subagents?|agents?))?[ \t]*$`)
 	agyFooterStatusRe       = regexp.MustCompile(`(?i)(?:^[ \t]*(?:\? for shortcuts|esc to cancel|hold shift \(or alt\) to select text|press (?:↑|up) to edit queued messages|press \? for help|update available|shift\+tab|bash mode|reverse-i-search|search mode|-- (?:normal|insert|visual|v-line|replace) --)(?:[ \t]|$)|^[ \t]*press[ \t]+[^ \t]+(?:[ \t]+[^ \t]+)?[ \t]+again[ \t]+to[ \t]+(?:exit|detach|send|clear|interrupt|cancel|quit)(?:[^a-z0-9_]|$)|^[ \t]*(?:auto|plan|accept[- ]edits|default)[ \t]+·(?:[ \t]|$)|[ \t]{2,}(?:auto|plan|accept[- ]edits)[ \t]+·(?:[ \t]|$)|^[ \t]*(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*[ \t]+·[ \t]+(?:none|low|medium|high|xhigh|max|extra)(?:[ \t·]|$)|^[ \t]*·[ \t]*(?:none|low|medium|high|xhigh|max|extra|/agents|/tasks|ai(?:[ \t]+credits)?:[ \t]*[0-9]|[0-9]+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?))(?:[ \t·]|$)|^[ \t]*(?:·[ \t]*)?ai(?:[ \t]+credits)?:[ \t]*[0-9]|^[ \t]*(?:·[ \t]*)?/(?:agents|tasks)(?:[ \t·]|$)|⚑[ \t]*[0-9]+[ \t]+needs[ \t]+you|alt\+\[[ \t]*agents)`)
@@ -3250,7 +3250,7 @@ function is_modal_excl_nb(s,  low) {
 function is_active_item_row(s,  low) {
   low = tolower(s)
   if (low ~ /^\342\227\217[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|(.*[ 	]+)?\((running|working|queued|in progress)\)[ 	]*$)/) return 1
-  return (low ~ /^([ 	]+\342\227\217|[ 	]*(\342\227\220|\342\227\213|\342\227\214|\342\226\270|\342\226\272|\342\226\266))[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|.*[ 	]+(running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ 	]*$)/)
+  return (low ~ /^([ 	]+\342\227\217|[ 	]*(\342\227\220|\342\227\221|\342\227\222|\342\227\223|\342\227\213|\342\227\214|\342\226\270|\342\226\272|\342\226\266))[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|agent\(([^)]+\)|[^)]*(\.\.\.|\342\200\246)[ 	]*$)|.*[ 	]+(running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ 	]*$)/)
 }
 function is_modal_hard(s,  low) {
   if (s ~ /^\342\227\217[ 	]/ && !is_active_item_row(s)) return 1
@@ -3718,7 +3718,7 @@ function is_af(s,  low) {
   if (low ~ /(\342\232\221[ 	]*[0-9]+[ 	]+needs[ 	]+you|alt\+\[[ 	]*agents)/) return 1
   if (low ~ /^[ 	]*(\342\206\221|\342\206\223)[ 	]+[0-9]+[ 	]+more([ 	]+(lines?|items?|tasks?|subagents?|agents?))?[ 	]*$/) return 1
   if (low ~ /^\342\227\217[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|(.*[ 	]+)?\((running|working|queued|in progress)\)[ 	]*$)/) return 1
-  if (low ~ /^([ 	]+\342\227\217|[ 	]*(\342\227\220|\342\227\213|\342\227\214|\342\226\270|\342\226\272|\342\226\266))[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|.*[ 	]+(running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ 	]*$)/) return 1
+  if (low ~ /^([ 	]+\342\227\217|[ 	]*(\342\227\220|\342\227\221|\342\227\222|\342\227\223|\342\227\213|\342\227\214|\342\226\270|\342\226\272|\342\226\266))[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|agent\(([^)]+\)|[^)]*(\.\.\.|\342\200\246)[ 	]*$)|.*[ 	]+(running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ 	]*$)/) return 1
   return (low ~ /^[ 	]*(\302\267[ 	]*)?[0-9]+[ 	]+(background[ 	]+tasks?|task\(s\)|subagents?)([^a-z0-9_]|$)/)
 }
 function strip_cb(s,  t) {
@@ -3859,7 +3859,7 @@ function is_active_run_item(l,  low) {
   low = tolower(l)
   if (low ~ /(^|[^a-z0-9_])(finished|completed|done|failed|error|cancelled|canceled|stopped|exited|passed)([^a-z0-9_]|$)/) return 0
   if (l ~ /^[ 	]*(\342\240[\200-\277]|\342\241[\200-\277]|\342\227\220|\342\227\221|\342\227\222|\342\227\223|\342\234\275|\342\234\242|\342\234\263|\342\234\266|\342\234\273|\342\234\274)[ 	]*[^ 	]/) return 1
-  return (low ~ /^[ 	]*(\342\227\220|\342\227\221|\342\227\222|\342\227\223|\342\227\213|\342\227\214|\342\226\270|\342\226\272|\342\226\266)[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|.*[ 	]+(running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ 	]*$)/)
+  return (low ~ /^[ 	]*(\342\227\220|\342\227\221|\342\227\222|\342\227\223|\342\227\213|\342\227\214|\342\226\270|\342\226\272|\342\226\266)[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|agent\(([^)]+\)|[^)]*(\.\.\.|\342\200\246)[ 	]*$)|.*[ 	]+(running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ 	]*$)/)
 }
 function has_pos_run_foot(min_i, max_i,  i, low) {
   for (i = min_i; i <= max_i; i++) {

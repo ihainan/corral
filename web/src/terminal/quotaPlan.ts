@@ -39,6 +39,8 @@ export interface SyncedQuota {
   known: boolean
   updated_at?: number
   plan?: string
+  account?: string
+  remaining_credits?: number
   five_hour?: QuotaWindowLike
   weekly?: QuotaWindowLike
   groups?: SyncedQuotaGroup[]
@@ -228,6 +230,8 @@ export function buildSyncedQuotaEntry<Q extends SyncedQuota>(
     known: true,
     updated_at: ev.updated_at,
     plan: ev.quota.plan,
+    account: ev.quota.account,
+    remaining_credits: ev.quota.remaining_credits,
     five_hour: ev.quota.five_hour,
     weekly: ev.quota.weekly,
     groups: ev.quota.groups,

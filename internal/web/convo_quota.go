@@ -71,17 +71,19 @@ type quotaGroup struct {
 }
 
 type quotaInfo struct {
-	Known        bool               `json:"known"`
-	UpdatedAt    int64              `json:"updated_at,omitempty"` // unix seconds
-	Plan         string             `json:"plan,omitempty"`
-	FiveHour     *quotaWindow       `json:"five_hour,omitempty"`
-	Daily        *quotaWindow       `json:"daily,omitempty"`
-	Weekly       *quotaWindow       `json:"weekly,omitempty"`
-	Monthly      *quotaWindow       `json:"monthly,omitempty"`
-	WeeklyScoped []quotaScopedLimit `json:"weekly_scoped,omitempty"` // per-model weekly limits (Claude)
-	Groups       []quotaGroup       `json:"groups,omitempty"`        // per-model-group quota (agy)
-	Credits      *quotaCredits      `json:"credits,omitempty"`       // credits/ACU/spend allowance (Devin)
-	ReadFailed   bool               `json:"read_failed,omitempty"`   // true on response when the latest refresh failed and cached data is served
+	Known            bool               `json:"known"`
+	UpdatedAt        int64              `json:"updated_at,omitempty"` // unix seconds
+	Plan             string             `json:"plan,omitempty"`
+	Account          string             `json:"account,omitempty"`
+	RemainingCredits *float64           `json:"remaining_credits,omitempty"`
+	FiveHour         *quotaWindow       `json:"five_hour,omitempty"`
+	Daily            *quotaWindow       `json:"daily,omitempty"`
+	Weekly           *quotaWindow       `json:"weekly,omitempty"`
+	Monthly          *quotaWindow       `json:"monthly,omitempty"`
+	WeeklyScoped     []quotaScopedLimit `json:"weekly_scoped,omitempty"` // per-model weekly limits (Claude)
+	Groups           []quotaGroup       `json:"groups,omitempty"`        // per-model-group quota (agy)
+	Credits          *quotaCredits      `json:"credits,omitempty"`       // credits/ACU/spend allowance (Devin)
+	ReadFailed       bool               `json:"read_failed,omitempty"`   // true on response when the latest refresh failed and cached data is served
 }
 
 // cleanPlanName normalizes a provider-reported plan display name, dropping
@@ -792,6 +794,16 @@ func newerQuota(a quotaInfo, aAt time.Time, b *quotaInfo) (quotaInfo, time.Time)
 			best = *b
 			bestAt = bAt
 		}
+		if best.Account == "" {
+			if acc := strings.TrimSpace(b.Account); acc != "" && !strings.HasPrefix(acc, "host:") {
+				best.Account = acc
+			}
+		}
+		if best.Plan == "" {
+			if p := cleanPlanName(b.Plan); p != "" {
+				best.Plan = p
+			}
+		}
 	}
 	return best, bestAt
 }
@@ -1183,9 +1195,10 @@ func quotaOfAgyUsage(raw []byte, now time.Time) (quotaInfo, bool) {
 		Command *struct {
 			Name string `json:"name"`
 			Data *struct {
-				PlanName        string `json:"plan_name"`
-				TierDisplayName string `json:"tier_display_name"`
-				Groups          []struct {
+				PlanName         string   `json:"plan_name"`
+				TierDisplayName  string   `json:"tier_display_name"`
+				RemainingCredits *float64 `json:"remaining_credits"`
+				Groups           []struct {
 					Name    string           `json:"name"`
 					Buckets []agyQuotaBucket `json:"buckets"`
 				} `json:"groups"`
@@ -1219,6 +1232,13 @@ func quotaOfAgyUsage(raw []byte, now time.Time) (quotaInfo, bool) {
 		case "credits":
 			if p := planOf(doc.Command.Data.PlanName, doc.Command.Data.TierDisplayName); p != "" {
 				q.Plan = p
+			}
+			if doc.Command.Data.RemainingCredits != nil &&
+				!math.IsNaN(*doc.Command.Data.RemainingCredits) &&
+				!math.IsInf(*doc.Command.Data.RemainingCredits, 0) &&
+				*doc.Command.Data.RemainingCredits > 0 {
+				rc := *doc.Command.Data.RemainingCredits
+				q.RemainingCredits = &rc
 			}
 		case "usage", "":
 			gotUsage = true
@@ -1306,6 +1326,11 @@ func (s *Server) loadPersistedAgyQuota(ctx context.Context, ownerID, hostID int6
 	}
 	if q.Plan == "" {
 		q.Plan = sn.Plan
+	}
+	if q.Account == "" {
+		if lbl := strings.TrimSpace(sn.AccountLabel); lbl != "" && lbl != fmt.Sprintf("host:%d", hostID) {
+			q.Account = lbl
+		}
 	}
 	if q.UpdatedAt == 0 {
 		q.UpdatedAt = sn.UpdatedAt
@@ -1495,6 +1520,9 @@ func (s *Server) apiConversationQuota(w http.ResponseWriter, r *http.Request) {
 		q.Plan, email = s.claudePlan.getInfo(r.Context(), planKey, func(fctx context.Context) (string, string, error) {
 			return s.fetchClaudeAuthInfo(fctx, sess)
 		})
+		if acc := strings.TrimSpace(email); acc != "" {
+			q.Account = acc
+		}
 	}
 	if q.Known {
 		accKey := accUUID

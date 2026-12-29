@@ -1970,7 +1970,7 @@ func TestConvoGatedHerdrParityAgyPhase1(t *testing.T) {
 					} else if simMode == "recover_survey" && (txt == "0" || txt == "1" || txt == "2" || txt == "3") && nextScr != "" {
 						screen = nextScr
 						nextScr = ""
-					} else if (simMode == "recover_bang" || simMode == "recover_colon" || simMode == "recover_survey") && strings.HasPrefix(txt, "\x1b[200~") && strings.HasSuffix(txt, "\x1b[201~") {
+					} else if (simMode == "recover_bang" || simMode == "recover_colon" || simMode == "recover_survey" || simMode == "paste_echo") && strings.HasPrefix(txt, "\x1b[200~") && strings.HasSuffix(txt, "\x1b[201~") {
 						pastedTxt := strings.TrimSuffix(strings.TrimPrefix(txt, "\x1b[200~"), "\x1b[201~")
 						screen = strings.Replace(screen, "\n> \n", "\n> "+pastedTxt+"\n", 1)
 					}
@@ -2664,6 +2664,33 @@ while True:
 		}, tc.gate, "keys", tc.keys, "", 9)
 		assertZeroKeys(tc.name)
 	}
+
+	// Narrow-pane truncated ActiveItemsModel "  ● Agent(...) ..." footer MUST pass afree on BOTH SSH and corrald.
+	truncAgentScr := strings.Join([]string{
+		"● Ran (git -C /home/ihainan/shared/Projects/AI/...)",
+		"● Spawned 1 subagent",
+		"○ Scheduling 1 timer (ctrl+o to expand)",
+		"",
+		"  正在等待子智能体完成 corpId: null",
+		"  归一化修复与回归单测。",
+		"",
+		r48,
+		"> ",
+		r48,
+		"  ● [20:38:04] 4m timer running",
+		"  ● Agent(self: DingTalk Null CorpId Normalizer) ...",
+		"",
+		"? for shortcuts   auto · Gemini Carbon · high",
+	}, "\n") + "\n"
+	dTruncAgent, okTruncAgent := agyBoxDigestWithCols([]byte(truncAgentScr), 48)
+	if !okTruncAgent {
+		t.Fatal("dTruncAgent failed")
+	}
+	runPair("agy_afree_truncated_active_agent_row_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = truncAgentScr, "", "paste_echo"
+		mu.Unlock()
+	}, "afree:"+dTruncAgent, "5", nil, "hello", 0)
 }
 
 // TestCorraldGatedLatencyComparison measures end-to-end latency on a real

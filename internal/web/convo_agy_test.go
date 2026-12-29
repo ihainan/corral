@@ -4278,3 +4278,74 @@ exit 0
 		}
 	})
 }
+
+func TestAgyNarrowTruncatedActiveAgentFooterNoFalseNoInput(t *testing.T) {
+	rule := strings.Repeat("─", 56)
+	baseLines := func(agentRow string) string {
+		return strings.Join([]string{
+			"● Ran (git -C /home/ihainan/shared/Projects/AI/...)",
+			"● Spawned 1 subagent",
+			"○ Scheduling 1 timer (ctrl+o to expand)",
+			"",
+			"  正在等待子智能体完成 corpId: null",
+			"  归一化修复与回归单测。",
+			"",
+			rule,
+			"> ",
+			rule,
+			"  ● [20:38:04] 4m timer running",
+			agentRow,
+			"",
+			"? for shortcuts          auto · Gemini Carbon · high",
+		}, "\n") + "\n"
+	}
+
+	cases := []struct {
+		name string
+		row  string
+	}{
+		{"ascii_ellipsis_after_paren", "  ● Agent(self: DingTalk Null CorpId Normalizer) ..."},
+		{"unicode_ellipsis_after_paren", "  ● Agent(self: DingTalk Null CorpId Normalizer) …"},
+		{"ascii_ellipsis_mid_paren", "  ● Agent(self: DingTalk Null ..."},
+		{"unicode_ellipsis_mid_paren", "  ● Agent(self: DingTalk Null …"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scr := baseLines(tc.row)
+			if !agyActiveItemRowRe.MatchString(tc.row) {
+				t.Fatalf("agyActiveItemRowRe failed to match %q", tc.row)
+			}
+			if _, ok := agyBoxDigestWithCols([]byte(scr), 56); !ok {
+				t.Fatalf("agyBoxDigestWithCols returned ok=false for %s", tc.name)
+			}
+			if b := inspectScreenBlocker("agy", scr, false); b.Code != "" {
+				t.Fatalf("inspectScreenBlocker returned %+v, want empty blocker", b)
+			}
+			idle, intr := agyScreenIdleBoxState(scr, 56)
+			if !idle || intr {
+				t.Fatalf("agyScreenIdleBoxState = (%v, %v), want (true, false)", idle, intr)
+			}
+		})
+	}
+
+	// Negative guard: col-0 assistant markdown starting with "● Agent(foo) ..."
+	// MUST NOT match agyActiveItemRowRe and MUST NOT be accepted as an active footer.
+	col0Line := "● Agent(foo) explained below"
+	if agyActiveItemRowRe.MatchString(col0Line) {
+		t.Fatalf("col-0 assistant line %q must NOT match agyActiveItemRowRe", col0Line)
+	}
+	nonBoxed := strings.Join([]string{
+		rule,
+		"> ",
+		rule,
+		col0Line,
+		"? for shortcuts          auto · Gemini Carbon · high",
+	}, "\n") + "\n"
+	if _, ok := agyBoxDigestWithCols([]byte(nonBoxed), 56); ok {
+		t.Fatalf("col-0 assistant output below divider must NOT be accepted as an active box footer")
+	}
+	if b := inspectScreenBlocker("agy", nonBoxed, false); b.Code != "no_input" {
+		t.Fatalf("expected no_input when col-0 assistant output sits below box divider, got %+v", b)
+	}
+}
