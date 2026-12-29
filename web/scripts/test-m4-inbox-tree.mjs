@@ -1437,6 +1437,257 @@ function makeInput(overrides = {}) {
     'search matching 12 active sessions must display all 12 without 8-row preview truncation',
   )
   assert.equal(tSearchAll12.nodes.some((n) => n.kind === 'more_sessions'), false)
+
+  // 12k. P2-3: mergeHostTreeOrderLatch returns same reference when no new keys arrive, and
+  //      incrementally records new child's first bucket so working -> idle never collapses into child_idle_group
+  const baseMergeItems = [
+    mkTreeItem('m-p1', { cwd: '/repo/merge', status: 'working', since: NOW - 5_000 }),
+    mkTreeItem('m-c-old', { cwd: '/repo/merge', parentKey: 'm-p1', status: 'idle', since: NOW - 10_000 }),
+  ]
+  const mergeOpts = { filter: 'all', sortMode: 'recent', nowMs: NOW, totalHosts: 1 }
+  const latch0 = tree.createHostTreeOrderLatch(baseMergeItems, mergeOpts)
+  const latchNoop = tree.mergeHostTreeOrderLatch(latch0, baseMergeItems, mergeOpts)
+  assert.equal(latchNoop, latch0, 'mergeHostTreeOrderLatch must return exact same reference when no new keys appear')
+
+  const withNewWorkingChild = [
+    ...baseMergeItems,
+    mkTreeItem('m-c-new', { cwd: '/repo/merge', parentKey: 'm-p1', status: 'working', since: NOW - 1_000 }),
+  ]
+  const latchMerged = tree.mergeHostTreeOrderLatch(latch0, withNewWorkingChild, mergeOpts)
+  assert.notEqual(latchMerged, latch0, 'mergeHostTreeOrderLatch must update latch when a brand-new child arrives')
+  assert.equal(latchMerged.childBucketByKey.get('m-c-new'), 'active')
+
+  // While still latched, the newly arrived child transitions working -> idle.
+  const newChildNowIdle = withNewWorkingChild.map((it) =>
+    it.key === 'm-c-new' ? { ...it, status: 'idle', since: NOW } : it,
+  )
+  const tStillVisible = tree.buildHostProjectTree(newChildNowIdle, {
+    ...mergeOpts,
+    orderLatch: latchMerged,
+  })
+  assert.equal(
+    tStillVisible.nodes.some((n) => n.kind === 'child_idle_group' && n.parentKey === 'm-p1'),
+    false,
+    'newly arrived working child turning idle while latched must NOT suddenly collapse both children into child_idle_group',
+  )
+  assert.deepEqual(
+    tStillVisible.nodes
+      .filter((n) => n.kind === 'session' && n.isChild && n.parentKey === 'm-p1')
+      .map((n) => n.key),
+    ['m-c-new', 'm-c-old'],
+  )
+}
+
+// ============================================================================
+// 13. P1-2: Real React 19 Suspense + ErrorBoundary test for lazyRetry + LazyDialogSlot
+//     Verifies: single failure calls load() ONCE (zero infinite retry), calls
+//     onError ONCE, preserves host UI/draft, and a subsequent open retries cleanly.
+// ============================================================================
+{
+  const reactUrl = new URL('../node_modules/react/index.js', import.meta.url).href
+  const reactJsxUrl = new URL('../node_modules/react/jsx-runtime.js', import.meta.url).href
+  const reactDomClientUrl = new URL('../node_modules/react-dom/client.js', import.meta.url).href
+  const React = (await import(reactUrl)).default
+  const { act, useState } = await import(reactUrl)
+  const { createRoot } = await import(reactDomClientUrl)
+
+  const lazyDialogSrc = readSrc('../src/components/lazyDialog.tsx')
+  const { outputText: lazyDialogJs } = ts.transpileModule(lazyDialogSrc, {
+    compilerOptions: {
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
+    },
+  })
+  const lazyDialogPatched = lazyDialogJs
+    .replace(/from\s+['"]react\/jsx-runtime['"]/g, `from '${reactJsxUrl}'`)
+    .replace(/from\s+['"]react['"]/g, `from '${reactUrl}'`)
+  const { lazyRetry, LazyDialogSlot } = await import(
+    `data:text/javascript;base64,${Buffer.from(lazyDialogPatched).toString('base64')}`
+  )
+
+  // Minimal DOM environment for React 19 createRoot in Node
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT
+  const prevElement = globalThis.Element
+  const prevHTMLElement = globalThis.HTMLElement
+  const prevNode = globalThis.Node
+
+  class FakeNode {
+    constructor(nodeType, tag = '') {
+      this.nodeType = nodeType
+      this.nodeName = tag.toUpperCase()
+      this.tagName = tag.toUpperCase()
+      this.childNodes = []
+      this.parentNode = null
+      this.ownerDocument = fakeDoc
+      this.style = {}
+      this.attributes = {}
+      this._text = ''
+    }
+    get firstChild() { return this.childNodes[0] ?? null }
+    get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null }
+    get nextSibling() {
+      if (!this.parentNode) return null
+      const i = this.parentNode.childNodes.indexOf(this)
+      return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null
+    }
+    get textContent() {
+      return this.nodeType === 3 ? this._text : this.childNodes.map((c) => c.textContent).join('')
+    }
+    set textContent(v) {
+      const str = String(v)
+      this._text = str
+      if (this.nodeType === 1) {
+        this.childNodes = []
+        if (str) {
+          const tn = fakeDoc.createTextNode(str)
+          tn.parentNode = this
+          this.childNodes.push(tn)
+        }
+      }
+    }
+    get nodeValue() { return this._text }
+    set nodeValue(v) { this._text = String(v) }
+    appendChild(c) {
+      if (c.parentNode) c.parentNode.removeChild(c)
+      c.parentNode = this
+      this.childNodes.push(c)
+      return c
+    }
+    insertBefore(c, ref) {
+      if (!ref) return this.appendChild(c)
+      if (c.parentNode) c.parentNode.removeChild(c)
+      c.parentNode = this
+      const i = this.childNodes.indexOf(ref)
+      if (i < 0) this.childNodes.push(c)
+      else this.childNodes.splice(i, 0, c)
+      return c
+    }
+    removeChild(c) {
+      const i = this.childNodes.indexOf(c)
+      if (i >= 0) this.childNodes.splice(i, 1)
+      c.parentNode = null
+      return c
+    }
+    setAttribute(k, v) { this.attributes[k] = String(v) }
+    removeAttribute(k) { delete this.attributes[k] }
+    addEventListener() {}
+    removeEventListener() {}
+    dispatchEvent() { return true }
+  }
+  const fakeDoc = {
+    nodeType: 9,
+    documentElement: null,
+    body: null,
+    defaultView: { HTMLIFrameElement: class {} },
+    createElement: (tag) => new FakeNode(1, tag),
+    createElementNS: (_ns, tag) => new FakeNode(1, tag),
+    createTextNode: (t) => { const n = new FakeNode(3); n._text = String(t); return n },
+    createComment: (t) => { const n = new FakeNode(8); n._text = String(t); return n },
+    addEventListener() {},
+    removeEventListener() {},
+  }
+  fakeDoc.documentElement = new FakeNode(1, 'html')
+  fakeDoc.body = new FakeNode(1, 'body')
+  fakeDoc.documentElement.appendChild(fakeDoc.body)
+
+  globalThis.window = globalThis
+  globalThis.document = fakeDoc
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  globalThis.Element = FakeNode
+  globalThis.HTMLElement = FakeNode
+  globalThis.Node = FakeNode
+
+  const prevConsoleError = console.error
+  console.error = () => {}
+
+  try {
+    let loadCalls = 0
+    let shouldFail = true
+    const errors = []
+
+    const TestDialog = lazyRetry(() => {
+      loadCalls += 1
+      if (shouldFail) {
+        return Promise.reject(new Error('chunk-404'))
+      }
+      return Promise.resolve({
+        default: function LoadedDialog() {
+          return React.createElement('span', null, 'dialog-loaded-ok')
+        },
+      })
+    })
+
+    let setOpenExternal = null
+    let currentOpen = false
+
+    function Harness() {
+      const [open, setOpen] = useState(false)
+      setOpenExternal = setOpen
+      currentOpen = open
+      return React.createElement(
+        'div',
+        null,
+        React.createElement('span', null, 'draft-preserved'),
+        open
+          ? React.createElement(
+              LazyDialogSlot,
+              {
+                reset: TestDialog.reset,
+                onError: (err) => {
+                  errors.push(err)
+                  setOpen(false)
+                },
+              },
+              React.createElement(TestDialog, null),
+            )
+          : null,
+      )
+    }
+
+    const container = fakeDoc.createElement('div')
+    fakeDoc.body.appendChild(container)
+    const root = createRoot(container)
+
+    await act(async () => {
+      root.render(React.createElement(Harness, null))
+    })
+    assert.equal(container.textContent, 'draft-preserved')
+
+    // Attempt 1: chunk fails -> load() called ONCE (no infinite loop), onError fires ONCE, dialog closes, draft intact
+    await act(async () => {
+      setOpenExternal(true)
+    })
+    assert.equal(loadCalls, 1, 'failed chunk load must call load() exactly once without infinite Suspense retries')
+    assert.equal(errors.length, 1, 'LazyChunkBoundary onError must fire exactly once')
+    assert.equal(errors[0].message, 'chunk-404')
+    assert.equal(currentOpen, false, 'onError must close dialog state cleanly')
+    assert.equal(container.textContent, 'draft-preserved', 'main UI and unsent draft must stay mounted')
+
+    // Attempt 2: chunk recovers -> re-opening retries cleanly because boundary invoked TestDialog.reset()
+    shouldFail = false
+    await act(async () => {
+      setOpenExternal(true)
+    })
+    assert.equal(loadCalls, 2, 're-opening after error must call load() a second time')
+    assert.equal(errors.length, 1, 'successful retry must not fire onError again')
+    assert.equal(currentOpen, true)
+    assert.equal(container.textContent, 'draft-preserveddialog-loaded-ok')
+
+    await act(async () => {
+      root.unmount()
+    })
+  } finally {
+    console.error = prevConsoleError
+    globalThis.window = prevWindow
+    globalThis.document = prevDocument
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv
+    globalThis.Element = prevElement
+    globalThis.HTMLElement = prevHTMLElement
+    globalThis.Node = prevNode
+  }
 }
 
 function dPathMatch(node, dirPath) {

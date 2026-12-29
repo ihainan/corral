@@ -1,5 +1,5 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
-import { Component, lazy, memo, Suspense, useCallback, useContext, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentProps, type ComponentType, type LazyExoticComponent, type ReactNode } from 'react'
+import { memo, useCallback, useContext, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, RotateCw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink } from 'lucide-react'
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
@@ -92,55 +92,7 @@ import { canSwitchEffort, canSwitchModel, isOpenCodeModelPendingSession } from '
 import { saveTranslateConfig, useTranslateConfig } from '../terminal/thoughtTranslate'
 import { useCode } from '../terminal/CodeDialog'
 
-function lazyRetry<T extends ComponentType<any>>(load: () => Promise<{ default: T }>): ComponentType<ComponentProps<T>> {
-  let inner: LazyExoticComponent<T> | null = null
-  return function LazyRetryWrapper(props: ComponentProps<T>) {
-    if (!inner) {
-      inner = lazy(() =>
-        load().catch((err) => {
-          inner = null
-          throw err
-        }),
-      )
-    }
-    const Inner = inner
-    return <Inner {...props} />
-  }
-}
-
-class LazyChunkBoundary extends Component<
-  { onError?: (err: unknown) => void; errorFallback?: ReactNode; children: ReactNode },
-  { failed: boolean }
-> {
-  state = { failed: false }
-  static getDerivedStateFromError() {
-    return { failed: true }
-  }
-  componentDidCatch(err: unknown) {
-    this.props.onError?.(err)
-  }
-  render() {
-    return this.state.failed ? (this.props.errorFallback ?? null) : this.props.children
-  }
-}
-
-function LazyDialogSlot({
-  fallback = null,
-  errorFallback = null,
-  onError,
-  children,
-}: {
-  fallback?: ReactNode
-  errorFallback?: ReactNode
-  onError?: (err: unknown) => void
-  children: ReactNode
-}) {
-  return (
-    <LazyChunkBoundary onError={onError} errorFallback={errorFallback}>
-      <Suspense fallback={fallback}>{children}</Suspense>
-    </LazyChunkBoundary>
-  )
-}
+import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
 
 const ColdStartHostCard = lazyRetry(() => import('../components/ColdStartHostCard').then((m) => ({ default: m.ColdStartHostCard })))
 const BroadcastDialog = lazyRetry(() => import('../terminal/BroadcastDialog').then((m) => ({ default: m.BroadcastDialog })))
@@ -4798,6 +4750,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           <div className="agents-chat-empty is-cold-start">
             <LazyDialogSlot
               fallback={<p className="loading">{t('common.loading')}</p>}
+              reset={ColdStartHostCard.reset}
               onError={(err) => toast(errorText(err), true)}
             >
               <ColdStartHostCard
@@ -5501,6 +5454,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       {reopenConnect.dialogs}
       {broadcastOpen && sessions !== null && (
         <LazyDialogSlot
+          reset={BroadcastDialog.reset}
           onError={(err) => {
             toast(errorText(err), true)
             setBroadcastOpen(false)
@@ -5625,6 +5579,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       )}
       {fallbackRenaming && (
         <LazyDialogSlot
+          reset={RenameDialog.reset}
           onError={(err) => {
             toast(errorText(err), true)
             setFallbackRenaming(null)
@@ -11259,6 +11214,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     )}
     {filesAt && active && (
       <LazyDialogSlot
+        reset={FilesDialog.reset}
         onError={(err) => {
           toast(errorText(err), true)
           setFilesAt(null)
@@ -11292,6 +11248,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     )}
     {forking && (
       <LazyDialogSlot
+        reset={ForkDialog.reset}
         onError={(err) => {
           toast(errorText(err), true)
           setForking(null)
@@ -11341,6 +11298,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     )}
     {rewinding && (
       <LazyDialogSlot
+        reset={RewindDialog.reset}
         onError={(err) => {
           toast(errorText(err), true)
           setRewinding(null)
@@ -11410,6 +11368,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     )}
     {renaming && (
       <LazyDialogSlot
+        reset={RenameDialog.reset}
         onError={(err) => {
           toast(errorText(err), true)
           setRenaming(null)
@@ -11422,6 +11381,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       ((child) =>
         child && (
           <LazyDialogSlot
+            reset={LinkParentDialog.reset}
             onError={(err) => {
               toast(errorText(err), true)
               setLinking(null)
@@ -11441,6 +11401,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         ))(linkPaneOf(linking))}
     {portsOpen && active && (
       <LazyDialogSlot
+        reset={PortsDialog.reset}
         onError={(err) => {
           toast(errorText(err), true)
           setPortsOpen(false)
@@ -11451,6 +11412,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     )}
     {shareOpen && active && (
       <LazyDialogSlot
+        reset={ShareDialog.reset}
         onError={(err) => {
           toast(errorText(err), true)
           setShareOpen(false)

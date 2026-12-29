@@ -9,6 +9,7 @@ import {
   computeVirtualTreeWindow,
   createHostTreeOrderLatch,
   formatTreeShortAgo,
+  mergeHostTreeOrderLatch,
   type HostTreeAgentInput,
   type HostTreeFilter,
   type HostTreeFlatNode,
@@ -265,6 +266,31 @@ export const HostProjectTree = memo(function HostProjectTree({
       setOrderLatch(null)
     }, ORDER_LATCH_RELEASE_MS)
   }, [engaged, sortMode, filter, query, pinSig, clearReleaseTimer])
+
+  // Incrementally record first-seen bucket & appended order for sessions/children
+  // that arrive while the Order Latch is already engaged (no-op if no new keys).
+  useEffect(() => {
+    if (!engaged) return
+    setOrderLatch((prev) => {
+      if (!prev) return prev
+      const cur = latestTreeInputsRef.current
+      return mergeHostTreeOrderLatch(prev, cur.items, {
+        filter: cur.filter,
+        sortMode: cur.sortMode,
+        query: cur.query,
+        nowMs: cur.nowMs,
+        totalHosts: cur.totalHostCount,
+        collapsedHosts: cur.collapsedHosts,
+        dirExpandOverrides: cur.dirExpandOverrides,
+        expandedDormantHosts: cur.expandedDormantHosts,
+        collapsedDormantHosts: cur.collapsedDormantHosts,
+        expandedMoreDirs: cur.expandedMoreDirs,
+        collapsedParents: cur.collapsedParents,
+        expandedIdleGroups: cur.expandedIdleGroups,
+        expandedChildIdleGroups: cur.expandedChildIdleGroups,
+      })
+    })
+  }, [engaged, items])
 
   useEffect(() => () => clearReleaseTimer(), [clearReleaseTimer])
 

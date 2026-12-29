@@ -507,13 +507,13 @@ function comparePinned(a: HostTreeAgentInput, b: HostTreeAgentInput): number {
   return 0
 }
 
-export function compareCodePoint(a: string, b: string): number {
+export function compareCodeUnit(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0
 }
 
 function compareKeyStrict(a: string, b: string): number {
   const c = a.localeCompare(b)
-  return c !== 0 ? c : compareCodePoint(a, b)
+  return c !== 0 ? c : compareCodeUnit(a, b)
 }
 
 export function compareVisibleName(a: string, b: string): number {
@@ -521,7 +521,7 @@ export function compareVisibleName(a: string, b: string): number {
   if (ci !== 0) return ci
   const cs = a.localeCompare(b)
   if (cs !== 0) return cs
-  return compareCodePoint(a, b)
+  return compareCodeUnit(a, b)
 }
 
 function applyLatchedOrder<T>(
@@ -1392,6 +1392,22 @@ export function createHostTreeOrderLatch(
   opts: BuildHostTreeOptions,
 ): HostTreeOrderLatch {
   return buildHostProjectTreeInternal(items, { ...opts, orderLatch: null }, true).latch
+}
+
+export function mergeHostTreeOrderLatch(
+  prev: HostTreeOrderLatch,
+  items: readonly HostTreeAgentInput[],
+  opts: BuildHostTreeOptions,
+): HostTreeOrderLatch {
+  let hasNewKey = false
+  for (const item of items) {
+    if (!prev.parentBucketByKey.has(item.key) && !prev.childBucketByKey.has(item.key)) {
+      hasNewKey = true
+      break
+    }
+  }
+  if (!hasNewKey) return prev
+  return buildHostProjectTreeInternal(items, { ...opts, orderLatch: prev }, true).latch
 }
 
 export function buildHostProjectTree(
