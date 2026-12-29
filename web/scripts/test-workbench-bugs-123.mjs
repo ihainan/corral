@@ -183,12 +183,28 @@ function transpile(rel, replacements = {}) {
   assert.deepEqual([...draftPolicy.FIRST_MSG_REFRESH_DELAYS_MS], [650, 1500, 2800, 4500])
   assert.deepEqual([...draftPolicy.FIRST_MSG_SESSION_REFRESH_DELAYS_MS], [1200, 3000])
 
-  // P1-1 / R3-1 wiring: pin {pid, start, agent} on first valid bind BEFORE blocked gate without incrementing attempts,
+  // P1-1 / R3-1 / R5 wiring: pin {pid, start, agent} on first valid bind BEFORE blocked gate without incrementing attempts,
+  // and also lock pinnedSession as soon as a real session ID appears while still blocked;
   // reject mismatched bind before claiming, enforce requireInitialSession on retry after initial_session_rebind or internal rebind
   assert.match(
     chatSrc,
-    /const curBind = convo\.bind\s*const realSid = curBind\?\.session && curBind\.session !== NO_SESSION \? curBind\.session : undefined\s*if \(curBind && curBind\.pid > 0\) \{\s*if \(rec\.pinnedPid !== undefined && !matchesPinnedAutoSendBind\(rec, curBind\)\) \{[\s\S]*?onUpdatePendingAutoSend\([\s\S]*?restoreCanceledAutoSendDraft\(rec\.text\)[\s\S]*?return\s*\}\s*if \(rec\.pinnedPid === undefined && \(!bound \|\| blocked \|\| waits \|\| activeBlocker \|\| panelOpen \|\| sending\)\) \{[\s\S]*?pinnedPid: curBind\.pid, pinnedStart: curBind\.start, pinnedAgent: curBind\.agent, \.\.\.\(realSid \? \{ pinnedSession: realSid \} : \{\}\)[\s\S]*?return\s*\}\s*\}\s*if \(!bound \|\| !curBind \|\| blocked \|\| waits \|\| activeBlocker \|\| panelOpen \|\| sending\) return/,
-    'R3-1/R4: must pin {pid, start, agent, pinnedSession?} on first valid bind before blocked gate and cancel on mismatch before readiness gate',
+    /const curBind = convo\.bind\s*const realSid = curBind\?\.session && curBind\.session !== NO_SESSION \? curBind\.session : undefined\s*if \(curBind && curBind\.pid > 0\) \{\s*if \(rec\.pinnedPid !== undefined && !matchesPinnedAutoSendBind\(rec, curBind\)\) \{[\s\S]*?onUpdatePendingAutoSend\([\s\S]*?restoreCanceledAutoSendDraft\(rec\.text\)[\s\S]*?return\s*\}\s*if \(\(rec\.pinnedPid === undefined \|\| \(realSid && !rec\.pinnedSession\)\) && \(!bound \|\| blocked \|\| waits \|\| activeBlocker \|\| panelOpen \|\| sending\)\) \{[\s\S]*?c\?\.reqId === rec\.reqId && \(c\.pinnedPid === undefined \|\| \(realSid && !c\.pinnedSession\)\)[\s\S]*?pinnedPid: c\.pinnedPid \?\? curBind\.pid,\s*pinnedStart: c\.pinnedStart \?\? curBind\.start,\s*pinnedAgent: c\.pinnedAgent \?\? curBind\.agent,\s*\.\.\.\(realSid && !c\.pinnedSession \? \{ pinnedSession: realSid \} : \{\}\),[\s\S]*?return\s*\}\s*\}\s*if \(!bound \|\| !curBind \|\| blocked \|\| waits \|\| activeBlocker \|\| panelOpen \|\| sending\) return/,
+    'R3-1/R4/R5: must pin {pid, start, agent, pinnedSession?} on first valid bind and upgrade pinnedSession while still blocked, and cancel on mismatch before readiness gate',
+  )
+  assert.match(
+    chatSrc,
+    /errorCode: 'initial_session_rebind',\s*\.\.\.\(verifiedSession \? \{ reboundSession: verifiedSession \} : \{\}\),/,
+    'R5: initial_session_rebind fallback return must still propagate verifiedSession as reboundSession when 1.5s rebind poll times out',
+  )
+  assert.match(
+    chatSrc,
+    /const sidebarViewSwitcher = useMemo\([\s\S]*?\[sidebarView, inboxProjection\.badgeCount, inboxProjection\.hasUrgentAsks, stack, i18nRev\],\s*\)/,
+    'sidebarViewSwitcher useMemo must depend on i18nRev so async i18n-en loads refresh switcher labels',
+  )
+  assert.match(
+    chatSrc,
+    /const sidebarCustomBody = useMemo\([\s\S]*?i18nRev,\s*\]\)/,
+    'sidebarCustomBody useMemo must depend on i18nRev so async i18n-en loads re-render inbox/tree body',
   )
   assert.match(
     chatSrc,

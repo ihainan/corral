@@ -34,7 +34,7 @@ import { classifyMissingAgentView } from '../terminal/agentMissingState'
 import { diagIssueKey, hostDiagnosticsHref, pickAgentsEmptyDiagHint, pickConvoUnsupportedDiagHint } from '../terminal/hostDiagnostics'
 import { AppLink } from '../components/AppLink'
 import { useSession } from '../app'
-import { getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
+import { getI18nRev, getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { consumeAlertAnswerError, heldOpen, onAlertAnswerError, onHeldOpen, onOpenRequest, takeHeld } from '../notifyopen'
 import { offerAlerts } from '../push'
@@ -3643,6 +3643,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const keptConvoVer = useKeptConvoVersion()
   const wtCacheVer = useSyncExternalStore(subscribeWorktreeCache, getWorktreeCacheVersion, getWorktreeCacheVersion)
   const lang = getLang()
+  const i18nRev = getI18nRev()
   const sidebarRowMenuRef = useRef<((e: Entry) => (MenuItem | null)[]) | null>(null)
   const previewTabKey = focusedGroup.tabs.find((x) => x.preview)?.key ?? tabs.find((x) => x.preview)?.key ?? null
   const [fallbackSideShown, setFallbackSideShown] = useState(true)
@@ -3869,8 +3870,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       exitedAgentsOn,
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessions, displayEntries, prefs.pinnedAgents, effectiveFocusedKey, splitKeysSig, arrivingKeyUpgrades, placedAs, liveStatuses, keptConvoVer, wtCacheVer, lang, exitedAgentsOn])
-  const sideEmpty = useMemo(() => <p className="agents-list-none">{t('agents.sideEmpty')}</p>, [lang])
+  }, [sessions, displayEntries, prefs.pinnedAgents, effectiveFocusedKey, splitKeysSig, arrivingKeyUpgrades, placedAs, liveStatuses, keptConvoVer, wtCacheVer, lang, i18nRev, exitedAgentsOn])
+  const sideEmpty = useMemo(() => <p className="agents-list-none">{t('agents.sideEmpty')}</p>, [lang, i18nRev])
   const focusedRow = effectiveFocusedKey ? sidebarRows.find((r) => r.key === effectiveFocusedKey) : undefined
 
   // M4: Unified Focus Inbox & Host Project Tree store backed by the exact same
@@ -4012,7 +4013,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         bgNote,
       }
     },
-    [childPaneIdsByParent],
+    [childPaneIdsByParent, i18nRev],
   )
 
   const inboxInputs = useMemo((): InboxAgentInput[] => {
@@ -4373,7 +4374,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         )}
       </div>
     ),
-    [sidebarView, inboxProjection.badgeCount, inboxProjection.hasUrgentAsks, stack],
+    [sidebarView, inboxProjection.badgeCount, inboxProjection.hasUrgentAsks, stack, i18nRev],
   )
 
   const treeTotalHostCount = useMemo(
@@ -4436,6 +4437,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     handleSelectTreeKey,
     entryByKey,
     handleSnoozeByKey,
+    i18nRev,
   ])
 
   const wbStatusSummary = useMemo(
@@ -10012,7 +10014,13 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
               putBack()
               reportSendError(sentBind, msg)
             }
-            return { ok: false, status: 'rejected', error: msg, errorCode: 'initial_session_rebind' }
+            return {
+              ok: false,
+              status: 'rejected',
+              error: msg,
+              errorCode: 'initial_session_rebind',
+              ...(verifiedSession ? { reboundSession: verifiedSession } : {}),
+            }
           }
           const errCode = e instanceof ApiError ? e.code : undefined
           const suppressTransient = silentTransient && isTransientAutoSendStartupError(errCode)
@@ -10207,10 +10215,16 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
         restoreCanceledAutoSendDraft(rec.text)
         return
       }
-      if (rec.pinnedPid === undefined && (!bound || blocked || waits || activeBlocker || panelOpen || sending)) {
+      if ((rec.pinnedPid === undefined || (realSid && !rec.pinnedSession)) && (!bound || blocked || waits || activeBlocker || panelOpen || sending)) {
         onUpdatePendingAutoSend(cur.key, rec.reqId, (c) =>
-          c?.reqId === rec.reqId && c.pinnedPid === undefined
-            ? { ...c, pinnedPid: curBind.pid, pinnedStart: curBind.start, pinnedAgent: curBind.agent, ...(realSid ? { pinnedSession: realSid } : {}) }
+          c?.reqId === rec.reqId && (c.pinnedPid === undefined || (realSid && !c.pinnedSession))
+            ? {
+                ...c,
+                pinnedPid: c.pinnedPid ?? curBind.pid,
+                pinnedStart: c.pinnedStart ?? curBind.start,
+                pinnedAgent: c.pinnedAgent ?? curBind.agent,
+                ...(realSid && !c.pinnedSession ? { pinnedSession: realSid } : {}),
+              }
             : (c ?? null),
         )
         return
@@ -13618,6 +13632,7 @@ function PhoneList({
   const keptConvoVer = useKeptConvoVersion()
   const wtCacheVer = useSyncExternalStore(subscribeWorktreeCache, getWorktreeCacheVersion, getWorktreeCacheVersion)
   const lang = getLang()
+  const i18nRev = getI18nRev()
   const onPickRef = useRef(onPick)
   onPickRef.current = onPick
   const menuOfRef = useRef(menuOf)
@@ -13635,7 +13650,7 @@ function PhoneList({
         exitedAgentsOn,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [entries, all, pins, keptConvoVer, wtCacheVer, lang, exitedAgentsOn],
+    [entries, all, pins, keptConvoVer, wtCacheVer, lang, i18nRev, exitedAgentsOn],
   )
   const liveKeys = useMemo(() => new Set(rows.map((r) => r.key)), [rows])
   const waitingRows = useMemo(() => rows.filter((r) => isWaitingForUserRow(r)), [rows])
