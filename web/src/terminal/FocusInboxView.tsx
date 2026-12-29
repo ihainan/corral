@@ -1,10 +1,13 @@
 import { Check, CheckCheck, ChevronDown, ChevronRight, GitBranch, GitFork, Inbox, Pause, Play, Sparkles } from 'lucide-react'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { t } from '../i18n'
+import { MenuLayer, type MenuItem } from '../components/ui'
+import { t, type I18nKey } from '../i18n'
 import { AgentIcon } from './agentIcons'
+import { extractCleanTaskFromWhere, formatTreeShortAgo } from './hostTreePolicy'
 import {
   SHIFT_GUARD_MS,
   createShiftGuardState,
+  formatInboxAskSummary,
   recordRowPositions,
   shouldBlockShiftedClick,
   type GitLandedBadge,
@@ -17,8 +20,10 @@ import {
 export interface FocusInboxViewProps {
   projection: InboxProjection
   activeKey: string | null
+  singleHostMode?: boolean
   busyKeys?: ReadonlySet<string>
   markingAllOutcomes?: boolean
+  menuOf?: (key: string) => (MenuItem | null)[]
   onSelectCard: (card: InboxCard, targetKey?: string) => void
   onArchiveOutcome: (card: InboxCard) => void
   onMarkAllOutcomesRead: () => void
@@ -53,8 +58,10 @@ function renderGitLandedLabel(badge: GitLandedBadge): string {
 export const FocusInboxView = memo(function FocusInboxView({
   projection,
   activeKey,
+  singleHostMode = false,
   busyKeys,
   markingAllOutcomes = false,
+  menuOf,
   onSelectCard,
   onArchiveOutcome,
   onMarkAllOutcomesRead,
@@ -62,10 +69,35 @@ export const FocusInboxView = memo(function FocusInboxView({
   onUnsnooze,
 }: FocusInboxViewProps) {
   const [shelfOpen, setShelfOpen] = useState(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const [ctxMenu, setCtxMenu] = useState<{ key: string; title: string; anchor: DOMRect; el: HTMLElement | null } | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const shiftGuardRef = useRef<ShiftGuardState>(createShiftGuardState())
   const voluntaryMutationRef = useRef(false)
   const cardElsRef = useRef<Map<string, HTMLElement>>(new Map())
+
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 30000)
+    return () => clearInterval(id)
+  }, [])
+
+  const openCardContextMenu = useCallback(
+    (card: InboxCard, e: React.MouseEvent<HTMLElement>) => {
+      if (!menuOf || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+      const items = menuOf(card.key).filter(Boolean) as MenuItem[]
+      if (!items.length) return
+      e.preventDefault()
+      setCtxMenu({
+        key: card.key,
+        title: card.title,
+        anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+        el: e.currentTarget,
+      })
+    },
+    [menuOf],
+  )
+
+  const translateKey = useCallback((key: string) => t(key as I18nKey), [])
 
   const runningTotal = projection.runningActive.length + projection.runningSnoozed.length
   const snoozedTotal = projection.runningSnoozed.length
@@ -169,6 +201,7 @@ export const FocusInboxView = memo(function FocusInboxView({
                     key={card.key}
                     className={'wb-inbox-shelf-row' + (card.isSnoozed ? ' is-snoozed' : '') + (isSelected ? ' is-selected' : '')}
                     role="listitem"
+                    onContextMenu={(e) => openCardContextMenu(card, e)}
                   >
                     <button
                       type="button"
@@ -181,15 +214,18 @@ export const FocusInboxView = memo(function FocusInboxView({
                       <AgentIcon program={card.program} size={14} bare />
                       <span className="wb-inbox-shelf-body">
                         <span className="wb-inbox-shelf-name">{card.title}</span>
-                        <span className="wb-inbox-shelf-meta">
-                          {card.hostName}
-                          {dirShort ? ` · ${dirShort}` : ''}
-                        </span>
+                        {(singleHostMode ? dirShort : card.hostName || dirShort) && (
+                          <span className="wb-inbox-shelf-meta">
+                            {singleHostMode
+                              ? dirShort
+                              : [card.hostName, dirShort].filter(Boolean).join(' · ')}
+                          </span>
+                        )}
                       </span>
                     </button>
                     <span className="wb-inbox-shelf-trail">
                       {card.since ? (
-                        <span className="wb-inbox-trail-time">{formatSnoozeTime(card.since)}</span>
+                        <span className="wb-inbox-trail-time">{formatTreeShortAgo(card.since, nowMs)}</span>
                       ) : null}
                       {card.isSnoozed ? (
                         <button
@@ -262,8 +298,11 @@ export const FocusInboxView = memo(function FocusInboxView({
                       (!!card.aggregatedChild && activeKey === card.aggregatedChild.key) ||
                       !!card.askTargets?.some((tgt) => tgt.key === activeKey)
                     const dirShort = formatShortDir(card.cwd)
+                    const cleanWhere = extractCleanTaskFromWhere(card.where, card.cwd, card.title, card.program, card.hostName)
+                    const formattedAskSummary = formatInboxAskSummary(card.askSummary, translateKey)
                     const primaryTargetKey = card.askTargets?.[0]?.key ?? card.key
                     const multiTargets = card.askTargets && card.askTargets.length > 1 ? card.askTargets : null
+                    const showHost = !singleHostMode && !!card.hostName
                     return (
                       <div
                         key={card.key}
@@ -271,6 +310,7 @@ export const FocusInboxView = memo(function FocusInboxView({
                         role="listitem"
                         className={'wb-inbox-card is-ask' + (isSelected ? ' is-selected' : '')}
                         aria-current={isSelected ? 'true' : undefined}
+                        onContextMenu={(e) => openCardContextMenu(card, e)}
                       >
                         <button
                           type="button"
@@ -284,39 +324,46 @@ export const FocusInboxView = memo(function FocusInboxView({
                             </span>
                             <span className="wb-inbox-card-title">{card.title}</span>
                             {card.since ? (
-                              <span className="wb-inbox-card-time">{formatSnoozeTime(card.since)}</span>
+                              <span className="wb-inbox-card-time">{formatTreeShortAgo(card.since, nowMs)}</span>
                             ) : null}
                           </span>
-                          <span className="wb-inbox-card-loc">
-                            <span>{card.hostName}</span>
-                            {dirShort && (
-                              <>
-                                <span aria-hidden="true"> · </span>
-                                <span className="wb-inbox-card-dir" title={card.cwd}>
-                                  {dirShort}
-                                </span>
-                              </>
-                            )}
-                            {card.worktreeInfo?.isLinked && (
-                              <>
-                                <span aria-hidden="true"> · </span>
-                                <span
-                                  className="wb-inbox-card-wt"
-                                  title={
-                                    [
-                                      card.worktreeInfo.branch ? t('tree.worktreeBranchTip', { branch: card.worktreeInfo.branch }) : '',
-                                      card.worktreeInfo.mainDir ? t('tree.worktreeMainTip', { main: card.worktreeInfo.mainDir }) : '',
-                                    ]
-                                      .filter(Boolean)
-                                      .join('\n') || card.cwd
-                                  }
-                                >
-                                  <GitFork size={11} aria-hidden="true" />
-                                  {card.worktreeInfo.branch ? <span>{card.worktreeInfo.branch}</span> : null}
-                                </span>
-                              </>
-                            )}
-                          </span>
+                          {cleanWhere && cleanWhere !== formattedAskSummary && (
+                            <span className="wb-inbox-card-where" title={cleanWhere}>
+                              {cleanWhere}
+                            </span>
+                          )}
+                          {(showHost || dirShort || card.worktreeInfo?.isLinked) && (
+                            <span className="wb-inbox-card-loc">
+                              {showHost && <span>{card.hostName}</span>}
+                              {dirShort && (
+                                <>
+                                  {showHost && <span aria-hidden="true"> · </span>}
+                                  <span className="wb-inbox-card-dir" title={card.cwd}>
+                                    {dirShort}
+                                  </span>
+                                </>
+                              )}
+                              {card.worktreeInfo?.isLinked && (
+                                <>
+                                  {(showHost || dirShort) && <span aria-hidden="true"> · </span>}
+                                  <span
+                                    className="wb-inbox-card-wt"
+                                    title={
+                                      [
+                                        card.worktreeInfo.branch ? t('tree.worktreeBranchTip', { branch: card.worktreeInfo.branch }) : '',
+                                        card.worktreeInfo.mainDir ? t('tree.worktreeMainTip', { main: card.worktreeInfo.mainDir }) : '',
+                                      ]
+                                        .filter(Boolean)
+                                        .join('\n') || card.cwd
+                                    }
+                                  >
+                                    <GitFork size={11} aria-hidden="true" />
+                                    {card.worktreeInfo.branch ? <span>{card.worktreeInfo.branch}</span> : null}
+                                  </span>
+                                </>
+                              )}
+                            </span>
+                          )}
                           {card.aggregatedChild && !multiTargets && (
                             <span className="wb-inbox-child-pill">
                               <Sparkles size={11} aria-hidden="true" />
@@ -327,7 +374,7 @@ export const FocusInboxView = memo(function FocusInboxView({
                               </span>
                             </span>
                           )}
-                          {card.askSummary && <span className="wb-inbox-card-summary">{card.askSummary}</span>}
+                          {formattedAskSummary && <span className="wb-inbox-card-summary">{formattedAskSummary}</span>}
                         </button>
                         {multiTargets && (
                           <div
@@ -338,20 +385,21 @@ export const FocusInboxView = memo(function FocusInboxView({
                             {multiTargets.map((tgt, idx) => {
                               const tgtSelected = activeKey === tgt.key
                               const roleLabel = tgt.role === 'parent' ? t('inbox.targetRoleParent') : tgt.title
-                              const showSummary = !!tgt.summary && tgt.summary !== roleLabel && tgt.summary !== tgt.title
+                              const tgtSummary = formatInboxAskSummary(tgt.summary, translateKey)
+                              const showSummary = !!tgtSummary && tgtSummary !== roleLabel && tgtSummary !== tgt.title
                               return (
                                 <button
                                   key={tgt.key}
                                   type="button"
                                   className={'wb-inbox-ask-target' + (tgtSelected ? ' is-active' : '')}
                                   aria-current={tgtSelected ? 'true' : undefined}
-                                  title={showSummary ? `${roleLabel} — ${tgt.summary}` : roleLabel}
+                                  title={showSummary ? `${roleLabel} — ${tgtSummary}` : roleLabel}
                                   onClick={() => handleCardClick(card, tgt.key)}
                                 >
                                   <span className="wb-inbox-ask-target-idx">{idx + 1}</span>
                                   <span className="wb-inbox-ask-target-role">{roleLabel}</span>
                                   {showSummary && (
-                                    <span className="wb-inbox-ask-target-sum">{tgt.summary}</span>
+                                    <span className="wb-inbox-ask-target-sum">{tgtSummary}</span>
                                   )}
                                 </button>
                               )
@@ -387,6 +435,8 @@ export const FocusInboxView = memo(function FocusInboxView({
                     const isSelected = activeKey === card.key
                     const busy = !!busyKeys?.has(card.key)
                     const dirShort = formatShortDir(card.cwd)
+                    const cleanWhere = extractCleanTaskFromWhere(card.where, card.cwd, card.title, card.program, card.hostName)
+                    const showHost = !singleHostMode && !!card.hostName
                     return (
                       <div
                         key={card.key}
@@ -394,6 +444,7 @@ export const FocusInboxView = memo(function FocusInboxView({
                         role="listitem"
                         className={'wb-inbox-card is-outcome' + (isSelected ? ' is-selected' : '')}
                         aria-current={isSelected ? 'true' : undefined}
+                        onContextMenu={(e) => openCardContextMenu(card, e)}
                       >
                         <div className="wb-inbox-card-row">
                           <button
@@ -408,36 +459,43 @@ export const FocusInboxView = memo(function FocusInboxView({
                               </span>
                               <span className="wb-inbox-card-title">{card.title}</span>
                             </span>
-                            <span className="wb-inbox-card-loc">
-                              <span>{card.hostName}</span>
-                              {dirShort && (
-                                <>
-                                  <span aria-hidden="true"> · </span>
-                                  <span className="wb-inbox-card-dir" title={card.cwd}>
-                                    {dirShort}
-                                  </span>
-                                </>
-                              )}
-                              {card.worktreeInfo?.isLinked && (
-                                <>
-                                  <span aria-hidden="true"> · </span>
-                                  <span
-                                    className="wb-inbox-card-wt"
-                                    title={
-                                      [
-                                        card.worktreeInfo.branch ? t('tree.worktreeBranchTip', { branch: card.worktreeInfo.branch }) : '',
-                                        card.worktreeInfo.mainDir ? t('tree.worktreeMainTip', { main: card.worktreeInfo.mainDir }) : '',
-                                      ]
-                                        .filter(Boolean)
-                                        .join('\n') || card.cwd
-                                    }
-                                  >
-                                    <GitFork size={11} aria-hidden="true" />
-                                    {card.worktreeInfo.branch ? <span>{card.worktreeInfo.branch}</span> : null}
-                                  </span>
-                                </>
-                              )}
-                            </span>
+                            {cleanWhere && (
+                              <span className="wb-inbox-card-where" title={cleanWhere}>
+                                {cleanWhere}
+                              </span>
+                            )}
+                            {(showHost || dirShort || card.worktreeInfo?.isLinked) && (
+                              <span className="wb-inbox-card-loc">
+                                {showHost && <span>{card.hostName}</span>}
+                                {dirShort && (
+                                  <>
+                                    {showHost && <span aria-hidden="true"> · </span>}
+                                    <span className="wb-inbox-card-dir" title={card.cwd}>
+                                      {dirShort}
+                                    </span>
+                                  </>
+                                )}
+                                {card.worktreeInfo?.isLinked && (
+                                  <>
+                                    {(showHost || dirShort) && <span aria-hidden="true"> · </span>}
+                                    <span
+                                      className="wb-inbox-card-wt"
+                                      title={
+                                        [
+                                          card.worktreeInfo.branch ? t('tree.worktreeBranchTip', { branch: card.worktreeInfo.branch }) : '',
+                                          card.worktreeInfo.mainDir ? t('tree.worktreeMainTip', { main: card.worktreeInfo.mainDir }) : '',
+                                        ]
+                                          .filter(Boolean)
+                                          .join('\n') || card.cwd
+                                      }
+                                    >
+                                      <GitFork size={11} aria-hidden="true" />
+                                      {card.worktreeInfo.branch ? <span>{card.worktreeInfo.branch}</span> : null}
+                                    </span>
+                                  </>
+                                )}
+                              </span>
+                            )}
                             {(card.gitLandedBadge || (card.turnStats && (card.turnStats.added || card.turnStats.removed))) && (
                               <span className="wb-inbox-card-foot">
                                 {card.gitLandedBadge && (
@@ -456,7 +514,7 @@ export const FocusInboxView = memo(function FocusInboxView({
                           </button>
                           <span className="wb-inbox-card-trail">
                             {card.since ? (
-                              <span className="wb-inbox-trail-time">{formatSnoozeTime(card.since)}</span>
+                              <span className="wb-inbox-trail-time">{formatTreeShortAgo(card.since, nowMs)}</span>
                             ) : null}
                             <button
                               type="button"
@@ -480,6 +538,18 @@ export const FocusInboxView = memo(function FocusInboxView({
           </>
         )}
       </div>
+      {ctxMenu && menuOf && (
+        <MenuLayer
+          label={t('common.more')}
+          heading={ctxMenu.title}
+          anchor={ctxMenu.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => ctxMenu.el}
+          items={menuOf(ctxMenu.key).filter(Boolean) as MenuItem[]}
+          onClose={() => setCtxMenu(null)}
+        />
+      )}
     </div>
   )
 })

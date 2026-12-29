@@ -1,5 +1,7 @@
 import type { GitLandedInfo } from '../api'
+import { isFallbackDirAgentTitle, isTerseFollowUpText, sanitizeDisplaySnippet } from './displaySanitizer'
 import type { MuxKind } from './sessionName'
+import type { TitleSource } from './tmuxRow'
 
 // Pure standalone Host -> Directory -> Session project tree policy module
 // (zero runtime imports; `import type` only).
@@ -31,6 +33,7 @@ export interface HostTreeAgentInput {
   hostName: string
   cwd?: string
   title: string
+  titleSource?: TitleSource
   where?: string
   program?: string
   mux?: MuxKind
@@ -204,12 +207,15 @@ const TREE_SUB_BRAND_NOISE = new Set([
   'claude',
   'claude code',
   'antigravity',
+  'antigravity cli',
   'agy',
   'codex',
   'openai codex',
   'opencode',
+  'oc',
   'devin',
   'pi',
+  'greeting',
 ])
 
 const TREE_SUB_SHELL_NOISE = new Set([
@@ -224,6 +230,18 @@ const TREE_SUB_SHELL_NOISE = new Set([
   'term',
   'terminal',
 ])
+
+function conciseAgentKindName(program?: string): string {
+  const s = (program ?? '').trim().toLowerCase()
+  if (!s) return ''
+  if (/^claude(?:[-_]|$)/.test(s)) return 'Claude Code'
+  if (/^codex(?:[-_]|$)/.test(s)) return 'Codex'
+  if (/^opencode(?:[-_]|$)/.test(s)) return 'OpenCode'
+  if (/^(?:agy|antigravity)(?:[-_]|$)/.test(s)) return 'Antigravity'
+  if (/^devin(?:[-_]|$)/.test(s)) return 'Devin'
+  if (/^pi(?:[-_]|$)/.test(s)) return 'pi'
+  return ''
+}
 
 export function extractCleanTaskFromWhere(
   where: string | undefined,
@@ -241,32 +259,38 @@ export function extractCleanTaskFromWhere(
   const dirBase = treeDirBaseName(dirPath).toLowerCase()
   const dirShort = shortTreeDirLabel(dirPath).trim().toLowerCase()
 
-  const isNoiseSeg = (seg: string): boolean => {
+  const cleanSeg = (seg: string): string => {
     const trimmed = seg.trim()
-    if (!trimmed) return true
+    if (!trimmed) return ''
     if (/^(?:请先读取|先读取|请读取|读取|please\s+read|read)\s+(?:~\/|\/|\.\.?\/)/i.test(trimmed)) {
-      return true
+      return ''
     }
-    if (/^(?:~\/|\/[\w.-]+\/)/.test(trimmed)) {
-      return true
+    const sanitized = sanitizeDisplaySnippet(trimmed)
+    if (!sanitized) return ''
+    if (/^(?:~\/|\/[\w.-]+\/)/.test(sanitized)) {
+      return ''
     }
-    const s = trimmed.replace(/\/+$/, '').toLowerCase()
-    if (!s) return true
-    if (s === titleNorm) return true
-    if (progNorm && s === progNorm) return true
-    if (hostNorm && s === hostNorm) return true
-    if (TREE_SUB_BRAND_NOISE.has(s) || TREE_SUB_SHELL_NOISE.has(s)) return true
-    if (/^\d+$/.test(s)) return true
-    if (/^(?:term|pane|tab|ws|w|p)\d+$/i.test(s)) return true
-    if (/^[a-z0-9_-]{1,2}$/i.test(s)) return true
+    const s = sanitized.replace(/\/+$/, '').toLowerCase()
+    if (!s) return ''
+    if (s === titleNorm) return ''
+    if (progNorm && s === progNorm) return ''
+    if (hostNorm && s === hostNorm) return ''
+    if (TREE_SUB_BRAND_NOISE.has(s) || TREE_SUB_SHELL_NOISE.has(s)) return ''
+    if (/^\d+$/.test(s)) return ''
+    if (/^(?:term|pane|tab|ws|w|p)\d+$/i.test(s)) return ''
     if (dirNorm && dirNorm !== '~' && dirNorm !== '/' && (s === dirNorm || s === dirShort || (dirBase && s === dirBase))) {
-      return true
+      return ''
     }
-    return false
+    if (isTerseFollowUpText(sanitized)) return ''
+    return sanitized
   }
 
   const parts = raw.includes(' · ') ? raw.split(' · ') : [raw]
-  const kept = parts.map((p) => p.trim()).filter((seg) => !isNoiseSeg(seg))
+  const kept: string[] = []
+  for (const part of parts) {
+    const cleaned = cleanSeg(part)
+    if (cleaned && !kept.includes(cleaned)) kept.push(cleaned)
+  }
   return kept.join(' · ')
 }
 
@@ -286,7 +310,6 @@ const GENERIC_PANE_TITLE_RX = /^(?:term|pane|tab|ws|w|p)\d+$/i
 function resolveSessionDisplayTitle(
   item: HostTreeAgentInput,
   dirPath: string,
-  titleCount: number,
 ): { displayTitle: string; inlineDetail: string; tooltipText: string } {
   const rawTitle = item.title.trim()
   const titleNorm = rawTitle.toLowerCase()
@@ -295,17 +318,37 @@ function resolveSessionDisplayTitle(
   const dirShort = shortTreeDirLabel(dirPath).trim().toLowerCase()
   const cleanedWhere = extractCleanTaskFromWhere(item.where, dirPath, rawTitle, item.program, item.hostName)
 
-  const shouldPromote =
-    cleanedWhere.length > 0 &&
-    (titleNorm === dirBase ||
-      titleNorm === dirShort ||
-      titleNorm === dirNorm ||
-      titleCount > 1 ||
-      TREE_SUB_BRAND_NOISE.has(titleNorm) ||
-      TREE_SUB_SHELL_NOISE.has(titleNorm) ||
-      GENERIC_PANE_TITLE_RX.test(titleNorm))
+  const isFallback = item.titleSource === 'fallback' || isFallbackDirAgentTitle(rawTitle)
+  const isDirEchoOrGeneric =
+    isFallback ||
+    titleNorm === dirBase ||
+    titleNorm === dirShort ||
+    titleNorm === dirNorm ||
+    TREE_SUB_BRAND_NOISE.has(titleNorm) ||
+    TREE_SUB_SHELL_NOISE.has(titleNorm) ||
+    GENERIC_PANE_TITLE_RX.test(titleNorm)
 
-  const displayTitle = shouldPromote ? cleanedWhere : item.title
+  // Explicit user/workspace/session/tmux_window titles NEVER get overwritten by
+  // `where` just because multiple rows share a workspace name; duplicate
+  // workspace names keep their displayTitle and disambiguate via inlineDetail.
+  const shouldPromote = cleanedWhere.length > 0 && isDirEchoOrGeneric
+
+  let displayTitle: string
+  if (shouldPromote) {
+    displayTitle = cleanedWhere
+  } else if (isFallback && dirBase && dirBase !== '~' && dirBase !== '/') {
+    const conciseKind = conciseAgentKindName(item.program)
+    if (conciseKind) {
+      displayTitle = conciseKind
+    } else if (titleNorm.startsWith(`${dirBase} · `)) {
+      displayTitle = rawTitle.slice(dirBase.length + 3).trim() || item.title
+    } else {
+      displayTitle = item.title
+    }
+  } else {
+    displayTitle = item.title
+  }
+
   let inlineDetail = ''
   if (!shouldPromote && cleanedWhere.length > 0) {
     const dtTrim = displayTitle.trim()
@@ -328,6 +371,7 @@ function resolveSessionDisplayTitle(
     if (s && !tipParts.includes(s)) tipParts.push(s)
   }
   addTip(displayTitle)
+  if (rawTitle && rawTitle !== displayTitle) addTip(rawTitle)
   if (cleanedWhere && cleanedWhere !== displayTitle) addTip(cleanedWhere)
   const bgInd = resolveTreeBgIndicator(item)
   if (bgInd?.note) addTip(bgInd.note)
@@ -383,8 +427,9 @@ function isLongIdleOrExited(item: HostTreeAgentInput, nowMs: number, longIdleAge
   if (resolveTreeBgIndicator(item)?.kind === 'running') return false
   if (item.exited) return true
   const st = effectiveStatus(item)
-  if (st === 'idle' && item.since && item.since > 0 && nowMs - item.since >= longIdleAgeMs) {
-    return true
+  if (st === 'idle' && item.since && item.since > 0) {
+    const sinceMs = item.since < 1e11 ? item.since * 1000 : item.since
+    if (nowMs - sinceMs >= longIdleAgeMs) return true
   }
   return false
 }
@@ -636,23 +681,18 @@ export function buildHostProjectTree(
   }
 
   const effectiveHostCount = Math.max(sortedHosts.length, opts.totalHosts ?? 0)
-  const hasHostIssue = items.some((it) => it.lost || it.reconnecting)
-  const singleHostMode = effectiveHostCount <= 1 && !hasHostIssue
+  const singleHostMode = effectiveHostCount <= 1
 
   const nodes: HostTreeFlatNode[] = []
   const pushParent = (
     pm: ParentMeta,
     dirPath: string,
-    parentTitleCounts: ReadonlyMap<string, number>,
-    hostTitleCounts: ReadonlyMap<string, number>,
   ) => {
     const hasChildren = pm.children.length > 0
     const childrenCollapsed = hasChildren && !searching && collapsedParents.has(pm.item.key)
     const isSnoozed = !pm.effectiveNeeds && (pm.item.snoozedUntil ?? 0) > opts.nowMs
     const canSnooze = !pm.effectiveNeeds && isTreeRunning(pm.item)
-    const titleKey = pm.item.title.trim().toLowerCase()
-    const pTitleCount = Math.max(parentTitleCounts.get(titleKey) ?? 1, hostTitleCounts.get(titleKey) ?? 1)
-    const { displayTitle, inlineDetail, tooltipText } = resolveSessionDisplayTitle(pm.item, dirPath, pTitleCount)
+    const { displayTitle, inlineDetail, tooltipText } = resolveSessionDisplayTitle(pm.item, dirPath)
     const parentBgIndicator = pm.effectiveRunning ? null : resolveTreeBgIndicator(pm.item)
     nodes.push({
       kind: 'session',
@@ -679,18 +719,12 @@ export function buildHostProjectTree(
       item: pm.item,
     })
     if (hasChildren && !childrenCollapsed) {
-      const childTitleCounts = new Map<string, number>()
-      for (const child of pm.children) {
-        const k = child.title.trim().toLowerCase()
-        childTitleCounts.set(k, (childTitleCounts.get(k) ?? 0) + 1)
-      }
       const pushChildNode = (child: HostTreeAgentInput, isLastChild: boolean) => {
         const cAsk = isTreeHardAsk(child)
         const cRun = !cAsk && isTreeRunning(child)
         const cOut = !cAsk && isTreeOutcome(child)
         const cBg = !cAsk && !cRun ? resolveTreeBgIndicator(child) : null
-        const cTitleCount = childTitleCounts.get(child.title.trim().toLowerCase()) ?? 1
-        const childResolved = resolveSessionDisplayTitle(child, dirPath, cTitleCount)
+        const childResolved = resolveSessionDisplayTitle(child, dirPath)
         nodes.push({
           kind: 'session',
           id: `sess:${child.key}`,
@@ -783,18 +817,6 @@ export function buildHostProjectTree(
       if (hostCollapsed) continue
     }
 
-    const hostTitleCounts = new Map<string, number>()
-    for (const db of hb.dirs.values()) {
-      for (const pm of db.active) {
-        const k = pm.item.title.trim().toLowerCase()
-        hostTitleCounts.set(k, (hostTitleCounts.get(k) ?? 0) + 1)
-      }
-      for (const pm of db.idle) {
-        const k = pm.item.title.trim().toLowerCase()
-        hostTitleCounts.set(k, (hostTitleCounts.get(k) ?? 0) + 1)
-      }
-    }
-
     const dirSortKey = (db: DirBucket): { anchor: string; rank: number } => {
       if (db.isLinkedWorktree && db.worktreeMainDir && db.worktreeMainDir !== db.dirPath && hb.dirs.has(db.worktreeMainDir)) {
         return { anchor: db.worktreeMainDir, rank: 1 }
@@ -838,19 +860,9 @@ export function buildHostProjectTree(
       })
       if (dirCollapsed) continue
 
-      const parentTitleCounts = new Map<string, number>()
-      for (const pm of db.active) {
-        const k = pm.item.title.trim().toLowerCase()
-        parentTitleCounts.set(k, (parentTitleCounts.get(k) ?? 0) + 1)
-      }
-      for (const pm of db.idle) {
-        const k = pm.item.title.trim().toLowerCase()
-        parentTitleCounts.set(k, (parentTitleCounts.get(k) ?? 0) + 1)
-      }
-
       db.active.sort((a, b) => compareStableSessions(a.item, b.item))
       for (const pm of db.active) {
-        pushParent(pm, db.dirPath, parentTitleCounts, hostTitleCounts)
+        pushParent(pm, db.dirPath)
       }
 
       if (db.idle.length > 0) {
@@ -868,7 +880,7 @@ export function buildHostProjectTree(
         })
         if (!idleCollapsed) {
           for (const pm of db.idle) {
-            pushParent(pm, db.dirPath, parentTitleCounts, hostTitleCounts)
+            pushParent(pm, db.dirPath)
           }
         }
       }

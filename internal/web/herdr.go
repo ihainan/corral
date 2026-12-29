@@ -471,8 +471,14 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool, e
 			// showing the state text.)
 			bare = true
 		}
-		if !bare && agyTitleBare(p.Agent, p.Title, cwd) {
-			bare = true
+		if isAgyAgent(p.Agent) {
+			agThread, agBare := agyTitleParts(p.Agent, p.Title, cwd)
+			if agThread != "" && thread == "" {
+				thread = agThread
+			}
+			if agBare {
+				bare = true
+			}
 		}
 		ag := herdrAgent{ThreadTitle: truncate(thread, 120), BareTitle: bare, PaneID: p.ID, Agent: p.Agent, Name: truncate(p.Name, 120), Status: p.AgentStatus, Title: truncate(p.Title, 120), Cwd: cwd, Session: agentSession(p), Since: paneSince(p, times, old),
 			Tab: p.TabID, TabLabel: truncate(tabs[p.TabID], 120), Tabs: tabCount[p.WorkspaceID], Label: truncate(named[p.ID], 120), Mark: statusMark(p)}
@@ -1166,6 +1172,15 @@ func (h *herdrSockets) recordExitEvent(s *Server, sessionID, paneID, termID stri
 
 	h.mu.Lock()
 	t := h.trackerLocked(sessionID)
+	if s != nil && s.isIntentionalRestart(t.scope.ownerID, t.scope.hostID, t.scope.serverKey, paneID) {
+		if termID != "" {
+			delete(t.active, "term:"+termID)
+		} else if mapped, ok := t.paneToStable[paneID]; ok {
+			delete(t.active, mapped)
+		}
+		h.mu.Unlock()
+		return
+	}
 	t.eventSeq++
 	seq := t.eventSeq
 
@@ -2084,17 +2099,19 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			if act == nil || !sameProcess {
 				// A different agent/process took over the same terminal directly: finalize the previous one.
 				if act != nil {
-					wasActive := act.status == herdr.StatusWorking || act.status == herdr.StatusBlocked
-					abnormal, failKind, conf := classifyAgentExitDetailed(nil, "", "", wasActive)
-					agCopy := act.lastAgent
-					ex, changed := t.mergeExitLocked(
-						act.instanceID, stable, act.procPID, act.procStart, act.paneID, act.terminalID,
-						act.wsID, act.wsLabel, act.wsNum, &agCopy,
-						nil, "", "", abnormal, failKind, conf, "herdr:inferred",
-						t.eventSeq, paneMinRound(act.paneID, act.round), nowMs, true,
-					)
-					if changed && t.scope.ownerID > 0 && t.scope.hostID > 0 {
-						toPersist = append(toPersist, t.toStoreRecordLocked(ex))
+					if s == nil || !s.isIntentionalRestart(t.scope.ownerID, t.scope.hostID, t.scope.serverKey, act.paneID) {
+						wasActive := act.status == herdr.StatusWorking || act.status == herdr.StatusBlocked
+						abnormal, failKind, conf := classifyAgentExitDetailed(nil, "", "", wasActive)
+						agCopy := act.lastAgent
+						ex, changed := t.mergeExitLocked(
+							act.instanceID, stable, act.procPID, act.procStart, act.paneID, act.terminalID,
+							act.wsID, act.wsLabel, act.wsNum, &agCopy,
+							nil, "", "", abnormal, failKind, conf, "herdr:inferred",
+							t.eventSeq, paneMinRound(act.paneID, act.round), nowMs, true,
+						)
+						if changed && t.scope.ownerID > 0 && t.scope.hostID > 0 {
+							toPersist = append(toPersist, t.toStoreRecordLocked(ex))
+						}
 					}
 					// Recompute nextInstID now that act.instanceID is in t.exited (in case no PID/session).
 					nextInstID = t.computeLiveInstanceIDLocked(s, sessionID, stable, procPID, procStart, a.Agent, a.Session, nil)
@@ -2146,6 +2163,9 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 				continue
 			}
 			delete(t.active, stable)
+			if s != nil && s.isIntentionalRestart(t.scope.ownerID, t.scope.hostID, t.scope.serverKey, act.paneID) {
+				continue
+			}
 			retShell := shellStable[stable] || shellStable["pane:"+act.paneID]
 			if retShell {
 				t.returnedToShell[stable] = true

@@ -141,10 +141,50 @@ export const paneTitle = (s: string) => s.replace(/^[\s·✢✳✶✻✽*⠀-⣿
 // <folder>", or the folder alone); none where the title names only the
 // folder (a row says that already, or need not); else the pane's title.
 // (Nor where it is only the command the agent was started by — "claude
-// --enable-auto-mode" — as its pane shows it till the agent names it: 11-15.)
-const LAUNCH = /^(?:claude|codex|opencode|gemini|agy|devin|pi)(?:\s+-\S+(?:\s+[^-\s]\S*)?)*$/
+// --enable-auto-mode", "aswap run ...", "codex resume <uuid>" — or bare brand /
+// greeting strings like "✳ Claude Code", "Antigravity CLI", "OC | Greeting".)
+const LAUNCH =
+  /^(?:(?:claude|codex|opencode|gemini|agy|antigravity|devin|pi)(?:\s+(?:resume|continue|run|-\S+)(?:\s+\S+)*)?|aswap\s+run(?:\s+\S+)*)$/i
+const BARE_BRAND_TITLE = new Set([
+  'claude',
+  'claude code',
+  'antigravity',
+  'antigravity cli',
+  'agy',
+  'codex',
+  'openai codex',
+  'opencode',
+  'oc',
+  'devin',
+  'pi',
+  'greeting',
+  'new chat',
+  'untitled',
+  '新对话',
+])
+const BRAND_TITLE_PREFIXES: readonly RegExp[] = [
+  /^antigravity(?:\s+cli)?\s*[·|]\s*/i,
+  /^(?:opencode|oc)\s*[·|]\s*/i,
+  /^claude\s+code\s*[·|]\s*/i,
+  /^codex\s*[·|]\s*/i,
+]
+function cleanAgentPaneTitle(raw: string): string {
+  let t = paneTitle(raw)
+  if (!t || LAUNCH.test(t)) return ''
+  for (const rx of BRAND_TITLE_PREFIXES) {
+    if (rx.test(t)) {
+      t = t.replace(rx, '').trim()
+      break
+    }
+  }
+  if (!t || LAUNCH.test(t) || BARE_BRAND_TITLE.has(t.toLowerCase())) return ''
+  return t
+}
 export const paneName = (a: HerdrAgent, hostShort?: string) => {
-  if (a.thread_title) return a.thread_title
+  if (a.thread_title) {
+    const tt = cleanAgentPaneTitle(a.thread_title)
+    if (tt) return tt
+  }
   // (Devin titles its pane "devin: <its session's title>", the folder's name till it has one.)
   let t = a.bare_title ? '' : paneTitle(a.title)
   if (isDefaultShellTitle(t, hostShort)) return ''
@@ -152,7 +192,7 @@ export const paneName = (a: HerdrAgent, hostShort?: string) => {
     t = t.replace(/^devin:\s*/i, '')
     if (t === a.cwd.split('/').filter(Boolean).pop()) t = ''
   }
-  return LAUNCH.test(t) ? '' : t
+  return cleanAgentPaneTitle(t)
 }
 
 function isMuxSummary(m: SessionInfo['meta']): m is HerdrSummary | TmuxSummary {
@@ -1158,10 +1198,40 @@ function loadPersistedTitles(): Map<string, string> {
   return map
 }
 
+const PERSIST_FALLBACK_RE = /^.+ · (?:Claude Code|Codex|OpenCode|Antigravity|Devin|pi)$/
+const PERSIST_SLASH_OR_OPT_RE = /^(?:\/[a-z0-9:_-]+(?:\s+\S{0,32})?|[A-F]|\d{1,2}|(?:选|选择|方案|option|choice)\s*[A-F0-9]+)$/i
+const PERSIST_TERSE_EXACT = new Set([
+  'yes', 'yeah', 'yep', 'no', 'ok', 'okay', 'sure', 'fine', 'lgtm', 'ship it', 'do it',
+  'go ahead', 'proceed', 'continue', 'keep going', 'resume', 'commit', 'push',
+  'commit + push', 'commit and push', 'deploy', 'deploy to prod', 'deploy to production',
+  'delete', 'cancel', 'stop', 'retry',
+  '好', '好的', '行', '可以', '嗯', '收到', '明白', '同意', '确认',
+  '做', '做吧', '全部做', '全部做吧', '都做', '都做吧', '修改', '修改吧', '改吧',
+  '继续', '继续吧', '继续你的工作', '提交', '提交吧', '推送', '部署', '部署吧',
+  '部署到生产环境', '删除', '删除吧', '汇报进度', '汇报一下当前的进度',
+  '好的，你来整理和设计方案', '可以，做吧', '你被 kill 了', '你被kill了',
+])
+
+function isPersistableAgentTitle(raw: string): boolean {
+  const t = cleanAgentPaneTitle(raw)
+  if (!t) return false
+  if (PERSIST_FALLBACK_RE.test(t)) return false
+  if (PERSIST_SLASH_OR_OPT_RE.test(t)) return false
+  const stripped = t.replace(/[.!?,;~…？！。，；、]+$/g, '').trim()
+  if (!stripped) return false
+  if (PERSIST_TERSE_EXACT.has(stripped.toLowerCase()) || PERSIST_TERSE_EXACT.has(stripped.replace(/\s+/g, ''))) {
+    return false
+  }
+  return true
+}
+
 export function persistAgentTitle(sessionId: string | undefined, title: string | undefined): void {
   const sid = (sessionId ?? '').trim()
-  const t = (title ?? '').trim()
-  if (!sid || !t || sid === '00000000-0000-0000-0000-000000000000') return
+  const raw = (title ?? '').trim()
+  if (!sid || !raw || sid === '00000000-0000-0000-0000-000000000000') return
+  if (!isPersistableAgentTitle(raw)) return
+  const t = cleanAgentPaneTitle(raw)
+  if (!t) return
   const storageKey = scopedUserKey(PERSISTED_TITLES_KEY)
   const map = loadPersistedTitles()
   if (map.get(sid) === t) return
@@ -1184,7 +1254,17 @@ export function persistAgentTitle(sessionId: string | undefined, title: string |
 export function readPersistedAgentTitle(sessionId: string | undefined): string | undefined {
   const sid = (sessionId ?? '').trim()
   if (!sid || sid === '00000000-0000-0000-0000-000000000000') return undefined
-  return loadPersistedTitles().get(sid)
+  const v = loadPersistedTitles().get(sid)
+  return v && isPersistableAgentTitle(v) ? cleanAgentPaneTitle(v) : undefined
+}
+
+// Whether a herdr subagent shares the same workspace as its parent pane, so
+// tabs, palette, status bar, and alerts avoid echoing the parent workspace name.
+export function hasSameWsParent(r: AgentRow, rows: readonly AgentRow[]): boolean {
+  if (r.lost || !r.a.parent_pane || !r.wsId) return false
+  const parentKey = agentKey(r.s, r.a.parent_pane)
+  const parent = rows.find((x) => x.key === parentKey)
+  return !!parent && parent.wsId === r.wsId
 }
 
 // Single shared agent naming function used across sidebar, tabs, status bar
@@ -1195,15 +1275,26 @@ export function unifiedAgentTitle(
   opts?: { cachedTitle?: string; sameWsParent?: boolean },
 ): string {
   const hostShort = r.s.meta?.t === 'tmux' ? r.s.meta.host_short : undefined
+  const threadNamed =
+    (isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title ? cleanAgentPaneTitle(r.a.thread_title) : ''
+  const cachedNamed = opts?.cachedTitle ? cleanAgentPaneTitle(opts.cachedTitle) : ''
+  const readNamed = titleRead(r) ? cleanAgentPaneTitle(titleRead(r)!) : ''
   const named =
-    ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) ||
-    opts?.cachedTitle ||
-    titleRead(r) ||
+    threadNamed ||
+    cachedNamed ||
+    readNamed ||
     paneName(r.a, hostShort) ||
     readPersistedAgentTitle(r.a.session) ||
     ''
   if (r.s.persistence === 'tmux') {
-    return tmuxRowTitle({ sessionTitle: named, cwd: r.a.cwd, agent: r.a.agent })
+    return tmuxRowTitle({
+      sessionTitle: named,
+      windowName: r.ws,
+      autoRename: r.wsAutoRename,
+      currentCmd: r.a.current_cmd,
+      cwd: r.a.cwd,
+      agent: r.a.agent,
+    })
   }
   const said = named || fallbackAgentTitle(r.a.cwd, r.a.agent) || r.a.agent
   return herdrRowTitle({
@@ -1220,7 +1311,7 @@ export function unifiedAgentTitle(
 // What an agent is called where it is listed alone (the palette, the status
 // bar's list, in-page alerts): delegates to unifiedAgentTitle so it matches
 // the sidebar and tabs.
-export const rowTitle = (r: AgentRow) => unifiedAgentTitle(r)
+export const rowTitle = (r: AgentRow, opts?: { sameWsParent?: boolean }) => unifiedAgentTitle(r, opts)
 
 // Resolve the unified display title for an /agents?s=...&pane=... alert URL
 // using the exact same resolveAgentDeepLink rules as clicking the alert (so
@@ -1240,7 +1331,7 @@ export function resolveAlertAgentTitle(url?: string): string | undefined {
       const hitInst =
         rows.find((r) => r.a.instance_id === inst && (r.s.id === sid || r.s.standalone_exited)) ??
         rows.find((r) => r.a.instance_id === inst)
-      if (hitInst) return rowTitle(hitInst)
+      if (hitInst) return rowTitle(hitInst, { sameWsParent: hasSameWsParent(hitInst, rows) })
     }
     const entries = rows.map((r) => ({ key: r.key, s: r.s, pane: r.a.pane_id, row: r }))
     const stable = parseStableSessionIdentity(u.searchParams)
@@ -1250,7 +1341,7 @@ export function resolveAlertAgentTitle(url?: string): string | undefined {
       { s: sid, pane, ...(inst ? { inst } : {}), ...(stable ? { stable } : {}) },
       { exitedAgentsOn: exitedAgentsEnabledFlag || rows.some((r) => !!r.a.exited) },
     )
-    return hit ? rowTitle(hit.row) : undefined
+    return hit ? rowTitle(hit.row, { sameWsParent: hasSameWsParent(hit.row, rows) }) : undefined
   } catch {
     return undefined
   }

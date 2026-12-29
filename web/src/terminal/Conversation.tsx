@@ -17,6 +17,7 @@ import { ReconnectBanner } from './ReconnectBanner'
 import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isGroupCollapsed, isGroupCollapsedByDefault, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask, visibleChildTasks, waitingBannerTarget } from './agentOrder'
 import { attachFilterStrip, revealFocusedFilterChip } from './filterStrip'
 import { resolvePaneHeader } from './agentTabPolicy'
+import { sanitizeDisplaySnippet } from './displaySanitizer'
 import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, reconcileBgSummaryWithRunning, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, resolveHeaderBgBadge, shouldKeepBgSheetOpen, shouldShowHeaderBgNote, shouldShowRunningStrip, shouldSuppressHeaderBgStatus, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
 import { Confirm, copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
@@ -14604,7 +14605,9 @@ function waitText(tool?: ConvoTool): string {
   if (!tool) return t('convo.status.blocked')
   // (A command: the command itself, as while it runs — that is what is to be let run.)
   const cmd = firstLine((tool.detail ?? '').replace(/^cd\s+(?:"[^"]*"|'[^']*'|[^\s&;|]+)\s*&&\s*/, ''))
-  const o = tool.stdin ? '' : verbOf(tool.name) === 'cmd' && cmd ? cmd : object(tool).text
+  const rawObj = tool.stdin ? '' : verbOf(tool.name) === 'cmd' && cmd ? cmd : object(tool).text
+  const cleaned = rawObj ? sanitizeDisplaySnippet(rawObj) || rawObj.replace(/\s+/g, ' ').trim() : ''
+  const o = cleaned.length > 120 ? cleaned.slice(0, 120) + '…' : cleaned
   const ask = verbOf(tool.name) === 'ask' || tool.name === 'AskUserQuestion' || tool.name === 'ExitPlanMode'
   return o ? t(ask ? 'convo.waitAnswer' : 'convo.waitApprove', { s: o }) : t('convo.status.blocked')
 }
@@ -14647,8 +14650,17 @@ export function glanceOf(sessionId: string, pane: string | undefined, status: st
   if (status === 'working' && open?.tool) return liveText(open.tool)
   const said = [...parts].reverse().find((p) => p.kind === 'text' && p.text?.trim())
   if (!said?.text) return ''
-  // (Its first line of words: no heading or list marks, no code quotes.)
-  const line = said.text.split('\n').map((l) => l.replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s*)/, '').replace(/[`*_]/g, '').trim()).find(Boolean) ?? ''
+  // (Its first line of words: skip markdown code-fence headers like ```ts, strip marks, sanitize.)
+  const line =
+    said.text
+      .split('\n')
+      .filter((l) => !/^\s*```/.test(l))
+      .map((l) =>
+        sanitizeDisplaySnippet(
+          l.replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s*)/, '').replace(/[`*_]/g, '').trim(),
+        ),
+      )
+      .find(Boolean) ?? ''
   return line.length > 120 ? line.slice(0, 120) + '…' : line
 }
 

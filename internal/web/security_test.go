@@ -89,6 +89,7 @@ func TestRouteTableIsExplicit(t *testing.T) {
 		"POST /api/sessions/{id}/conversation/permission":  false,
 		"POST /api/sessions/{id}/conversation/skip-update": false,
 		"GET /api/sessions/{id}/git/worktrees":             false,
+		"POST /api/sessions/{id}/agents/restart":           false,
 	}
 	for _, r := range h.srv.Routes() {
 		if _, ok := signedIn[r.Method+" "+r.Pattern]; ok {
@@ -168,6 +169,7 @@ func TestCrossUserAccessIsNotFound(t *testing.T) {
 		{"POST", "/api/sessions/" + sessID + "/conversation/permission", map[string]any{"request_id": "req-1", "behavior": "allow"}},
 		{"POST", "/api/sessions/" + sessID + "/conversation/skip-update", map[string]any{"pane": "w1:p1", "pid": 1, "start": 1, "update_digest": "0123456789abcdef"}},
 		{"GET", "/api/sessions/" + sessID + "/git/worktrees?dir=/tmp", nil},
+		{"POST", "/api/sessions/" + sessID + "/agents/restart", map[string]any{"pane": "w1:p1"}},
 		{"POST", "/api/subscriptions/hidden", map[string]any{"provider": "claude", "account_key": "alice-sub-1", "hidden": true}},
 	}
 	for _, c := range checks {
@@ -397,6 +399,10 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 		"term/manager.go: err = sess.Start(HerdrAttachByIdentityCommand(muxName, herdrSock, herdrDir))":                                                                                         true, // Reattach: fixed script verifying discovered herdr socket and optional session_dir are live before exec'ing herdr bound to HERDR_SOCKET_PATH; exits 11 instead of starting a new session if original instance exited; all args shell-quoted
 		"term/manager.go: err = sess.Start(HerdrAttachByIdentityCommand(opt.HerdrSession, opt.HerdrSocketPath, opt.HerdrSessionDir))":                                                           true, // AttachByIdentity: same fixed script verifying discovered herdr socket and optional session_dir are live before exec'ing herdr bound to HERDR_SOCKET_PATH for on-demand attach of observed sessions
 		"web/host_observer.go: res, err := sshx.Exec(ctx, client, hostObserveProbeCommand(configuredTmuxSocket), tmuxWatchMaxOutput+65536, sshx.ExecOptions{Interactive: false, AwaitSlot: 0})": true, // HostObserver: fixed read-only merged host probe (herdr session list --json, multi-socket tmux list-panes on default + validated host socket + active coding-agent /proc TMUX sockets, and shared /proc agent locate); validated socket quoted; non-interactive background priority
+		"web/host_observer.go: res, err := sshx.Exec(ctx, client, observedTitlesCommand(agySIDs, codexSIDs), observerTitleProbeOutMax, sshx.ExecOptions{Interactive: false, AwaitSlot: 0})":     true, // HostObserver cold-start title batch lookup: fixed read-only python3 -I reading agy conversation_summaries.db/conversation_metadata.json/transcript head and codex state_*.sqlite/session_index.jsonl (?mode=ro) for UUID-validated bare SIDs passed as quoted JSON; output capped at 128 KiB; non-interactive background priority
+		"web/agents_restart.go: res, xerr := sshx.Exec(cctx, sess.Client(), herdrPaneProcFallbackCommand(socket, pane), restartFallbackProcMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})": true, // In-place restart fallback for older herdr without pane.process_info: fixed read-only python3 -I /proc scan for validated socket and herdr pane ID, shell-quoted
+		"web/agents_restart.go: _, err := sshx.Exec(cctx, sess.Client(), killPaneFgGroupCommand(shellPID, fgPGID), 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                         true, // In-place restart force-stop fallback: fixed POSIX sh script sending SIGTERM/SIGKILL to -fgPGID only after validating numeric shellPID>1, fgPGID>1, fgPGID!=shellPID, and /proc/fgPGID owned by current SSH user
+		"web/agents_restart.go: res, err := sshx.Exec(ctx, sess.Client(), cmd, 16<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                          true, // In-place restart for tmux pane: fixed POSIX sh script (tmuxRestartPaneCommand) verifying tmux session_id + pane_id (%N) on validated socket, stopping foreground agent process group or running respawn-pane -k with strictly validated and shell-quoted resume args
 		"web/git_landed.go: res, err := sshx.Exec(ectx, client, gitLandedBatchCommand(dirs), gitLandedOutMax, sshx.ExecOptions{Interactive: false, AwaitSlot: 0})":                              true, // HostObserver local-only git landed probe: fixed read-only batched git status/rev-list/merge-base script with GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 (zero network fetch); validated normalized dirs passed as positional args "$@"; output capped at 64 KiB; non-interactive background priority
 		"web/reconnect.go: idRes, ierr := sshx.Exec(rctx, probeClient, tmuxResolveSessionByIDCommandWithSocket(boundID, tmuxSocketOf(e.sess)), 256, sshx.ExecOptions{})":                        true, // Reconnect probe: fixed read-only tmux display-message confirming the bound #{session_id} (validated $N) on the host's validated tmux socket when list-sessions output lacked IDs; args shell-quoted; output capped at 256 bytes
 		"web/api_sessions.go: sess, err := s.terms.Start(ctx, res, u.ID, h.ID, h.Name, client, opts)":                                                                                           true,
@@ -700,6 +706,8 @@ func TestApprovalMenuEnterUsesSingleVerifier(t *testing.T) {
 		`web/convo_panel.go: serr = c.SendKeys(ctx, pane, []string{key})`: true,
 		// convo_agy_actions.go: verified startup workspace-trust and startup update-skip navigation/confirm (claude/codex only; allowlisted esc/up/down/enter after foreground pid+start, 16-hex digest, and cursor row verification)
 		`web/convo_agy_actions.go: serr := c.SendKeys(ctx, pane, []string{herdrKey})`: true,
+		// agents_restart.go: graceful in-place restart stop sequence (only ever sends "esc" and "ctrl+c", never approval-menu Enter)
+		`web/agents_restart.go: return c.SendKeys(cctx, pane, keys)`: true,
 		// low-level transport declarations themselves
 		`corrald/agent/herdr_exec.go: func (e *HerdrExecutor) SendKeys(ctx context.Context, actionCap, sockPath, paneID string, keys []string) error {`: true,
 		`corrald/agent/tmux_exec.go: func (e *TmuxExecutor) SendKey(ctx context.Context, actionCap, paneID, key string) error {`:                        true,

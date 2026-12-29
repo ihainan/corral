@@ -565,6 +565,15 @@ func normalizeExitUnknownReason(r store.ExitedAgent) string {
 
 func exitedRecordToHerdrAgent(r store.ExitedAgent) herdrAgent {
 	thread, bare := codexTitleParts(r.Agent, r.Title, r.Cwd)
+	if isAgyAgent(r.Agent) {
+		agThread, agBare := agyTitleParts(r.Agent, r.Title, r.Cwd)
+		if agThread != "" && thread == "" {
+			thread = agThread
+		}
+		if agBare {
+			bare = true
+		}
+	}
 	if r.ThreadTitle != "" {
 		thread = r.ThreadTitle
 	}
@@ -896,6 +905,9 @@ func (m *exitedAgentManager) notifyEvicted(ownerID, hostID int64, evicted []stri
 // Callers MUST only consume/delete remote exit tokens and pending launches when persisted == true.
 func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgent) (store.ExitedAgent, bool, bool) {
 	if m == nil || in.InstanceID == "" {
+		return in, false, false
+	}
+	if m.s != nil && in.PaneID != "" && m.s.isIntentionalRestart(in.OwnerID, in.HostID, in.ServerKey, in.PaneID) {
 		return in, false, false
 	}
 	nowMs := exitedNow().UnixMilli()

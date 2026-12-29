@@ -26,11 +26,12 @@ import (
 //     wakeups.
 //   - CHECKPOINT: context compaction summary written by agy.
 type Agy struct {
-	entries []*Entry
-	seq     int
-	rev     int
-	title   string
-	meta    Meta
+	entries    []*Entry
+	seq        int
+	rev        int
+	title      string
+	headTitled bool // true when title came from an explicit SetTitle (head/summary)
+	meta       Meta
 	working bool
 	known   bool
 	trimmed bool
@@ -202,8 +203,11 @@ func NewAgy() *Agy { return &Agy{} }
 func (c *Agy) Rev() int      { return c.rev }
 func (c *Agy) Title() string { return c.title }
 func (c *Agy) SetTitle(t string) {
-	if c.title == "" && t != "" {
-		c.title = clip(clean(firstLineOf(t)), maxTitle)
+	if s := strings.TrimSpace(clip(clean(firstLineOf(t)), maxTitle)); s != "" {
+		if c.title == "" || !c.headTitled {
+			c.title = s
+			c.headTitled = true
+		}
 	}
 }
 func (c *Agy) Meta() Meta    { return c.meta }
@@ -532,7 +536,9 @@ func (c *Agy) userInput(r agyRow) {
 		c.sawRealTurn = true
 		c.working, c.known = true, true
 		if text != "" && c.title == "" {
-			c.title = clip(clean(firstLineOf(text)), maxTitle)
+			if cleaned := CleanPromptTitle(text); cleaned != "" {
+				c.title = clip(clean(cleaned), maxTitle)
+			}
 		}
 		c.appendEntry(&Entry{
 			ID:    fmt.Sprintf("step-%d", r.StepIndex),
@@ -566,7 +572,9 @@ func (c *Agy) userInput(r agyRow) {
 	text := agyExtractUserRequest(r.Content)
 	parts := agyUserMediaParts(r.StepIndex, r.Media, text)
 	if text != "" && c.title == "" {
-		c.title = clip(clean(firstLineOf(text)), maxTitle)
+		if cleaned := CleanPromptTitle("<USER_REQUEST>\n" + text + "\n</USER_REQUEST>"); cleaned != "" {
+			c.title = clip(clean(cleaned), maxTitle)
+		}
 	}
 	if len(parts) == 0 {
 		return
@@ -2780,8 +2788,11 @@ func (c *Agy) Prepend(other Parser) {
 	if len(before) > 0 {
 		c.runOrder = append(before, c.runOrder...)
 	}
-	if c.title == "" {
+	if (!c.headTitled || c.title == "") && o.title != "" {
 		c.title = o.title
+		if o.headTitled {
+			c.headTitled = true
+		}
 	}
 	if !c.hasTasks && o.hasTasks {
 		c.tasks = append([]Task(nil), o.tasks...)

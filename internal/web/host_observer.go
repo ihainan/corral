@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sshx"
@@ -35,6 +36,8 @@ const (
 	observerIntervalIdle        = 15 * time.Second
 	observerIntervalNoViewer    = 60 * time.Second
 	observerMetaCacheTTL        = 2 * time.Minute
+	observerTitleProbeEvery     = 2 * time.Minute
+	observerTitleProbeOutMax    = 128 << 10
 	observerHerdrSnapTimeout    = 8 * time.Second
 	observerMaxDiscoveredShells = 128
 )
@@ -176,6 +179,8 @@ type hostObserver struct {
 	lastEmittedHash  map[string]string // exposed obs_* ID -> canonical Info SHA-256
 	lastEmittedShell int
 	metaCache        hostMetaCache
+	probedTitleSIDs  map[string]time.Time // "agy:"+sid or "codex:"+sid -> last probed at
+	lastTitleProbeAt time.Time
 	hasActiveAgent   bool
 }
 
@@ -204,6 +209,7 @@ type hostObserverManager struct {
 	probeFn           func(ctx context.Context, client *ssh.Client, configuredTmuxSocket string) ([]byte, error)
 	herdrSnapFn       func(ctx context.Context, client *ssh.Client, socketPath string) (*herdr.Snapshot, error)
 	gitLandedFn       func(ctx context.Context, client *ssh.Client, dirs []string, now time.Time) (map[string]*GitLandedInfo, error)
+	obsTitlesFn       func(ctx context.Context, client *ssh.Client, agySIDs, codexSIDs []string) (map[string]string, map[string]string, error)
 	hasActiveViewerFn func(ownerID int64) bool
 }
 
@@ -1228,6 +1234,22 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 		sum := summarize(muxSession, snap, times, false, false)
 		times.prime()
 
+		// Backfill missing Session IDs on observed herdr panes from located /proc
+		// processes (e.g. agy panes whose herdr snapshot omits AgentSession) so
+		// cold-start SQLite seeding and batch title lookup can match them.
+		procSIDByPane := map[string]string{}
+		for _, lp := range located.procs {
+			if !herdrPane.MatchString(lp.herdrPane) || lp.sid == "" || isZeroSessionUUID(lp.sid) {
+				continue
+			}
+			if lp.herdrSocket != "" && lp.herdrSocket != hi.SocketPath {
+				continue
+			}
+			if _, exists := procSIDByPane[lp.herdrPane]; !exists {
+				procSIDByPane[lp.herdrPane] = lp.sid
+			}
+		}
+
 		agentCount := 0
 		for wi := range sum.Workspaces {
 			for ai := range sum.Workspaces[wi].Agents {
@@ -1236,6 +1258,12 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 				if ag.Status == herdr.StatusWorking || ag.Status == herdr.StatusBlocked {
 					hasActive = true
 				}
+				if ag.Session == "" {
+					if psid := procSIDByPane[ag.PaneID]; psid != "" {
+						ag.Session = psid
+					}
+				}
+				normalizeObservedAgentTitle(ag, "")
 				o.applyHostMetaCache(ag, now)
 				if ag.Cwd != "" {
 					if norm, ok := normalizeAgentWorktreeDir(ag.Cwd); ok {
@@ -1440,6 +1468,20 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 		}
 	}
 
+	// 2b. Seed bare observed agy/codex titles from SQLite (0 SSH cost) and run a
+	// throttled lightweight read-only batch lookup for any remaining bare SIDs so
+	// obs_* cold-start sidebars immediately show real conversation topics.
+	var obsWorkspaces [][]herdrWorkspace
+	for i := range herdrBuilds {
+		obsWorkspaces = append(obsWorkspaces, herdrBuilds[i].sum.Workspaces)
+	}
+	for i := range tmuxBuilds {
+		obsWorkspaces = append(obsWorkspaces, tmuxBuilds[i].sum.Workspaces)
+	}
+	if len(obsWorkspaces) > 0 {
+		o.enrichObservedTitles(ctx, client, obsWorkspaces, now)
+	}
+
 	// 3. Throttled (20s) local-only Git landed probe across distinct agent cwds.
 	gitByCwd := o.refreshGitLanded(ctx, client, distinctCwds, forceGitCwds, now)
 
@@ -1567,6 +1609,45 @@ func (o *hostObserver) getOrCreateObserved(spec term.ObservedSessionSpec) *term.
 	return term.NewObservedSession(spec)
 }
 
+func normalizeObservedAgentTitle(ag *herdrAgent, hostShort string) {
+	if ag == nil {
+		return
+	}
+	if hostShort != "" && isTmuxDefaultHostTitle(ag.Title, hostShort) {
+		ag.Title = ""
+		ag.BareTitle = true
+	}
+	if isCodexAgent(ag.Agent) {
+		thread, bare := codexTitleParts(ag.Agent, ag.Title, ag.Cwd)
+		if thread == "" && codexTitleWaits(ag.Title) {
+			bare = true
+		}
+		if thread != "" && ag.ThreadTitle == "" {
+			ag.ThreadTitle = truncate(thread, 120)
+		}
+		if bare {
+			ag.BareTitle = true
+		}
+		return
+	}
+	if isAgyAgent(ag.Agent) {
+		thread, bare := agyTitleParts(ag.Agent, ag.Title, ag.Cwd)
+		if thread != "" && ag.ThreadTitle == "" {
+			ag.ThreadTitle = truncate(thread, 120)
+		}
+		if bare {
+			ag.BareTitle = true
+		}
+		return
+	}
+	cleaned, bare := convo.CleanTerminalAgentTitle(ag.Agent, ag.Title)
+	if bare {
+		ag.BareTitle = true
+	} else if cleaned != "" && ag.ThreadTitle == "" && !strings.EqualFold(cleaned, strings.TrimSpace(ag.Title)) {
+		ag.ThreadTitle = truncate(cleaned, 120)
+	}
+}
+
 func (o *hostObserver) applyHostMetaCache(ag *herdrAgent, now time.Time) {
 	if ag == nil {
 		return
@@ -1575,22 +1656,429 @@ func (o *hostObserver) applyHostMetaCache(ag *herdrAgent, now time.Time) {
 	if ag.Session == "" {
 		cacheKey = ag.Agent + "\x00" + ag.Cwd + "\x00" + ag.PaneID
 	}
-	if ag.ThreadTitle != "" {
+	if ag.ThreadTitle != "" && !convo.IsGenericGeneratedTitle(ag.ThreadTitle) {
 		o.metaCache.put(cacheKey, ag.ThreadTitle, ag.Since, now)
 		return
 	}
 	if ag.Title != "" && !ag.BareTitle {
-		o.metaCache.put(cacheKey, ag.Title, ag.Since, now)
-		return
+		if cleaned, isBare := convo.CleanTerminalAgentTitle(ag.Agent, ag.Title); !isBare && cleaned != "" && !convo.IsGenericGeneratedTitle(cleaned) {
+			o.metaCache.put(cacheKey, cleaned, ag.Since, now)
+			return
+		}
+		ag.BareTitle = true
 	}
 	if title, ts, ok := o.metaCache.get(cacheKey, now); ok {
-		if ag.ThreadTitle == "" && title != "" {
+		if ag.ThreadTitle == "" && title != "" && !convo.IsGenericGeneratedTitle(title) {
 			ag.ThreadTitle = title
 		}
 		if ag.Since == 0 && ts > 0 {
 			ag.Since = ts
 		}
 	}
+}
+
+func (o *hostObserver) enrichObservedTitles(ctx context.Context, client *ssh.Client, groups [][]herdrWorkspace, now time.Time) {
+	if o == nil || o.mgr == nil {
+		return
+	}
+	// Step 1: Collect bare agy/codex panes missing ThreadTitle and seed from
+	// SQLite at 0 SSH cost.
+	agyKeys := map[string]struct{}{}
+	codexKeys := map[string]struct{}{}
+	for _, wsList := range groups {
+		for wi := range wsList {
+			for ai := range wsList[wi].Agents {
+				ag := &wsList[wi].Agents[ai]
+				if ag.Exited || !ag.BareTitle || ag.ThreadTitle != "" || ag.Session == "" {
+					continue
+				}
+				sid := strings.ToLower(strings.TrimSpace(ag.Session))
+				if !sessionUUID.MatchString(sid) {
+					continue
+				}
+				if isAgyAgent(ag.Agent) {
+					agyKeys[sid] = struct{}{}
+				} else if isCodexAgent(ag.Agent) {
+					codexKeys[sid] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(agyKeys) == 0 && len(codexKeys) == 0 {
+		return
+	}
+
+	agyTitles := map[string]string{}
+	codexTitles := map[string]string{}
+	if o.mgr.s != nil && o.mgr.s.store != nil && o.key.ownerID > 0 {
+		keys := make([]string, 0, len(agyKeys)+len(codexKeys))
+		for sid := range agyKeys {
+			keys = append(keys, "agy-sid:"+sid)
+		}
+		for sid := range codexKeys {
+			keys = append(keys, "codex-sid:"+sid)
+		}
+		sctx, scancel := context.WithTimeout(ctx, 2*time.Second)
+		cached, err := o.mgr.s.store.CachedThoughtTranslations(sctx, o.key.ownerID, "_", keys)
+		scancel()
+		if err == nil && len(cached) > 0 {
+			for k, v := range cached {
+				v = strings.TrimSpace(v)
+				if v == "" || convo.IsGenericGeneratedTitle(v) {
+					continue
+				}
+				if sid, ok := strings.CutPrefix(k, "agy-sid:"); ok {
+					agyTitles[sid] = v
+				} else if sid, ok := strings.CutPrefix(k, "codex-sid:"); ok {
+					codexTitles[sid] = v
+				}
+			}
+		}
+	}
+
+	// Step 2: Determine remaining uncached bare SIDs that are due for a
+	// throttled lightweight read-only host lookup.
+	var missingAgy, missingCodex []string
+	o.mu.Lock()
+	if o.probedTitleSIDs == nil {
+		o.probedTitleSIDs = map[string]time.Time{}
+	}
+	// Prune stale probe entries.
+	for k, ts := range o.probedTitleSIDs {
+		if now.Sub(ts) >= observerTitleProbeEvery*2 {
+			delete(o.probedTitleSIDs, k)
+		}
+	}
+	for sid := range agyKeys {
+		if agyTitles[sid] != "" {
+			continue
+		}
+		if ts := o.probedTitleSIDs["agy:"+sid]; ts.IsZero() || now.Sub(ts) >= observerTitleProbeEvery {
+			missingAgy = append(missingAgy, sid)
+		}
+	}
+	for sid := range codexKeys {
+		if codexTitles[sid] != "" {
+			continue
+		}
+		if ts := o.probedTitleSIDs["codex:"+sid]; ts.IsZero() || now.Sub(ts) >= observerTitleProbeEvery {
+			missingCodex = append(missingCodex, sid)
+		}
+	}
+	sort.Strings(missingAgy)
+	sort.Strings(missingCodex)
+	if len(missingAgy) > 32 {
+		missingAgy = missingAgy[:32]
+	}
+	if len(missingCodex) > 32 {
+		missingCodex = missingCodex[:32]
+	}
+	if len(missingAgy) > 0 || len(missingCodex) > 0 {
+		for _, sid := range missingAgy {
+			o.probedTitleSIDs["agy:"+sid] = now
+		}
+		for _, sid := range missingCodex {
+			o.probedTitleSIDs["codex:"+sid] = now
+		}
+		o.lastTitleProbeAt = now
+	}
+	o.mu.Unlock()
+
+	if (len(missingAgy) > 0 || len(missingCodex) > 0) && (client != nil || o.mgr.obsTitlesFn != nil) {
+		pctx, pcancel := context.WithTimeout(ctx, 10*time.Second)
+		var probedAgy, probedCodex map[string]string
+		var err error
+		if o.mgr.obsTitlesFn != nil {
+			probedAgy, probedCodex, err = o.mgr.obsTitlesFn(pctx, client, missingAgy, missingCodex)
+		} else {
+			probedAgy, probedCodex, err = probeObservedTitlesBatch(pctx, client, missingAgy, missingCodex)
+		}
+		pcancel()
+		if err == nil {
+			for sid, title := range probedAgy {
+				if title != "" && !convo.IsGenericGeneratedTitle(title) {
+					agyTitles[sid] = title
+					if o.mgr.s != nil && o.mgr.s.store != nil && o.key.ownerID > 0 {
+						sctx, scancel := context.WithTimeout(ctx, 2*time.Second)
+						_ = o.mgr.s.store.PutThoughtTranslation(sctx, o.key.ownerID, "agy-sid:"+sid, "_", title)
+						scancel()
+					}
+				}
+			}
+			for sid, title := range probedCodex {
+				if title != "" && !convo.IsGenericGeneratedTitle(title) {
+					codexTitles[sid] = title
+					if o.mgr.s != nil && o.mgr.s.store != nil && o.key.ownerID > 0 {
+						sctx, scancel := context.WithTimeout(ctx, 2*time.Second)
+						_ = o.mgr.s.store.PutThoughtTranslation(sctx, o.key.ownerID, "codex-sid:"+sid, "_", title)
+						scancel()
+					}
+				}
+			}
+		}
+	}
+
+	// Step 3: Populate ThreadTitle and metaCache on all matching panes.
+	for _, wsList := range groups {
+		for wi := range wsList {
+			for ai := range wsList[wi].Agents {
+				ag := &wsList[wi].Agents[ai]
+				if ag.Exited || !ag.BareTitle || ag.ThreadTitle != "" || ag.Session == "" {
+					continue
+				}
+				sid := strings.ToLower(strings.TrimSpace(ag.Session))
+				var title string
+				if isAgyAgent(ag.Agent) {
+					title = agyTitles[sid]
+				} else if isCodexAgent(ag.Agent) {
+					title = codexTitles[sid]
+				}
+				if title != "" {
+					ag.ThreadTitle = truncate(title, 120)
+					cacheKey := ag.Agent + "\x00" + ag.Session
+					o.metaCache.put(cacheKey, ag.ThreadTitle, ag.Since, now)
+				}
+			}
+		}
+	}
+}
+
+func observedTitlesCommand(agySIDs, codexSIDs []string) string {
+	var safeAgy, safeCodex []string
+	for _, sid := range agySIDs {
+		sid = strings.ToLower(strings.TrimSpace(sid))
+		if sessionUUID.MatchString(sid) {
+			safeAgy = append(safeAgy, sid)
+		}
+	}
+	for _, sid := range codexSIDs {
+		sid = strings.ToLower(strings.TrimSpace(sid))
+		if sessionUUID.MatchString(sid) {
+			safeCodex = append(safeCodex, sid)
+		}
+	}
+	aj, _ := json.Marshal(safeAgy)
+	cj, _ := json.Marshal(safeCodex)
+	return `command -v python3 >/dev/null 2>&1 || exit 0
+exec python3 -I -c ` + sshx.QuoteShell(observedTitlesScript) + ` ` + sshx.QuoteShell(string(aj)) + ` ` + sshx.QuoteShell(string(cj))
+}
+
+const observedTitlesScript = `import glob, json, os, re, sqlite3, sys, urllib.parse
+
+agy_sids = json.loads(sys.argv[1]) if len(sys.argv) > 1 else []
+codex_sids = json.loads(sys.argv[2]) if len(sys.argv) > 2 else []
+user_req_re = re.compile(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', re.S)
+
+def extract_req(content):
+    m = user_req_re.search(content)
+    if m:
+        return m.group(1).strip()[:400]
+    if '<USER_REQUEST>' in content:
+        return content.split('<USER_REQUEST>', 1)[1].strip()[:400]
+    if '<CONTEXT_SUMMARY>' in content or '<SYSTEM_MESSAGE>' in content:
+        return ''
+    return content.strip()[:400]
+
+agy_out = {}
+if agy_sids:
+    base = os.environ.get('ANTIGRAVITY_CLI_HOME') or os.path.expanduser('~/.gemini/antigravity-cli')
+    meta_map = {}
+    meta_mtime = 0.0
+    mpath = os.path.join(base, 'cache', 'conversation_metadata.json')
+    if os.path.isfile(mpath):
+        try:
+            meta_mtime = os.path.getmtime(mpath)
+            raw = json.loads(open(mpath, 'rb').read(4 * 1024 * 1024).decode('utf-8', 'replace'))
+            if isinstance(raw, dict):
+                if isinstance(raw.get('conversations'), list):
+                    for item in raw['conversations']:
+                        if isinstance(item, dict):
+                            cid = (item.get('conversation_id') or item.get('id') or '').lower()
+                            if cid:
+                                meta_map[cid] = item
+                else:
+                    for k, v in raw.items():
+                        if isinstance(v, dict):
+                            meta_map[k.lower()] = v
+            elif isinstance(raw, list):
+                for item in raw:
+                    if isinstance(item, dict):
+                        cid = (item.get('conversation_id') or item.get('id') or '').lower()
+                        if cid:
+                            meta_map[cid] = item
+        except Exception:
+            pass
+    con = None
+    db_mtime = 0.0
+    db_path = os.path.join(base, 'conversation_summaries.db')
+    if os.path.isfile(db_path):
+        try:
+            db_mtime = os.path.getmtime(db_path)
+            con = sqlite3.connect('file:' + urllib.parse.quote(db_path) + '?mode=ro', uri=True, timeout=2)
+        except Exception:
+            con = None
+    for sid in agy_sids:
+        db_title, db_preview = '', ''
+        if con is not None:
+            try:
+                row = con.execute('SELECT title, preview FROM conversation_summaries WHERE conversation_id = ?', (sid,)).fetchone()
+                if row:
+                    db_title = (row[0] or '')[:200]
+                    db_preview = (row[1] or '')[:200]
+            except Exception:
+                pass
+        m_title, m_preview, m_ts = '', '', 0.0
+        entry = meta_map.get(sid)
+        if isinstance(entry, dict):
+            m_title = str(entry.get('title') or entry.get('summary') or entry.get('name') or '')[:200]
+            m_preview = str(entry.get('preview') or entry.get('last_message') or '')[:200]
+            try:
+                m_ts = float(entry.get('updated_at') or entry.get('updatedAt') or entry.get('last_modified') or meta_mtime)
+            except Exception:
+                m_ts = meta_mtime
+        stitle = m_title if (m_title.strip() and (not db_title.strip() or m_ts > db_mtime)) else (db_title or m_title)
+        preview = m_preview or db_preview
+        first = ''
+        if not stitle.strip():
+            logs_dir = os.path.join(base, 'brain', sid, '.system_generated', 'logs')
+            tpath = os.path.join(logs_dir, 'transcript.jsonl')
+            if not os.path.isfile(tpath):
+                tpath = os.path.join(logs_dir, 'transcript_full.jsonl')
+            if os.path.isfile(tpath):
+                try:
+                    with open(tpath, 'rb') as f:
+                        head = f.read(256 * 1024)
+                    for line in head.splitlines():
+                        if b'"USER_INPUT"' not in line:
+                            continue
+                        try:
+                            o = json.loads(line)
+                            if o.get('type') == 'USER_INPUT' and isinstance(o.get('content'), str):
+                                txt = extract_req(o['content'])
+                                if txt:
+                                    first = txt
+                                    break
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+        agy_out[sid] = {'summary_title': stitle, 'preview': preview, 'first': first}
+    if con is not None:
+        try:
+            con.close()
+        except Exception:
+            pass
+
+codex_out = {}
+if codex_sids:
+    want = set(codex_sids)
+    homes = []
+    ch = os.environ.get('CODEX_HOME')
+    if ch:
+        homes.append(ch)
+    homes.append(os.path.expanduser('~/.codex'))
+    seen_h = set()
+    for h in homes:
+        if not h or h in seen_h or not os.path.isdir(h):
+            continue
+        seen_h.add(h)
+        idx_path = os.path.join(h, 'session_index.jsonl')
+        if os.path.isfile(idx_path):
+            try:
+                with open(idx_path, 'rb') as f:
+                    for line in f:
+                        try:
+                            o = json.loads(line)
+                            tid = str(o.get('id') or '').lower()
+                            if tid in want:
+                                name = str(o.get('thread_name') or '').strip()[:200]
+                                if name:
+                                    codex_out.setdefault(tid, {})['name'] = name
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        dbs = sorted(glob.glob(os.path.join(h, 'state_*.sqlite')), reverse=True)
+        for dbp in dbs[:2]:
+            try:
+                con = sqlite3.connect('file:' + urllib.parse.quote(dbp) + '?mode=ro', uri=True, timeout=2)
+                for tid in list(want):
+                    row = con.execute('SELECT title, first_user_message FROM threads WHERE id = ?', (tid,)).fetchone()
+                    if row:
+                        rec = codex_out.setdefault(tid, {})
+                        if row[0] and not rec.get('title'):
+                            rec['title'] = str(row[0])[:200]
+                        if row[1] and not rec.get('first'):
+                            rec['first'] = str(row[1])[:400]
+                con.close()
+            except Exception:
+                pass
+
+sys.stdout.write(json.dumps({'agy': agy_out, 'codex': codex_out}))
+`
+
+func probeObservedTitlesBatch(ctx context.Context, client *ssh.Client, agySIDs, codexSIDs []string) (map[string]string, map[string]string, error) {
+	if client == nil || (len(agySIDs) == 0 && len(codexSIDs) == 0) {
+		return nil, nil, nil
+	}
+	res, err := sshx.Exec(ctx, client, observedTitlesCommand(agySIDs, codexSIDs), observerTitleProbeOutMax, sshx.ExecOptions{Interactive: false, AwaitSlot: 0})
+	if err != nil {
+		return nil, nil, err
+	}
+	return parseObservedTitlesBatch(res.Out), parseObservedCodexTitlesBatch(res.Out), nil
+}
+
+func parseObservedTitlesBatch(raw []byte) map[string]string {
+	var parsed struct {
+		Agy map[string]struct {
+			SummaryTitle string `json:"summary_title"`
+			Preview      string `json:"preview"`
+			First        string `json:"first"`
+		} `json:"agy"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil || len(parsed.Agy) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(parsed.Agy))
+	for sid, row := range parsed.Agy {
+		sid = strings.ToLower(strings.TrimSpace(sid))
+		if !sessionUUID.MatchString(sid) {
+			continue
+		}
+		if t := agyFallbackTitle(agyPaneTitleInfo{
+			SID:          sid,
+			SummaryTitle: row.SummaryTitle,
+			Preview:      row.Preview,
+			First:        row.First,
+		}); t != "" {
+			out[sid] = t
+		}
+	}
+	return out
+}
+
+func parseObservedCodexTitlesBatch(raw []byte) map[string]string {
+	var parsed struct {
+		Codex map[string]struct {
+			Name  string `json:"name"`
+			Title string `json:"title"`
+			First string `json:"first"`
+		} `json:"codex"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil || len(parsed.Codex) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(parsed.Codex))
+	for sid, row := range parsed.Codex {
+		sid = strings.ToLower(strings.TrimSpace(sid))
+		if !sessionUUID.MatchString(sid) {
+			continue
+		}
+		if t := codexName(row.Name, row.Title, row.First); t != "" {
+			out[sid] = t
+		}
+	}
+	return out
 }
 
 func (o *hostObserver) noteTransitionToDone(obsID, paneID, status string) bool {
@@ -1777,17 +2265,44 @@ func (o *hostObserver) buildObservedTmuxSummary(
 			cwd = pane.CurrentPath
 		}
 		title := pane.PaneTitle
-		if isTmuxDefaultHostTitle(title, hostShort) {
+		hostBare := isTmuxDefaultHostTitle(title, hostShort)
+		if hostBare {
 			title = ""
 		}
 		if title == "" && p.sessionName != "" {
 			title = p.sessionName
+		}
+		thread, bare := codexTitleParts(p.agent, title, cwd)
+		if isCodexAgent(p.agent) && thread == "" && codexTitleWaits(title) {
+			bare = true
+		}
+		if isAgyAgent(p.agent) {
+			agThread, agBare := agyTitleParts(p.agent, title, cwd)
+			if agThread != "" && thread == "" {
+				thread = agThread
+			}
+			if agBare {
+				bare = true
+			}
+		}
+		if !isCodexAgent(p.agent) && !isAgyAgent(p.agent) {
+			cleaned, isBare := convo.CleanTerminalAgentTitle(p.agent, title)
+			if isBare {
+				bare = true
+			} else if cleaned != "" && thread == "" && !strings.EqualFold(cleaned, strings.TrimSpace(title)) {
+				thread = cleaned
+			}
+		}
+		if hostBare && thread == "" {
+			bare = true
 		}
 		ag := herdrAgent{
 			PaneID:      pane.PaneID,
 			Agent:       p.agent,
 			Status:      status,
 			Title:       title,
+			ThreadTitle: truncate(thread, 120),
+			BareTitle:   bare,
 			Cwd:         cwd,
 			Session:     p.sid,
 			Since:       since,

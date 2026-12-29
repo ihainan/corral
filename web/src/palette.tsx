@@ -35,6 +35,7 @@ import {
   PinOff,
   Plus,
   RefreshCw,
+  RotateCw,
   ScrollText,
   Search,
   Server,
@@ -55,12 +56,13 @@ import { getLang, setLang, t, type I18nKey } from './i18n'
 import { match, navigate, usePath, useSearch } from './router'
 import { copyText, Dialog, keysInUse, useMedia, useToast } from './components/ui'
 import { useConnect } from './connect'
-import { isPi, knownSession, listAgents, matchQuery, rowTitle, useRunningSessions, type AgentRow } from './terminal/agents'
+import { hasSameWsParent, isPi, knownSession, listAgents, matchQuery, rowTitle, useRunningSessions, type AgentRow } from './terminal/agents'
 import { buildAgentAddress, sessionMuxKind } from './terminal/sessionName'
 import { rowFailedOf } from './terminal/agentOrder'
 import { countBgWork, formatBgRunningNote } from './terminal/sideState'
 import { dedupeRowSubtitle, tmuxSingleSubtitle } from './terminal/tmuxRow'
-import { useKeptConvoVersion } from './terminal/conversation'
+import { keptConvoState, useKeptConvoVersion } from './terminal/conversation'
+import { resolveLiveRestartPlan } from './terminal/reviveExited'
 import { getCachedWorktreeForDir, getWorktreeCacheVersion, subscribeWorktreeCache } from './terminal/worktreeCache'
 import { AgentIcon } from './terminal/agentIcons'
 import { askNewAgent } from './terminal/newAgent'
@@ -470,7 +472,17 @@ function Palette({
           },
         )
           .filter(({ row: r, wtBranch, worktreeMainDir }) =>
-            matchQuery(search, rowTitle(r), r.s.host_name, r.ws, r.a.cwd, r.a.agent, sessionMuxKind(r.s), wtBranch, worktreeMainDir),
+            matchQuery(
+              search,
+              rowTitle(r, { sameWsParent: hasSameWsParent(r, rows) }),
+              r.s.host_name,
+              r.ws,
+              r.a.cwd,
+              r.a.agent,
+              sessionMuxKind(r.s),
+              wtBranch,
+              worktreeMainDir,
+            ),
           )
           .map(({ row: r, wtBranch, failed: failedText, isCurrent: isCur, isOpen }): Item => {
             const bgTasks = r.a.bg_agent_list?.map((x) => ({ kind: 'agent', id: x.id, agent: x.agent, task: x.task, live: true }))
@@ -487,7 +499,7 @@ function Palette({
             const statusSub = st.hasBg
               ? formatBgRunningNote(countBgWork({ bgN: r.a.bg_n, cmds: bgCmds, tasks: bgTasks }), t, 'convo.status.bg')
               : undefined
-            const title = rowTitle(r)
+            const title = rowTitle(r, { sameWsParent: hasSameWsParent(r, rows) })
             const sub =
               r.s.persistence === 'tmux'
                 ? tmuxSingleSubtitle({
@@ -723,6 +735,33 @@ function Palette({
             contextBoost: 0,
             run: () => dispatchPaletteAction({ type: 'interrupt-agent', targetKey: currentAgentKey ?? undefined }),
           })
+        }
+        if (currentRow) {
+          const kept = keptConvoState(currentRow.s.id, currentRow.a.pane_id)
+          const restartPlan = resolveLiveRestartPlan({
+            persistence: currentRow.s.persistence,
+            pane: currentRow.a.pane_id,
+            lost: currentRow.lost,
+            reconnecting: currentRow.reconnecting,
+            exited: currentRow.a.exited,
+            standaloneExited: Boolean(currentRow.s.standalone_exited),
+            rawAgent: currentRow.a.agent,
+            boundAgent: kept?.bind?.agent,
+            rowSession: currentRow.a.session,
+            boundSession: kept?.bind?.session,
+            noSessionSentinel: '__no_session__',
+          })
+          if (restartPlan.visible && restartPlan.enabled) {
+            pushCmd({
+              key: 'c restart-agent',
+              icon: <RotateCw size={15} strokeWidth={1.75} aria-hidden="true" />,
+              title: t('palette.restartAgent'),
+              sub: catConvo,
+              keywords: 'restart reload cli upgrade resume agent 重启 刷新 智能体 恢复',
+              contextBoost: 0,
+              run: () => dispatchPaletteAction({ type: 'restart-agent', targetKey: currentAgentKey ?? undefined }),
+            })
+          }
         }
         if (curLink) {
           pushCmd({

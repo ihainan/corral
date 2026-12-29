@@ -555,8 +555,9 @@ type agentStart struct {
 	devinLiveVersion     string // live-probed Devin CLI version right before launch (P1-02)
 	devinLiveBin         string // exact resolved Devin CLI absolute path probed right before launch (Round 3 §2)
 	devinConfigHash      string // live-probed ~/.config/devin/config.json hash right before launch
-	inSession            bool   // tmux: launch in a new window of targetTmuxSession instead of creating a new tmux session
-	targetTmuxSession    string // validated tmux session ID or name when inSession is true
+	inSession            bool     // tmux: launch in a new window of targetTmuxSession instead of creating a new tmux session
+	targetTmuxSession    string   // validated tmux session ID or name when inSession is true
+	extraFlags           []string // validated preserved CLI flags for in-place agent restart (agents_restart.go)
 }
 
 func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term.Session, socket, dir, kind, label string, how agentStart, run *newAgentRun) {
@@ -1665,6 +1666,9 @@ func agentArgs(kind string, how agentStart) []string {
 	}
 	if how.worktree && !how.herdrWorktree && worktreeFlag[kind] != "" {
 		args = append(args, worktreeFlag[kind])
+	}
+	if len(how.extraFlags) > 0 {
+		args = append(args, how.extraFlags...)
 	}
 	return args
 }

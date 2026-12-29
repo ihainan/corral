@@ -143,6 +143,8 @@ type Server struct {
 	translateFlight          translateFlightState
 	translateClient          *http.Client // test hook; nil uses translateDefaultClient
 	translateClientOnce      sync.Once
+	restartSup               restartSuppressor // short-lived intentional in-place restart exit suppression (agents_restart.go)
+	restartOps               *restartTestOps   // optional test-only override hooks for apiRestartAgent
 	translateDefaultClient   *http.Client
 	adminAuxClient           *http.Client // test hook; nil uses adminAuxDefaultClient
 	adminAuxClientOnce       sync.Once
@@ -577,6 +579,7 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /api/sessions/{id}/agents", SignedIn, s.apiNewAgent)
 	s.handle("POST /api/sessions/{id}/agents/check", SignedIn, s.apiCheckNewAgent)
 	s.handle("POST /api/sessions/{id}/agents/preflight", SignedIn, s.apiPreflightNewAgent)
+	s.handle("POST /api/sessions/{id}/agents/restart", SignedIn, s.apiRestartAgent)
 	s.handle("POST /api/launch-intents", SignedIn, s.apiCreateLaunchIntent)
 	s.handle("GET /api/launch-intents/{id}", SignedIn, s.apiGetLaunchIntent)
 	s.handle("GET /api/sessions/{id}/agent-launch-info", SignedIn, s.apiAgentLaunchInfo)

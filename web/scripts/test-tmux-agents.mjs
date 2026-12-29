@@ -819,8 +819,8 @@ function makeSession(overrides) {
     { hosts: 2, hasAgentIcon: () => true },
   )
 
-  assert.deepEqual(labels.get('same-win-0'), { title: 'proj-web · Claude Code', where: 'tmux-box · dev · frontend' })
-  assert.deepEqual(labels.get('same-win-1'), { title: 'proj-web · Codex', where: 'tmux-box · dev · frontend' })
+  assert.deepEqual(labels.get('same-win-0'), { title: 'frontend', where: 'frontend.0 · tmux-box · dev' })
+  assert.deepEqual(labels.get('same-win-1'), { title: 'frontend', where: 'frontend.1 · tmux-box · dev' })
   assert.deepEqual(labels.get('auto-0'), { title: 'Claude Code', where: '2.0 · tmux-box · dev' })
   assert.deepEqual(labels.get('auto-1'), { title: 'Claude Code', where: '2.1 · tmux-box · dev' })
   assert.deepEqual(labels.get('pt-0'), { title: 'Fix bug', where: 'API · tmux-box · dev · backend' })

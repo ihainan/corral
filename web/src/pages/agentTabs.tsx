@@ -214,6 +214,7 @@ export function AgentTabBar(p: {
   dropInsertIndex?: number | null
   onNew: (anchor?: HTMLElement) => void
   newKey?: string
+  extraMenuItems?: (tab: AgentTab) => (MenuItem | null)[]
   endExtra?: ReactNode
 }) {
   const toast = useToast()
@@ -324,6 +325,8 @@ export function AgentTabBar(p: {
               onSelect: () => p.onMoveToOther?.(v.tab),
             },
           ]
+    const extraItems = (p.extraMenuItems?.(v.tab).filter(Boolean) as MenuItem[] | undefined) ?? []
+    const separatedExtra = extraItems.map((it, idx) => (idx === 0 ? { ...it, separator: true } : it))
     return [
       ...(v.tab.preview ? [{ label: t('agentTabs.pin'), icon: <BookmarkCheck size={16} />, onSelect: () => p.onPin(v.tab) }] : []),
       ...splitItems,
@@ -332,6 +335,7 @@ export function AgentTabBar(p: {
       { label: t('agentTabs.close'), icon: <X size={16} />, separator: true, onSelect: () => p.onClose(v.tab) },
       { label: t('agentTabs.closeOthers', { n: others.length }), icon: <span className="menu-icon-space" />, disabled: !others.length, onSelect: () => p.onCloseMany(others) },
       { label: t('agentTabs.closeRight', { n: right.length }), icon: <span className="menu-icon-space" />, disabled: !right.length, onSelect: () => p.onCloseMany(right) },
+      ...separatedExtra,
     ]
   }
   const menuView = menu && p.views.find((v) => v.tab.id === menu.id)

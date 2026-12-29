@@ -1,6 +1,6 @@
 import { Check, ChevronDown, ChevronRight, Folder, GitBranch, GitFork, MoreHorizontal, Pause, Play, Plus, Search, Server, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Menu, type MenuItem } from '../components/ui'
+import { Menu, MenuLayer, type MenuItem } from '../components/ui'
 import { t } from '../i18n'
 import { AgentIcon } from './agentIcons'
 import {
@@ -62,6 +62,7 @@ export const HostProjectTree = memo(function HostProjectTree({
   const [scrollTop, setScrollTop] = useState(0)
   const [viewportHeight, setViewportHeight] = useState(600)
   const [nowMs, setNowMs] = useState(() => Date.now())
+  const [ctxMenu, setCtxMenu] = useState<{ node: Extract<HostTreeFlatNode, { kind: 'session' }>; anchor: DOMRect; el: HTMLElement | null } | null>(null)
   const [coarsePointer, setCoarsePointer] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(pointer: coarse)').matches
@@ -429,6 +430,17 @@ export const HostProjectTree = memo(function HostProjectTree({
                   role="treeitem"
                   aria-selected={!!it.current}
                   aria-current={it.current ? 'true' : undefined}
+                  onContextMenu={(e) => {
+                    if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                    const items = rowMenu.filter(Boolean) as MenuItem[]
+                    if (!items.length) return
+                    e.preventDefault()
+                    setCtxMenu({
+                      node,
+                      anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                      el: e.currentTarget,
+                    })
+                  }}
                   className={
                     'wb-tree-row wb-tree-session' +
                     (node.hasChildren ? ' has-children' : '') +
@@ -534,6 +546,18 @@ export const HostProjectTree = memo(function HostProjectTree({
           </div>
         )}
       </div>
+      {ctxMenu && (
+        <MenuLayer
+          label={t('common.more')}
+          heading={ctxMenu.node.displayTitle}
+          anchor={ctxMenu.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => ctxMenu.el}
+          items={buildRowMenu(ctxMenu.node).filter(Boolean) as MenuItem[]}
+          onClose={() => setCtxMenu(null)}
+        />
+      )}
     </div>
   )
 })

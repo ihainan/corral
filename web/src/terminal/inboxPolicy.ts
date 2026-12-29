@@ -1,4 +1,5 @@
 import type { GitLandedInfo } from '../api'
+import { sanitizeDisplaySnippet } from './displaySanitizer'
 import type { MuxKind } from './sessionName'
 
 // Pure Focus Inbox policy module (zero runtime imports; `import type` only).
@@ -288,8 +289,44 @@ function defaultSourceLabel(item: InboxAgentInput): string {
   return ''
 }
 
+// Map internal failure/exit reason codes to localized i18n keys so raw enum
+// strings ('abnormal_exit', 'exit_unknown', 'rate_limit', etc.) are never
+// displayed directly to users in Focus Inbox cards.
+export const INBOX_REASON_CODE_KEYS: Readonly<Record<string, string>> = {
+  abnormal_exit: 'inbox.reason.abnormalExit',
+  exit_unknown: 'convo.failed.exit_unknown',
+  rate_limit: 'convo.failed.rate_limit',
+  authentication_failed: 'convo.failed.authentication_failed',
+  billing_error: 'convo.failed.billing_error',
+  server_error: 'convo.failed.server_error',
+  invalid_request: 'convo.failed.invalid_request',
+  compact_failed: 'convo.failed.compact_failed',
+  launch_failed: 'convo.failed.launch_failed',
+  crash: 'convo.failed.crash',
+  unknown: 'convo.failed.unknown',
+}
+
+export function resolveInboxReasonI18nKey(raw: string | undefined): string | null {
+  const code = (raw ?? '').trim().toLowerCase()
+  if (!code) return null
+  return INBOX_REASON_CODE_KEYS[code] ?? null
+}
+
+// Format an Inbox ask/failure summary for display: maps known internal reason
+// codes through the caller's i18n lookup and sanitizes any free-text summary.
+export function formatInboxAskSummary(
+  raw: string | undefined,
+  translate: (key: string) => string,
+): string {
+  const trimmed = (raw ?? '').trim()
+  if (!trimmed) return ''
+  const key = resolveInboxReasonI18nKey(trimmed)
+  if (key) return translate(key)
+  return sanitizeDisplaySnippet(trimmed)
+}
+
 function buildAskSummary(item: InboxAgentInput): string {
-  if (item.now && item.now.trim()) return item.now.trim()
+  if (item.now && item.now.trim()) return sanitizeDisplaySnippet(item.now) || item.now.trim()
   if (item.failed && item.failed.trim()) return item.failed.trim()
   if (item.exitAbnormal) return 'abnormal_exit'
   return ''

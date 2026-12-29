@@ -23,12 +23,13 @@ import (
 // are bounded, malformed lines are skipped and counted, and nothing is treated
 // as HTML.
 type Pi struct {
-	entries []*Entry
-	seq     int
-	rev     int
-	title   string
-	named   bool // true when title came from session_info.name
-	meta    Meta
+	entries   []*Entry
+	seq       int
+	rev       int
+	title     string
+	seedTitle string // fallback title supplied via SetTitle from head of a long log
+	named     bool   // true when title came from session_info.name
+	meta      Meta
 	trimmed bool
 	Skipped int
 
@@ -240,11 +241,14 @@ func (c *Pi) First() int {
 }
 
 // SetTitle supplies a fallback title from the beginning of a long log when
-// reading from the tail. A session_info.name or earlier user title already
-// found takes precedence.
+// reading from the tail. A session_info.name takes precedence; the seed title
+// is preserved across rebuildFromNodes() so tail user prompts do not wipe it.
 func (c *Pi) SetTitle(t string) {
-	if !c.named && c.title == "" && t != "" {
-		c.title = clip(clean(firstLineOf(t)), maxTitle)
+	if s := clip(clean(firstLineOf(t)), maxTitle); s != "" {
+		c.seedTitle = s
+		if !c.named && c.title == "" {
+			c.title = s
+		}
 	}
 }
 
@@ -425,7 +429,9 @@ func piCompactMessage(n *piNode, msg *piRawMessage) {
 		parts, firstText := piUserContentParts(msg.Content)
 		n.parts = parts
 		if firstText != "" {
-			n.firstText = clip(clean(firstLineOf(firstText)), maxTitle)
+			if cleaned := CleanPromptTitle(firstText); cleaned != "" {
+				n.firstText = clip(clean(cleaned), maxTitle)
+			}
 		}
 	case "assistant":
 		if m := piFormatModel(msg.Provider, msg.Model); m != "" {
@@ -703,7 +709,7 @@ func isJSONNull(raw json.RawMessage) bool {
 func (c *Pi) rebuildFromNodes() {
 	c.entries = nil
 	c.seq = 0
-	c.title = ""
+	c.title = c.seedTitle
 	c.named = false
 	c.meta = Meta{}
 	c.hasEff = false
@@ -730,6 +736,9 @@ func (c *Pi) rebuildFromNodes() {
 	c.omitted = collectOmitted(path, nil)
 	for _, nd := range path {
 		c.applyNode(nd, c.omitted)
+	}
+	if !c.named && c.title == "" && c.seedTitle != "" {
+		c.title = c.seedTitle
 	}
 }
 
@@ -857,11 +866,16 @@ func (c *Pi) applyMessage(n *piNode, ts string) {
 		if len(n.parts) == 0 {
 			return
 		}
-		if !c.named && c.title == "" {
+		if !c.named && (c.title == "" || c.title == "[图片]") {
 			if n.firstText != "" {
 				c.title = n.firstText
-			} else {
-				c.title = "[图片]"
+			} else if c.title == "" {
+				for _, p := range n.parts {
+					if p.Kind == KindImage {
+						c.title = "[图片]"
+						break
+					}
+				}
 			}
 		}
 		parts, _ := clonePiParts(n.parts)

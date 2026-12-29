@@ -5,12 +5,20 @@ import ts from 'typescript-api'
 
 const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
 
+const sanitizerSrc = readSrc('../src/terminal/displaySanitizer.ts')
+const sanitizerUrl = `data:text/javascript;base64,${Buffer.from(
+  ts.transpileModule(sanitizerSrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText,
+).toString('base64')}`
+
 function loadModule(rel) {
   const src = readSrc(rel)
   const { outputText } = ts.transpileModule(src, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   })
-  return import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
+  const patched = outputText.replace(/from\s+['"]\.\/displaySanitizer['"]/g, `from '${sanitizerUrl}'`)
+  return import(`data:text/javascript;base64,${Buffer.from(patched).toString('base64')}`)
 }
 
 const inbox = await loadModule('../src/terminal/inboxPolicy.ts')
@@ -602,12 +610,14 @@ function makeInput(overrides = {}) {
     // Two distinct directories sharing basename 'web' -> disambiguated via shortTreeDirLabel
     mkTreeItem('s-2', 1, 'solo', '/srv/alpha/web', 'alpha-task', 'idle', { createdAt: 2000 }),
     mkTreeItem('s-3', 1, 'solo', '/srv/beta/web', 'beta-task', 'idle', { createdAt: 2100 }),
-    // Duplicate sibling titles in same directory -> promote cleaned where
+    // Duplicate sibling workspace titles in same directory -> preserve explicit displayTitle, disambiguate via inlineDetail
     mkTreeItem('s-dup-1', 1, 'solo', '/srv/acme-slides', 'acme-platform', 'idle', {
+      titleSource: 'workspace',
       where: '50人并发下的交互稳定性与并发安全',
       createdAt: 3000,
     }),
     mkTreeItem('s-dup-2', 1, 'solo', '/srv/acme-slides', 'acme-platform', 'idle', {
+      titleSource: 'workspace',
       where: '请先读取 ~/tmp/handoff/HANDOFF.md',
       createdAt: 3100,
     }),
@@ -616,14 +626,28 @@ function makeInput(overrides = {}) {
       where: 'agent-host-2',
       createdAt: 4000,
     }),
-    // Same workspace title across TWO different directories on the same host -> both promote
+    // Same explicit workspace title across TWO different directories on the same host -> preserve displayTitle, show where in inlineDetail
     mkTreeItem('s-xdir-1', 1, 'solo', '/repo/one', 'corral', 'working', {
+      titleSource: 'workspace',
       where: 'Inspect sheet pipeline',
       createdAt: 4100,
     }),
     mkTreeItem('s-xdir-2', 1, 'solo', '/repo/two', 'corral', 'done', {
+      titleSource: 'workspace',
       where: 'Second session pane',
       createdAt: 4200,
+    }),
+    // Terse follow-up ("做吧") must NEVER be promoted OR shown as inlineDetail!
+    mkTreeItem('s-terse', 1, 'solo', '/repo/corral-wb', 'Corral Dev', 'working', {
+      titleSource: 'workspace',
+      where: '做吧',
+      createdAt: 4250,
+    }),
+    mkTreeItem('s-terse-exited', 1, 'solo', '/repo/corral-wb', 'Corral Dev', 'idle', {
+      titleSource: 'workspace',
+      exited: true,
+      where: '全部做吧',
+      createdAt: 4260,
     }),
     // Custom workspace label + prefix-matching conversation title -> keep displayTitle & strip prefix for inlineDetail
     mkTreeItem('s-dgx', 1, 'solo', '/srv/dgx', 'DGX Spark', 'working', {
@@ -655,8 +679,8 @@ function makeInput(overrides = {}) {
   assert.equal(s1Node?.inlineDetail, '', 'promoted title must not duplicate inlineDetail')
   const dup1Node = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-dup-1')
   const dup2Node = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-dup-2')
-  assert.equal(dup1Node?.displayTitle, '50人并发下的交互稳定性与并发安全', 'duplicate sibling title must promote clean where')
-  assert.equal(dup1Node?.inlineDetail, '')
+  assert.equal(dup1Node?.displayTitle, 'acme-platform', 'explicit workspace title must NOT be overwritten by sibling duplicate count')
+  assert.equal(dup1Node?.inlineDetail, '50人并发下的交互稳定性与并发安全', 'disambiguating clean where must appear in inlineDetail')
   assert.equal(dup2Node?.displayTitle, 'acme-platform', 'handoff file-read noise in where must be dropped and keep title')
   assert.equal(dup2Node?.inlineDetail, '')
 
@@ -665,13 +689,18 @@ function makeInput(overrides = {}) {
   assert.equal(w2Node?.displayTitle, 'agent-host-2', 'generic w2 workspace label must promote conversation title')
   assert.equal(w2Node?.inlineDetail, '')
 
-  // Cross-directory shared workspace title disambiguation on same host
+  // Cross-directory shared explicit workspace title stays intact while inlineDetail disambiguates
   const xdir1Node = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-xdir-1')
   const xdir2Node = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-xdir-2')
-  assert.equal(xdir1Node?.displayTitle, 'Inspect sheet pipeline', 'cross-dir duplicate host workspace title must promote where (pane 1)')
-  assert.equal(xdir1Node?.inlineDetail, '')
-  assert.equal(xdir2Node?.displayTitle, 'Second session pane', 'cross-dir duplicate host workspace title must promote where (pane 2)')
-  assert.equal(xdir2Node?.inlineDetail, '')
+  assert.equal(xdir1Node?.displayTitle, 'corral', 'explicit workspace title must be preserved across directories (pane 1)')
+  assert.equal(xdir1Node?.inlineDetail, 'Inspect sheet pipeline', 'clean where disambiguates via inlineDetail (pane 1)')
+  assert.equal(xdir2Node?.displayTitle, 'corral', 'explicit workspace title must be preserved across directories (pane 2)')
+  assert.equal(xdir2Node?.inlineDetail, 'Second session pane', 'clean where disambiguates via inlineDetail (pane 2)')
+
+  // Terse follow-ups ("做吧" / "全部做吧") must NEVER overwrite displayTitle or pollute inlineDetail
+  const terseNode = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-terse')
+  assert.equal(terseNode?.displayTitle, 'Corral Dev', 'workspace title must stay Corral Dev despite exited duplicate and terse where')
+  assert.equal(terseNode?.inlineDetail, '', 'terse follow-up "做吧" must never appear in inlineDetail')
 
   // Custom workspace label + prefix-stripped inlineDetail & non-prefix inlineDetail
   const dgxNode = tSingle.nodes.find((n) => n.kind === 'session' && n.key === 's-dgx')
@@ -697,8 +726,8 @@ function makeInput(overrides = {}) {
     [mkTreeItem('s-r', 1, 'solo', '/srv/app', 'Task', 'working', { reconnecting: true })],
     { filter: 'all', nowMs: NOW, totalHosts: 1 },
   )
-  assert.equal(tReconn.singleHostMode, false, 'reconnecting host must show host header')
-  assert.equal(tReconn.nodes.some((n) => n.kind === 'host'), true)
+  assert.equal(tReconn.singleHostMode, true, 'single host transient reconnect must keep singleHostMode to avoid 28px layout jump')
+  assert.equal(tReconn.nodes.some((n) => n.kind === 'host'), false)
 
   // formatTreeShortAgo handles ms, Unix seconds, and boundaries
   assert.equal(tree.formatTreeShortAgo(undefined, NOW), '')

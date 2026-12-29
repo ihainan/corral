@@ -549,6 +549,7 @@ export type PaletteAction =
   | { type: 'fold-all'; targetKey?: string }
   | { type: 'export-markdown'; targetKey?: string }
   | { type: 'interrupt-agent'; targetKey?: string }
+  | { type: 'restart-agent'; targetKey?: string }
   | { type: 'open-keys-help'; targetKey?: string }
   | { type: 'term-files' }
   | { type: 'term-ports' }

@@ -1,6 +1,6 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
 import { lazy, memo, Suspense, useCallback, useContext, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink } from 'lucide-react'
+import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, RotateCw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink } from 'lucide-react'
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
 import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
@@ -107,10 +107,10 @@ import { attach, ATTACH_LABEL, attachHostImages, AttachStrip, PICTURE_PATH, take
 import { answerable, asking, callOut, fetchConversationBind, keptConvoState, keptEndedCmds, keptEntries, keptScreen, noteOptimisticConvoTitle, onForgetConversations, useConversation, useKeptConvoVersion, type ConvoBind, type ConvoEntry, type ConvoPermissionRequest } from '../terminal/conversation'
 import { extractChildReceiptSummary } from '../terminal/childReceipts'
 import { questionText, waitKindLabel } from '../terminal/askText'
-import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
+import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxRowTitleWithSource, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TitleSource, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { BEGUN_REFRESH_MAX_MS, isBegunRefreshActive, resolveComposerBlockState, type BegunRefreshState } from '../terminal/composerBlockState'
-import { pickLiveMuxSessionForRevive, resolveExitedRevivePlan } from '../terminal/reviveExited'
+import { pickLiveMuxSessionForRevive, resolveExitedRevivePlan, resolveLiveRestartPlan, type LiveRestartPlan } from '../terminal/reviveExited'
 import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled, isExitedAgentsLoading, isExitedAgentsSettled, noteCachedHosts, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readCachedHosts, readPersistedAgentTitle, readSessionsNow, readsLog, refreshExitedAgents, setScopedLocationTitle, useDiscoveredShellCount, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { buildStatusFilterChips, isUnseenDoneRow, isWaitingForUserRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type PhoneStatusFilter, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { applyActivePaneLiveStatus, canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, reconcileHerdrBgWithEndedNative, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type ActivePaneLiveStatus, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
@@ -643,6 +643,7 @@ interface LiveAgentHandle {
     bind?: ConvoBind
     sending: boolean
   }
+  refresh?: () => void
 }
 
 // Where an entry is, as its row says it: its host only where the list has
@@ -689,13 +690,34 @@ export const dirName = (cwd?: string): string => {
 // its own has no such name: see whereOf.)
 // (named: said is a name of the work's, not the folder or program it was
 // told by for want of one — that says nothing under a workspace's name.)
-const labelOf = (e: Entry, said: string, hosts: number, named = true, sameWsParent = false): { title: string; where: string } => {
+const joinMenuGroups = (groups: readonly (readonly (MenuItem | null)[])[]): MenuItem[] => {
+  const out: MenuItem[] = []
+  let needSep = false
+  for (const grp of groups) {
+    const items = grp.filter(Boolean) as MenuItem[]
+    if (!items.length) continue
+    items.forEach((it, idx) => {
+      if (idx === 0) out.push(needSep ? { ...it, separator: true } : { ...it, separator: false })
+      else out.push(it)
+    })
+    needSep = true
+  }
+  return out
+}
+
+const labelOf = (
+  e: Entry,
+  said: string,
+  hosts: number,
+  named = true,
+  sameWsParent = false,
+): { title: string; where: string; titleSource: TitleSource } => {
   const r = e.row
   const ws = r && r.ws !== '~' ? r.ws : ''
   // (A name given its pane, the most of the person's own: before its workspace's.)
   const own = r?.a.label ?? ''
   const agentName = r?.a.name ?? ''
-  if (!r) return { title: said, where: whereOf(e, hosts, said) }
+  if (!r) return { title: said, where: whereOf(e, hosts, said), titleSource: named ? 'session' : 'fallback' }
   const title = sidebarHerdrTitle({ ws: r.ws, label: own, agentName, agent: r.a.agent, said, named, sameWsParent })
   // A subagent split inside its parent's workspace should not duplicate the
   // parent's workspace name as its own title: prefer its pane label, its
@@ -703,16 +725,17 @@ const labelOf = (e: Entry, said: string, hosts: number, named = true, sameWsPare
   if (sameWsParent && !own) {
     const host = hosts > 1 ? e.s.host_name : ''
     const where = dedupeRowSubtitle(title, [host, named && said && agentName && agentName !== title ? agentName : '', agentMark(r.a.agent) ? '' : r.a.agent])
-    return { title, where }
+    return { title, where, titleSource: named && said ? 'session' : 'fallback' }
   }
-  if (!ws && !own) return { title, where: whereOf(e, hosts, title) }
+  if (!ws && !own) return { title, where: whereOf(e, hosts, title), titleSource: named ? 'session' : 'fallback' }
+  const titleSource: TitleSource = own ? 'label' : 'workspace'
   const host = hosts > 1 ? e.s.host_name : ''
   const tmuxSess = e.s.persistence === 'tmux' && e.s.mux_session && e.s.mux_session !== title && e.s.mux_session !== ws ? e.s.mux_session : ''
   const where = dedupeRowSubtitle(title, [host, tmuxSess, own && !sameWsParent ? ws : '', sameWsParent ? '' : tabOf(r), named && said !== title ? said : '', agentMark(r.a.agent) ? '' : r.a.agent])
   // (Nothing else to say under it — a Codex not named, say, its first message
   // not used for a name — the folder it runs in, rather than an empty line.)
-  if (!where && !sameWsParent && said && said !== title) return { title, where: said }
-  return { title, where }
+  if (!where && !sameWsParent && said && said !== title) return { title, where: said, titleSource }
+  return { title, where, titleSource }
 }
 
 // Raw host-scanned background commands regardless of agent status (omitted only
@@ -1618,6 +1641,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       }
       return
     }
+    if (a.type === 'restart-agent') {
+      const target =
+        (a.targetKey ? entries.find((e) => e.key === a.targetKey) : undefined) ??
+        focusedEntry ??
+        cur
+      if (target) requestRestartEntryRef.current(target)
+      return
+    }
     if (stack) return
     const ws = workspaceRef.current
     if (a.type === 'step-tab') {
@@ -1989,6 +2020,97 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     startedRef.current(s, pane, first, parent, meta)
   const [revivingKeys, setRevivingKeys] = useState<Set<string>>(() => new Set())
   const revivingKeysRef = useRef<Set<string>>(new Set())
+  const [restartingKeys, setRestartingKeys] = useState<Set<string>>(() => new Set())
+  const restartingKeysRef = useRef<Set<string>>(new Set())
+  const [restartingTarget, setRestartingTarget] = useState<{
+    entry: Entry
+    plan: Extract<LiveRestartPlan, { enabled: true }>
+  } | null>(null)
+  const resolveRestartPlanFor = (
+    e: Entry,
+    opts?: { boundAgent?: string; boundSession?: string },
+  ): LiveRestartPlan => {
+    const r = e.row
+    const liveBind = liveAgentsRef.current.get(e.key)?.getLiveState()?.bind
+    const keptBind = r?.a.exited || e.s.standalone_exited ? undefined : keptConvoState(e.s.id, e.pane)?.bind
+    const boundAgent = opts?.boundAgent ?? liveBind?.agent ?? keptBind?.agent
+    const boundSession = opts?.boundSession ?? liveBind?.session ?? keptBind?.session
+    return resolveLiveRestartPlan({
+      persistence: e.s.persistence,
+      pane: e.pane ?? r?.a.pane_id,
+      lost: r?.lost,
+      reconnecting: r?.reconnecting || e.s.state === 'reconnecting',
+      exited: r?.a.exited,
+      standaloneExited: !!e.s.standalone_exited,
+      rawAgent: r?.a.agent,
+      boundAgent,
+      rowSession: r?.a.session,
+      boundSession,
+      noSessionSentinel: NO_SESSION,
+    })
+  }
+  const requestRestartEntry = (e: Entry, opts?: { boundAgent?: string; boundSession?: string }) => {
+    if (restartingKeysRef.current.has(e.key)) return
+    const plan = resolveRestartPlanFor(e, opts)
+    if (!plan.visible || !plan.enabled) return
+    setRestartingTarget({ entry: e, plan })
+  }
+  const requestRestartEntryRef = useRef(requestRestartEntry)
+  requestRestartEntryRef.current = requestRestartEntry
+  const executeRestartEntry = async (
+    entry: Entry,
+    plan: Extract<LiveRestartPlan, { enabled: true }>,
+  ) => {
+    if (restartingKeysRef.current.has(entry.key)) return
+    restartingKeysRef.current.add(entry.key)
+    setRestartingKeys((prev) => new Set(prev).add(entry.key))
+    try {
+      await api(
+        'POST',
+        `/api/sessions/${encodeURIComponent(entry.s.id)}/agents/restart`,
+        { pane: plan.pane, kind: plan.kind, session: plan.session },
+        { timeoutMs: 25000 },
+      )
+      toast(t('agent.restarted'))
+      readSessionsNow()
+      liveAgentsRef.current.get(entry.key)?.refresh?.()
+    } catch (err) {
+      const msg = errorText(err)
+      toast(msg || t('agent.restartFailed'), true)
+    } finally {
+      restartingKeysRef.current.delete(entry.key)
+      setRestartingKeys((prev) => {
+        if (!prev.has(entry.key)) return prev
+        const next = new Set(prev)
+        next.delete(entry.key)
+        return next
+      })
+    }
+  }
+  const buildRestartMenuItem = (
+    e: Entry,
+    opts?: { boundAgent?: string; boundSession?: string; separator?: boolean },
+  ): MenuItem | null => {
+    const plan = resolveRestartPlanFor(e, opts)
+    if (!plan.visible) return null
+    const isRestarting = restartingKeys.has(e.key)
+    if (!plan.enabled) {
+      return {
+        label: t('agent.restartItem'),
+        icon: <RotateCw size={16} />,
+        disabled: true,
+        hint: t(plan.disabledReasonKey),
+        separator: opts?.separator,
+      }
+    }
+    return {
+      label: t(isRestarting ? 'agent.restarting' : 'agent.restartItem'),
+      icon: <RotateCw size={16} />,
+      disabled: isRestarting,
+      separator: opts?.separator,
+      onSelect: () => requestRestartEntry(e, opts),
+    }
+  }
   const reviveEntry = async (
     e: Entry,
     opts?: { boundAgent?: string; boundSession?: string; targetGroupId?: string },
@@ -2687,6 +2809,19 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       }
     })
   }, [])
+  const wsByKey = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const en of entries) {
+      if (en.row) map.set(en.key, en.row.wsId)
+    }
+    return map
+  }, [entries])
+  const sameWsParentOf = (en: Entry): boolean => {
+    const row = en.row
+    if (!row || row.lost || !row.a.parent_pane) return false
+    const pk = agentKey(en.s, row.a.parent_pane)
+    return wsByKey.get(pk) === row.wsId
+  }
   const buildTabView = (x: AgentTab): TabView => {
     if (isDraftTabKey(x.key)) {
       return {
@@ -2724,8 +2859,21 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         ''
       title =
         e.s.persistence === 'tmux'
-          ? tmuxRowTitle({ sessionTitle: named, cwd: r.a.cwd, agent: r.a.agent })
-          : labelOf(e, named || fallbackAgentTitle(r.a.cwd, r.a.agent) || r.a.agent, hostCount(entries), !!named).title
+          ? tmuxRowTitle({
+              sessionTitle: named,
+              windowName: r.ws,
+              autoRename: r.wsAutoRename,
+              currentCmd: r.a.current_cmd,
+              cwd: r.a.cwd,
+              agent: r.a.agent,
+            })
+          : labelOf(
+              e,
+              named || fallbackAgentTitle(r.a.cwd, r.a.agent) || r.a.agent,
+              hostCount(entries),
+              !!named,
+              sameWsParentOf(e),
+            ).title
     } else if (e) {
       const kept = e.row?.a.exited || e.s.standalone_exited ? undefined : keptConvoState(e.s.id, e.pane)
       const keptFresh = !!kept?.bind && Date.now() - kept.at < TMUX_CMDS_FRESH
@@ -2975,8 +3123,21 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         readPersistedAgentTitle(r.a.session) ||
         ''
       return focusedEntry.s.persistence === 'tmux'
-        ? tmuxRowTitle({ sessionTitle: named, cwd: r.a.cwd, agent: r.a.agent })
-        : labelOf(focusedEntry, named || fallbackAgentTitle(r.a.cwd, r.a.agent) || r.a.agent, hostCount(entries), !!named).title
+        ? tmuxRowTitle({
+            sessionTitle: named,
+            windowName: r.ws,
+            autoRename: r.wsAutoRename,
+            currentCmd: r.a.current_cmd,
+            cwd: r.a.cwd,
+            agent: r.a.agent,
+          })
+        : labelOf(
+            focusedEntry,
+            named || fallbackAgentTitle(r.a.cwd, r.a.agent) || r.a.agent,
+            hostCount(entries),
+            !!named,
+            sameWsParentOf(focusedEntry),
+          ).title
     }
     if (focusedEntry) {
       return `${focusedEntry.s.host_name} · ${sessionWhich(focusedEntry.s, sessions ?? [])}`
@@ -3211,121 +3372,127 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       setPrefs({ pinnedAgents: next, pinFixedOrder: true })
       if (autoFixed) toast(t('agents.pinFixedAuto'))
     }
-    return [
-      !stack && previewTabKey !== e.key
-        ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') }
-        : null,
-      revivePlan
-        ? {
-            label: t(isReviving ? 'agents.reviving' : 'agents.revive'),
-            icon: <RotateCcw size={16} />,
-            disabled: isReviving,
-            onSelect: () => void reviveEntry(e),
-          }
-        : null,
-      (e.s.persistence === 'herdr' || e.s.persistence === 'tmux') && !!r && !r.lost && r.status === 'idle' && (!!e.pane || (isStandaloneExited && !!r.a.instance_id))
-        ? {
-            label: t('agents.markUnread'),
-            icon: <CircleDot size={16} />,
-            onSelect: () => {
-              if (e.key === focusedKey) manuallyUnreadKeys.add(e.key)
-              const req = isStandaloneExited
-                ? api<{ unread?: boolean }>('POST', '/api/exited-agents/unread', {
-                    instance_id: r.a.instance_id || '',
-                    host_id: e.s.host_id,
-                    round: r.a.round ?? 0,
-                    session: r.a.session || '',
-                  })
-                : api<{ unread?: boolean }>(
-                    'POST',
-                    `/api/sessions/${encodeURIComponent(e.s.id)}/herdr/panes/${encodeURIComponent(e.pane!)}/unread`,
-                    exitedAgentsOn ? { session: r.a.session || '', instance_id: r.a.instance_id || '', round: r.a.round ?? 0 } : { session: r.a.session || '' },
-                  )
-              void req.then(
-                (res) => {
-                  if (!res?.unread) {
-                    manuallyUnreadKeys.delete(e.key)
-                    toast(t('agents.markUnreadRejected'), true)
-                    readSessionsNow()
-                    return
-                  }
-                  toast(t('agents.markedUnread'))
-                  readSessionsNow()
-                },
-                (err) => {
-                  manuallyUnreadKeys.delete(e.key)
-                  toast(errorText(err), true)
-                },
-              )
-            },
-          }
-        : null,
-      !isStandaloneExited
-        ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', isTmux: e.s.persistence === 'tmux', returnTo: chatAddress(e, exitedAgentsOn) })) }
-        : null,
-      {
-        label: t(pinnedNow ? 'agents.unpin' : 'agents.pin'),
-        icon: pinnedNow ? <PinOff size={16} /> : <Pin size={16} />,
-        onSelect: () => {
-          if (pinnedNow) return setPrefs({ pinnedAgents: pins.filter((k) => k !== e.key) })
-          if (visiblePins.length >= maxPinned) return toast(t('agents.pinFull', { n: maxPinned }), true)
-          setPrefs({ pinnedAgents: makeRoom(pins, here, maxPinned - 1).concat(e.key) })
+    return joinMenuGroups([
+      [
+        !stack && previewTabKey !== e.key
+          ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') }
+          : null,
+        revivePlan
+          ? {
+              label: t(isReviving ? 'agents.reviving' : 'agents.revive'),
+              icon: <RotateCcw size={16} />,
+              disabled: isReviving,
+              onSelect: () => void reviveEntry(e),
+            }
+          : null,
+        {
+          label: t(pinnedNow ? 'agents.unpin' : 'agents.pin'),
+          icon: pinnedNow ? <PinOff size={16} /> : <Pin size={16} />,
+          onSelect: () => {
+            if (pinnedNow) return setPrefs({ pinnedAgents: pins.filter((k) => k !== e.key) })
+            if (visiblePins.length >= maxPinned) return toast(t('agents.pinFull', { n: maxPinned }), true)
+            setPrefs({ pinnedAgents: makeRoom(pins, here, maxPinned - 1).concat(e.key) })
+          },
         },
-      },
-      pinPos >= 0 && visiblePins.length >= 2
-        ? {
-            label: t('agents.pinOrder'),
-            icon: <ArrowUpDown size={16} />,
-            actions: [
-              { label: t('agents.pinTop'), icon: <ArrowUpToLine size={15} />, disabled: pinPos === 0, onSelect: movePin('top') },
-              { label: t('agents.pinUp'), icon: <ArrowUp size={15} />, disabled: pinPos === 0, onSelect: movePin('up') },
-              { label: t('agents.pinDown'), icon: <ArrowDown size={15} />, disabled: pinPos === visiblePins.length - 1, onSelect: movePin('down') },
-            ],
-          }
-        : null,
-      isHerdrLive
-        ? {
-            label: t('newAgent.subagentItem'),
-            icon: <GitFork size={16} />,
-            onSelect: () =>
-              setNewAgent({
-                sessionId: e.s.id,
-                pane: r.a.pane_id,
-                title: (r.ws && r.ws !== '~' ? r.ws : '') || dirName(r.a.cwd) || r.a.agent,
-                dir: r.a.cwd || '~/',
-                ws: r.ws,
-              }),
-          }
-        : null,
-      isHerdrLive && r.wsId
-        ? {
-            label: t('rename.item'),
-            hint: t('rename.menuHint'),
-            icon: <TextCursorInput size={16} />,
-            onSelect: () =>
-              setFallbackRenaming({
-                sessionId: e.s.id,
-                ws: { id: r.wsId, label: r.ws },
-                tab: r.a.tab ? { id: r.a.tab, label: r.a.tab_label ?? '' } : undefined,
-                pane: { id: r.a.pane_id, label: r.a.label ?? '' },
-              }),
-          }
-        : null,
-      sess && sess !== NO_SESSION
-        ? {
-            label: t('convo.copySession'),
-            icon: <Copy size={16} />,
-            onSelect: async () => {
-              const ok = await copyText(sess).catch(() => false)
-              toast(ok ? t('convo.sessionCopied', { id: sess.slice(0, 8) }) : t('convo.sessionCopyFailed'), !ok)
-            },
-          }
-        : null,
-      canClose ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, separator: true, onSelect: () => setFallbackClosing(e) } : null,
-      isExited && r?.a.instance_id
-        ? { label: t('agents.dismissExited'), icon: <Trash2 size={16} />, separator: true, onSelect: () => void dismissExitedEntry(e) }
-        : null,
-    ]
+        pinPos >= 0 && visiblePins.length >= 2
+          ? {
+              label: t('agents.pinOrder'),
+              icon: <ArrowUpDown size={16} />,
+              actions: [
+                { label: t('agents.pinTop'), icon: <ArrowUpToLine size={15} />, disabled: pinPos === 0, onSelect: movePin('top') },
+                { label: t('agents.pinUp'), icon: <ArrowUp size={15} />, disabled: pinPos === 0, onSelect: movePin('up') },
+                { label: t('agents.pinDown'), icon: <ArrowDown size={15} />, disabled: pinPos === visiblePins.length - 1, onSelect: movePin('down') },
+              ],
+            }
+          : null,
+        (e.s.persistence === 'herdr' || e.s.persistence === 'tmux') && !!r && !r.lost && r.status === 'idle' && (!!e.pane || (isStandaloneExited && !!r.a.instance_id))
+          ? {
+              label: t('agents.markUnread'),
+              icon: <CircleDot size={16} />,
+              onSelect: () => {
+                if (e.key === focusedKey) manuallyUnreadKeys.add(e.key)
+                const req = isStandaloneExited
+                  ? api<{ unread?: boolean }>('POST', '/api/exited-agents/unread', {
+                      instance_id: r.a.instance_id || '',
+                      host_id: e.s.host_id,
+                      round: r.a.round ?? 0,
+                      session: r.a.session || '',
+                    })
+                  : api<{ unread?: boolean }>(
+                      'POST',
+                      `/api/sessions/${encodeURIComponent(e.s.id)}/herdr/panes/${encodeURIComponent(e.pane!)}/unread`,
+                      exitedAgentsOn ? { session: r.a.session || '', instance_id: r.a.instance_id || '', round: r.a.round ?? 0 } : { session: r.a.session || '' },
+                    )
+                void req.then(
+                  (res) => {
+                    if (!res?.unread) {
+                      manuallyUnreadKeys.delete(e.key)
+                      toast(t('agents.markUnreadRejected'), true)
+                      readSessionsNow()
+                      return
+                    }
+                    toast(t('agents.markedUnread'))
+                    readSessionsNow()
+                  },
+                  (err) => {
+                    manuallyUnreadKeys.delete(e.key)
+                    toast(errorText(err), true)
+                  },
+                )
+              },
+            }
+          : null,
+      ],
+      [
+        !isStandaloneExited
+          ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', isTmux: e.s.persistence === 'tmux', returnTo: chatAddress(e, exitedAgentsOn) })) }
+          : null,
+        isHerdrLive
+          ? {
+              label: t('newAgent.subagentItem'),
+              icon: <GitFork size={16} />,
+              onSelect: () =>
+                setNewAgent({
+                  sessionId: e.s.id,
+                  pane: r.a.pane_id,
+                  title: (r.ws && r.ws !== '~' ? r.ws : '') || dirName(r.a.cwd) || r.a.agent,
+                  dir: r.a.cwd || '~/',
+                  ws: r.ws,
+                }),
+            }
+          : null,
+        isHerdrLive && r.wsId
+          ? {
+              label: t('rename.item'),
+              icon: <TextCursorInput size={16} />,
+              onSelect: () =>
+                setFallbackRenaming({
+                  sessionId: e.s.id,
+                  ws: { id: r.wsId, label: r.ws },
+                  tab: r.a.tab ? { id: r.a.tab, label: r.a.tab_label ?? '' } : undefined,
+                  pane: { id: r.a.pane_id, label: r.a.label ?? '' },
+                }),
+            }
+          : null,
+        sess && sess !== NO_SESSION
+          ? {
+              label: t('convo.copySession'),
+              icon: <Copy size={16} />,
+              onSelect: async () => {
+                const ok = await copyText(sess).catch(() => false)
+                toast(ok ? t('convo.sessionCopied', { id: sess.slice(0, 8) }) : t('convo.sessionCopyFailed'), !ok)
+              },
+            }
+          : null,
+      ],
+      [
+        buildRestartMenuItem(e),
+        canClose ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, onSelect: () => setFallbackClosing(e) } : null,
+        isExited && r?.a.instance_id
+          ? { label: t('agents.dismissExited'), icon: <Trash2 size={16} />, onSelect: () => void dismissExitedEntry(e) }
+          : null,
+      ],
+    ])
   }
   const chooseFromListRef = useRef(chooseFromList)
   chooseFromListRef.current = chooseFromList
@@ -3584,6 +3751,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         hostName: row.hostName ?? e?.s.host_name ?? '',
         cwd: e?.row?.a.cwd ?? row.projectKey ?? '',
         title: row.title,
+        titleSource: row.titleSource,
         where: row.where,
         program: row.program,
         mux: row.mux,
@@ -3866,8 +4034,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         <FocusInboxView
           projection={inboxProjection}
           activeKey={effectiveFocusedKey}
+          singleHostMode={treeTotalHostCount <= 1}
           busyKeys={inboxBusyKeys}
           markingAllOutcomes={markingAllOutcomes}
+          menuOf={(key) => {
+            const e = entryByKey.get(key)
+            if (!e) return []
+            return sidebarRowMenuRef.current ? sidebarRowMenuRef.current(e) : fallbackRowMenuRef.current(e)
+          }}
           onSelectCard={selectEntryByInboxCard}
           onArchiveOutcome={handleArchiveInboxOutcome}
           onMarkAllOutcomesRead={handleMarkAllInboxOutcomesRead}
@@ -4819,6 +4993,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         }}
         revivingKeys={revivingKeys}
         onReviveEntry={reviveEntry}
+        restartingKeys={restartingKeys}
+        onRequestRestartEntry={requestRestartEntry}
         onDismissExited={dismissExitedEntry}
         liveAgentsRef={liveAgentsRef}
         starting={[...arriving.values()].find((a) => a.key === gEntry.key)}
@@ -5064,6 +5240,23 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           dropInsertIndex={dropInsertIndex}
           onNew={(el) => newTab(g.id, el)}
           newKey={standalone && isFocused ? (isMac ? '⌘T' : 'Ctrl+Shift+T') : undefined}
+          extraMenuItems={(tab) => {
+            const entry = entries.find((e) => e.key === tab.key)
+            if (!entry) return []
+            const r = entry.row
+            const isHerdrLive = entry.s.persistence === 'herdr' && !!r && !r.lost && !r.a.exited && !entry.s.standalone_exited
+            return [
+              buildRestartMenuItem(entry),
+              isHerdrLive
+                ? {
+                    label: t('agents.close'),
+                    icon: <Power size={16} />,
+                    danger: true,
+                    onSelect: () => setFallbackClosing(entry),
+                  }
+                : null,
+            ]
+          }}
           endExtra={
             showDirToggle ? (
               <button
@@ -5388,6 +5581,24 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             handleAgentClosed(fallbackClosing.key)
           }}
           onClose={() => setFallbackClosing(null)}
+        />
+      )}
+      {restartingTarget && (
+        <Confirm
+          title={(() => {
+            const nm = sidebarRows.find((r) => r.key === restartingTarget.entry.key)?.title?.trim() ?? ''
+            return nm ? t('agent.restartTitleNamed', { name: nm }) : t('agent.restartTitle')
+          })()}
+          body={(() => {
+            const liveRow = entries.find((e) => e.key === restartingTarget.entry.key)?.row ?? restartingTarget.entry.row
+            const liveState = liveAgentsRef.current.get(restartingTarget.entry.key)?.getLiveState()
+            const isWorkingNow = liveRow?.status === 'working' || liveState?.agentStatus === 'busy'
+            return t(isWorkingNow ? 'agent.restartBodyWorking' : 'agent.restartBody')
+          })()}
+          confirm={t('agent.restartConfirm')}
+          busyLabel={t('agent.restarting')}
+          onConfirm={() => executeRestartEntry(restartingTarget.entry, restartingTarget.plan)}
+          onClose={() => setRestartingTarget(null)}
         />
       )}
       {/* (On the workbench: one persistent sidebar runs full-height on the left beside the rail, never unmounting across session/tab switches.) */}
@@ -5848,7 +6059,22 @@ function buildAgentListRows(opts: {
             undefined
       const rowLabel =
         e.s.persistence === 'tmux'
-          ? tmuxLabels.get(e.key) ?? { title: tmuxRowTitle({ sessionTitle: named, cwd: r.a.cwd, agent: r.a.agent }), where: '' }
+          ? (() => {
+              const info = tmuxRowTitleWithSource({
+                sessionTitle: named,
+                windowName: r.ws,
+                autoRename: r.wsAutoRename,
+                currentCmd: r.a.current_cmd,
+                cwd: r.a.cwd,
+                agent: r.a.agent,
+              })
+              const resolved = tmuxLabels.get(e.key)
+              return {
+                title: resolved?.title ?? info.title,
+                where: resolved?.where ?? '',
+                titleSource: info.titleSource,
+              }
+            })()
           : labelOf(e, said, hosts, !!named, sameWsParent)
       return {
         key: e.key,
@@ -5938,6 +6164,7 @@ function buildAgentListRows(opts: {
     return {
       key: e.key,
       title,
+      titleSource: keptFresh && (kept.title || kept.bind?.title) ? 'session' : 'fallback',
       where: whereOf(e, hosts, title),
       now: legacyNow,
       program: keptFresh ? kept.bind?.agent : undefined,
@@ -5970,7 +6197,7 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, onDismissExited, liveAgentsRef, starting, query, onQuery }: {
+function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, liveAgentsRef, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
@@ -5994,6 +6221,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   onViewList?: () => void
   revivingKeys?: ReadonlySet<string>
   onReviveEntry?: (e: Entry, opts?: { boundAgent?: string; boundSession?: string; targetGroupId?: string }) => void | Promise<void>
+  restartingKeys?: ReadonlySet<string>
+  onRequestRestartEntry?: (e: Entry, opts?: { boundAgent?: string; boundSession?: string }) => void
   onDismissExited?: (e: Entry) => void | Promise<void>
   liveAgentsRef?: { current: Map<string, LiveAgentHandle> }
   starting?: ArrivingAgentState<SessionInfo>
@@ -6271,10 +6500,29 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       paneName(row.a, hostShort) ||
       readPersistedAgentTitle(row.a.session) ||
       ''
+    const parentKey = row.lost || !row.a.parent_pane ? undefined : agentKey(cur.s, row.a.parent_pane)
+    const sameWsParent = !!parentKey && entries.some((en) => en.key === parentKey && en.row?.wsId === row.wsId)
+    const herdrIdentity =
+      row.s.persistence === 'tmux'
+        ? null
+        : labelOf(
+            cur,
+            namedTitle || fallbackAgentTitle(row.a.cwd, row.a.agent) || row.a.agent,
+            hostCount(entries),
+            !!namedTitle,
+            sameWsParent,
+          )
     const title =
       row.s.persistence === 'tmux'
-        ? tmuxRowTitle({ sessionTitle: namedTitle, cwd: row.a.cwd, agent: row.a.agent })
-        : namedTitle || fallbackAgentTitle(row.a.cwd, row.a.agent) || row.a.agent
+        ? tmuxRowTitle({
+            sessionTitle: namedTitle,
+            windowName: row.ws,
+            autoRename: row.wsAutoRename,
+            currentCmd: row.a.current_cmd,
+            cwd: row.a.cwd,
+            agent: row.a.agent,
+          })
+        : herdrIdentity!.title
     const where =
       row.s.persistence === 'tmux'
         ? tmuxSingleSubtitle({
@@ -6285,9 +6533,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             currentCmd: row.a.current_cmd,
             title,
           })
-        : row.ws === '~'
-          ? ''
-          : row.ws
+        : herdrIdentity!.where
     const rowUnavailable = row.lost || row.reconnecting
     const stConvo = !convo.failing && convo.agentStatus
     const logBound = !rowUnavailable && !convo.failing && (!cur.pane || convo.bind?.pane === row.a.pane_id)
@@ -9311,6 +9557,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       bind: convo.bind,
       sending,
     }),
+    refresh: () => convo.refresh(),
   }
   useEffect(() => {
     if (!liveAgentsRef) return
@@ -9318,6 +9565,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     const proxy: LiveAgentHandle = {
       sendDirect: (rawText, opts) => liveHandleRef.current.sendDirect(rawText, opts),
       getLiveState: () => liveHandleRef.current.getLiveState(),
+      refresh: () => liveHandleRef.current.refresh?.(),
     }
     liveAgentsRef.current.set(key, proxy)
     return () => {
@@ -9545,7 +9793,6 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     if (e.s.persistence !== 'herdr' || !r || r.lost || r.a.exited || e.s.standalone_exited || !r.wsId) return null
     return {
       label: t('rename.item'),
-      hint: t('rename.menuHint'),
       icon: <TextCursorInput size={16} />,
       onSelect: () => setRenaming({ sessionId: e.s.id, ws: { id: r.wsId, label: r.ws }, tab: r.a.tab ? { id: r.a.tab, label: r.a.tab_label ?? '' } : undefined, pane: { id: r.a.pane_id, label: r.a.label ?? '' } }),
     }
@@ -9775,6 +10022,45 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       onSelect: () => void onReviveEntry(e, shown ? { boundAgent: convo.bind?.agent, boundSession: convo.bind?.session } : undefined),
     }
   }
+  const restartItem = (e: Entry, opts?: { separator?: boolean }): MenuItem | null => {
+    if (!onRequestRestartEntry) return null
+    const r = e.row
+    const shown = e.key === cur.key && e.s.id === cur.s.id
+    const kept = r?.a.exited || e.s.standalone_exited ? undefined : keptConvoState(e.s.id, e.pane)
+    const boundAgent = (shown ? convo.bind?.agent : undefined) ?? kept?.bind?.agent
+    const boundSession = (shown ? convo.bind?.session : undefined) ?? kept?.bind?.session
+    const plan = resolveLiveRestartPlan({
+      persistence: e.s.persistence,
+      pane: e.pane ?? r?.a.pane_id,
+      lost: r?.lost,
+      reconnecting: r?.reconnecting || e.s.state === 'reconnecting',
+      exited: r?.a.exited,
+      standaloneExited: !!e.s.standalone_exited,
+      rawAgent: r?.a.agent ?? (shown ? agent?.program : undefined),
+      boundAgent,
+      rowSession: r?.a.session,
+      boundSession,
+      noSessionSentinel: NO_SESSION,
+    })
+    if (!plan.visible) return null
+    const isRestarting = !!restartingKeys?.has(e.key)
+    if (!plan.enabled) {
+      return {
+        label: t('agent.restartItem'),
+        icon: <RotateCw size={16} />,
+        disabled: true,
+        hint: t(plan.disabledReasonKey),
+        separator: opts?.separator,
+      }
+    }
+    return {
+      label: t(isRestarting ? 'agent.restarting' : 'agent.restartItem'),
+      icon: <RotateCw size={16} />,
+      disabled: isRestarting,
+      separator: opts?.separator,
+      onSelect: () => onRequestRestartEntry(e, { boundAgent, boundSession }),
+    }
+  }
   const dismissExitedItem = (e: Entry): MenuItem | null => {
     if (!onDismissExited) return null
     const r = e.row
@@ -9798,25 +10084,32 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         splitRowItem(e),
       ]
     }
-    return [
-      onOpenTab && e.key !== cur.key && previewTabKey !== e.key
-        ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => onOpenTab(e) }
-        : null,
-      reviveItem(e),
-      markUnreadItem(e),
-      !e.s.standalone_exited ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: terminalOf(e) } : null,
-      splitRowItem(e),
-      pinItem(e.key),
-      ...pinReorderItems(e.key),
-      forkItem(e),
-      newSubagentItem(e),
-      renameItem(e),
-      copySessionItem(e),
-      linkItem(e),
-      unlinkItem(e),
-      closable(e) ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, separator: true, onSelect: () => setClosing(e) } : null,
-      dismissExitedItem(e),
-    ]
+    return joinMenuGroups([
+      [
+        onOpenTab && e.key !== cur.key && previewTabKey !== e.key
+          ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => onOpenTab(e) }
+          : null,
+        reviveItem(e),
+        pinItem(e.key),
+        ...pinReorderItems(e.key),
+        markUnreadItem(e),
+      ],
+      [
+        splitRowItem(e),
+        !e.s.standalone_exited ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: terminalOf(e) } : null,
+        ((f) => f && { ...f, separator: false })(forkItem(e)),
+        newSubagentItem(e),
+        renameItem(e),
+        copySessionItem(e),
+        linkItem(e),
+        unlinkItem(e),
+      ],
+      [
+        restartItem(e),
+        closable(e) ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, onSelect: () => setClosing(e) } : null,
+        dismissExitedItem(e),
+      ],
+    ])
   }
   const rowMenuBridge = useCallback((e: Entry) => rowMenu.current(e), [])
   useLayoutEffect(() => {
@@ -9941,9 +10234,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
               ? i < opsOf.length - 1
                 ? undefined
                 : t(opsOf.length > 1 ? 'ops.onlyIdleGroup' : 'ops.onlyIdle')
-              : o === 'rename'
-                ? t('ops.rename.hint')
-                : undefined,
+              : undefined,
             onSelect: () => convo.bind && setOp({ op: o, bind: convo.bind, key: bindKey }),
           }
         : null,
@@ -9979,7 +10270,19 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           onSelect: () => setStoppingFleet(workingChildEntries),
         }
       : null,
-    canClose ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, separator: workingChildEntries.length < 2, onSelect: () => setClosing(cur) } : null,
+    (() => {
+      const rItem = restartItem(cur, { separator: workingChildEntries.length < 2 })
+      return rItem
+    })(),
+    canClose
+      ? {
+          label: t('agents.close'),
+          icon: <Power size={16} />,
+          danger: true,
+          separator: workingChildEntries.length < 2 && !restartItem(cur),
+          onSelect: () => setClosing(cur),
+        }
+      : null,
     dismissExitedItem(cur),
   ]
   // Infrequent conversation / host actions grouped into the "More" submenu so the root ⋮ menu stays compact.
@@ -10030,6 +10333,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
               status: c.liveStatus ?? c.status,
               lost: c.lost,
               waitKind: c.waitKind,
+              waitSummary: c.now,
               lineageSource: c.lineageSource,
               cachedSummary,
               alertTargets,

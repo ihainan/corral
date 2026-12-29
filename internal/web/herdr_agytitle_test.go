@@ -75,8 +75,28 @@ func TestCleanAndFilterAgyPrompts(t *testing.T) {
 	if agyTitleDigest(info1) != agyTitleDigest(info2) {
 		t.Fatalf("trivial follow-ups changed agyTitleDigest")
 	}
-	if fb := agyFallbackTitle(info2); fb != "下面的描述文字，有两个问题" {
-		t.Fatalf("agyFallbackTitle = %q, want latest meaningful prompt", fb)
+	if fb := agyFallbackTitle(info2); fb != "Claude Code Session Continuation" {
+		t.Fatalf("agyFallbackTitle = %q, want SummaryTitle first", fb)
+	}
+
+	// Terse follow-up "做吧" in Recent must never overwrite SummaryTitle or First.
+	followUpInfo := agyPaneTitleInfo{
+		Pane:         "w28:p1",
+		SID:          "6490c7d4-0626-4ed8-a158-da789586d5b1",
+		SummaryTitle: "",
+		First:        "排查网关 502 超时",
+		Recent:       []string{"做吧", "可以，做吧"},
+	}
+	if fb := agyFallbackTitle(followUpInfo); fb != "排查网关 502 超时" {
+		t.Fatalf("agyFallbackTitle with follow-ups = %q, want First prompt", fb)
+	}
+
+	// "Antigravity CLI · <Topic>" extracts "<Topic>" as non-bare.
+	if th, bare := agyTitleParts("agy", "Antigravity CLI · Fix OAuth Redirect", "/home/u/AI"); bare || th != "Fix OAuth Redirect" {
+		t.Fatalf("agyTitleParts(Antigravity CLI · Topic) = (%q, %v), want (Fix OAuth Redirect, false)", th, bare)
+	}
+	if !agyTitleBare("agy", "Antigravity CLI", "/home/u/AI") {
+		t.Fatalf("Antigravity CLI should be bare")
 	}
 
 	imgOnly := agyPaneTitleInfo{
@@ -193,8 +213,8 @@ func TestAgyTitlerFallbackAndLLMCache(t *testing.T) {
 		t.Fatal("timed out waiting for fallback poke")
 	}
 	at1.decorate(&sum)
-	if got := sum.Workspaces[0].Agents[0].ThreadTitle; got != "下面的描述文字，有两个问题" {
-		t.Fatalf("disabled LLM fallback title = %q", got)
+	if got := sum.Workspaces[0].Agents[0].ThreadTitle; got != "Claude Code Session Continuation" {
+		t.Fatalf("disabled LLM fallback title = %q, want SummaryTitle", got)
 	}
 	if llmCalls.Load() != 0 {
 		t.Fatalf("expected 0 LLM calls when disabled, got %d", llmCalls.Load())

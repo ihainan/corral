@@ -1350,8 +1350,8 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
 .handle { width: 36px; height: 4px; border-radius: 2px; background: var(--line-strong); margin: -8px auto 0; flex: none; }
 
 .menu {
-  position: fixed; z-index: 120; min-width: 200px; max-width: calc(100vw - 16px);
-  background: var(--surface); border-radius: var(--r-lg); box-shadow: var(--shadow-pop);
+  position: fixed; z-index: 120; min-width: 184px; max-width: calc(100vw - 16px);
+  background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--r-md); box-shadow: var(--shadow-pop);
   padding: 4px; display: flex; flex-direction: column; animation: pop 0.14s var(--ease);
   overflow-y: auto; overscroll-behavior: contain;
 }
@@ -1400,7 +1400,8 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
 .menu-act-btn.is-on { background: var(--surface); color: var(--fg); font-weight: 500; box-shadow: 0 0 0 1px var(--line); }
 .menu-act-btn.is-on:hover:not(:disabled) { background: var(--surface); }
 .menu-item.danger, .menu-item.danger svg { color: var(--danger); }
-.menu hr, .sheet-list hr { border: 0; border-top: 1px solid var(--line); margin: 4px 6px; }
+.menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px -4px; }
+.sheet-list hr { border: 0; border-top: 1px solid var(--line); margin: 4px 6px; }
 .menu-note { padding: 6px 10px 8px; color: var(--fg-3); font-size: var(--fs-note); line-height: var(--lh-note); }
 /* A group's heading in a menu: a label, not an item */
 .menu-group { padding: 8px 10px 2px; font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; letter-spacing: 0.02em; color: var(--fg-3); }
@@ -1419,6 +1420,27 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
 @media (max-height: 700px) and (pointer: coarse) {
   .sheet-list .menu-item { min-height: 44px; }
   .sheet-list + .btn-block { margin-top: 8px; }
+}
+@media (pointer: fine) {
+  .menu .menu-item {
+    min-height: 28px; padding: 0 8px; gap: 8px;
+    border-radius: var(--r-sm); font-size: var(--fs-sub); line-height: var(--lh-sub);
+  }
+  .menu .menu-item > svg { width: 14px; height: 14px; }
+  .menu .menu-ic-gap { width: 14px; height: 14px; }
+  .menu .menu-item:has(.menu-hint) {
+    min-height: 28px; align-items: flex-start; padding-top: 6px; padding-bottom: 6px;
+  }
+  .menu .menu-item:has(.menu-hint) > svg { margin-top: 2px; }
+  .menu .menu-keys kbd {
+    border: 0; background: transparent; box-shadow: none; padding: 0; min-width: 0; height: auto;
+    font-family: var(--font-ui); font-size: var(--fs-note); line-height: var(--lh-note);
+    color: var(--fg-3); font-weight: 400;
+  }
+  .listbox-select-pop { border-radius: var(--r-md); padding: 4px; }
+  .listbox-select-opt:not(.is-sheet) {
+    min-height: 28px; padding: 4px 8px; font-size: var(--fs-sub); line-height: var(--lh-sub);
+  }
 }
 
 /* Custom accessible listbox select & mux session row ------------------------- */

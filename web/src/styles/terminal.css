@@ -10439,6 +10439,15 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.wb-inbox-card-where {
+  padding-left: 12px;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--term-fg-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .wb-inbox-card-wt {
   flex: 0 1 auto;
   min-width: 0;

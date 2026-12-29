@@ -56,11 +56,13 @@ type Claude struct {
 	hasPeers   bool              // any EventPeer or queued item carries its own verified (PeerPID, PeerStart)
 	entries    []*Entry
 	tools      map[string]toolRef
-	rev        int
-	seq        int
-	aiTitle    string
-	myTitle    string     // (the person's, over Claude Code's)
-	tasks      []taskItem // the task list as it stands
+	rev          int
+	seq          int
+	aiTitle      string
+	myTitle      string // (the person's, over Claude Code's)
+	summaryTitle string // (fallback from "summary" rows, below custom/ai title)
+	firstPrompt  string // (fallback from first substantive user prompt)
+	tasks        []taskItem // the task list as it stands
 	meta       Meta
 	seenAuto   bool
 	seenBypass bool
@@ -237,29 +239,47 @@ func NewClaudeSub() *Claude {
 func (c *Claude) Rev() int { return c.rev }
 
 // Title is the session's title: the one the person gave it, else Claude
-// Code's; "" when the log read has none.
+// Code's ai-title, else summary, else the first substantive user prompt;
+// "" when the log read has none.
 func (c *Claude) Title() string {
 	if c.myTitle != "" {
 		return c.myTitle
 	}
-	return c.aiTitle
+	if c.aiTitle != "" {
+		return c.aiTitle
+	}
+	if c.summaryTitle != "" {
+		return c.summaryTitle
+	}
+	return c.firstPrompt
 }
 
-// EarlierTitle takes the name the person gave the session in a part of its
-// log before what was read (its "custom-title" row), unless what was read
-// gives one: that is later, as with Prepend.
+// EarlierTitle takes the name the person or Claude Code gave the session in a
+// part of its log before what was read (its "custom-title" or "ai-title" row),
+// unless what was read gives one: that is later, as with Prepend.
 func (c *Claude) EarlierTitle(line []byte) {
-	if c.myTitleSaid {
-		return
-	}
 	var r struct {
 		Type        string `json:"type"`
 		CustomTitle string `json:"customTitle"`
+		AITitle     string `json:"aiTitle"`
 	}
-	if json.Unmarshal(line, &r) != nil || r.Type != "custom-title" {
+	if json.Unmarshal(line, &r) != nil {
 		return
 	}
-	c.myTitle, c.myTitleSaid = strings.TrimSpace(clip(r.CustomTitle, maxTitle)), true
+	switch r.Type {
+	case "custom-title":
+		if c.myTitleSaid {
+			return
+		}
+		c.myTitle, c.myTitleSaid = strings.TrimSpace(clip(r.CustomTitle, maxTitle)), true
+	case "ai-title":
+		if c.aiTitle != "" {
+			return
+		}
+		if t := strings.TrimSpace(clip(r.AITitle, maxTitle)); t != "" {
+			c.aiTitle = t
+		}
+	}
 }
 
 // Meta is what the session runs with, as the log read last said it.
@@ -691,6 +711,12 @@ func (c *Claude) Prepend(other Parser) {
 	if !c.myTitleSaid {
 		c.myTitle, c.myTitleSaid = o.myTitle, o.myTitleSaid
 	}
+	if c.summaryTitle == "" {
+		c.summaryTitle = o.summaryTitle
+	}
+	if o.firstPrompt != "" {
+		c.firstPrompt = o.firstPrompt
+	}
 	answered := false
 	for _, op := range c.taskOps {
 		if _, ok := late[op.orphan]; ok && op.orphan != "" {
@@ -904,6 +930,7 @@ type claudeRow struct {
 	Origin           *claudeOrigin   `json:"origin"`
 	AITitle          string          `json:"aiTitle"`
 	CustomTitle      string          `json:"customTitle"`
+	Summary          string          `json:"summary"`
 	ToolUseResult    json.RawMessage `json:"toolUseResult"`
 	Subtype          string          `json:"subtype"`
 	Operation        string          `json:"operation"` // (queue-operation rows)
@@ -1213,6 +1240,11 @@ func (c *Claude) line(b []byte) {
 	case "custom-title":
 		c.myTitle = strings.TrimSpace(clip(r.CustomTitle, maxTitle))
 		c.myTitleSaid = true
+		return
+	case "summary":
+		if t := strings.TrimSpace(clip(clean(firstLineOf(r.Summary)), maxTitle)); t != "" {
+			c.summaryTitle = t
+		}
 		return
 	case "permission-mode":
 		c.setMode(r.PermissionMode)
@@ -1587,6 +1619,11 @@ func (c *Claude) user(r *claudeRow) {
 				c.arrived(arrivalOf(text))
 			}
 			c.wasSaid(text)
+			if c.firstPrompt == "" {
+				if cleaned := CleanPromptTitle(text); cleaned != "" {
+					c.firstPrompt = clip(clean(cleaned), maxTitle)
+				}
+			}
 		}
 		return
 	}
@@ -1685,7 +1722,13 @@ func (c *Claude) user(r *claudeRow) {
 		}
 		c.turnBegins()
 		c.arrived(arrivalOfParts(parts))
-		c.wasSaid(partsText(parts))
+		said := partsText(parts)
+		c.wasSaid(said)
+		if c.firstPrompt == "" && said != "" {
+			if cleaned := CleanPromptTitle(said); cleaned != "" {
+				c.firstPrompt = clip(clean(cleaned), maxTitle)
+			}
+		}
 	}
 	c.add(r, RoleNote, notes) // (Claude Code's own word that it was stopped, say)
 }

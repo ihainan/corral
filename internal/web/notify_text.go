@@ -365,7 +365,29 @@ func (s *Server) paneTaskName(sessionID string, pane herdr.Pane, workspace strin
 
 // existingConvoTitle returns an already-known conversation title for pane from
 // in-memory state (never issuing SSH reads).
+// For agy and codex, trusted ThreadTitle (agyTitleOf / codexTitleOf / parsed
+// terminal topic) is preferred over a potentially tail-truncated parser.Title().
 func (s *Server) existingConvoTitle(sessionID string, pane herdr.Pane) string {
+	if isCodexAgent(pane.Agent) {
+		if thread, _ := codexTitleParts(pane.Agent, pane.Title, pane.WorkCwd()); thread != "" {
+			return thread
+		}
+		if s != nil {
+			if t := strings.TrimSpace(s.herdrSocks.codexTitleOf(sessionID, pane.ID)); t != "" {
+				return t
+			}
+		}
+	}
+	if isAgyAgent(pane.Agent) {
+		if thread, _ := agyTitleParts(pane.Agent, pane.Title, pane.WorkCwd()); thread != "" {
+			return thread
+		}
+		if s != nil {
+			if t := strings.TrimSpace(s.herdrSocks.agyTitleOf(sessionID, pane.ID)); t != "" {
+				return t
+			}
+		}
+	}
 	if s != nil {
 		if st := s.convos.peek(sessionID + "\x00" + pane.ID); st != nil {
 			st.mu.Lock()
@@ -386,24 +408,15 @@ func (s *Server) existingConvoTitle(sessionID string, pane herdr.Pane) string {
 					}
 				}
 				if paneSID == "" || sid == "" || strings.EqualFold(paneSID, sid) || strings.Contains(strings.ToLower(paneSID), strings.ToLower(sid)) {
+					if isAgyAgent(pane.Agent) || isCodexAgent(pane.Agent) {
+						if cleaned := convo.CleanPromptTitle(title); cleaned != "" {
+							return cleaned
+						}
+						return ""
+					}
 					return title
 				}
 			}
-		}
-	}
-	if isCodexAgent(pane.Agent) {
-		if thread, _ := codexTitleParts(pane.Agent, pane.Title, pane.WorkCwd()); thread != "" {
-			return thread
-		}
-		if s != nil {
-			if t := strings.TrimSpace(s.herdrSocks.codexTitleOf(sessionID, pane.ID)); t != "" {
-				return t
-			}
-		}
-	}
-	if isAgyAgent(pane.Agent) && s != nil {
-		if t := strings.TrimSpace(s.herdrSocks.agyTitleOf(sessionID, pane.ID)); t != "" {
-			return t
 		}
 	}
 	return ""

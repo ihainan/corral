@@ -12,6 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
@@ -54,34 +55,53 @@ var (
 	reTitlePrefix   = regexp.MustCompile(`^(?i)(?:title|标题|主题)\s*[:：]\s*`)
 )
 
-// agyTitleBare reports whether an agy pane's terminal title carries no useful
-// session name (empty, launch command, "Antigravity", or just the folder name).
-func agyTitleBare(agent, title, cwd string) bool {
+// agyTitleParts parses an agy pane's terminal title using the shared terminal
+// sanitizer. When an agent prefix like "Antigravity CLI · <Topic>" is stripped
+// to leave a real topic, it returns (topic, false). When the title is bare
+// (empty, launch command, brand name, generic, or just the project folder), it
+// returns ("", true). Custom user titles return ("", false).
+func agyTitleParts(agent, title, cwd string) (thread string, bare bool) {
 	if !isAgyAgent(agent) {
-		return false
+		return "", false
 	}
-	t := strings.TrimLeftFunc(title, func(r rune) bool {
-		return unicode.IsSpace(r) || r >= 0x2800 && r <= 0x28ff || strings.ContainsRune("·✢✳✶✻✽*◐◑◒◓○●◌", r)
-	})
-	t = strings.TrimSpace(t)
-	if t == "" || strings.EqualFold(t, "antigravity") || agyLaunchTitle.MatchString(t) {
-		return true
+	cleaned, isBare := convo.CleanTerminalAgentTitle(agent, title)
+	if isBare {
+		return "", true
+	}
+	if agyLaunchTitle.MatchString(cleaned) {
+		return "", true
 	}
 	project := ""
 	if p := strings.TrimRight(cwd, "/"); p != "" && !homeDir.MatchString(p) {
 		project = path.Base(p)
 	}
 	if project != "" {
-		if t == project {
-			return true
+		if cleaned == project {
+			return "", true
 		}
 		for _, cut := range []string{"...", "…"} {
-			if head, ok := strings.CutSuffix(t, cut); ok && head != "" && strings.HasPrefix(project, head) {
-				return true
+			if head, ok := strings.CutSuffix(cleaned, cut); ok && head != "" && strings.HasPrefix(project, head) {
+				return "", true
 			}
 		}
 	}
-	return false
+	// If an agent prefix (e.g. "Antigravity CLI · ") was stripped, surface the
+	// extracted topic as ThreadTitle.
+	rawNoSpin := strings.TrimSpace(strings.TrimLeftFunc(title, func(r rune) bool {
+		return unicode.IsSpace(r) || (r >= 0x2800 && r <= 0x28ff) || strings.ContainsRune("·✢✳✶✻✽*◐◑◒◓○●◌", r)
+	}))
+	if cleaned != "" && !strings.EqualFold(cleaned, rawNoSpin) {
+		return cleaned, false
+	}
+	return "", false
+}
+
+// agyTitleBare reports whether an agy pane's terminal title carries no useful
+// session name (empty, launch command, "Antigravity", "Antigravity CLI", or
+// just the folder name).
+func agyTitleBare(agent, title, cwd string) bool {
+	_, bare := agyTitleParts(agent, title, cwd)
+	return bare
 }
 
 type agyPaneTitleInfo struct {
@@ -104,7 +124,9 @@ const agyTitlesScript = `import json, os, re, sqlite3, sys, urllib.parse
 sock = sys.argv[1]
 uid = os.geteuid()
 pane_re = re.compile(r'^w[0-9A-Za-z]+:p[0-9A-Z]+$')
+uuid_re = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
 lock_re = re.compile(r'^(.*)/presence/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.lock$')
+user_req_re = re.compile(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', re.S)
 noninter_flag_arg = {
     '-i', '--prompt-interactive', '--add-dir', '--agent', '--conversation',
     '--effort', '--input-format', '--json-schema', '--log-file', '--mode',
@@ -132,6 +154,43 @@ def is_noninter(argv):
             continue
         return a in noninter_sub
     return False
+
+def conv_from_argv(argv):
+    for i, a in enumerate(argv[1:], 1):
+        if a == '--':
+            break
+        if a.startswith('--conversation='):
+            v = a.split('=', 1)[1].strip()
+            if uuid_re.match(v):
+                return v.lower()
+        elif a == '--conversation' and i + 1 < len(argv):
+            v = argv[i + 1].strip()
+            if uuid_re.match(v):
+                return v.lower()
+    return ''
+
+def read_argv(pid):
+    try:
+        raw_cmd = open(f'/proc/{pid}/cmdline', 'rb').read()
+        return [x.decode('utf-8', 'replace') for x in raw_cmd.split(b'\x00') if x]
+    except Exception:
+        return []
+
+def direct_children(pid):
+    out = []
+    tdir = f'/proc/{pid}/task'
+    try:
+        for tid in os.listdir(tdir):
+            try:
+                data = open(f'{tdir}/{tid}/children', 'rb').read().decode('utf-8', 'replace')
+                for tok in data.split():
+                    if tok.isdigit():
+                        out.append(int(tok))
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
 
 def is_fg(pid):
     try:
@@ -166,28 +225,65 @@ for name in os.listdir('/proc'):
         continue
     env_sock = ''
     env_pane = ''
+    env_home = ''
+    env_agy_home = ''
     for item in raw_env.split(b'\x00'):
         if item.startswith(b'HERDR_SOCKET_PATH='):
             env_sock = item[18:].decode('utf-8', 'replace')
         elif item.startswith(b'HERDR_PANE_ID='):
             env_pane = item[14:].decode('utf-8', 'replace')
+        elif item.startswith(b'HOME='):
+            env_home = item[5:].decode('utf-8', 'replace')
+        elif item.startswith(b'ANTIGRAVITY_CLI_HOME='):
+            env_agy_home = item[21:].decode('utf-8', 'replace')
     if env_sock != sock or not pane_re.match(env_pane):
         continue
-    sid = ''
+
+    # 1. Inspect /proc/<pid>/cmdline (and direct children) for --conversation FIRST
+    #    so a parent AGY session running subagents never gets hijacked by a
+    #    subagent's open .lock fd.
+    sid = conv_from_argv(argv)
+    if not sid:
+        for cpid in direct_children(pid):
+            cargv = read_argv(cpid)
+            if cargv and not is_noninter(cargv):
+                csid = conv_from_argv(cargv)
+                if csid:
+                    sid = csid
+                    break
+
     base = ''
+    locks = []
     try:
-        for fd in os.listdir(pdir + '/fd'):
+        fds = sorted((int(x) for x in os.listdir(pdir + '/fd') if x.isdigit()))
+        for fd in fds:
             try:
-                target = os.readlink(pdir + '/fd/' + fd)
+                target = os.readlink(f'{pdir}/fd/{fd}')
             except Exception:
                 continue
             m = lock_re.match(target)
             if m:
-                base = m.group(1)
-                sid = m.group(2).lower()
-                break
+                locks.append((m.group(1), m.group(2).lower()))
     except Exception:
-        continue
+        pass
+
+    if sid:
+        for lb, lsid in locks:
+            if lsid == sid:
+                base = lb
+                break
+        if not base and locks:
+            base = locks[0][0]
+        if not base:
+            if env_agy_home:
+                base = env_agy_home
+            elif env_home:
+                base = os.path.join(env_home, '.gemini', 'antigravity-cli')
+            else:
+                base = os.path.expanduser('~/.gemini/antigravity-cli')
+    elif locks:
+        base, sid = locks[0]
+
     if not sid:
         continue
     fg = is_fg(pid)
@@ -196,26 +292,86 @@ for name in os.listdir('/proc'):
         by_pane[env_pane] = (fg, pid, sid, base)
 
 db_cache = {}
+meta_cache = {}
+
+def read_meta_json(base, sid):
+    if base not in meta_cache:
+        mpath = os.path.join(base, 'cache', 'conversation_metadata.json')
+        parsed = {}
+        mtime = 0.0
+        if os.path.isfile(mpath):
+            try:
+                mtime = os.path.getmtime(mpath)
+                raw = json.loads(open(mpath, 'rb').read(4 * 1024 * 1024).decode('utf-8', 'replace'))
+                if isinstance(raw, dict):
+                    if isinstance(raw.get('conversations'), list):
+                        for item in raw['conversations']:
+                            if isinstance(item, dict):
+                                cid = (item.get('conversation_id') or item.get('id') or '').lower()
+                                if cid:
+                                    parsed[cid] = item
+                    else:
+                        for k, v in raw.items():
+                            if isinstance(v, dict):
+                                parsed[k.lower()] = v
+                elif isinstance(raw, list):
+                    for item in raw:
+                        if isinstance(item, dict):
+                            cid = (item.get('conversation_id') or item.get('id') or '').lower()
+                            if cid:
+                                parsed[cid] = item
+            except Exception:
+                parsed = {}
+        meta_cache[base] = (parsed, mtime)
+    parsed, mtime = meta_cache[base]
+    entry = parsed.get(sid.lower())
+    if not isinstance(entry, dict):
+        return '', '', 0.0
+    title = (entry.get('title') or entry.get('summary') or entry.get('name') or '')
+    preview = (entry.get('preview') or entry.get('last_message') or '')
+    ts = entry.get('updated_at') or entry.get('updatedAt') or entry.get('last_modified') or mtime
+    try:
+        ts_val = float(ts)
+    except Exception:
+        ts_val = mtime
+    return str(title)[:200], str(preview)[:200], ts_val
+
 def read_summary(base, sid):
+    db_title, db_preview, db_mtime = '', '', 0.0
     if base not in db_cache:
         db_path = os.path.join(base, 'conversation_summaries.db')
         con = None
+        dm = 0.0
         if os.path.isfile(db_path):
             try:
+                dm = os.path.getmtime(db_path)
                 con = sqlite3.connect('file:' + urllib.parse.quote(db_path) + '?mode=ro', uri=True, timeout=2)
             except Exception:
                 con = None
-        db_cache[base] = con
-    con = db_cache[base]
-    if con is None:
-        return '', ''
-    try:
-        row = con.execute('SELECT title, preview FROM conversation_summaries WHERE conversation_id = ?', (sid,)).fetchone()
-        if row:
-            return (row[0] or '')[:200], (row[1] or '')[:200]
-    except Exception:
-        pass
-    return '', ''
+        db_cache[base] = (con, dm)
+    con, db_mtime = db_cache[base]
+    if con is not None:
+        try:
+            row = con.execute('SELECT title, preview FROM conversation_summaries WHERE conversation_id = ?', (sid,)).fetchone()
+            if row:
+                db_title = (row[0] or '')[:200]
+                db_preview = (row[1] or '')[:200]
+        except Exception:
+            pass
+    m_title, m_preview, m_mtime = read_meta_json(base, sid)
+    if m_title.strip() and (not db_title.strip() or m_mtime > db_mtime):
+        return m_title, (m_preview or db_preview)
+    return (db_title or m_title), (db_preview or m_preview)
+
+def extract_req_text(content):
+    m = user_req_re.search(content)
+    if m:
+        return m.group(1).strip()[:400]
+    if '<USER_REQUEST>' in content:
+        return content.split('<USER_REQUEST>', 1)[1].strip()[:400]
+    if '<CONTEXT_SUMMARY>' in content or '<SYSTEM_MESSAGE>' in content:
+        return ''
+    return content.strip()[:400]
 
 def extract_user_inputs(base, sid):
     logs_dir = os.path.join(base, 'brain', sid, '.system_generated', 'logs')
@@ -232,14 +388,16 @@ def extract_user_inputs(base, sid):
         sz = os.path.getsize(path)
         with open(path, 'rb') as f:
             if sz > max_tail:
-                head = f.read(32768)
+                head = f.read(256 * 1024)
                 for line in head.splitlines():
                     if b'"USER_INPUT"' in line:
                         try:
                             o = json.loads(line)
                             if o.get('type') == 'USER_INPUT' and isinstance(o.get('content'), str):
-                                first = o['content'][:400]
-                                break
+                                txt = extract_req_text(o['content'])
+                                if txt:
+                                    first = txt
+                                    break
                         except Exception:
                             pass
                 f.seek(sz - max_tail)
@@ -255,7 +413,9 @@ def extract_user_inputs(base, sid):
                     continue
                 ot = o.get('type')
                 if ot == 'USER_INPUT' and isinstance(o.get('content'), str):
-                    txt = o['content'][:400]
+                    txt = extract_req_text(o['content'])
+                    if not txt:
+                        continue
                     if not first:
                         first = txt
                     recent.append(txt)
@@ -283,7 +443,7 @@ for pane, (_, _, sid, base) in by_pane.items():
         'model': model,
     })
 
-for con in db_cache.values():
+for con, _ in db_cache.values():
     if con is not None:
         try:
             con.close()
@@ -342,29 +502,20 @@ var trivialAgyPrompts = map[string]bool{
 }
 
 func isTrivialAgyPrompt(s string) bool {
-	t := strings.TrimSpace(s)
-	if t == "" {
-		return true
+	return convo.IsFollowUpPrompt(s)
+}
+
+// cleanAgySummaryTitle cleans an AGY native summary title and returns "" if it
+// is empty or a generic filler title.
+func cleanAgySummaryTitle(raw string) string {
+	s := strings.TrimSpace(cleanAgyPrompt(raw))
+	s = strings.Trim(s, "\"'“”‘’`《》「」【】")
+	s = strings.TrimRight(s, "。.,!！?？;；:：")
+	s = strings.TrimSpace(s)
+	if s == "" || convo.IsGenericGeneratedTitle(s) {
+		return ""
 	}
-	t = strings.TrimRightFunc(t, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
-	})
-	t = strings.TrimSpace(t)
-	if t == "" {
-		return true
-	}
-	if trivialAgyPrompts[strings.ToLower(t)] {
-		return true
-	}
-	// Pure digits/symbols (e.g. selecting option "1" or "2") are not topic titles.
-	hasLetter := false
-	for _, r := range t {
-		if unicode.IsLetter(r) {
-			hasLetter = true
-			break
-		}
-	}
-	return !hasLetter
+	return s
 }
 
 // meaningfulAgyPrompts returns up to the last 3 non-trivial cleaned prompts
@@ -372,8 +523,8 @@ func isTrivialAgyPrompt(s string) bool {
 func meaningfulAgyPrompts(recent []string, first string) []string {
 	var all []string
 	for _, r := range recent {
-		c := cleanAgyPrompt(r)
-		if isTrivialAgyPrompt(c) {
+		c := convo.CleanPromptTitle(r)
+		if c == "" || convo.IsGenericGeneratedTitle(c) {
 			continue
 		}
 		if len(all) > 0 && all[len(all)-1] == c {
@@ -385,7 +536,7 @@ func meaningfulAgyPrompts(recent []string, first string) []string {
 		all = all[len(all)-3:]
 	}
 	if len(all) == 0 {
-		if c := cleanAgyPrompt(first); c != "" && !isTrivialAgyPrompt(c) {
+		if c := convo.CleanPromptTitle(first); c != "" && !convo.IsGenericGeneratedTitle(c) {
 			all = append(all, c)
 		}
 	}
@@ -401,37 +552,58 @@ func clipAgyRunes(s string, maxR int) string {
 	return strings.TrimSpace(string(r[:maxR-1])) + "…"
 }
 
-// agyFallbackTitle picks a readable subtitle without an LLM: the latest
-// meaningful user prompt first, then AGY's native summary title, then preview/first.
+// agyFallbackTitle picks a stable, readable subtitle without an LLM:
+//  1. Native SummaryTitle (cleaned, if non-empty and not generic)
+//  2. First substantive prompt (via convo.CleanPromptTitle)
+//  3. Recent substantive prompts (walking backwards via convo.CleanPromptTitle)
+//  4. Preview
+//
+// Terse follow-ups ("做吧", "继续", "可以") never overwrite SummaryTitle or First.
 func agyFallbackTitle(info agyPaneTitleInfo) string {
-	if prompts := meaningfulAgyPrompts(info.Recent, info.First); len(prompts) > 0 {
-		return clipAgyRunes(prompts[len(prompts)-1], agyTitleRunes)
+	if st := cleanAgySummaryTitle(info.SummaryTitle); st != "" {
+		return clipAgyRunes(st, agyTitleRunes)
 	}
-	for _, cand := range []string{info.SummaryTitle, info.Preview, info.First} {
-		if c := cleanAgyPrompt(cand); c != "" {
+	if first := convo.CleanPromptTitle(info.First); first != "" && !convo.IsGenericGeneratedTitle(first) {
+		return clipAgyRunes(first, agyTitleRunes)
+	}
+	for i := len(info.Recent) - 1; i >= 0; i-- {
+		if c := convo.CleanPromptTitle(info.Recent[i]); c != "" && !convo.IsGenericGeneratedTitle(c) {
 			return clipAgyRunes(c, agyTitleRunes)
 		}
+	}
+	if pv := convo.CleanPromptTitle(info.Preview); pv != "" && !convo.IsGenericGeneratedTitle(pv) {
+		return clipAgyRunes(pv, agyTitleRunes)
 	}
 	return ""
 }
 
-// agyTitleDigest uniquely identifies the topic inputs of an AGY conversation.
-// Trivial replies ("继续"/"确认"/"可以") do not alter the digest, preventing
-// redundant LLM calls and keeping the cached title stable.
+// agyTitleDigest uniquely identifies the stable topic inputs of an AGY
+// conversation. When SummaryTitle is non-empty, the digest is keyed on
+// SID + SummaryTitle so follow-up messages do not churn LLM re-titling;
+// otherwise it keys on SID + First substantive prompt (falling back to the
+// latest substantive prompt or Preview only when First is empty).
 func agyTitleDigest(info agyPaneTitleInfo) string {
-	prompts := meaningfulAgyPrompts(info.Recent, info.First)
 	var b strings.Builder
 	b.WriteString(info.SID)
-	b.WriteByte('\x00')
-	b.WriteString(cleanAgyPrompt(info.SummaryTitle))
-	for _, p := range prompts {
-		b.WriteByte('\x00')
-		b.WriteString(clipAgyRunes(p, 240))
+	if st := cleanAgySummaryTitle(info.SummaryTitle); st != "" {
+		b.WriteString("\x00summary\x00")
+		b.WriteString(clipAgyRunes(st, 240))
+		return translateHash(b.String())
 	}
-	if len(prompts) == 0 {
-		b.WriteByte('\x00')
-		b.WriteString(cleanAgyPrompt(info.Preview))
+	if first := convo.CleanPromptTitle(info.First); first != "" && !convo.IsGenericGeneratedTitle(first) {
+		b.WriteString("\x00first\x00")
+		b.WriteString(clipAgyRunes(first, 240))
+		return translateHash(b.String())
 	}
+	for i := len(info.Recent) - 1; i >= 0; i-- {
+		if c := convo.CleanPromptTitle(info.Recent[i]); c != "" && !convo.IsGenericGeneratedTitle(c) {
+			b.WriteString("\x00recent\x00")
+			b.WriteString(clipAgyRunes(c, 240))
+			return translateHash(b.String())
+		}
+	}
+	b.WriteString("\x00preview\x00")
+	b.WriteString(clipAgyRunes(convo.CleanPromptTitle(info.Preview), 240))
 	return translateHash(b.String())
 }
 
@@ -481,7 +653,7 @@ func cleanAgyLLMTitle(raw string) string {
 		s = strings.Trim(s, "\"'“”‘’`《》「」【】")
 		s = strings.TrimRight(s, "。.,!！?？;；:：")
 		s = strings.Join(strings.Fields(s), " ")
-		if s != "" {
+		if s != "" && !convo.IsGenericGeneratedTitle(s) && !convo.IsFollowUpPrompt(s) {
 			return clipAgyRunes(s, agyTitleRunes)
 		}
 	}
@@ -492,26 +664,27 @@ func cleanAgyLLMTitle(raw string) string {
 // bare panes' herdrAgent.ThreadTitle with a concise cached title and all AGY
 // panes' herdrAgent.Model with the latest model from their transcript.
 type agyTitler struct {
-	mu        sync.Mutex
-	want      map[string]bool
-	wantModel map[string]bool   // all live AGY panes (including custom-titled) for model hover
-	found     map[string]string // pane -> resolved subtitle
-	models    map[string]string // pane -> latest model id
-	paneSID   map[string]string // pane -> last seen conversation UUID
-	digest    map[string]string // pane -> last resolved topic digest
-	inFlight  map[string]bool   // pane -> async LLM summarization running for digest
-	failAt    map[string]time.Time
-	soon      bool
-	nudged    bool
-	retryWait time.Duration
-	wake      chan struct{}
-	poke      func()
-	scan      func(ctx context.Context) (map[string]agyPaneTitleInfo, error)
-	resolve   func(ctx context.Context, pane string, info agyPaneTitleInfo) (title string, needLLM bool)
-	genLLM    func(ctx context.Context, pane string, info agyPaneTitleInfo) (string, error)
-	seedBySID func(ctx context.Context, sids []string) map[string]string
-	saveBySID func(ctx context.Context, sid, title string)
-	every     time.Duration
+	mu         sync.Mutex
+	want       map[string]bool
+	wantModel  map[string]bool   // all live AGY panes (including custom-titled) for model hover
+	found      map[string]string // pane -> resolved subtitle
+	models     map[string]string // pane -> latest model id
+	paneSID    map[string]string // pane -> last seen conversation UUID
+	digest     map[string]string // pane -> last resolved topic digest
+	pendingLLM map[string]bool   // pane -> last resolve requested LLM generation
+	inFlight   map[string]bool   // pane -> async LLM summarization running for digest
+	failAt     map[string]time.Time
+	soon       bool
+	nudged     bool
+	retryWait  time.Duration
+	wake       chan struct{}
+	poke       func()
+	scan       func(ctx context.Context) (map[string]agyPaneTitleInfo, error)
+	resolve    func(ctx context.Context, pane string, info agyPaneTitleInfo) (title string, needLLM bool)
+	genLLM     func(ctx context.Context, pane string, info agyPaneTitleInfo) (string, error)
+	seedBySID  func(ctx context.Context, sids []string) map[string]string
+	saveBySID  func(ctx context.Context, sid, title string)
+	every      time.Duration
 }
 
 func newAgyTitler(
@@ -520,19 +693,20 @@ func newAgyTitler(
 	genLLM func(context.Context, string, agyPaneTitleInfo) (string, error),
 ) *agyTitler {
 	return &agyTitler{
-		want:      map[string]bool{},
-		wantModel: map[string]bool{},
-		found:     map[string]string{},
-		models:    map[string]string{},
-		paneSID:   map[string]string{},
-		digest:    map[string]string{},
-		inFlight:  map[string]bool{},
-		failAt:    map[string]time.Time{},
-		wake:      make(chan struct{}, 1),
-		scan:      scan,
-		resolve:   resolve,
-		genLLM:    genLLM,
-		every:     agyTitleEvery,
+		want:       map[string]bool{},
+		wantModel:  map[string]bool{},
+		found:      map[string]string{},
+		models:     map[string]string{},
+		paneSID:    map[string]string{},
+		digest:     map[string]string{},
+		pendingLLM: map[string]bool{},
+		inFlight:   map[string]bool{},
+		failAt:     map[string]time.Time{},
+		wake:       make(chan struct{}, 1),
+		scan:       scan,
+		resolve:    resolve,
+		genLLM:     genLLM,
+		every:      agyTitleEvery,
 	}
 }
 
@@ -714,6 +888,7 @@ func (a *agyTitler) track(sum *herdrSummary) {
 			delete(a.found, p)
 			delete(a.paneSID, p)
 			delete(a.digest, p)
+			delete(a.pendingLLM, p)
 			delete(a.inFlight, p)
 		}
 	}
@@ -904,6 +1079,7 @@ func (a *agyTitler) run(ctx context.Context) {
 					delete(a.found, p)
 					delete(a.paneSID, p)
 					delete(a.digest, p)
+					delete(a.pendingLLM, p)
 					changed = true
 				}
 				a.mu.Unlock()
@@ -914,13 +1090,15 @@ func (a *agyTitler) run(ctx context.Context) {
 			prevDig := a.digest[p]
 			prevSID := a.paneSID[p]
 			prevTitle := a.found[p]
+			needLLMPrev := a.pendingLLM[p]
 			running := a.inFlight[p]
 			failedRecently := !a.failAt[dig].IsZero() && now.Sub(a.failAt[dig]) < agyTitleFailBackoff
 			a.mu.Unlock()
 
-			// Skip re-resolving if topic digest didn't change and we already have a title
-			// (unless an earlier LLM attempt wasn't cached and backoff expired).
-			if prevDig == dig && prevTitle != "" && (running || failedRecently) {
+			// Steady-state skip: when digest is unchanged and we already have a
+			// resolved title without pending LLM work (or LLM is running/backed off),
+			// skip re-resolving.
+			if prevDig == dig && prevTitle != "" && (!needLLMPrev || running || failedRecently) {
 				continue
 			}
 
@@ -950,6 +1128,7 @@ func (a *agyTitler) run(ctx context.Context) {
 				}
 				a.paneSID[p] = info.SID
 				a.digest[p] = dig
+				delete(a.pendingLLM, p)
 			} else {
 				// Cache miss with LLM enabled: keep existing title for the same
 				// conversation while regenerating to avoid flickering, or show
@@ -960,6 +1139,7 @@ func (a *agyTitler) run(ctx context.Context) {
 					saveSID, saveTitle = info.SID, title
 				}
 				a.paneSID[p] = info.SID
+				a.pendingLLM[p] = true
 				if !a.inFlight[p] && !failedRecently && a.genLLM != nil {
 					a.inFlight[p] = true
 					jobs = append(jobs, llmJob{pane: p, digest: dig, info: info})
@@ -1000,6 +1180,7 @@ func (a *agyTitler) run(ctx context.Context) {
 						updated = true
 					}
 					a.digest[j.pane] = j.digest
+					delete(a.pendingLLM, j.pane)
 				}
 				a.mu.Unlock()
 				if err == nil && title != "" && saveFn != nil {

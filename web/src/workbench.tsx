@@ -6,7 +6,7 @@ import { joinClause, t } from './i18n'
 import { navigate, usePath } from './router'
 import { AppLink } from './components/AppLink'
 import { isPlainPrimaryClick } from './linkPolicy'
-import { countedAgents, rowTitle, useWaitingCount } from './terminal/agents'
+import { countedAgents, hasSameWsParent, latestSessions, listAgents, rowTitle, useWaitingCount } from './terminal/agents'
 import { buildAgentAddress } from './terminal/sessionName'
 import { dedupeRowSubtitle } from './terminal/tmuxRow'
 import { AgentIcon } from './terminal/agentIcons'
@@ -358,8 +358,9 @@ export function StatusBar({ children }: { children?: ReactNode }) {
   }, [])
   const items = (): MenuItem[] => {
     const { waiting, working } = countedAgents()
+    const allLiveRows = latestSessions() ? listAgents(latestSessions()!).rows : [...waiting, ...working]
     const item = (r: (typeof waiting)[number], i: number, first: boolean): MenuItem => {
-      const title = rowTitle(r)
+      const title = rowTitle(r, { sameWsParent: hasSameWsParent(r, allLiveRows) })
       const host = dedupeRowSubtitle(title, [r.s.host_name])
       return {
         label: host ? `${title} · ${host}` : title,

@@ -2021,6 +2021,15 @@ func (tr *tmuxSessionTracker) applyScanFull(
 							cwd = pane.CurrentPath
 						}
 						thread, bare := codexTitleParts(prev.agent, prev.lastTitle, cwd)
+						if isAgyAgent(prev.agent) {
+							agThread, agBare := agyTitleParts(prev.agent, prev.lastTitle, cwd)
+							if agThread != "" && thread == "" {
+								thread = agThread
+							}
+							if agBare {
+								bare = true
+							}
+						}
 						var wt *agentWorktree
 						if lookupWorktree != nil && cwd != "" {
 							wt = lookupWorktree(cwd)
@@ -2425,8 +2434,14 @@ func (tr *tmuxSessionTracker) applyScanFull(
 		if isCodexAgent(proc.agent) && thread == "" && codexTitleWaits(pane.PaneTitle) {
 			bare = true
 		}
-		if !bare && agyTitleBare(proc.agent, pane.PaneTitle, cwd) {
-			bare = true
+		if isAgyAgent(proc.agent) {
+			agThread, agBare := agyTitleParts(proc.agent, pane.PaneTitle, cwd)
+			if agThread != "" && thread == "" {
+				thread = agThread
+			}
+			if agBare {
+				bare = true
+			}
 		}
 		if isTmuxDefaultHostTitle(pane.PaneTitle, pane.HostShort) {
 			thread, bare = "", true
@@ -2628,6 +2643,15 @@ func (tr *tmuxSessionTracker) applyScanFull(
 			ws.Status = higherAgentStatus(ws.Status, ex.status)
 			pIdx := ex.paneIdx
 			thread, bare := codexTitleParts(ex.agent, ex.title, ex.cwd)
+			if isAgyAgent(ex.agent) {
+				agThread, agBare := agyTitleParts(ex.agent, ex.title, ex.cwd)
+				if agThread != "" && thread == "" {
+					thread = agThread
+				}
+				if agBare {
+					bare = true
+				}
+			}
 			var wt *agentWorktree
 			if lookupWorktree != nil && ex.cwd != "" {
 				wt = lookupWorktree(ex.cwd)

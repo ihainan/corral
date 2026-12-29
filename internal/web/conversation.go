@@ -5542,7 +5542,7 @@ func (st *convoState) resetForLogRewrite() {
 // seekTailForLargeLog positions a freshly opened or rewritten large log
 // (> convoTail) at size-convoTail so reads only transfer the latest tail
 // window instead of replaying tens of megabytes from byte 0.
-func (st *convoState) seekTailForLargeLog(c *sftplite.Client, sess *term.Session, size int64) {
+func (st *convoState) seekTailForLargeLog(s *Server, c *sftplite.Client, sess *term.Session, size int64) {
 	if size <= convoTail {
 		return
 	}
@@ -5554,14 +5554,43 @@ func (st *convoState) seekTailForLargeLog(c *sftplite.Client, sess *term.Session
 	if st.agent == "claude" && !st.sub {
 		st.lookEarlierTitle(sess, st.offset+convoTitleSlack)
 	} else if ag, ok := st.parser.(*convo.Agy); ok && !st.sub {
-		if head, herr := c.ReadRange(st.log, 0, 16<<10); herr == nil {
+		seeded := ""
+		if s != nil && sess != nil {
+			if st.pane != "" {
+				if t := strings.TrimSpace(s.herdrSocks.agyTitleOf(sess.ID, st.pane)); t != "" && !convo.IsGenericGeneratedTitle(t) {
+					seeded = t
+				}
+			}
+			if seeded == "" && st.sid != "" && sess.OwnerID > 0 && s.store != nil {
+				sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
+				if cached, cerr := s.store.CachedThoughtTranslations(sctx, sess.OwnerID, "_", []string{"agy-sid:" + strings.ToLower(st.sid)}); cerr == nil {
+					if t := strings.TrimSpace(cached["agy-sid:"+strings.ToLower(st.sid)]); t != "" && !convo.IsGenericGeneratedTitle(t) {
+						seeded = t
+					}
+				}
+				scancel()
+			}
+		}
+		if head, herr := c.ReadRange(st.log, 0, 256<<10); herr == nil {
 			st.updateAgyHead(head)
-			tmp := convo.NewAgy()
+			if seeded != "" {
+				ag.SetTitle(seeded)
+			} else {
+				tmp := convo.NewAgy()
+				tmp.Feed(head)
+				ag.SetTitle(tmp.Title())
+			}
+		} else if seeded != "" {
+			ag.SetTitle(seeded)
+		}
+	} else if cx, ok := st.parser.(*convo.Codex); ok && !st.sub {
+		if head, herr := c.ReadRange(st.log, 0, 256<<10); herr == nil {
+			tmp := convo.NewCodex()
 			tmp.Feed(head)
-			ag.SetTitle(tmp.Title())
+			cx.SetTitle(tmp.Title())
 		}
 	} else if pi, ok := st.parser.(*convo.Pi); ok && !st.sub {
-		if head, herr := c.ReadRange(st.log, 0, 128<<10); herr == nil {
+		if head, herr := c.ReadRange(st.log, 0, 256<<10); herr == nil {
 			tmp := convo.NewPi()
 			tmp.Feed(head)
 			pi.SetTitle(tmp.Title())
@@ -5691,7 +5720,7 @@ func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session,
 			// (A Codex's read from its start: what it goes on from, if
 			// anything — told by readOlder, asked for as anything before.)
 			st.older = codexChains(st)
-			st.seekTailForLargeLog(c, sess, size)
+			st.seekTailForLargeLog(s, c, sess, size)
 		}
 		n := min(size-st.offset, limit)
 		var data []byte
@@ -5725,7 +5754,7 @@ func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session,
 			if mismatch {
 				st.resetForLogRewrite()
 				limit = convoTail
-				st.seekTailForLargeLog(c, sess, size)
+				st.seekTailForLargeLog(s, c, sess, size)
 				n = min(size-st.offset, limit)
 				data, err = c.ReadRange(st.log, st.offset, int(n))
 				if err != nil {
@@ -5930,30 +5959,54 @@ func convoCustomTitle(sess *term.Session, log, sid string, upto int64) []byte {
 	return customTitleLine(out, sid)
 }
 
-// customTitleLine: the row, if it is one (a row of its own, not the words
-// inside another's), of that session.
+// customTitleLine: picks the winning title row for session sid from grep/awk
+// output — the last "custom-title" row wins, else the last "ai-title" row.
 func customTitleLine(out []byte, sid string) []byte {
-	var r struct {
-		Type        string `json:"type"`
-		CustomTitle string `json:"customTitle"`
-		SessionID   string `json:"sessionId"`
+	var lastCustom, lastAI []byte
+	for _, rawLine := range bytes.Split(out, []byte{'\n'}) {
+		rawLine = bytes.TrimSpace(rawLine)
+		if len(rawLine) == 0 {
+			continue
+		}
+		var r struct {
+			Type        string `json:"type"`
+			CustomTitle string `json:"customTitle"`
+			AITitle     string `json:"aiTitle"`
+			SessionID   string `json:"sessionId"`
+		}
+		if json.Unmarshal(rawLine, &r) != nil || (r.SessionID != "" && r.SessionID != sid) {
+			continue
+		}
+		switch r.Type {
+		case "custom-title":
+			if line, err := json.Marshal(map[string]string{"type": r.Type, "customTitle": r.CustomTitle}); err == nil {
+				lastCustom = append(line, '\n')
+			}
+		case "ai-title":
+			if strings.TrimSpace(r.AITitle) != "" {
+				if line, err := json.Marshal(map[string]string{"type": r.Type, "aiTitle": r.AITitle}); err == nil {
+					lastAI = append(line, '\n')
+				}
+			}
+		}
 	}
-	if json.Unmarshal(bytes.TrimSpace(out), &r) != nil || r.Type != "custom-title" || (r.SessionID != "" && r.SessionID != sid) {
-		return nil
+	if len(lastCustom) > 0 {
+		return lastCustom
 	}
-	line, err := json.Marshal(map[string]string{"type": r.Type, "customTitle": r.CustomTitle})
-	if err != nil {
-		return nil
-	}
-	return append(line, '\n')
+	return lastAI
 }
 
 // convoTitleCommand: fixed, its first upto bytes only, the log's path (one locateConvo found, under
 // .claude/projects/) and the session id (validated) its arguments. Rows
 // Claude Code writes for a name begin so; a tool's input that holds the
 // words does not. Of this session's only (a log may hold another's).
+// Matches both "custom-title" and "ai-title" so >4 MiB Claude logs don't lose
+// their ai-title, preferring the last custom-title over the last ai-title.
 func convoTitleCommand(log, sid string, upto int64) string {
-	return "head -c " + strconv.FormatInt(max(upto, 0), 10) + " " + sshx.QuoteShell(log) + " 2>/dev/null | LC_ALL=C grep -a '^{\"type\":\"custom-title\"' | grep -F " + sshx.QuoteShell(`"sessionId":"`+sid+`"`) + " | tail -n 1 | head -c 65536"
+	return "head -c " + strconv.FormatInt(max(upto, 0), 10) + " " + sshx.QuoteShell(log) +
+		` 2>/dev/null | LC_ALL=C grep -a -E '^\{"type":"(custom-title|ai-title)"' | grep -F ` +
+		sshx.QuoteShell(`"sessionId":"`+sid+`"`) +
+		` | awk '/^\{"type":"custom-title"/{c=$0} /^\{"type":"ai-title"/{a=$0} END{if(c!="") print c; else if(a!="") print a}' | head -c 65536`
 }
 
 // readOlder reads in the part of the log before what was read: up to
@@ -6027,7 +6080,7 @@ func (s *Server) readOlderCtx(parentCtx context.Context, sess *term.Session, st 
 					return errLogChanged
 				}
 				fsize := fi.Size()
-				st.seekTailForLargeLog(c, sess, fsize)
+				st.seekTailForLargeLog(s, c, sess, fsize)
 				rn := min(fsize-st.offset, int64(convoTail))
 				rdata, rerr2 := c.ReadRange(log, st.offset, int(rn))
 				if rerr2 != nil {
