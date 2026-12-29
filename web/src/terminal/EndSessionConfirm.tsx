@@ -1,5 +1,4 @@
 import { useState } from 'react'
-import { TriangleAlert } from 'lucide-react'
 import { api, errorText, type SessionInfo } from '../api'
 import { Dialog, useToast } from '../components/ui'
 import { t } from '../i18n'
@@ -59,8 +58,8 @@ export function EndSessionConfirm(props: {
       sub={meta.host || undefined}
       onClose={close}
       busy={busy !== null}
-      icon={<TriangleAlert size={18} />}
-      tone="danger"
+      hideClose
+      compact
     >
       <p className="lead">{t(meta.bodyKey, { host: meta.host, kind: meta.kind, name: meta.name, n: meta.agents ?? 0 })}</p>
       {error && <p className="err" role="alert">{error}</p>}

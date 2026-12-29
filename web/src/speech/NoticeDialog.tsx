@@ -1,4 +1,3 @@
-import { Mic } from 'lucide-react'
 import { Dialog } from '../components/ui'
 import { t } from '../i18n'
 import type { DictationController } from './useDictation'
@@ -14,13 +13,14 @@ export function SpeechNoticeDialog({ dictation }: NoticeDialogProps) {
   return (
     <Dialog
       title={t('speech.noticeTitle')}
-      icon={<Mic size={18} />}
       onClose={dictation.cancelNotice}
       className="speech-notice-dialog"
+      hideClose
+      compact
     >
       <p className="speech-notice-body">{t('speech.noticeBody', { provider })}</p>
       <div className="dialog-actions speech-notice-actions">
-        <button type="button" className="btn btn-ghost speech-notice-btn" onClick={dictation.cancelNotice}>
+        <button type="button" className="btn speech-notice-btn" onClick={dictation.cancelNotice}>
           {t('speech.noticeCancel')}
         </button>
         <button type="button" className="btn btn-primary speech-notice-btn" onClick={dictation.confirmNotice}>

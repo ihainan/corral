@@ -34,11 +34,12 @@
   --danger-fill: #c2352f; --danger-fill-hover: #a92d28; /* (a button filled red: white on it, 4.5:1 and more) */
   --focus: 0 0 0 3px rgba(37, 84, 184, 0.22);
   --shadow-pop: 0 0 0 1px rgba(16, 18, 24, 0.06), 0 8px 24px rgba(16, 18, 24, 0.1);
+  --shadow-dialog: 0 0 0 1px rgba(15, 18, 24, 0.04), 0 4px 12px rgba(15, 18, 24, 0.08), 0 20px 48px rgba(15, 18, 24, 0.14);
   /* In-page alerts float over page content that is often the same white as
      the card, so they get a deeper lift than menus. */
   --alert-surface: #f5f6f8;
   --shadow-alert: 0 0 0 1px rgba(16, 18, 24, 0.10), 0 3px 8px rgba(16, 18, 24, 0.10), 0 16px 40px rgba(16, 18, 24, 0.22);
-  --overlay: rgba(15, 18, 24, 0.32);
+  --overlay: rgba(15, 18, 24, 0.28);
   --wb-hint-bg: #181c24; --wb-hint-fg: #f4f6fa; --wb-hint-border: #2e3440;
   --wb-hint-shadow: 0 4px 14px rgba(15, 18, 24, 0.28), 0 1px 3px rgba(15, 18, 24, 0.18);
   --wb-hint-kbd-bg: #3b68dc; --wb-hint-kbd-fg: #ffffff;
@@ -127,7 +128,7 @@
     --code-inline-bg: rgba(255, 255, 255, 0.07);
     --ok: #5cc28a; --warn: #e0a24a; --folder-ic: #E5A93B; --danger: #f07c73; --danger-soft: rgba(240, 124, 115, 0.12); --danger-fill: #c4423a; --danger-fill-hover: #cf4f47;
     --focus: 0 0 0 3px rgba(74, 120, 236, 0.35);
-    --shadow-pop: 0 0 0 1px #2c313a, 0 12px 32px rgba(0, 0, 0, 0.55); --alert-surface: #1d2027; --shadow-alert: 0 0 0 1px #3a404b, 0 3px 8px rgba(0, 0, 0, 0.4), 0 16px 40px rgba(0, 0, 0, 0.7); --overlay: rgba(0, 0, 0, 0.6);
+    --shadow-pop: 0 0 0 1px #2c313a, 0 12px 32px rgba(0, 0, 0, 0.55); --shadow-dialog: 0 0 0 1px rgba(255, 255, 255, 0.04), 0 16px 48px rgba(0, 0, 0, 0.62); --alert-surface: #1d2027; --shadow-alert: 0 0 0 1px #3a404b, 0 3px 8px rgba(0, 0, 0, 0.4), 0 16px 40px rgba(0, 0, 0, 0.7); --overlay: rgba(0, 0, 0, 0.6);
     --wb-hint-bg: #262b36; --wb-hint-fg: #f4f6fa; --wb-hint-border: #4d5566;
     --wb-hint-shadow: 0 6px 20px rgba(0, 0, 0, 0.65), 0 1px 4px rgba(0, 0, 0, 0.45);
     --wb-hint-kbd-bg: #3b68dc; --wb-hint-kbd-fg: #ffffff;
@@ -143,7 +144,7 @@
   --code-inline-bg: rgba(255, 255, 255, 0.07);
   --ok: #5cc28a; --warn: #e0a24a; --folder-ic: #E5A93B; --danger: #f07c73; --danger-soft: rgba(240, 124, 115, 0.12); --danger-fill: #c4423a; --danger-fill-hover: #cf4f47;
   --focus: 0 0 0 3px rgba(74, 120, 236, 0.35);
-  --shadow-pop: 0 0 0 1px #2c313a, 0 12px 32px rgba(0, 0, 0, 0.55); --alert-surface: #1d2027; --shadow-alert: 0 0 0 1px #3a404b, 0 3px 8px rgba(0, 0, 0, 0.4), 0 16px 40px rgba(0, 0, 0, 0.7); --overlay: rgba(0, 0, 0, 0.6);
+  --shadow-pop: 0 0 0 1px #2c313a, 0 12px 32px rgba(0, 0, 0, 0.55); --shadow-dialog: 0 0 0 1px rgba(255, 255, 255, 0.04), 0 16px 48px rgba(0, 0, 0, 0.62); --alert-surface: #1d2027; --shadow-alert: 0 0 0 1px #3a404b, 0 3px 8px rgba(0, 0, 0, 0.4), 0 16px 40px rgba(0, 0, 0, 0.7); --overlay: rgba(0, 0, 0, 0.6);
   --wb-hint-bg: #262b36; --wb-hint-fg: #f4f6fa; --wb-hint-border: #4d5566;
   --wb-hint-shadow: 0 6px 20px rgba(0, 0, 0, 0.65), 0 1px 4px rgba(0, 0, 0, 0.45);
   --wb-hint-kbd-bg: #3b68dc; --wb-hint-kbd-fg: #ffffff;
@@ -1286,27 +1287,32 @@ a.setting:hover { text-decoration: none; background: var(--bg-hover); }
 html.modal-open { overflow: hidden; overscroll-behavior: none; }
 .overlay { position: fixed; inset: 0; z-index: 100; background: var(--overlay); display: grid; place-items: center; padding: 16px; animation: fade 0.12s var(--ease); cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; overscroll-behavior: contain; }
 .dialog {
-  width: 100%; max-width: 440px; max-height: calc(100dvh - 32px); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain;
-  background: var(--surface); border-radius: var(--r-lg); box-shadow: var(--shadow-pop); padding: 20px;
-  display: flex; flex-direction: column; gap: 16px; cursor: default;
+  width: 100%; max-width: 420px; max-height: calc(100dvh - 32px); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow-dialog); padding: 16px 20px;
+  display: flex; flex-direction: column; gap: 12px; cursor: default; animation: pop 0.14s var(--ease);
 }
-.dialog h2 { font-size: var(--fs-title); line-height: var(--lh-title); font-weight: 600; overflow-wrap: anywhere; }
-.dialog .lead { overflow-wrap: anywhere; }
+:where(:root[data-theme='dark'], html.term-dark .overlay) .dialog { border-color: var(--line-strong); }
+@media (prefers-color-scheme: dark) {
+  :where(:root:not([data-theme='light'])) .dialog { border-color: var(--line-strong); }
+}
+.dialog h2 { font-size: var(--fs-h3); line-height: var(--lh-h3); font-weight: 600; overflow-wrap: anywhere; }
+.dialog .lead { font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--fg-2); overflow-wrap: anywhere; }
 .dialog-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
-/* A dialog's head (Dialog in ui.tsx, 11-14): what it is for on a tinted
-   square, the title and a line under it; its close in the corner. */
+/* A dialog's head (Dialog in ui.tsx): crisp inline icon, unified title,
+   muted sub line, and a compact corner close when shown. */
 .dialog { position: relative; }
-.dialog > .dialog-x { position: absolute; top: 20px; right: 12px; z-index: 1; color: var(--fg-3); } /* (its middle on the head's: 20 + 36 / 2) */
+.dialog > .dialog-x { position: absolute; top: 12px; right: 12px; z-index: 1; color: var(--fg-3); }
 .dialog > .dialog-x:hover { color: var(--fg); }
 .dialog > .dialog-x + h2, .dialog > .dialog-x + .dialog-head { padding-right: 32px; }
 @media (pointer: coarse), (any-pointer: coarse) { .dialog > .dialog-x { top: 16px; right: 8px; } .dialog > .dialog-x + h2, .dialog > .dialog-x + .dialog-head { padding-right: 40px; } }
-.dialog-head { display: flex; align-items: center; gap: 12px; }
-.dialog-icon { flex: none; width: 36px; height: 36px; display: grid; place-items: center; border-radius: var(--r); background: var(--accent-soft); color: var(--accent-text); }
-.dialog-icon.is-danger { background: var(--danger-soft); color: var(--danger); }
-.dialog-icon.is-warn { background: color-mix(in srgb, var(--warn) 14%, var(--surface)); color: var(--warn); }
+.dialog-head { display: flex; align-items: flex-start; gap: 8px; }
+.dialog-icon { flex: none; width: 16px; height: var(--lh-h3); display: inline-flex; align-items: center; justify-content: center; border-radius: 0; background: none; color: var(--fg-3); }
+.dialog-icon > svg { width: 16px; height: 16px; }
+.dialog-icon.is-danger { background: none; color: var(--danger); }
+.dialog-icon.is-warn { background: none; color: var(--warn); }
 .dialog-head-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.dialog .dialog-head h2 { font-size: var(--fs-head); line-height: var(--lh-head); min-width: 0; overflow-wrap: anywhere; }
-.dialog-sub { font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--fg-2); overflow-wrap: anywhere; }
+.dialog .dialog-head h2 { font-size: var(--fs-h3); line-height: var(--lh-h3); min-width: 0; overflow-wrap: anywhere; }
+.dialog-sub { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); overflow-wrap: anywhere; }
 /* Its buttons set off by a rule from edge to edge and pinned to the dialog's
    bottom while scrolling (e.g. at 200% zoom on short viewports). The dialog
    hands its own bottom padding over to the sticky footer rather than pulling
@@ -1325,14 +1331,49 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
   flex-shrink: 0;
   margin-inline: -20px;
   margin-bottom: 0;
-  padding: 16px 20px 20px;
+  padding: 12px 20px 16px;
   background: var(--surface);
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--line-subtle);
 }
-/* What cannot be undone, asked in a dialog: its button filled red. */
-.dialog .btn-danger { background: var(--danger-fill); border-color: var(--danger-fill); color: var(--accent-fg); }
-.dialog .btn-danger:hover { background: var(--danger-fill-hover); border-color: var(--danger-fill-hover); }
-.dialog .btn-danger:disabled, .dialog .btn-danger:disabled:hover { background: var(--bg-subtle); border-color: var(--line); color: var(--fg-3); }
+@media (min-width: 520.02px) {
+  .dialog.is-confirm { max-width: 360px; gap: 6px; }
+}
+.dialog.is-confirm:not(.dlg):not(.files-dialog) > .dialog-actions:last-child,
+.dialog.is-confirm:not(.dlg):not(.files-dialog) > form:last-child > .dialog-actions:last-child {
+  border-top-color: transparent;
+  padding: 10px 20px 16px;
+}
+@media (pointer: fine) {
+  .dialog > .dialog-x, .dlg-close { width: 28px; height: 28px; border-radius: var(--r-sm); }
+  .dialog :where(.btn:not(.new-agent-kinds button):not(.key-file-btn):not(.scheme-btn)) { height: 28px; padding: 0 12px; border-radius: var(--r-sm); font-size: var(--fs-sub); line-height: var(--lh-sub); }
+  .dialog.is-confirm .dialog-actions > .btn { min-width: 68px; }
+  .dialog :where(.input:not(textarea), .select) { height: 30px; border-radius: var(--r-sm); font-size: var(--fs-sub); line-height: var(--lh-sub); }
+}
+/* What cannot be undone, asked in a dialog: its button filled red with desktop bevel. */
+.dialog .btn-danger {
+  background-color: var(--danger-fill);
+  background-image: linear-gradient(180deg, color-mix(in srgb, #ffffff 8%, var(--danger-fill)), var(--danger-fill));
+  border-color: color-mix(in srgb, #000000 16%, var(--danger-fill));
+  color: var(--accent-fg);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 1px 2px rgba(15, 23, 42, 0.1);
+}
+.dialog .btn-danger:hover:not(:disabled) {
+  background-color: var(--danger-fill-hover);
+  background-image: linear-gradient(180deg, color-mix(in srgb, #ffffff 8%, var(--danger-fill-hover)), var(--danger-fill-hover));
+  border-color: color-mix(in srgb, #000000 20%, var(--danger-fill-hover));
+}
+.dialog .btn-danger:active:not(:disabled) {
+  background-color: var(--danger-fill-hover);
+  background-image: none;
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.2);
+}
+.dialog .btn-danger:disabled, .dialog .btn-danger:disabled:hover {
+  background-color: var(--bg-subtle);
+  background-image: none;
+  border-color: var(--line);
+  color: var(--fg-3);
+  box-shadow: none;
+}
 .rewind-files { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: var(--r); background: var(--bg-subtle); border: 1px solid var(--line); }
 .rewind-files-label { font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--fg-2); }
 .rewind-files-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
@@ -1340,7 +1381,7 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
 .rewind-file.is-more { font-family: inherit; color: var(--fg-3); background: transparent; border-color: transparent; padding: 2px 4px; }
 @media (max-width: 520px) {
   .overlay.sheet-mode { place-items: end stretch; padding: 0; }
-  .overlay.sheet-mode > .dialog { width: 100%; max-width: none; border-radius: var(--r-xl) var(--r-xl) 0 0; padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px)); animation: rise 0.2s var(--ease); }
+  .overlay.sheet-mode > .dialog { width: 100%; max-width: none; border-left: 0; border-right: 0; border-bottom: 0; border-radius: var(--r-xl) var(--r-xl) 0 0; padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px)); animation: rise 0.2s var(--ease); }
   .overlay.sheet-mode > .dialog:not(.dlg):not(.files-dialog):has(> .dialog-actions:last-child),
   .overlay.sheet-mode > .dialog:not(.dlg):not(.files-dialog):has(> form:last-child > .dialog-actions:last-child) {
     padding-bottom: 0;
@@ -1368,13 +1409,14 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
    under it, its actions as icons, the close — then the thing, edge to edge
    or inset, then (if any) a row of buttons. Every one of them the same. */
 .dialog.dlg { padding: 0; gap: 0; overflow: hidden; }
-.dlg-head { flex: none; display: flex; align-items: center; gap: 12px; padding: 14px 12px 12px 20px; }
+.dlg-head { flex: none; display: flex; align-items: center; gap: 8px; padding: 12px 12px 10px 20px; border-bottom: 1px solid var(--line-subtle); }
 .dlg-icon { flex: none; display: flex; align-items: center; color: var(--fg-3); }
+.dlg-icon > svg { width: 16px; height: 16px; }
 /* (Multi-line head with sub or eyebrow: sit on the title's own line, centred within its line-height.) */
 .dlg-head:has(.dlg-sub, .dlg-eyebrow) > .dlg-icon:not(.is-tile) { align-self: flex-start; height: var(--lh-h3); }
 .dlg-head:has(.dlg-eyebrow) > .dlg-icon:not(.is-tile) { margin-top: calc(var(--lh-note) + 2px); }
 .dlg-head-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.dlg-icon.is-tile { width: 36px; height: 36px; align-self: center; align-items: center; justify-content: center; margin-top: 0; border-radius: var(--r); background: var(--accent-soft); color: var(--accent-text); }
+.dlg-icon.is-tile { width: auto; height: var(--lh-h3); align-self: flex-start; align-items: center; justify-content: center; margin-top: 0; border-radius: 0; background: none; color: var(--fg-3); }
 .dlg-eyebrow { font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--fg-3); }
 /* (A file's name: one line, cut at its end — whole on hover and in the line under it.) */
 /* (A sentence for a name — a command's purpose: two lines at most, the whole in the body.) */
@@ -1384,8 +1426,8 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
 .dlg-sub { display: block; min-width: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .dlg-tools { flex: none; display: flex; align-items: center; gap: 2px; }
 .dlg-close { flex: none; }
-.dlg-body { min-height: 0; overflow: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 16px; padding: 4px 20px 20px; }
-.dlg-foot { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding: 12px 20px 16px; border-top: 1px solid var(--line); }
+.dlg-body { min-height: 0; overflow: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 12px; padding: 12px 20px 16px; }
+.dlg-foot { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 20px 14px; border-top: 1px solid var(--line-subtle); }
 @media (max-width: 520px) {
   .sheet-mode .dialog.dlg { padding-bottom: env(safe-area-inset-bottom, 0px); }
   :where(html.kb-open) .sheet-mode .dialog.dlg { padding-bottom: 0; }
@@ -3484,17 +3526,21 @@ details.adv > .form { margin-top: 16px; }
   animation: fade 0.12s var(--ease); overscroll-behavior: contain;
 }
 .alert-box {
-  width: min(300px, calc(100vw - 32px)); max-height: calc(var(--vv-h, 100dvh) - env(safe-area-inset-top, 0px) - 32px);
-  background: var(--surface); color: var(--fg); border-radius: var(--r-lg);
-  box-shadow: var(--shadow-pop); display: flex; flex-direction: column; overflow: hidden;
+  width: min(340px, calc(100vw - 32px)); max-height: calc(var(--vv-h, 100dvh) - env(safe-area-inset-top, 0px) - 32px);
+  background: var(--surface); color: var(--fg); border: 1px solid var(--line); border-radius: var(--r-lg);
+  box-shadow: var(--shadow-dialog); display: flex; flex-direction: column; overflow: hidden;
   cursor: default;
+}
+:where(:root[data-theme='dark'], html.term-dark .alert-overlay) .alert-box { border-color: var(--line-strong); }
+@media (prefers-color-scheme: dark) {
+  :where(:root:not([data-theme='light'])) .alert-box { border-color: var(--line-strong); }
 }
 .alert-scroll {
   flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
   padding: 20px 16px 4px; display: flex; flex-direction: column; align-items: center; text-align: center;
   gap: 6px;
 }
-.alert-icon { width: 48px; height: 48px; display: block; flex: none; margin-bottom: 4px; }
+.alert-icon { width: 36px; height: 36px; display: block; flex: none; margin-bottom: 4px; }
 .alert-title {
   margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 600;
   color: var(--fg); overflow-wrap: anywhere;
@@ -3518,7 +3564,7 @@ details.adv > .form { margin-top: 16px; }
 }
 .alert-btn {
   flex: 1 1 0; min-width: 0; min-height: 28px; padding: 4px 10px;
-  border: 0; border-radius: var(--r-sm); background: var(--bg-active); color: var(--fg);
+  border: 1px solid var(--line-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--fg);
   font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500;
   cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; text-align: center;
   transition: background-color 0.12s var(--ease), color 0.12s var(--ease);
@@ -3527,10 +3573,10 @@ details.adv > .form { margin-top: 16px; }
 .alert-actions > .alert-btn { flex: 1 1 0; min-width: fit-content; }
 .alert-btn:hover:not(:disabled) { background: var(--bg-hover); }
 .alert-btn:disabled { opacity: 0.5; cursor: default; }
-.alert-btn.is-primary { background: var(--accent); color: var(--accent-fg); }
+.alert-btn.is-primary { background: var(--accent); border-color: color-mix(in srgb, #000000 14%, var(--accent)); color: var(--accent-fg); }
 .alert-btn.is-primary:hover:not(:disabled) { background: var(--accent-hover); }
-.alert-btn.is-danger { color: var(--danger); }
-.alert-btn.is-danger:hover:not(:disabled) { background: var(--danger-soft); }
+.alert-btn.is-danger { background: var(--danger-fill); border-color: color-mix(in srgb, #000000 16%, var(--danger-fill)); color: var(--accent-fg); }
+.alert-btn.is-danger:hover:not(:disabled) { background: var(--danger-fill-hover); }
 @media (pointer: coarse) { .alert-btn { min-height: 40px; padding: 8px 12px; } }
 .alert-checks {
   align-self: stretch; text-align: left; display: flex; flex-direction: column; gap: 8px;
@@ -8457,7 +8503,11 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
     border-color: color-mix(in srgb, #000000 24%, var(--accent));
   }
   .btn-danger:hover:where(:not(:active):not(:disabled)) { background: var(--bg); }
-  .dialog .btn-danger:hover:where(:not(:active):not(:disabled)) { background: var(--danger-fill); border-color: var(--danger-fill); }
+  .dialog .btn-danger:hover:where(:not(:active):not(:disabled)) {
+    background-color: var(--danger-fill);
+    background-image: linear-gradient(180deg, color-mix(in srgb, #ffffff 8%, var(--danger-fill)), var(--danger-fill));
+    border-color: color-mix(in srgb, #000000 16%, var(--danger-fill));
+  }
   .btn-danger-ghost:hover:where(:not(:active):not(:disabled)) { background: var(--bg); border-color: var(--line-strong); }
   .btn-ghost:hover:where(:not(:active):not(:disabled):not([aria-pressed='true']):not(.is-on)) { background: transparent; }
   .link-btn:hover:where(:not(:active)) { text-decoration: none; }

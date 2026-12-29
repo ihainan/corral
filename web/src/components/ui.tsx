@@ -1,6 +1,6 @@
 import { cloneElement, createContext, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Check, ChevronLeft, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Copy, Info, TriangleAlert, X } from 'lucide-react'
+import { Check, ChevronLeft, ChevronRight, CircleAlert, CircleCheck, Copy, Info, X } from 'lucide-react'
 import { errorText } from '../api'
 import { subscribeLang, t } from '../i18n'
 import { isPlainPrimaryClick } from '../linkPolicy'
@@ -378,7 +378,7 @@ function useModalBackdrop() {
   }, [])
 }
 
-export function Dialog(props: { title: string; onClose: () => void; onGuardedClose?: () => void; children: ReactNode; sheet?: boolean; hideTitle?: boolean; wide?: boolean; seeThrough?: boolean; guard?: boolean; busy?: boolean; icon?: ReactNode; tone?: 'danger' | 'warn'; sub?: ReactNode; className?: string; pinFocus?: string; initialFocus?: string; returnFocus?: () => HTMLElement | null; fallbackFocus?: () => HTMLElement | null; dialogProps?: React.HTMLAttributes<HTMLDivElement> }) {
+export function Dialog(props: { title: string; onClose: () => void; onGuardedClose?: () => void; children: ReactNode; sheet?: boolean; hideTitle?: boolean; hideClose?: boolean; compact?: boolean; wide?: boolean; seeThrough?: boolean; guard?: boolean; busy?: boolean; icon?: ReactNode; tone?: 'danger' | 'warn'; sub?: ReactNode; className?: string; pinFocus?: string; initialFocus?: string; returnFocus?: () => HTMLElement | null; fallbackFocus?: () => HTMLElement | null; dialogProps?: React.HTMLAttributes<HTMLDivElement> }) {
   const dismiss = () => {
     if (props.busy) return
     if (props.guard) {
@@ -406,13 +406,15 @@ export function Dialog(props: { title: string; onClose: () => void; onGuardedClo
         dismiss()
       }}
     >
-      <div {...props.dialogProps} className={'dialog' + (props.wide ? ' dialog-wide' : '') + (props.className ? ' ' + props.className : '')} role="dialog" aria-modal="true" aria-label={props.title} ref={ref}>
+      <div {...props.dialogProps} className={'dialog' + (props.wide ? ' dialog-wide' : '') + (props.compact ? ' is-confirm' : '') + (props.className ? ' ' + props.className : '')} role="dialog" aria-modal="true" aria-label={props.title} ref={ref}>
         {props.hideTitle ? null : (
           <>
             {/* (First, so the actions stay the last child; never the one focused on opening — useFocusTrap.) */}
-            <button type="button" className="icon-btn dialog-x" onClick={props.onClose} disabled={props.busy} aria-label={t('common.close')} title={t('common.close')}>
-              <X size={18} />
-            </button>
+            {!props.hideClose && (
+              <button type="button" className="icon-btn dialog-x" onClick={props.onClose} disabled={props.busy} aria-label={t('common.close')} title={t('common.close')}>
+                <X size={15} />
+              </button>
+            )}
             {props.icon || props.sub ? (
               <div className="dialog-head">
                 {props.icon && <span className={'dialog-icon' + (props.tone ? ' is-' + props.tone : '')} aria-hidden="true">{props.icon}</span>}
@@ -534,7 +536,7 @@ function useSheetDrag(ref: React.RefObject<HTMLDivElement | null>, on: boolean, 
 export function DialogHead(props: { title: ReactNode; titleText?: string; oneLine?: boolean; clamp?: boolean; eyebrow?: ReactNode; sub?: ReactNode; subText?: string; icon?: ReactNode; tile?: boolean; tools?: ReactNode; onClose: () => void }) {
   return (
     <div className="dlg-head">
-      {props.icon && <span className={'dlg-icon' + (props.tile ? ' is-tile' : '')} aria-hidden="true">{props.icon}</span>}
+      {props.icon && <span className="dlg-icon" aria-hidden="true">{props.icon}</span>}
       <div className="dlg-head-text">
         {props.eyebrow && <span className="dlg-eyebrow">{props.eyebrow}</span>}
         <h2 className={'dlg-title' + (props.oneLine ? ' is-one' : props.clamp ? ' is-clamped' : '')} title={props.titleText}>{props.title}</h2>
@@ -542,7 +544,7 @@ export function DialogHead(props: { title: ReactNode; titleText?: string; oneLin
       </div>
       {props.tools && <div className="dlg-tools">{props.tools}</div>}
       <button type="button" className="icon-btn dlg-close" onClick={props.onClose} aria-label={t('common.close')} title={t('common.close')}>
-        <X size={18} />
+        <X size={15} />
       </button>
     </div>
   )
@@ -566,7 +568,7 @@ export function Confirm(props: { title: string; sub?: string; body: string; conf
   // until it is answered (closing it would look like cancelling).
   const close = () => !busy && props.onClose()
   return (
-    <Dialog title={props.title} sub={props.sub} onClose={close} busy={busy} returnFocus={props.returnFocus} icon={props.danger ? <TriangleAlert size={18} /> : <CircleHelp size={18} />} tone={props.danger ? 'danger' : undefined}>
+    <Dialog title={props.title} sub={props.sub} onClose={close} busy={busy} returnFocus={props.returnFocus} hideClose compact>
       <p className="lead">{props.body}</p>
       <span className="sr-only" role="status" aria-live="polite">{busy ? busyText : ''}</span>
       {error && <p className="err" role="alert">{error}</p>}
@@ -715,7 +717,7 @@ export function Alert(props: {
       >
         <div className="alert-scroll">
           {props.icon !== false && (
-            <BrandMark size={48} className="alert-icon" />
+            <BrandMark size={36} className="alert-icon" />
           )}
           <h4 ref={titleRef} id={titleId} className="alert-title" tabIndex={-1}>
             {props.title}

@@ -1028,6 +1028,8 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     export const BackButton = (props) => React.createElement('button', { type: 'button', ...props })
     export const EmptyState = ({ title, body, action }) => React.createElement('div', { className: 'empty' }, title, body, action)
     export const LoadError = ({ text }) => React.createElement('div', { className: 'load-error' }, text)
+    export const MenuLayer = () => null
+    export const copyText = async () => true
     export const useToast = () => globalThis.__SUBS_TEST_TOAST__
   `)
   const iconsStubUrl = toModUrl(`
@@ -1036,6 +1038,7 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     export const AlertTriangle = icon('AlertTriangle')
     export const ChevronLeft = icon('ChevronLeft')
     export const ChevronRight = icon('ChevronRight')
+    export const Copy = icon('Copy')
     export const Eye = icon('Eye')
     export const EyeOff = icon('EyeOff')
     export const Gauge = icon('Gauge')
@@ -1093,7 +1096,7 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   const pageUrl = loadTsMod(
     '../src/pages/Subscriptions.tsx',
     {
-      "import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'":
+      "import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'":
         'const { useCallback, useEffect, useId, useMemo, useRef, useState } = globalThis.__SUBS_HOOKS__',
       "'lucide-react'": `'${iconsStubUrl}'`,
       "'../api'": `'${apiStubUrl}'`,
@@ -2305,7 +2308,7 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     const realPageUrl = loadTsMod(
       '../src/pages/Subscriptions.tsx',
       {
-        "import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'":
+        "import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'":
           'const { useCallback, useEffect, useId, useMemo, useRef, useState } = globalThis.__SUBS_HOOKS__',
         "'lucide-react'": `'${iconsStubUrl}'`,
         "'../api'": `'${apiStubUrl}'`,

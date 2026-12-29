@@ -2790,17 +2790,36 @@ export function ConversationView({
       syncOverlayPad(0, 0)
       return
     }
+    const bodyEl = el.closest('.convo-body')
     const update = () => {
       const next = measureOverlayPad(el)
       syncOverlayPad(next.top, next.bottom)
     }
-    update()
-    const overlay = el.closest('.convo-body')?.querySelector<HTMLElement>('.convo-overlay-panel')
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null
-    if (overlay && ro) ro.observe(overlay)
     if (ro) ro.observe(el)
+    let observedOverlay: HTMLElement | null = null
+    const attachOverlay = () => {
+      const nextOv = bodyEl?.querySelector<HTMLElement>('.convo-overlay-panel') ?? null
+      if (nextOv !== observedOverlay) {
+        if (observedOverlay && ro) ro.unobserve(observedOverlay)
+        observedOverlay = nextOv
+        if (observedOverlay && ro) ro.observe(observedOverlay)
+      }
+      update()
+    }
+    attachOverlay()
+    const mo =
+      typeof MutationObserver !== 'undefined' && bodyEl
+        ? new MutationObserver(() => {
+            if ((bodyEl.querySelector<HTMLElement>('.convo-overlay-panel') ?? null) !== observedOverlay) {
+              attachOverlay()
+            }
+          })
+        : null
+    if (mo && bodyEl) mo.observe(bodyEl, { childList: true, subtree: true })
     window.addEventListener('resize', update)
     return () => {
+      mo?.disconnect()
       ro?.disconnect()
       window.removeEventListener('resize', update)
       syncOverlayPad(0, 0)

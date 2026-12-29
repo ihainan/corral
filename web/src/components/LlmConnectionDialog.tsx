@@ -506,7 +506,6 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
         title={title}
         sub={subtitle}
         icon={icon ?? <Sparkles size={18} />}
-        tile
         onClose={close}
       />
       <form className="llm-conn-form" onSubmit={(e) => void handleSubmit(e)} noValidate>

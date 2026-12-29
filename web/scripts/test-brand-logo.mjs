@@ -331,7 +331,7 @@ for (const spec of expectedPngSpecs) {
 const rawUiSrc = readText('../src/components/ui.tsx')
 const rawPopoverScrollSrc = readText('../src/components/popoverScroll.ts')
 assert.ok(!rawUiSrc.includes('src="/icons/icon.svg"'), 'Alert in ui.tsx must not render <img src="/icons/icon.svg">')
-assert.ok(rawUiSrc.includes('<BrandMark size={48} className="alert-icon" />'), 'Alert in ui.tsx must render <BrandMark size={48} className="alert-icon" />')
+assert.ok(rawUiSrc.includes('<BrandMark size={36} className="alert-icon" />'), 'Alert in ui.tsx must render <BrandMark size={36} className="alert-icon" />')
 
 const transformedUi = rawUiSrc
   .replace(
@@ -446,6 +446,7 @@ assertBrandMarkTree(uiMod.BrandMark({}), 22, 'brand-mark', true)
 assertBrandMarkTree(uiMod.BrandMark({ size: 22 }), 22, 'brand-mark', true)
 assertBrandMarkTree(uiMod.BrandMark({ size: 32 }), 32, 'brand-mark', true)
 assertBrandMarkTree(uiMod.BrandMark({ size: 48 }), 48, 'brand-mark', false)
+assertBrandMarkTree(uiMod.BrandMark({ size: 36, className: 'alert-icon' }), 36, 'alert-icon', false)
 assertBrandMarkTree(uiMod.BrandMark({ size: 48, className: 'alert-icon' }), 48, 'alert-icon', false)
 
 // 5. Verify index.html, manifest.webmanifest, sw.js, README.md, and README.zh-CN.md references.

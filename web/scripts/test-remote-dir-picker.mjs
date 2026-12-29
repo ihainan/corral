@@ -87,13 +87,16 @@ const patchedComp = compSrc
   )
   .replace(
     /^import \{[^}]+\} from 'lucide-react'\r?\n/m,
-    'const ArrowUp = () => null, Check = () => null, ChevronRight = () => null, Eye = () => null, EyeOff = () => null, Folder = () => null, FolderPlus = () => null, GitBranch = () => null, House = () => null, RotateCw = () => null, Search = () => null, TriangleAlert = () => null, X = () => null;\n',
+    'const ArrowUp = () => null, Check = () => null, ChevronRight = () => null, Copy = () => null, Eye = () => null, EyeOff = () => null, Folder = () => null, FolderOpen = () => null, FolderPlus = () => null, GitBranch = () => null, House = () => null, RotateCw = () => null, Search = () => null, TriangleAlert = () => null, X = () => null;\n',
   )
   .replace(
     /^import \{[^}]+\} from '\.\.\/api'\r?\n/m,
     'const api = (...a) => globalThis.__dpApi(...a), ApiError = globalThis.__dpApiError, errorText = (e) => e?.message || String(e);\n',
   )
-  .replace(/^import \{ Dialog \} from '\.\.\/components\/ui'\r?\n/m, 'const Dialog = ({ children, dialogProps }) => React.createElement("div", { role: "dialog", ...(dialogProps || {}) }, children);\n')
+  .replace(
+    /^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m,
+    'const Dialog = ({ children, dialogProps }) => React.createElement("div", { role: "dialog", ...(dialogProps || {}) }, children), MenuLayer = () => null, copyText = async () => true, useToast = () => () => {};\n',
+  )
   .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const getLang = () => "zh-CN", hasKey = () => false, t = (k, p) => (p ? `${k}:${JSON.stringify(p)}` : k);\n')
   .replace(/^import \{[\s\S]*?\} from '\.\/remoteDirPickerLogic'\r?\n/m, 'const { buildBreadcrumbs, classifyDirError, cleanDirPath, extractVisibleDirs, joinDirPath, parentDirPath, planInitialDirPath, shouldFallbackToHome } = globalThis.__dpLogic;\n')
 

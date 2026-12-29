@@ -1231,7 +1231,7 @@ html.term-dark .overlay, html.term-dark .menu, html.term-dark .toast {
   --accent: #3b68dc; --accent-hover: #4470e0; --accent-text: #8fadf7; --accent-soft: rgba(74, 120, 236, 0.16);
   --ok: #5cc28a; --warn: #e0a24a; --folder-ic: #E5A93B; --danger: #f07c73; --danger-soft: rgba(240, 124, 115, 0.12); --danger-fill: #c4423a; --danger-fill-hover: #cf4f47;
   --focus: 0 0 0 3px rgba(74, 120, 236, 0.35);
-  --shadow-pop: 0 0 0 1px #2c313a, 0 12px 32px rgba(0, 0, 0, 0.55); --alert-surface: #1d2027; --shadow-alert: 0 0 0 1px #3a404b, 0 3px 8px rgba(0, 0, 0, 0.4), 0 16px 40px rgba(0, 0, 0, 0.7); --overlay: rgba(0, 0, 0, 0.6);
+  --shadow-pop: 0 0 0 1px #2c313a, 0 12px 32px rgba(0, 0, 0, 0.55); --shadow-dialog: 0 0 0 1px rgba(255, 255, 255, 0.04), 0 16px 48px rgba(0, 0, 0, 0.62); --alert-surface: #1d2027; --shadow-alert: 0 0 0 1px #3a404b, 0 3px 8px rgba(0, 0, 0, 0.4), 0 16px 40px rgba(0, 0, 0, 0.7); --overlay: rgba(0, 0, 0, 0.6);
   color: var(--fg); color-scheme: dark;
 }
 
@@ -5345,7 +5345,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 
 /* Remote directory picker dialog --------------------------------------------- */
-.dir-picker-dialog { width: min(560px, 100%); }
+.dialog.dir-picker-dialog { width: min(540px, 100%); max-width: 540px; }
 .dir-picker { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .dir-picker-toolbar {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
@@ -5354,6 +5354,9 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .dir-picker-tool {
   display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; min-height: 34px;
   font-size: var(--fs-sub); line-height: var(--lh-sub);
+}
+@media (pointer: fine) {
+  .dir-picker-tool { min-height: 28px; padding: 0 10px; border-radius: var(--r-sm); font-size: var(--fs-note); line-height: var(--lh-note); }
 }
 .dir-picker-tool.is-on {
   border-color: var(--accent); background: var(--accent-soft); color: var(--fg); font-weight: 500;
@@ -5449,7 +5452,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .dir-picker-actions { margin-top: 0; }
 
 /* Existing git worktree picker dialog ---------------------------------------- */
-.wt-picker-dialog { width: min(560px, 100%); }
+.dialog.wt-picker-dialog { width: min(500px, 100%); max-width: 500px; }
 .wt-picker { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .wt-picker-head { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .wt-picker-repo {
@@ -5521,6 +5524,9 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   background: var(--bg-subtle); color: var(--fg-2); font-family: var(--font-mono);
   font-size: var(--fs-note); line-height: var(--lh-note);
   overflow-x: auto; white-space: nowrap; scrollbar-width: thin;
+}
+@media (max-width: 520px) {
+  .sheet-mode .dialog.dir-picker-dialog, .sheet-mode .dialog.wt-picker-dialog { max-width: none; }
 }
 @media (max-width: 520px), (pointer: coarse) {
   .new-agent-dir-box,
@@ -7451,11 +7457,13 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 .speech-pending-prefix { color: var(--term-fg-2); font-weight: 500; margin-right: 4px; }
 
 .speech-notice-body {
-  margin: 0 0 16px; color: var(--fg);
-  font-size: var(--fs-ui); line-height: var(--lh-ui);
+  margin: 0; color: var(--fg-2);
+  font-size: var(--fs-sub); line-height: var(--lh-sub);
 }
 .speech-notice-actions { gap: 8px; }
-.speech-notice-btn { min-width: 44px; min-height: 44px; padding: 0 16px; }
+@media (pointer: coarse) {
+  .speech-notice-btn { min-width: 44px; min-height: 44px; padding: 0 16px; }
+}
 
 .speech-spin { animation: speech-spin 0.9s linear infinite; }
 
