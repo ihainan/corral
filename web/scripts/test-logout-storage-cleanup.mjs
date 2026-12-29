@@ -248,11 +248,27 @@ assert.equal(ls.getItem('corral.u.202.agentReadTitles.v1'), null)
 assert.equal(ls.getItem('corral.u.202.newAgentDirs'), null)
 assert.equal(ls.getItem('corral.theme'), 'dark', 'device theme still preserved after passive expiry cleanup')
 
+// 3b. R1 P1-2: Cross-window sign-out when sibling Window A already cleared corral.prefs.last:
+//     clearUserStorage(null) in Window B still purges ALL tab-local corral.u.* keys in sessionStorage!
+ss.setItem('corral.u.101.agentWinId', 'w-sibling')
+ss.setItem('corral.u.101.agentWindow', JSON.stringify({ v: 1, user: 101, winId: 'w-sibling', draftTabs: { 'draft:1': { promptText: 'secret' } } }))
+ss.setItem('corral.settingsY', '300')
+assert.equal(ls.getItem('corral.prefs.last'), null)
+storageMod.setStorageUser(null)
+await storageMod.clearUserStorage(null)
+assert.equal(ss.getItem('corral.u.101.agentWinId'), null, 'R1 P1-2: unauthenticated clearUserStorage(null) purges sibling corral.u.* session keys even without prefs.last')
+assert.equal(ss.getItem('corral.u.101.agentWindow'), null, 'R1 P1-2: unauthenticated clearUserStorage(null) purges sibling draft tabs in sessionStorage')
+assert.equal(ss.getItem('corral.settingsY'), '300', 'device-level session pref preserved')
+
 // 4. Wiring checks across app.tsx, Admin.tsx, connection.ts, and sw.js.
 const appSrc = readSrc('../src/app.tsx')
 assert.ok(appSrc.includes('clearUserStorage(prevUid)'), 'app.tsx clears user storage on sign-out and 401 unauthorized')
 assert.ok(appSrc.includes('clearUserStorage(prevId)'), 'app.tsx clears previous user storage on account transition')
 assert.ok(appSrc.includes('clearUserStorage(null)'), 'app.tsx clears stale user storage when bootstrap returns no user')
+assert.ok(
+  appSrc.includes('releaseAgentWindowOwnership()') && appSrc.includes('clearUserStorage(curUid)'),
+  'R1 P1-2: app.tsx AUTH_EVENT cross-window sign-out releases ownership and purges sibling sessionStorage before reload',
+)
 assert.ok(appSrc.includes('setStorageUser(b.user.id)'), 'app.tsx sets storage user scope on bootstrap')
 assert.ok(appSrc.includes('await storageCleared'), 'app.tsx awaits SW cache deletion before SSO logout redirect')
 

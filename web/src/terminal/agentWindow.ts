@@ -22,6 +22,8 @@ import {
   type DraftAgentKind,
   type DraftPermissionMode,
   type DraftTabSnapshot,
+  type LaunchIntentRecoveryUi,
+  type PendingDiscoveredShellSnapshot,
 } from './draftTabPolicy'
 
 export const WIN_INDEX_KEY = 'corral.agentWindows'
@@ -38,15 +40,37 @@ export const XFER_TIMEOUT_MS = 8000
 const PING_CHANNEL_NAME = 'corral:win-ping'
 const PERM_MODES = new Set<string>(['default', 'accept-edits', 'plan', 'auto'])
 
+const RECOVERY_BANNERS = new Set<string>(['newAgent.intentReconcilingPrompt', 'newAgent.intentChecking'])
+
 export interface PersistedDraftTabForm {
-  cwd?: string
+  tabMode?: 'new' | 'resume'
   hostId?: number
   sessionId?: string
+  newSessionName?: string
+  userPickedSession?: boolean
+  discoveredShellTarget?: PendingDiscoveredShellSnapshot | null
+  cwd?: string
+  dir?: string
   program?: DraftAgentKind
+  kind?: DraftAgentKind
   model?: string
+  modelChoice?: string
+  customModel?: string
   effort?: string
+  effortChoice?: string
   mode?: DraftPermissionMode
+  permissionMode?: DraftPermissionMode
+  worktree?: boolean
+  worktreeBranch?: string
+  agySandbox?: boolean
+  label?: string
   promptText?: string
+  first?: string
+  historyHostScope?: 'current' | 'all'
+  activeIntentId?: string
+  pendingReqKey?: string
+  pendingReqSig?: string
+  launchRecovery?: LaunchIntentRecoveryUi | null
 }
 
 export interface PersistedSessionWindow<T extends AgentTabLike = AgentTabLike> {
@@ -131,66 +155,150 @@ export function appendNewWindowParams(address: string, xferId?: string): string 
 const pickStr = (a: unknown, b?: unknown): string | undefined =>
   typeof a === 'string' && a ? a : typeof b === 'string' && b ? b : undefined
 
-// Keep ONLY safe form inputs when persisting or cloning draft tabs — never copy
-// activeIntentId, pendingReqKey, pendingReqSig, or launchRecovery locks.
-export function sanitizeDraftTabForm(raw: unknown): PersistedDraftTabForm {
+function sanitizeShellTarget(raw: unknown): PendingDiscoveredShellSnapshot | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const o = raw as Record<string, unknown>
+  if (
+    typeof o.host_id !== 'number' ||
+    !Number.isSafeInteger(o.host_id) ||
+    o.host_id <= 0 ||
+    typeof o.host_name !== 'string' ||
+    (o.mux_kind !== 'herdr' && o.mux_kind !== 'tmux') ||
+    typeof o.session_name !== 'string'
+  ) {
+    return undefined
+  }
+  const out: PendingDiscoveredShellSnapshot = {
+    host_id: o.host_id,
+    host_name: o.host_name,
+    mux_kind: o.mux_kind,
+    session_name: o.session_name,
+  }
+  if (typeof o.session_id === 'string' && o.session_id) out.session_id = o.session_id
+  if (typeof o.socket_path === 'string' && o.socket_path) out.socket_path = o.socket_path
+  return out
+}
+
+function sanitizeRecovery(raw: unknown): LaunchIntentRecoveryUi | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const o = raw as Record<string, unknown>
+  if (typeof o.lockResend !== 'boolean' || typeof o.canAutoRetry !== 'boolean' || typeof o.showReconcilingBanner !== 'boolean') {
+    return undefined
+  }
+  const bannerKey =
+    o.bannerKey === null
+      ? null
+      : typeof o.bannerKey === 'string' && RECOVERY_BANNERS.has(o.bannerKey)
+        ? (o.bannerKey as LaunchIntentRecoveryUi['bannerKey'])
+        : null
+  return {
+    lockResend: o.lockResend,
+    canAutoRetry: o.canAutoRetry,
+    showReconcilingBanner: o.showReconcilingBanner,
+    bannerKey,
+  }
+}
+
+// Persist all serializable DraftTabSnapshot fields (including isolation flags
+// worktree/agySandbox and same-window reload recovery fields). When cloning for
+// Duplicate Tab (`forDuplicate: true`), reset permissionMode to safe default and
+// strip activeIntentId/pendingReqKey/pendingReqSig/launchRecovery so a duplicated
+// tab never double-launches or inherits elevated auto-approve permissions.
+export function sanitizeDraftTabForm(raw: unknown, opts?: { forDuplicate?: boolean }): PersistedDraftTabForm {
   if (!raw || typeof raw !== 'object') return {}
   const s = raw as Record<string, unknown>
   const out: PersistedDraftTabForm = {}
-  const cwd = pickStr(s.cwd, s.dir)
-  if (cwd) out.cwd = cwd
+  if (s.tabMode === 'resume' || s.tabMode === 'new') out.tabMode = s.tabMode
   if (typeof s.hostId === 'number' && Number.isSafeInteger(s.hostId) && s.hostId > 0) out.hostId = s.hostId
   const sid = pickStr(s.sessionId)
   if (sid) out.sessionId = sid
+  const newSess = pickStr(s.newSessionName)
+  if (newSess) out.newSessionName = newSess
+  if (typeof s.userPickedSession === 'boolean') out.userPickedSession = s.userPickedSession
+  const shellTarget = sanitizeShellTarget(s.discoveredShellTarget)
+  if (shellTarget) out.discoveredShellTarget = shellTarget
+  const cwd = pickStr(s.cwd, s.dir)
+  if (cwd) out.cwd = cwd
   const prog = pickStr(s.program, s.kind)
   if (prog && isLaunchableAgentKind(prog)) out.program = prog
   const model = pickStr(s.model, s.modelChoice)
   if (model) out.model = model
+  const customModel = pickStr(s.customModel)
+  if (customModel) out.customModel = customModel
   const effort = pickStr(s.effort, s.effortChoice)
   if (effort) out.effort = effort
+  const caps = getCliDraftCapabilities(out.program ?? 'claude')
   const mode = pickStr(s.mode, s.permissionMode)
-  if (mode && PERM_MODES.has(mode) && getCliDraftCapabilities(out.program ?? 'claude').permissionModes.includes(mode as DraftPermissionMode)) {
+  if (opts?.forDuplicate) {
+    out.mode = caps.defaultPermissionMode
+  } else if (mode && PERM_MODES.has(mode) && caps.permissionModes.includes(mode as DraftPermissionMode)) {
     out.mode = mode as DraftPermissionMode
   }
+  if (typeof s.worktree === 'boolean') out.worktree = s.worktree
+  const wtBranch = pickStr(s.worktreeBranch)
+  if (wtBranch) out.worktreeBranch = wtBranch
+  if (typeof s.agySandbox === 'boolean') out.agySandbox = s.agySandbox
+  const label = pickStr(s.label)
+  if (label) out.label = label
   const promptText = pickStr(s.promptText, s.first)
   if (promptText) out.promptText = promptText
+  if (s.historyHostScope === 'all' || s.historyHostScope === 'current') out.historyHostScope = s.historyHostScope
+  if (!opts?.forDuplicate) {
+    const intentId = pickStr(s.activeIntentId)
+    if (intentId) out.activeIntentId = intentId
+    const reqKey = pickStr(s.pendingReqKey)
+    if (reqKey) out.pendingReqKey = reqKey
+    const reqSig = pickStr(s.pendingReqSig)
+    if (reqSig) out.pendingReqSig = reqSig
+    const rec = sanitizeRecovery(s.launchRecovery)
+    if (rec) out.launchRecovery = rec
+  }
   return out
 }
 
-export function sanitizeDraftTabMap(raw: unknown): Record<string, PersistedDraftTabForm> {
+export function sanitizeDraftTabMap(raw: unknown, opts?: { forDuplicate?: boolean }): Record<string, PersistedDraftTabForm> {
   if (!raw || typeof raw !== 'object') return {}
   const out: Record<string, PersistedDraftTabForm> = {}
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (isDraftTabKey(k)) out[k] = sanitizeDraftTabForm(v)
+    if (isDraftTabKey(k)) out[k] = sanitizeDraftTabForm(v, opts)
   }
   return out
 }
 
-export const snapshotToDraftForm = (snap: DraftTabSnapshot): PersistedDraftTabForm =>
-  sanitizeDraftTabForm({
-    cwd: snap.dir,
-    hostId: snap.hostId,
-    sessionId: snap.sessionId,
-    program: snap.kind,
-    model: snap.modelChoice,
-    effort: snap.effortChoice,
-    mode: snap.permissionMode,
-    promptText: snap.first,
-  })
+export const snapshotToDraftForm = (snap: DraftTabSnapshot): PersistedDraftTabForm => sanitizeDraftTabForm(snap)
 
-export function draftFormToSnapshot(form: PersistedDraftTabForm): DraftTabSnapshot {
-  const safe = sanitizeDraftTabForm(form)
+export function draftFormToSnapshot(form: PersistedDraftTabForm, opts?: { forDuplicate?: boolean }): DraftTabSnapshot {
+  const s = sanitizeDraftTabForm(form, opts)
   const snap = createFreshDraftState({
-    dir: safe.cwd,
-    hostId: safe.hostId,
-    sessionId: safe.sessionId,
-    kind: safe.program,
-    modelChoice: safe.model,
-    effortChoice: safe.effort,
-    first: safe.promptText,
+    tabMode: s.tabMode,
+    hostId: s.hostId,
+    sessionId: s.sessionId,
+    newSessionName: s.newSessionName,
+    userPickedSession: s.userPickedSession,
+    discoveredShellTarget: s.discoveredShellTarget ?? null,
+    dir: s.cwd,
+    kind: s.program,
+    modelChoice: s.model,
+    customModel: s.customModel,
+    effortChoice: s.effort,
+    label: s.label,
+    first: s.promptText,
+    historyHostScope: s.historyHostScope,
   })
-  if (safe.mode && getCliDraftCapabilities(snap.kind ?? 'claude').permissionModes.includes(safe.mode)) {
-    snap.permissionMode = safe.mode
+  snap.worktree = Boolean(s.worktree)
+  snap.worktreeBranch = s.worktreeBranch ?? ''
+  snap.agySandbox = Boolean(s.agySandbox)
+  const caps = getCliDraftCapabilities(snap.kind ?? 'claude')
+  snap.permissionMode = opts?.forDuplicate
+    ? caps.defaultPermissionMode
+    : s.mode && caps.permissionModes.includes(s.mode)
+      ? s.mode
+      : caps.defaultPermissionMode
+  if (!opts?.forDuplicate) {
+    snap.activeIntentId = s.activeIntentId
+    snap.pendingReqKey = s.pendingReqKey
+    snap.pendingReqSig = s.pendingReqSig
+    snap.launchRecovery = s.launchRecovery ?? null
   }
   return snap
 }
@@ -467,14 +575,25 @@ function installLifecycle(): void {
         lock = { acquired: true, release: fresh.release }
         own.winId = nextId
         own.info = { ...own.info, winId: nextId }
-        session.set(WIN_ID_SESSION_KEY, nextId)
         lastSessRaw = ''
         lastLocalRaw = ''
+        if (own.info.workspace) {
+          persistPayload(user, nextId, own.info.workspace, own.info.draftTabs, {
+            touchFocus: true,
+            accountGen,
+            writeLocal: own.info.ever,
+            emit: false,
+          })
+        } else {
+          session.set(WIN_ID_SESSION_KEY, nextId)
+          void updateWindowRegistry(user, nextId, { touchFocus: true, accountGen })
+        }
+      } else {
+        void updateWindowRegistry(user, nextId, { touchFocus: true, accountGen })
       }
       own.release = lock.release
       own.pingCh = startPingResponder(user, nextId)
       own.needsReacquire = false
-      void updateWindowRegistry(user, nextId, { touchFocus: true, accountGen })
     })()
   })
   window.addEventListener('focus', () => {
@@ -621,34 +740,9 @@ export function ensureAgentWindowOwnership<T extends AgentTabLike = AgentTabLike
     // Case 1: Explicit New Window (?new_win=1)
     if (bootParams.newWin) return commitFreshEmpty('new')
 
+    // Case 2 & 3: Existing sessionStorage winId -> F5 Reload vs Browser Duplicate Tab
     const sessionWin = readSessionWindow<T>(user)
     const savedWinId = session.get(WIN_ID_SESSION_KEY) || sessionWin?.winId || null
-
-    // One-time migration from legacy corral.agentTabs (covers both first upgrade
-    // and legacy E2E fixtures that seed corral.u.<uid>.agentTabs before navigation).
-    const legacy = readLegacyWorkspace<T>(user)
-    if (legacy) {
-      let winId = ''
-      let rel: () => void = () => {}
-      if (savedWinId) {
-        const lock = await tryHoldWindowLock(user, savedWinId)
-        if (stale()) return (lock.release(), null)
-        if (lock.acquired) {
-          winId = savedWinId
-          rel = lock.release
-        }
-      }
-      if (!winId) {
-        const f = await acquireFreshLock(user)
-        if (stale()) return (f.release(), null)
-        winId = f.winId
-        rel = f.release
-      }
-      local.remove(LEGACY_TABS_KEY)
-      return commit(winId, rel, 'cold-migrate', legacy.state, { migrated: legacy.migrated, ever: true })
-    }
-
-    // Case 2 & 3: Existing sessionStorage winId -> F5 Reload vs Browser Duplicate Tab
     if (savedWinId) {
       let lock = await tryHoldWindowLock(user, savedWinId)
       if (stale()) return (lock.release(), null)
@@ -661,19 +755,27 @@ export function ensureAgentWindowOwnership<T extends AgentTabLike = AgentTabLike
       const bcDup = lock.acquired && !hasLocks() && (await queryHeldWindowIds(user, [savedWinId])).has(savedWinId)
       if (stale()) return (lock.release(), null)
       if (lock.acquired && !bcDup) {
-        // Case 2: F5 Reload
+        // Case 2: F5 Reload — valid sessionWin / localWindow ALWAYS takes precedence
+        // over legacy corral.agentTabs so an un-upgraded tab can never clobber this window.
         if (sessionWin && sessionWin.winId === savedWinId) {
           return commit(savedWinId, lock.release, 'reload', sessionWin.state, { draftTabs: sessionWin.draftTabs, ever: true })
         }
         const loc = readLocalWindow<T>(user, savedWinId)
-        return commit(savedWinId, lock.release, 'reload', loc?.state ?? null, { ever: !!loc })
+        if (loc) return commit(savedWinId, lock.release, 'reload', loc.state, { ever: true })
+        // Empty-boot savedWinId with no persisted window yet: migrate legacy corral.agentTabs if present.
+        const leg = readLegacyWorkspace<T>(user)
+        if (leg) {
+          local.remove(LEGACY_TABS_KEY)
+          return commit(savedWinId, lock.release, 'cold-migrate', leg.state, { migrated: leg.migrated, ever: true })
+        }
+        return commit(savedWinId, lock.release, 'reload', null, { ever: false })
       }
       // Case 3: Browser Duplicate Tab
       lock.release()
       const f = await acquireFreshLock(user)
       const cloned = sessionWin?.state ?? readLocalWindow<T>(user, savedWinId)?.state ?? createEmptyWorkspace<T>()
       return commit(f.winId, f.release, 'duplicate', cloned, {
-        draftTabs: sanitizeDraftTabMap(sessionWin?.draftTabs),
+        draftTabs: sanitizeDraftTabMap(sessionWin?.draftTabs, { forDuplicate: true }),
         ever: true,
       })
     }
@@ -694,7 +796,13 @@ export function ensureAgentWindowOwnership<T extends AgentTabLike = AgentTabLike
       lock.release()
     }
 
+    const legacy = readLegacyWorkspace<T>(user)
     const f = await acquireFreshLock(user)
+    if (stale()) return (f.release(), null)
+    if (legacy) {
+      local.remove(LEGACY_TABS_KEY)
+      return commit(f.winId, f.release, 'cold-migrate', legacy.state, { migrated: legacy.migrated, ever: true })
+    }
     return commit(f.winId, f.release, 'cold-restore', null, { ever: false })
   })().finally(() => {
     if (inflightOwn?.promise === run) inflightOwn = null

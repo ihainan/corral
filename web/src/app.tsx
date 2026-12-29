@@ -25,7 +25,7 @@ import { isPlainPrimaryClick } from './linkPolicy'
 import { disablePush, syncPush } from './push'
 import { AgentsChat } from './pages/AgentsChat'
 import { AgentsChatGate } from './pages/agentTabs'
-import { ensureAgentWindowOwnership } from './terminal/agentWindow'
+import { ensureAgentWindowOwnership, releaseAgentWindowOwnership } from './terminal/agentWindow'
 import { MobileTerminalsPage } from './pages/MobileTerminalsPage'
 import { isDesktopSettings, OPEN_SETTINGS, openSettingsModal, type SettingsCatId, type SettingsSubId } from './pages/settingsModal'
 import { buildSettingsPath, parseLegacyAdminSettingsTarget } from './pages/settingsNav'
@@ -148,6 +148,8 @@ export function App() {
           bumpSameUserAuthGen()
           return
         }
+        releaseAgentWindowOwnership()
+        void clearUserStorage(curUid)
         draftsFor(null)
         setStorageUser(null)
         reloadPage()

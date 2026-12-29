@@ -277,11 +277,13 @@ export async function clearUserStorage(
       }
       const allSessionKeys = collectStorageKeys(ss)
       for (const k of allSessionKeys) {
-        let remove = false
-        for (const id of uids) {
-          if (k.startsWith(userStoragePrefix(id))) {
-            remove = true
-            break
+        let remove = (uid === undefined || uid === null) && k.startsWith(USER_STORAGE_PREFIX)
+        if (!remove) {
+          for (const id of uids) {
+            if (k.startsWith(userStoragePrefix(id))) {
+              remove = true
+              break
+            }
           }
         }
         if (!remove) {

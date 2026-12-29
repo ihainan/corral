@@ -279,18 +279,33 @@ const makeWs = (tabs, focusedGroupId = 'g1') => ({
   ])
   const draftTabs = {
     'draft:d1': {
+      tabMode: 'resume',
       cwd: '/srv/app',
       hostId: 3,
       sessionId: 'sess-3',
-      program: 'claude',
+      newSessionName: 'work-new',
+      userPickedSession: true,
+      program: 'agy',
       model: 'opus',
+      customModel: 'custom-opus',
       effort: 'high',
-      mode: 'default',
+      mode: 'auto',
+      worktree: true,
+      worktreeBranch: 'feat/wt',
+      agySandbox: true,
+      label: 'My Draft',
       promptText: 'Draft prompt kept across F5',
-      // Unsafe fields must never survive sanitization!
-      activeIntentId: 'intent-secret',
-      pendingReqKey: 'req-secret',
-      launchRecovery: { lockResend: true },
+      historyHostScope: 'all',
+      // R1 P1-5: Same-window F5 reload MUST preserve launch-intent recovery fields!
+      activeIntentId: 'intent-reload-1',
+      pendingReqKey: 'req-reload-1',
+      pendingReqSig: 'sig-reload-1',
+      launchRecovery: {
+        lockResend: true,
+        canAutoRetry: false,
+        showReconcilingBanner: true,
+        bannerKey: 'newAgent.intentReconcilingPrompt',
+      },
     },
   }
   storageMod.session.set('corral.agentWinId', 'w-reload-1')
@@ -319,11 +334,24 @@ const makeWs = (tabs, focusedGroupId = 'g1') => ({
     ['1||p1', 'draft:d1'],
     'F5 reload preserves both regular and draft tabs',
   )
-  assert.equal(reloaded.draftTabs['draft:d1'].cwd, '/srv/app')
-  assert.equal(reloaded.draftTabs['draft:d1'].promptText, 'Draft prompt kept across F5')
-  assert.equal('activeIntentId' in reloaded.draftTabs['draft:d1'], false, 'activeIntentId stripped')
-  assert.equal('pendingReqKey' in reloaded.draftTabs['draft:d1'], false, 'pendingReqKey stripped')
-  assert.equal('launchRecovery' in reloaded.draftTabs['draft:d1'], false, 'launchRecovery stripped')
+  const reloadedSnap = winMod.draftFormToSnapshot(reloaded.draftTabs['draft:d1'], { forDuplicate: false })
+  assert.equal(reloadedSnap.dir, '/srv/app')
+  assert.equal(reloadedSnap.first, 'Draft prompt kept across F5')
+  assert.equal(reloadedSnap.tabMode, 'resume')
+  assert.equal(reloadedSnap.newSessionName, 'work-new')
+  assert.equal(reloadedSnap.userPickedSession, true)
+  assert.equal(reloadedSnap.customModel, 'custom-opus')
+  assert.equal(reloadedSnap.label, 'My Draft')
+  assert.equal(reloadedSnap.historyHostScope, 'all')
+  assert.equal(reloadedSnap.worktree, true, 'R1 P1-1: F5 reload must preserve worktree isolation flag')
+  assert.equal(reloadedSnap.worktreeBranch, 'feat/wt', 'R1 P1-1: F5 reload must preserve worktreeBranch')
+  assert.equal(reloadedSnap.agySandbox, true, 'R1 P1-1: F5 reload must preserve agySandbox flag')
+  assert.equal(reloadedSnap.permissionMode, 'auto', 'R1 P1-1: F5 reload preserves permissionMode together with isolation flags')
+  assert.equal(reloadedSnap.activeIntentId, 'intent-reload-1', 'R1 P1-5: F5 reload must preserve activeIntentId')
+  assert.equal(reloadedSnap.pendingReqKey, 'req-reload-1', 'R1 P1-5: F5 reload must preserve pendingReqKey')
+  assert.equal(reloadedSnap.pendingReqSig, 'sig-reload-1', 'R1 P1-5: F5 reload must preserve pendingReqSig')
+  assert.equal(reloadedSnap.launchRecovery?.lockResend, true, 'R1 P1-5: F5 reload must preserve launchRecovery')
+  assert.equal(reloadedSnap.launchRecovery?.bannerKey, 'newAgent.intentReconcilingPrompt')
 
   // Durable localStorage key strips draft tabs while keeping durable tabs.
   const localSaved = winMod.readLocalWindow(UID, 'w-reload-1')
@@ -372,12 +400,20 @@ const makeWs = (tabs, focusedGroupId = 'g1') => ({
           program: 'agy',
           model: 'neon',
           effort: 'high',
-          mode: 'plan',
+          mode: 'auto',
+          worktree: true,
+          worktreeBranch: 'feat/dup',
+          agySandbox: true,
           promptText: 'Continue audit',
           activeIntentId: 'in-flight-intent-1',
           pendingReqKey: 'req-key-1',
           pendingReqSig: 'sig-1',
-          launchRecovery: { lockResend: true },
+          launchRecovery: {
+            lockResend: true,
+            canAutoRetry: false,
+            showReconcilingBanner: true,
+            bannerKey: 'newAgent.intentChecking',
+          },
         },
       },
     }),
@@ -394,14 +430,22 @@ const makeWs = (tabs, focusedGroupId = 'g1') => ({
     ['1||p1', 'draft:d2'],
     'Duplicate Tab clones tabs from Window 1',
   )
-  const clonedDraft = winMod.draftFormToSnapshot(dup.draftTabs['draft:d2'])
+  assert.equal('activeIntentId' in dup.draftTabs['draft:d2'], false, 'Duplicate Tab strips activeIntentId in sessionStorage')
+  assert.equal('pendingReqKey' in dup.draftTabs['draft:d2'], false, 'Duplicate Tab strips pendingReqKey in sessionStorage')
+  assert.equal('launchRecovery' in dup.draftTabs['draft:d2'], false, 'Duplicate Tab strips launchRecovery in sessionStorage')
+  assert.equal(dup.draftTabs['draft:d2'].mode, 'default', 'R1 P1-5: Duplicate Tab resets elevated permissionMode to safe default')
+  const clonedDraft = winMod.draftFormToSnapshot(dup.draftTabs['draft:d2'], { forDuplicate: true })
   assert.equal(clonedDraft.dir, '/work/proj')
   assert.equal(clonedDraft.hostId, 5)
   assert.equal(clonedDraft.kind, 'agy')
-  assert.equal(clonedDraft.permissionMode, 'plan')
+  assert.equal(clonedDraft.worktree, true, 'Duplicate Tab preserves worktree isolation flag')
+  assert.equal(clonedDraft.worktreeBranch, 'feat/dup')
+  assert.equal(clonedDraft.agySandbox, true, 'Duplicate Tab preserves agySandbox isolation flag')
+  assert.equal(clonedDraft.permissionMode, 'default', 'Duplicate Tab must reset permissionMode to safe default')
   assert.equal(clonedDraft.first, 'Continue audit')
   assert.equal(clonedDraft.activeIntentId, undefined, 'Duplicate Tab must NEVER copy activeIntentId')
   assert.equal(clonedDraft.pendingReqKey, undefined, 'Duplicate Tab must NEVER copy pendingReqKey')
+  assert.equal(clonedDraft.pendingReqSig, undefined, 'Duplicate Tab must NEVER copy pendingReqSig')
   assert.equal(clonedDraft.launchRecovery, null, 'Duplicate Tab must NEVER copy launchRecovery')
 
   winMod.releaseAgentWindowOwnership()
@@ -512,8 +556,9 @@ const makeWs = (tabs, focusedGroupId = 'g1') => ({
   )
   winMod.releaseAgentWindowOwnership()
 
-  // 5b. One-time migration from legacy corral.agentTabs v2 (deletes legacy key on migrate,
-  //     and also migrates if a legacy fixture plants corral.agentTabs after an earlier boot).
+  // 5b. One-time migration from legacy corral.agentTabs v2 (deletes legacy key on migrate)
+  //     + R1 P1-4: empty-boot savedWinId migrates planted legacy key, while an active window
+  //       with valid sessionWin is NEVER overwritten on F5 reload if a legacy tab writes corral.agentTabs!
   ls.clear()
   ss = makeMockStorage()
   mockLocks = createMockLocks()
@@ -528,22 +573,63 @@ const makeWs = (tabs, focusedGroupId = 'g1') => ({
   assert.equal(storageMod.local.get('corral.agentTabs'), null, 'legacy corral.agentTabs must be deleted after migration')
   assert.ok(winMod.readLocalWindow(UID, mig.winId), 'migrated workspace written to corral.agentWindow.<winId>')
   assert.equal(winMod.readWindowRegistry().order[0]?.id, mig.winId)
+
+  // R1 P1-4a: Active window already has valid sessionWin tabs + drafts -> legacy corral.agentTabs
+  // written by an un-upgraded tab MUST NOT overwrite sessionWin on F5 reload!
+  winMod.writeCurrentWindowWorkspace(
+    UID,
+    makeWs([
+      { id: 'tOwn', key: '1||own-tab', s: 'sOwn' },
+      { id: 'tDraft', key: 'draft:own', s: '' },
+    ]),
+    { 'draft:own': { cwd: '/own/repo', promptText: 'keep me' } },
+  )
+  winMod.releaseAgentWindowOwnership()
+  await Promise.resolve()
+  await Promise.resolve()
+  storageMod.local.set(
+    'corral.agentTabs',
+    JSON.stringify(policyMod.serializeWorkspace(UID, makeWs([{ id: 'tStale', key: '1||stale-legacy', s: 'sStale' }]))),
+  )
+  const keptOnReload = await winMod.ensureAgentWindowOwnership(UID, currentAuthGen)
+  assert.ok(keptOnReload)
+  assert.equal(keptOnReload.bootMode, 'reload', 'R1 P1-4: valid sessionWin takes precedence over legacy corral.agentTabs')
+  assert.equal(keptOnReload.winId, mig.winId)
+  assert.deepEqual(
+    policyMod.flattenWorkspaceTabs(keptOnReload.workspace).map((t) => t.key),
+    ['1||own-tab', 'draft:own'],
+    'R1 P1-4: active window tabs & draft tabs must NOT be clobbered by legacy corral.agentTabs',
+  )
+  assert.equal(keptOnReload.draftTabs['draft:own']?.promptText, 'keep me')
   winMod.releaseAgentWindowOwnership()
   await Promise.resolve()
   await Promise.resolve()
 
-  // Subsequent legacy seeding while sessionStorage already has agentWinId still migrates cleanly & removes legacy key.
+  // R1 P1-4b: Empty-boot savedWinId (no sessionWin and no localWindow yet, as in mobile/fixture seed)
+  // migrates planted corral.agentTabs cleanly and deletes the legacy key.
+  ls.clear()
+  ss = makeMockStorage()
+  mockLocks = createMockLocks()
+  const emptyBoot = await winMod.ensureAgentWindowOwnership(UID, currentAuthGen)
+  assert.ok(emptyBoot)
+  assert.equal(emptyBoot.ever, false)
+  assert.equal(emptyBoot.workspace, null)
+  winMod.releaseAgentWindowOwnership()
+  await Promise.resolve()
+  await Promise.resolve()
   storageMod.local.set(
     'corral.agentTabs',
-    JSON.stringify(policyMod.serializeWorkspace(UID, makeWs([{ id: 'tL2', key: '1||legacy2', s: 'sL2' }]))),
+    JSON.stringify(policyMod.serializeWorkspace(UID, makeWs([{ id: 'tFix', key: '1||fixture', s: 'sFix' }]))),
   )
-  const mig2 = await winMod.ensureAgentWindowOwnership(UID, currentAuthGen)
-  assert.ok(mig2)
-  assert.equal(mig2.bootMode, 'cold-migrate')
-  assert.equal(mig2.winId, mig.winId, 'reuses savedWinId when free during legacy fixture migration')
-  assert.deepEqual(policyMod.flattenWorkspaceTabs(mig2.workspace).map((t) => t.key), ['1||legacy2'])
-  assert.equal(storageMod.local.get('corral.agentTabs'), null, 'legacy corral.agentTabs deleted after second migration')
+  const migEmpty = await winMod.ensureAgentWindowOwnership(UID, currentAuthGen)
+  assert.ok(migEmpty)
+  assert.equal(migEmpty.bootMode, 'cold-migrate')
+  assert.equal(migEmpty.winId, emptyBoot.winId, 'empty-boot savedWinId adopts migrated legacy fixture workspace')
+  assert.deepEqual(policyMod.flattenWorkspaceTabs(migEmpty.workspace).map((t) => t.key), ['1||fixture'])
+  assert.equal(storageMod.local.get('corral.agentTabs'), null, 'legacy corral.agentTabs deleted after empty-boot migration')
   winMod.releaseAgentWindowOwnership()
+  await Promise.resolve()
+  await Promise.resolve()
 
   // 5c. MRU pruning: keep ALL active windows + at most 8 inactive historical windows, deleting pruned keys.
   ls.clear()
@@ -590,9 +676,19 @@ const makeWs = (tabs, focusedGroupId = 'g1') => ({
   assert.equal(winMod.isAgentWindowReady(UID), false, 'ownership released immediately on authChange')
   assert.equal(mockLocks.held.size, 0, 'Web Lock released on logout')
 
-  // 5e. BFCache pagehide(persisted=true) releases lock & blocks writes until pageshow(persisted=true) re-acquires.
+  // 5e. BFCache pagehide(persisted=true) releases lock & blocks writes until pageshow(persisted=true) re-acquires;
+  //     R1 P1-3: if another window took the old winId while in BFCache, pageshow forks nextId AND re-persists
+  //     corral.agentWindow & corral.agentWindow.<nextId> so an immediate F5 reload loses zero tabs/drafts!
   const bfBoot = await winMod.ensureAgentWindowOwnership(UID, currentAuthGen)
   assert.ok(bfBoot)
+  winMod.writeCurrentWindowWorkspace(
+    UID,
+    makeWs([
+      { id: 'tBf', key: '1||bf-tab', s: 'sBf' },
+      { id: 'tBfD', key: 'draft:bf', s: '' },
+    ]),
+    { 'draft:bf': { cwd: '/bf/repo', promptText: 'bf draft' } },
+  )
   assert.equal(mockLocks.held.has(`corral:win:${UID}:${bfBoot.winId}`), true)
   globalThis.window.dispatchEvent({ type: 'pagehide', persisted: true })
   await Promise.resolve()
@@ -601,10 +697,40 @@ const makeWs = (tabs, focusedGroupId = 'g1') => ({
   assert.equal(winMod.isAgentWindowReady(UID), false, 'writes blocked while in BFCache')
   const wroteDuringBf = winMod.writeCurrentWindowWorkspace(UID, makeWs([{ id: 'tx', key: '1||bf', s: 'sX' }]))
   assert.equal(wroteDuringBf, false, 'cannot write storage before BFCache lock is re-acquired')
+
+  // Simulate Window B cold-restoring bfBoot.winId while Window A is in BFCache!
+  const stolenLockName = `corral:win:${UID}:${bfBoot.winId}`
+  mockLocks.held.set(stolenLockName, { name: stolenLockName, mode: 'exclusive' })
+
   globalThis.window.dispatchEvent({ type: 'pageshow', persisted: true })
-  await new Promise((r) => setTimeout(r, 15))
-  assert.equal(winMod.isAgentWindowReady(UID), true, 'pageshow re-acquires lock')
-  assert.equal(mockLocks.held.has(`corral:win:${UID}:${bfBoot.winId}`), true)
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(winMod.isAgentWindowReady(UID), true, 'pageshow forks & re-acquires a fresh lock')
+  const forkedId = winMod.getCurrentWindowId(UID)
+  assert.ok(forkedId && forkedId !== bfBoot.winId, 'R1 P1-3: pageshow conflict forks a distinct winId')
+  assert.equal(storageMod.session.get('corral.agentWinId'), forkedId)
+  const sessAfterFork = winMod.readSessionWindow(UID)
+  assert.equal(sessAfterFork?.winId, forkedId, 'R1 P1-3: sessionStorage corral.agentWindow rewritten with forked winId')
+  assert.deepEqual(
+    policyMod.flattenWorkspaceTabs(sessAfterFork.state).map((t) => t.key),
+    ['1||bf-tab', 'draft:bf'],
+    'R1 P1-3: tabs preserved in sessionStorage after BFCache winId fork',
+  )
+  assert.equal(sessAfterFork.draftTabs['draft:bf']?.promptText, 'bf draft', 'R1 P1-3: draft tabs preserved after BFCache winId fork')
+  assert.ok(winMod.readLocalWindow(UID, forkedId), 'R1 P1-3: localStorage corral.agentWindow.<forkedId> persisted')
+
+  // Immediate F5 reload after BFCache return must restore ALL tabs and drafts!
+  winMod.releaseAgentWindowOwnership()
+  await Promise.resolve()
+  await Promise.resolve()
+  const afterBfReload = await winMod.ensureAgentWindowOwnership(UID, currentAuthGen)
+  assert.ok(afterBfReload)
+  assert.equal(afterBfReload.bootMode, 'reload')
+  assert.equal(afterBfReload.winId, forkedId)
+  assert.deepEqual(
+    policyMod.flattenWorkspaceTabs(afterBfReload.workspace).map((t) => t.key),
+    ['1||bf-tab', 'draft:bf'],
+    'R1 P1-3: immediate F5 after BFCache conflict restores all tabs & drafts',
+  )
   winMod.releaseAgentWindowOwnership()
 
   console.log('PASS 5: Case 5 (Cold MRU restore, legacy migration, 8-inactive pruning, logout & BFCache guards)')
