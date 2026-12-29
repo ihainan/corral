@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { GitFork, RotateCw, TriangleAlert } from 'lucide-react'
+import { Check, Copy, GitBranch, GitFork, RotateCw, TriangleAlert } from 'lucide-react'
 import { ApiError, errorText } from '../api'
-import { Dialog } from '../components/ui'
+import { Dialog, MenuLayer, copyText, useToast, type MenuItem } from '../components/ui'
 import { getLang, hasKey, t, type I18nKey } from '../i18n'
 import { fetchHostWorktrees } from './worktreeCache'
 import {
@@ -117,10 +117,12 @@ export function WorktreePickerDialog({
   returnFocus,
   loadWorktrees,
 }: WorktreePickerDialogProps) {
+  const toast = useToast()
   const [data, setData] = useState<GitWorktreesResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<PickerErrorState | null>(null)
   const [selectedPath, setSelectedPath] = useState<string>('')
+  const [ctxMenu, setCtxMenu] = useState<{ row: WorktreeRowView; anchor: DOMRect; trigger: HTMLElement | null } | null>(null)
   const seq = useRef(0)
   const rowRefs = useRef<(HTMLButtonElement | null)[]>([])
 
@@ -298,6 +300,17 @@ export function WorktreePickerDialog({
                   }
                   onClick={() => row.selectable && setSelectedPath(row.path)}
                   onDoubleClick={() => row.selectable && confirm(row.path)}
+                  onContextMenu={(e) => {
+                    if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                    e.preventDefault()
+                    e.stopPropagation()
+                    if (row.selectable) setSelectedPath(row.path)
+                    setCtxMenu({
+                      row,
+                      anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                      trigger: e.currentTarget,
+                    })
+                  }}
                 >
                   <GitFork size={16} className="wt-picker-row-ic" aria-hidden="true" />
                   <span className="wt-picker-row-body">
@@ -357,6 +370,47 @@ export function WorktreePickerDialog({
           </div>
         </div>
       </div>
+      {ctxMenu && (
+        <MenuLayer
+          label={rowTitle(ctxMenu.row) || ctxMenu.row.path}
+          heading={rowTitle(ctxMenu.row) || ctxMenu.row.path}
+          anchor={ctxMenu.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => ctxMenu.trigger}
+          items={[
+            ctxMenu.row.selectable
+              ? {
+                  label: t('worktree.picker.select'),
+                  icon: <Check size={16} />,
+                  onSelect: () => confirm(ctxMenu.row.path),
+                }
+              : null,
+            {
+              label: t('convo.path.copy'),
+              icon: <Copy size={16} />,
+              separator: ctxMenu.row.selectable,
+              onSelect: () => {
+                void copyText(ctxMenu.row.path).then((ok) => {
+                  if (ok) toast(t('common.copied'))
+                })
+              },
+            },
+            ctxMenu.row.branch
+              ? {
+                  label: trOr('worktree.copyBranch', '复制分支名', 'Copy branch'),
+                  icon: <GitBranch size={16} />,
+                  onSelect: () => {
+                    void copyText(ctxMenu.row.branch!).then((ok) => {
+                      if (ok) toast(t('common.copied'))
+                    })
+                  },
+                }
+              : null,
+          ].filter(Boolean) as MenuItem[]}
+          onClose={() => setCtxMenu(null)}
+        />
+      )}
     </Dialog>
   )
 }

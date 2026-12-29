@@ -12,7 +12,7 @@ import { onOpenRequest } from '../notifyopen'
 import { beginActiveDownload, saveFile } from '../saveFile'
 import { clearUserStorage, setStorageUser } from '../storage'
 import { adminEndSessionCopy, adminSessionModeText, auditAction, auditDetail, auditExportFilename, auditRawText, auditTarget, auditUserLabel, byDay, clockText, dateRangeBounds, inviteCountBadgeText, INVITES_PAGE_SIZE, isDisplayNameTooLong, sessionHosts, shortDateTime, sliceInvites, sliceUsers, USERS_PAGE_SIZE, userPasswordAllowed, userSignInSummary, whenText } from './pageText'
-import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, useMedia, useToast } from '../components/ui'
+import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, MenuLayer, useMedia, useToast, type MenuItem } from '../components/ui'
 import { deskRowKey, useDeskPages } from '../workbench'
 import { Avatar } from '../components/Avatar'
 import { AppLink } from '../components/AppLink'
@@ -148,6 +148,7 @@ export function AdminUsersPage() {
   const sessionsCtlRef = useRef<LoadRetryController | null>(null)
   const invitesCtlRef = useRef<LoadRetryController | null>(null)
   const tokensCtlRef = useRef<LoadRetryController | null>(null)
+  const [userCtxMenu, setUserCtxMenu] = useState<{ user: AdminUser; anchor: DOMRect; trigger: HTMLElement | null } | null>(null)
 
   const load = () => {
     setFailed(false)
@@ -718,9 +719,14 @@ export function AdminUsersPage() {
                         onClick={() => setSel(u.id)}
                         onFocus={() => setSel(u.id)}
                         onContextMenu={(e) => {
+                          if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
                           e.preventDefault()
                           setSel(u.id)
-                          e.currentTarget.querySelector<HTMLElement>('.desk-col-menu .icon-btn')?.click()
+                          setUserCtxMenu({
+                            user: u,
+                            anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                            trigger: e.currentTarget,
+                          })
                         }}
                       >
                         {/* (Who, at a glance: their picture, the name they go by, then the one they sign in with — doc UI item 25.) */}
@@ -852,6 +858,18 @@ export function AdminUsersPage() {
             />
           </div>
         )}
+        {userCtxMenu && (
+          <MenuLayer
+            label={userCtxMenu.user.display_name || userCtxMenu.user.username}
+            heading={userCtxMenu.user.display_name || userCtxMenu.user.username}
+            anchor={userCtxMenu.anchor}
+            at="point"
+            sheet={false}
+            trigger={() => userCtxMenu.trigger}
+            items={userMenu(userCtxMenu.user).filter(Boolean) as MenuItem[]}
+            onClose={() => setUserCtxMenu(null)}
+          />
+        )}
         {dialog}
       </main>
     )
@@ -941,7 +959,19 @@ export function AdminUsersPage() {
             )}
             <ul className="rows">
               {visibleUsers.map((u) => (
-                <li className="row" key={u.id}>
+                <li
+                  className="row"
+                  key={u.id}
+                  onContextMenu={(e) => {
+                    if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                    e.preventDefault()
+                    setUserCtxMenu({
+                      user: u,
+                      anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                      trigger: e.currentTarget.querySelector<HTMLElement>('.admin-user-row-link') ?? e.currentTarget,
+                    })
+                  }}
+                >
                   <AppLink className="row-main has-avatar admin-user-row-link" href={`/admin/users/${u.id}`}>
                     <Avatar id={u.id} at={u.avatar_at} name={u.display_name || u.username} className="desk-avatar row-avatar" />
                     <span className="row-title">
@@ -1044,6 +1074,18 @@ export function AdminUsersPage() {
             onRevoke={confirmRevokeToken}
           />
         </div>
+      )}
+      {userCtxMenu && (
+        <MenuLayer
+          label={userCtxMenu.user.display_name || userCtxMenu.user.username}
+          heading={userCtxMenu.user.display_name || userCtxMenu.user.username}
+          anchor={userCtxMenu.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => userCtxMenu.trigger}
+          items={userMenu(userCtxMenu.user).filter(Boolean) as MenuItem[]}
+          onClose={() => setUserCtxMenu(null)}
+        />
       )}
       {dialog}
     </main>

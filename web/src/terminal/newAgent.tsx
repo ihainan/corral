@@ -20,7 +20,7 @@ function localRandomUUID(): string {
   })
 }
 import { effortName, formatShortDate, t } from '../i18n'
-import { Confirm, copyText, Dialog, Menu, useToast, type MenuItem } from '../components/ui'
+import { Confirm, copyText, Dialog, Menu, MenuLayer, useToast, type MenuItem } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { ListboxSelect, type ListboxOption } from '../components/ListboxSelect'
 import { local } from '../storage'
@@ -1867,6 +1867,11 @@ export function NewAgentDialog({
   // Selection (by stable `kind:id` key), inline maybe-running confirm, & conversation preview.
   const [pickedKey, setPickedKey] = useState<string | null>(null)
   const [pickedHitLoc, setPickedHitLoc] = useState('')
+  const [histCtxMenu, setHistCtxMenu] = useState<{
+    item: OldSession & { snippet?: string; hit_loc?: string }
+    anchor: DOMRect
+    el: HTMLElement | null
+  } | null>(null)
   const [maybeConfirmKey, setMaybeConfirmKey] = useState<string | null>(null)
   const [preview, setPreview] = useState<HistoryPreviewData | null>(null)
   const [previewBusy, setPreviewBusy] = useState(false)
@@ -3890,7 +3895,7 @@ export function NewAgentDialog({
     const form = formRef.current
     if (!form) return false
     if (form.querySelector('[aria-haspopup][aria-expanded="true"]')) return true
-    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || confirmDiscard || !!inlineInstallHost) return true
+    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || confirmDiscard || !!inlineInstallHost || !!histCtxMenu) return true
     return false
   }
 
@@ -5299,6 +5304,16 @@ export function NewAgentDialog({
           }
         }}
         onClick={() => selectHistoryItem(o, isNarrow)}
+        onContextMenu={(e) => {
+          if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+          e.preventDefault()
+          selectHistoryItem(o, false)
+          setHistCtxMenu({
+            item: o,
+            anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+            el: e.currentTarget,
+          })
+        }}
       >
         <span className="hist-row-ic">
           <AgentGlyph program={o.kind} />
@@ -6943,6 +6958,82 @@ export function NewAgentDialog({
         </LazyDialogSlot>
       )}
       {discardConfirmNode}
+      {histCtxMenu && tab === 'resume' && (() => {
+        const item = histCtxMenu.item
+        const itemRunning = matchRunningAgentSession(item, running, runningOpenCodeDirs)
+        const itemExactRunning = itemRunning?.match === 'exact'
+        const itemDirMissing = Boolean(
+          preview &&
+            preview.found &&
+            preview.id === item.id &&
+            preview.kind === item.kind &&
+            !preview.dir_exists,
+        )
+        const canResumeItem =
+          !intentLockResend &&
+          !busy &&
+          !waitingPreflight &&
+          !terminalPending &&
+          !terminalHostUnavailable &&
+          hasLaunchTarget &&
+          Boolean(item.dir) &&
+          !(itemDirMissing && !itemExactRunning)
+        const ctxItems: MenuItem[] = [
+          {
+            label: t(itemExactRunning ? 'newAgent.openRunning' : 'newAgent.resume'),
+            icon: <History size={15} />,
+            disabled: !canResumeItem,
+            onSelect: () => {
+              void startSession(item, { forceFork: false })
+            },
+          },
+        ]
+        if (canForkHistoryKind(item.kind) && !itemDirMissing) {
+          ctxItems.push({
+            label: t('newAgent.history.copyResume'),
+            icon: <GitFork size={15} />,
+            disabled: busy,
+            onSelect: () => {
+              selectHistoryItem(item, false)
+              setFork(true)
+              requestAnimationFrame(() => forkMsgRef.current?.focus())
+            },
+          })
+        }
+        ctxItems.push({
+          label: t('convo.copySession'),
+          icon: <Copy size={15} />,
+          separator: true,
+          onSelect: () => {
+            void copyText(item.id).then((ok) => {
+              if (ok) toast(t('common.copied'))
+            })
+          },
+        })
+        if (item.dir) {
+          const itemDir = item.dir
+          ctxItems.push({
+            label: t('convo.path.copy'),
+            icon: <Folder size={15} />,
+            onSelect: () => {
+              void copyText(itemDir).then((ok) => {
+                if (ok) toast(t('convo.copiedPath'))
+              })
+            },
+          })
+        }
+        return (
+          <MenuLayer
+            label={t('common.more')}
+            anchor={histCtxMenu.anchor}
+            at="point"
+            sheet={false}
+            trigger={() => histCtxMenu.el}
+            items={ctxItems}
+            onClose={() => setHistCtxMenu(null)}
+          />
+        )
+      })()}
     </>
   )
 }

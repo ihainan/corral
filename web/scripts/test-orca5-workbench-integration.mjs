@@ -422,4 +422,41 @@ const termCss = readSrc('../src/styles/terminal.css')
   assert.match(termCss, /\.convo-del-tag\s*\{[^}]*color:\s*color-mix\(in srgb, var\(--term-danger-text\) 72%, var\(--term-fg\)\);/s)
 }
 
+// ============================================================================
+// 8. StatusBar CWD Consolidation, Quota Popover Redesign & Desktop Context Menus
+// ============================================================================
+{
+  const treeSrc = readSrc('../src/terminal/HostProjectTree.tsx')
+  const newAgentSrc = readSrc('../src/terminal/newAgent.tsx')
+
+  // Task 1: StatusFacts shows clickable cwd + fallbackBranch; AgentsChat hides composer-env-footer on single-pane desktop
+  assert.match(convoSrc, /<StatusFacts[\s\S]*?cwd=\{agent\?\.cwd\}[\s\S]*?fallbackBranch=\{fallbackBranch\}/)
+  assert.match(convoSrc, /className="wb-status-cwd"/)
+  assert.match(agentsChatSrc, /const splitCrossCwd =/)
+  assert.match(agentsChatSrc, /envCwd=\{envCwd\}/)
+  assert.match(agentsChatSrc, /fallbackBranch=\{paneGitBranch\}/)
+  assert.match(appCss, /\.wb-status-cwd\s*\{[^}]*max-width:\s*200px;[^}]*font-family:\s*var\(--font-mono\);/s)
+  assert.match(appCss, /@media \(max-width:\s*959px\)[\s\S]*?\.wb-status-cwd\s*\{\s*max-width:\s*112px;\s*\}/)
+
+  // Task 2: 340px quota popover with separated toolbar & non-wrapping percentage/model pill
+  assert.match(convoSrc, /const QUOTA_POP_WIDTH = 340/)
+  assert.match(convoSrc, /className="wb-quota-pop-toolbar"/)
+  assert.match(convoSrc, /className="wb-quota-pop-win"/)
+  assert.match(convoSrc, /className="wb-quota-pop-model"/)
+  assert.match(convoSrc, /wb\.quotaOverviewUsed/)
+  assert.match(appCss, /\.wb-quota-pop\s*\{[^}]*width:\s*min\(340px,\s*calc\(100vw - 24px\)\);/s)
+  assert.match(appCss, /\.wb-quota-pop-pct\s*\{[^}]*flex:\s*none;\s*white-space:\s*nowrap;\s*text-align:\s*right;/s)
+
+  // Task 3: Desktop right-click (onContextMenu) menus with modifier-key & selection preservation
+  assert.match(treeSrc, /kind:\s*'host'[\s\S]*?kind:\s*'dir'/)
+  assert.match(treeSrc, /t\('host\.editTitle'\)/)
+  assert.match(treeSrc, /t\('tree\.copyBranch'\)/)
+  assert.match(newAgentSrc, /const \[histCtxMenu,\s*setHistCtxMenu\]/)
+  assert.match(newAgentSrc, /<MenuLayer[\s\S]*?anchor=\{histCtxMenu\.anchor\}[\s\S]*?at="point"[\s\S]*?sheet=\{false\}/)
+  assert.match(convoSrc, /function shouldOpenTurnContextMenu/)
+  assert.match(convoSrc, /window\.getSelection\(\)\?\.toString\(\)\.trim\(\)/)
+  assert.match(convoSrc, /function PathCode[\s\S]*?onContextMenu=/)
+  assert.match(convoSrc, /function TurnEditsBadge[\s\S]*?openFileCtx/)
+}
+
 console.log('test-orca5-workbench-integration: PASS')

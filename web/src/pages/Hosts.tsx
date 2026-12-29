@@ -115,6 +115,11 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
     () => typeof location !== 'undefined' && new URLSearchParams(location.search).get('guide') === '1',
   )
   const [onboardingInstallHost, setOnboardingInstallHost] = useState<Host | null>(null)
+  const [deskCtxMenu, setDeskCtxMenu] = useState<
+    | { kind: 'host'; host: Host; anchor: DOMRect; trigger: HTMLElement | null }
+    | { kind: 'session'; session: SessionInfo; label: string; confirmLabel: string; anchor: DOMRect; trigger: HTMLElement | null }
+    | null
+  >(null)
   const [sectionTab, setSectionTab] = useState<'hosts' | 'keys'>(() => {
     if (initialTab === 'keys') return 'keys'
     if (typeof location !== 'undefined' && (location.pathname === '/keys' || new URLSearchParams(location.search).get('tab') === 'keys')) {
@@ -924,7 +929,22 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
                         })
                         const waiting = waitingIn(s)
                         return (
-                          <li key={s.id} className="hosts-item hosts-desk-live-item">
+                          <li
+                            key={s.id}
+                            className="hosts-item hosts-desk-live-item"
+                            onContextMenu={(e) => {
+                              if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                              e.preventDefault()
+                              setDeskCtxMenu({
+                                kind: 'session',
+                                session: s,
+                                label: model.menuLabel,
+                                confirmLabel: model.confirmLabel,
+                                anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                                trigger: e.currentTarget.querySelector<HTMLElement>('.hosts-desk-pill') ?? e.currentTarget,
+                              })
+                            }}
+                          >
                             <AppLink className="hosts-desk-pill" href={'/t/' + s.id} title={model.subtitle}>
                               <span
                                 className={'hosts-desk-dot' + (waiting > 0 ? ' is-warn' : ' is-ok')}
@@ -1104,6 +1124,17 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
                               onDoubleClick={() => {
                                 if (!coarse && busyHost !== h.id) connect(h)
                               }}
+                              onContextMenu={(e) => {
+                                if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                                e.preventDefault()
+                                setSelectedHostId(h.id)
+                                setDeskCtxMenu({
+                                  kind: 'host',
+                                  host: h,
+                                  anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                                  trigger: e.currentTarget,
+                                })
+                              }}
                             >
                               <td className="hosts-col-host">
                                 <span className="desk-name">
@@ -1276,6 +1307,40 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
             </>
           )}
         </main>
+        {deskCtxMenu && (
+          <MenuLayer
+            label={deskCtxMenu.kind === 'host' ? deskCtxMenu.host.name : deskCtxMenu.label}
+            heading={deskCtxMenu.kind === 'host' ? deskCtxMenu.host.name : deskCtxMenu.label}
+            anchor={deskCtxMenu.anchor}
+            at="point"
+            sheet={false}
+            trigger={() => deskCtxMenu.trigger}
+            items={
+              deskCtxMenu.kind === 'host'
+                ? hostMenuItems(deskCtxMenu.host, () => deskCtxMenu.trigger)
+                : (() => {
+                    const closePol = sessionClosePolicy(deskCtxMenu.session)
+                    return [
+                      {
+                        label: t('hosts.open'),
+                        icon: <SquareTerminal size={16} />,
+                        href: '/t/' + deskCtxMenu.session.id,
+                        onSelect: () => navigate('/t/' + deskCtxMenu.session.id),
+                      },
+                      {
+                        label: t(closePol.actionKey),
+                        icon: closePol.disconnectOnly ? <X size={16} /> : <Trash2 size={16} />,
+                        danger: closePol.danger,
+                        separator: true,
+                        onSelect: () =>
+                          closeSession(deskCtxMenu.session, deskCtxMenu.confirmLabel, () => deskCtxMenu.trigger),
+                      },
+                    ]
+                  })()
+            }
+            onClose={() => setDeskCtxMenu(null)}
+          />
+        )}
         {confirm}
         {dialogs}
         {code.dialog}
@@ -1886,6 +1951,7 @@ function SessionRow(props: {
           }
         }}
         onContextMenu={(e) => {
+          if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
           e.preventDefault()
           const pt = (e.nativeEvent as PointerEvent).pointerType
           const fromKey = e.clientX === 0 && e.clientY === 0 && pt !== 'touch'
@@ -2114,6 +2180,7 @@ function HostRow(props: {
           }
         }}
         onContextMenu={(e) => {
+          if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
           e.preventDefault()
           const pt = (e.nativeEvent as PointerEvent).pointerType
           const fromKey = e.clientX === 0 && e.clientY === 0 && pt !== 'touch'

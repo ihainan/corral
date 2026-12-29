@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { useEffectOnChange, useWhenGone } from '../shown'
-import { ArrowUp, Check, ChevronRight, ChevronsDownUp, Clock, Copy, Download, Eye, EyeOff, FileQuestion, Folder, FolderOpen, FolderPlus, House, Image as ImageIcon, LocateFixed, MoreHorizontal, Pencil, PencilLine, Pin, PinOff, RotateCw, Search, SquareTerminal, Trash2, Upload, X } from 'lucide-react'
+import { ArrowUp, Check, ChevronDown, ChevronRight, ChevronsDownUp, Clock, Copy, Download, Eye, EyeOff, FileQuestion, Folder, FolderOpen, FolderPlus, House, Image as ImageIcon, LocateFixed, MoreHorizontal, Pencil, PencilLine, Pin, PinOff, RotateCw, Search, SquareTerminal, Trash2, Upload, X } from 'lucide-react'
 import { FileTypeIcon } from './fileIcons'
 import { api, ApiError, errorText, postFile, type FileEntry, type FileListing } from '../api'
 import { registerReloadBlocker } from '../leaveGuard'
@@ -60,7 +60,8 @@ type Props = {
 
 type Kid = { entries?: FileEntry[]; truncated?: boolean; error?: string; loading: boolean }
 type Upload = { key: number; name: string; progress: number; error?: string; abort: AbortController }
-type RowMenuState = { dir: string; entry: FileEntry; anchor: DOMRect; sheet: boolean; trigger: HTMLElement | null }
+type RowMenuState = { dir: string; entry: FileEntry; anchor: DOMRect; at?: 'below' | 'point'; sheet: boolean; trigger: HTMLElement | null }
+type BgMenuState = { anchor: DOMRect; trigger: HTMLElement | null }
 
 export type FlatRow =
   | {
@@ -321,6 +322,7 @@ function FilesPanel({
   const [viewing, setViewing] = useState<{ path: string; dir: string } | null>(null) // a picture of the folder looked at
   const [reading, setReading] = useState<{ path: string; size?: number } | null>(null) // a text file of it read
   const [rowMenu, setRowMenu] = useState<RowMenuState | null>(null)
+  const [bgMenu, setBgMenu] = useState<BgMenuState | null>(null)
   const [mkdirDraft, setMkdirDraft] = useState<InlineMkdirDraft | null>(null)
   const mkdirSeqRef = useRef(0)
   const mkdirScrolledSeqRef = useRef(0)
@@ -427,6 +429,7 @@ function FilesPanel({
     setLoading(true)
     setError('')
     setRowMenu(null)
+    setBgMenu(null)
     try {
       const l = await api<FileListing>('GET', base + '?path=' + encodeURIComponent(p), undefined, { timeoutMs: 30000 })
       if (n !== seq.current) return
@@ -800,7 +803,7 @@ function FilesPanel({
         return
       }
     }
-    const overlayBusy = !!rowMenu || !!dialog || !!question || !!viewing || !!reading || editing !== null || mkdirDraft !== null
+    const overlayBusy = !!rowMenu || !!bgMenu || !!dialog || !!question || !!viewing || !!reading || editing !== null || mkdirDraft !== null
     if (overlayBusy || error || retryingFromError) return
     const activeEl = document.activeElement
     const parked = parkedFocusKeyRef.current
@@ -843,7 +846,7 @@ function FilesPanel({
       }
       listRef.current.focus({ preventScroll: true })
     }
-  }, [startIdx, endIdx, activeKey, tabStopIdx, listingN, loading, listing, error, retryingFromError, firstEntryIdx, flatRows, rowMenu, dialog, question, viewing, reading, editing, mkdirDraft])
+  }, [startIdx, endIdx, activeKey, tabStopIdx, listingN, loading, listing, error, retryingFromError, firstEntryIdx, flatRows, rowMenu, bgMenu, dialog, question, viewing, reading, editing, mkdirDraft])
 
   // (A deep path: its end — where one is, and the pencil to edit it — in sight.)
   useLayoutEffect(() => {
@@ -1030,6 +1033,7 @@ function FilesPanel({
   const items = (dir: string, e: FileEntry): MenuItem[] => {
     const full = join(dir, e.name)
     const ready = isCurrentDirReady(pathRef.current, loadingRef.current, errorRef.current)
+    const isExpanded = e.type === 'dir' && !!opened[full]
     return [
       e.type === 'file' && previewable(e.name) ? { label: t(IMAGE_EXT.test(e.name) ? 'convo.path.view' : 'preview.item'), icon: IMAGE_EXT.test(e.name) ? <ImageIcon size={16} /> : <Eye size={16} />, disabled: !ready, onSelect: () => look(dir, e) } : null,
       e.type === 'dir'
@@ -1037,6 +1041,14 @@ function FilesPanel({
         : e.type === 'file'
           ? { label: t('files.download'), icon: <Download size={16} />, disabled: !ready, onSelect: () => download(dir, e) }
           : null,
+      e.type === 'dir'
+        ? {
+            label: isExpanded ? t('files.collapseFolder', { name: e.name }) : t('files.expandFolder', { name: e.name }),
+            icon: isExpanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />,
+            disabled: !ready,
+            onSelect: () => toggleKid(full),
+          }
+        : null,
       { label: insertLabel, icon: <SquareTerminal size={16} />, disabled: !ready, onSelect: () => leave(() => onInsert(full)) },
       {
         label: t('files.copyPath'),
@@ -1052,14 +1064,39 @@ function FilesPanel({
     ].filter(Boolean) as MenuItem[]
   }
 
+  const bgMenuItems = (): MenuItem[] =>
+    [
+      { label: t('files.newFolder'), icon: <FolderPlus size={16} />, disabled: !dirReady, onSelect: mkdir },
+      { label: t('files.upload'), icon: <Upload size={16} />, disabled: !canUpload, onSelect: () => fileInput.current?.click() },
+      { label: t('files.refresh'), icon: <RotateCw size={16} />, separator: true, disabled: !dirReady, onSelect: reload },
+      {
+        label: t('files.showHidden'),
+        icon: hidden ? <Check size={16} /> : <span className="menu-icon-space" />,
+        checked: hidden,
+        onSelect: toggleHidden,
+      },
+      { label: t('files.cwd'), icon: <LocateFixed size={16} />, onSelect: () => void goTerminalFolder(false) },
+      path
+        ? {
+            label: t('files.copyPath'),
+            icon: <Copy size={16} />,
+            separator: true,
+            onSelect: async () => {
+              if (path && (await copyText(path))) toast(t('common.copied'))
+            },
+          }
+        : null,
+    ].filter(Boolean) as MenuItem[]
+
   const openRowMenu = (dir: string, entry: FileEntry, anchorEl: HTMLElement, triggerEl: HTMLElement) => {
     if (!isCurrentDirReady(pathRef.current, loadingRef.current, errorRef.current)) return
+    setBgMenu(null)
     const full = join(dir, entry.name)
     if (rowMenu && join(rowMenu.dir, rowMenu.entry.name) === full && rowMenu.trigger === triggerEl) {
       setRowMenu(null)
       return
     }
-    setRowMenu({ dir, entry, anchor: anchorEl.getBoundingClientRect(), sheet: isCoarse(), trigger: triggerEl })
+    setRowMenu({ dir, entry, anchor: anchorEl.getBoundingClientRect(), at: 'below', sheet: isCoarse(), trigger: triggerEl })
   }
 
   const submitPath = (ev: FormEvent) => {
@@ -1360,6 +1397,23 @@ function FilesPanel({
         data-name={row.depth === 0 ? e.name : undefined}
         data-row-key={row.key}
         style={{ '--depth': row.depth } as CSSProperties}
+        onContextMenu={(ev) => {
+          if (ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return
+          if (!dirReady) return
+          ev.preventDefault()
+          ev.stopPropagation()
+          setActiveKey(row.key)
+          setBgMenu(null)
+          const triggerEl = ev.currentTarget.querySelector<HTMLElement>('.files-entry') ?? ev.currentTarget
+          setRowMenu({
+            dir: row.dir,
+            entry: e,
+            anchor: new DOMRect(ev.clientX, ev.clientY, 0, 0),
+            at: 'point',
+            sheet: false,
+            trigger: triggerEl,
+          })
+        }}
       >
         <EntryRowControls
           entry={e}
@@ -1690,7 +1744,21 @@ function FilesPanel({
         </ul>
       )}
 
-      <div className="files-body">
+      <div
+        className="files-body"
+        onContextMenu={(ev) => {
+          if (ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return
+          if (!dirReady) return
+          const target = ev.target as HTMLElement | null
+          if (target?.closest('.files-row, input, textarea, [contenteditable="true"]')) return
+          ev.preventDefault()
+          setRowMenu(null)
+          setBgMenu({
+            anchor: new DOMRect(ev.clientX, ev.clientY, 0, 0),
+            trigger: listRef.current,
+          })
+        }}
+      >
         {error ? (
           <LoadError
             text={error}
@@ -1799,10 +1867,23 @@ function FilesPanel({
           label={rowMenu.entry.name}
           heading={rowMenu.entry.name}
           anchor={rowMenu.anchor}
+          at={rowMenu.at}
           sheet={rowMenu.sheet}
           trigger={() => rowMenu.trigger}
           items={items(rowMenu.dir, rowMenu.entry)}
           onClose={() => setRowMenu(null)}
+        />
+      )}
+      {active && bgMenu && (
+        <MenuLayer
+          label={path || t('files.title')}
+          heading={path || t('files.title')}
+          anchor={bgMenu.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => bgMenu.trigger}
+          items={bgMenuItems()}
+          onClose={() => setBgMenu(null)}
         />
       )}
       {active && dialog}

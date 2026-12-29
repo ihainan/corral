@@ -4,7 +4,7 @@ import { api, ApiError, authGen, errorText, onAuthChange, type Host, type KeyCre
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { formatDateTime, joinLabel, relTime, t } from '../i18n'
 import { navigate } from '../router'
-import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, copyText, useMedia, useToast } from '../components/ui'
+import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, MenuLayer, copyText, useMedia, useToast } from '../components/ui'
 import { HostKeyConfirmBody } from '../components/HostKeyDialog'
 import { AppLink } from '../components/AppLink'
 import { buildDeleteKeyConfirm, checkText, resolveInUseHosts, snapshotMatchesInUseNames, type HostCheck } from './pageText'
@@ -40,6 +40,7 @@ export function KeysPage({
   const [hostsFailed, setHostsFailed] = useState(false)
   const [open, setOpen] = useState<number | null>(null)
   const [dialog, setDialog] = useState<React.ReactNode>(null)
+  const [ctxMenu, setCtxMenu] = useState<{ key: KeyCred; anchor: DOMRect; trigger: HTMLElement | null } | null>(null)
   const [localQ, setLocalQ] = useState('')
   const pageEl = useRef<HTMLElement>(null)
   const inspectorCloseRef = useRef<HTMLButtonElement>(null)
@@ -371,6 +372,16 @@ export function KeysPage({
                         aria-selected={isSel}
                         tabIndex={isSel || (at < 0 && idx === 0) ? 0 : -1}
                         onClick={() => setOpen(isSel ? null : k.id)}
+                        onContextMenu={(e) => {
+                          if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                          e.preventDefault()
+                          setOpen(k.id)
+                          setCtxMenu({
+                            key: k,
+                            anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                            trigger: e.currentTarget,
+                          })
+                        }}
                       >
                         <td className="keys-col-name">
                           <span className="desk-name">
@@ -498,10 +509,24 @@ export function KeysPage({
     )
   }
 
+  const ctxMenuLayer = ctxMenu ? (
+    <MenuLayer
+      label={ctxMenu.key.name}
+      heading={ctxMenu.key.name}
+      anchor={ctxMenu.anchor}
+      at="point"
+      sheet={false}
+      trigger={() => ctxMenu.trigger}
+      items={keyMenu(ctxMenu.key)}
+      onClose={() => setCtxMenu(null)}
+    />
+  ) : null
+
   if (desk && embedded) {
     return (
       <div className="keys-desk-embedded" ref={pageEl as React.RefObject<HTMLDivElement>}>
         {renderDeskKeysContent()}
+        {ctxMenuLayer}
         {dialog}
       </div>
     )
@@ -546,6 +571,7 @@ export function KeysPage({
           </header>
           {renderDeskKeysContent()}
         </main>
+        {ctxMenuLayer}
         {dialog}
       </>
     )
@@ -618,7 +644,18 @@ export function KeysPage({
               }
               return (
                 <li key={k.id} className="hosts-item keys-item">
-                  <div className="hosts-row-shell keys-row-shell">
+                  <div
+                    className="hosts-row-shell keys-row-shell"
+                    onContextMenu={(e) => {
+                      if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                      e.preventDefault()
+                      setCtxMenu({
+                        key: k,
+                        anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                        trigger: e.currentTarget.querySelector<HTMLElement>('.hosts-row-hit') ?? e.currentTarget,
+                      })
+                    }}
+                  >
                     <button
                       type="button"
                       className="hosts-row-hit"
@@ -725,6 +762,7 @@ export function KeysPage({
     return (
       <>
         {keysBody}
+        {ctxMenuLayer}
         {dialog}
       </>
     )
@@ -760,6 +798,7 @@ export function KeysPage({
 
         {keysBody}
       </main>
+      {ctxMenuLayer}
       {dialog}
     </>
   )

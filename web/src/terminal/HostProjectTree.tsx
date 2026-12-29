@@ -1,6 +1,7 @@
-import { Check, ChevronDown, ChevronRight, Folder, GitBranch, GitFork, MoreHorizontal, Pause, Play, Plus, Search, Server, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Copy, Folder, GitBranch, GitFork, MoreHorizontal, Pause, Pencil, Play, Plus, Search, Server, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Menu, MenuLayer, type MenuItem } from '../components/ui'
+import { navigate } from '../router'
+import { copyText, Menu, MenuLayer, useToast, type MenuItem } from '../components/ui'
 import { t } from '../i18n'
 import { AgentIcon } from './agentIcons'
 import {
@@ -113,14 +114,16 @@ export const HostProjectTree = memo(function HostProjectTree({
   const [expandedChildIdleGroups, setExpandedChildIdleGroups] = useState<Set<string>>(
     () => new Set(persistedTreeState.expandedChildIdleGroups),
   )
+  const toast = useToast()
   const [scrollTop, setScrollTop] = useState(0)
   const [viewportHeight, setViewportHeight] = useState(600)
   const [nowMs, setNowMs] = useState(() => Date.now())
-  const [ctxMenu, setCtxMenu] = useState<{
-    key: string
-    anchor: DOMRect
-    el: HTMLElement | null
-  } | null>(null)
+  const [ctxMenu, setCtxMenu] = useState<
+    | { kind: 'session'; key: string; anchor: DOMRect; el: HTMLElement | null }
+    | { kind: 'dir'; id: string; anchor: DOMRect; el: HTMLElement | null }
+    | { kind: 'host'; id: string; anchor: DOMRect; el: HTMLElement | null }
+    | null
+  >(null)
   const [finePointerInside, setFinePointerInside] = useState(false)
   const [openRowMenuKeys, setOpenRowMenuKeys] = useState<Set<string>>(() => new Set())
   const [orderLatch, setOrderLatch] = useState<HostTreeOrderLatch | null>(null)
@@ -185,7 +188,8 @@ export const HostProjectTree = memo(function HostProjectTree({
     }
     return false
   }, [openRowMenuKeys, liveItemKeys])
-  const hasLiveCtxMenu = ctxMenu !== null && liveItemKeys.has(ctxMenu.key)
+  const hasLiveCtxMenu =
+    ctxMenu !== null && (ctxMenu.kind !== 'session' || liveItemKeys.has(ctxMenu.key))
 
   const engaged = !discoveryMode && sortMode === 'recent' && (finePointerInside || hasOpenRowMenu || hasLiveCtxMenu)
 
@@ -495,19 +499,104 @@ export const HostProjectTree = memo(function HostProjectTree({
   )
 
   // P2-2: Resolve right-click context menu against live tree nodes & menu items;
-  // auto-close immediately if the target session disappeared or its menu became empty.
+  // auto-close immediately if the target node disappeared or its menu became empty.
   const liveCtxNode = useMemo(() => {
     if (!ctxMenu) return null
     for (const n of tree.nodes) {
-      if (n.kind === 'session' && n.key === ctxMenu.key) return n
+      if (ctxMenu.kind === 'session' && n.kind === 'session' && n.key === ctxMenu.key) return n
+      if (ctxMenu.kind === 'dir' && n.kind === 'dir' && n.id === ctxMenu.id) return n
+      if (ctxMenu.kind === 'host' && n.kind === 'host' && n.id === ctxMenu.id) return n
     }
     return null
   }, [ctxMenu, tree.nodes])
 
-  const liveCtxItems = useMemo(() => {
+  const liveCtxHeading = useMemo(() => {
+    if (!liveCtxNode) return ''
+    if (liveCtxNode.kind === 'session') return liveCtxNode.displayTitle
+    if (liveCtxNode.kind === 'dir') return liveCtxNode.dirLabel
+    if (liveCtxNode.kind === 'host') return liveCtxNode.hostName
+    return ''
+  }, [liveCtxNode])
+
+  const liveCtxItems = useMemo((): MenuItem[] => {
     if (!liveCtxNode) return []
-    return buildRowMenu(liveCtxNode).filter(Boolean) as MenuItem[]
-  }, [liveCtxNode, buildRowMenu])
+    if (liveCtxNode.kind === 'session') {
+      return buildRowMenu(liveCtxNode).filter(Boolean) as MenuItem[]
+    }
+    if (liveCtxNode.kind === 'dir') {
+      const itemsList: MenuItem[] = [
+        {
+          label: t('tree.newInDir', { dir: liveCtxNode.dirLabel }),
+          icon: <Plus size={15} />,
+          onSelect: () =>
+            askNewAgent({
+              hostId: liveCtxNode.hostId,
+              hostName: liveCtxNode.hostName,
+              dir: liveCtxNode.dirPath,
+              skipCurrentDir: true,
+            }),
+        },
+      ]
+      if (!discoveryMode) {
+        itemsList.push({
+          label: t(liveCtxNode.collapsed ? 'common.expand' : 'common.collapse'),
+          icon: liveCtxNode.collapsed ? <ChevronRight size={15} /> : <ChevronDown size={15} />,
+          onSelect: () => toggleDirNode(liveCtxNode),
+        })
+      }
+      itemsList.push({
+        label: t('convo.path.copy'),
+        icon: <Copy size={15} />,
+        separator: true,
+        onSelect: () => {
+          void copyText(liveCtxNode.dirPath).then((ok) => {
+            if (ok) toast(t('convo.copiedPath'))
+          })
+        },
+      })
+      if (liveCtxNode.worktreeBranch) {
+        const branch = liveCtxNode.worktreeBranch
+        itemsList.push({
+          label: t('tree.copyBranch'),
+          icon: <GitBranch size={15} />,
+          onSelect: () => {
+            void copyText(branch).then((ok) => {
+              if (ok) toast(t('common.copied'))
+            })
+          },
+        })
+      }
+      return itemsList
+    }
+    if (liveCtxNode.kind === 'host') {
+      const itemsList: MenuItem[] = [
+        {
+          label: t('newAgent.title'),
+          icon: <Plus size={15} />,
+          onSelect: () =>
+            askNewAgent({
+              hostId: liveCtxNode.hostId,
+              hostName: liveCtxNode.hostName,
+            }),
+        },
+      ]
+      if (!discoveryMode) {
+        itemsList.push({
+          label: t(liveCtxNode.collapsed ? 'common.expand' : 'common.collapse'),
+          icon: liveCtxNode.collapsed ? <ChevronRight size={15} /> : <ChevronDown size={15} />,
+          onSelect: () => togglePersistedSet(setCollapsedHosts, 'collapsedHosts', liveCtxNode.id),
+        })
+      }
+      itemsList.push({
+        label: t('host.editTitle'),
+        icon: <Pencil size={15} />,
+        separator: true,
+        onSelect: () => navigate('/hosts/' + liveCtxNode.hostId + '/edit'),
+      })
+      return itemsList
+    }
+    return []
+  }, [liveCtxNode, buildRowMenu, discoveryMode, toggleDirNode, togglePersistedSet, toast])
 
   useEffect(() => {
     if (ctxMenu && (!liveCtxNode || liveCtxItems.length === 0)) {
@@ -644,6 +733,16 @@ export const HostProjectTree = memo(function HostProjectTree({
                     aria-expanded={!node.collapsed}
                     className="wb-tree-row wb-tree-host"
                     onClick={() => togglePersistedSet(setCollapsedHosts, 'collapsedHosts', node.id)}
+                    onContextMenu={(e) => {
+                      if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                      e.preventDefault()
+                      setCtxMenu({
+                        kind: 'host',
+                        id: node.id,
+                        anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                        el: e.currentTarget,
+                      })
+                    }}
                   >
                     <span className="wb-tree-chev" aria-hidden="true">
                       {node.collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
@@ -716,6 +815,16 @@ export const HostProjectTree = memo(function HostProjectTree({
                     key={node.id}
                     role="treeitem"
                     aria-expanded={!node.collapsed}
+                    onContextMenu={(e) => {
+                      if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                      e.preventDefault()
+                      setCtxMenu({
+                        kind: 'dir',
+                        id: node.id,
+                        anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                        el: e.currentTarget,
+                      })
+                    }}
                     className={
                       'wb-tree-row wb-tree-dir' +
                       dirMarginCls +
@@ -844,6 +953,7 @@ export const HostProjectTree = memo(function HostProjectTree({
                     if (!itemsList.length) return
                     e.preventDefault()
                     setCtxMenu({
+                      kind: 'session',
                       key: node.key,
                       anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
                       el: e.currentTarget,
@@ -958,7 +1068,7 @@ export const HostProjectTree = memo(function HostProjectTree({
       {ctxMenu && liveCtxNode && liveCtxItems.length > 0 && (
         <MenuLayer
           label={t('common.more')}
-          heading={liveCtxNode.displayTitle}
+          heading={liveCtxHeading}
           anchor={ctxMenu.anchor}
           at="point"
           sheet={false}

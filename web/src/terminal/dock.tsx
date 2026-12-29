@@ -2,11 +2,11 @@
 // demand with 3 core workbench tabs (Changes 3-scope diff [turn|work|base],
 // Files with directory pinning, and Side-by-Side Terminal) plus Info overview.
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
-import { ChevronRight, Eye, FolderOpen, GitCompareArrows, Info, Maximize2, Minimize2, RotateCw, SquareTerminal, X } from 'lucide-react'
+import { ChevronDown, ChevronRight, Copy, Eye, FolderOpen, GitCompareArrows, Info, Maximize2, Minimize2, RotateCw, SquareTerminal, X } from 'lucide-react'
 import { api } from '../api'
-import { t } from '../i18n'
+import { getLang, t } from '../i18n'
 import { isDark, refreshChromeColor, usePrefs } from '../prefs'
-import { useToast } from '../components/ui'
+import { MenuLayer, copyText, useToast, type MenuItem } from '../components/ui'
 import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
 import { ChangesBody, useChanges, type ChangesActs, type ChangesAgainst, type ChangesReviewSend } from './changesView'
 import type { ConvoHunk } from './conversation'
@@ -389,6 +389,7 @@ function DockChanges({
   acts?: ChangesActs
   review?: ChangesReviewSend
 }) {
+  const toast = useToast()
   const base = useBase(sid, pane, true, start?.base)
   const fresh = (s?: { n: number }) => !!s && tapTaken.get(of) !== s.n
   const [scope, setScope] = useState<ThreeScopeAgainst>(() =>
@@ -404,6 +405,18 @@ function DockChanges({
   const [turnOpen, setTurnOpen] = useState<Record<string, boolean>>(() =>
     start?.focusPath ? { [start.focusPath]: true } : {},
   )
+  const [turnCtxMenu, setTurnCtxMenu] = useState<{
+    path: string
+    deleted?: boolean
+    isOpen: boolean
+    anchor: DOMRect
+    trigger: HTMLElement | null
+  } | null>(null)
+  const parentDirOf = (p: string) => {
+    const clean = p.replace(/\/+$/, '')
+    const i = clean.lastIndexOf('/')
+    return i <= 0 ? '/' : clean.slice(0, i)
+  }
   const turnBodyRef = useRef<HTMLDivElement>(null)
   const [focusedTurnPath, setFocusedTurnPath] = useState<string | null>(null)
   const lastTurnFocusRef = useRef<string>('')
@@ -547,7 +560,21 @@ function DockChanges({
                     className={'gch-file' + (focusedTurnPath === f.path ? ' is-focused-file' : '')}
                     data-diff-path={f.path}
                   >
-                    <div className="gch-file-head">
+                    <div
+                      className="gch-file-head"
+                      onContextMenu={(e) => {
+                        if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setTurnCtxMenu({
+                          path: f.path,
+                          deleted: f.deleted,
+                          isOpen,
+                          anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                          trigger: e.currentTarget.querySelector<HTMLElement>('.gch-file-btn') ?? e.currentTarget,
+                        })
+                      }}
+                    >
                       <button
                         type="button"
                         className="gch-file-btn"
@@ -603,6 +630,57 @@ function DockChanges({
           focusPath={start?.focusPath}
           focusNonce={start?.n}
           className="is-docked is-scoped"
+        />
+      )}
+      {turnCtxMenu && (
+        <MenuLayer
+          label={turnCtxMenu.path}
+          heading={turnCtxMenu.path}
+          anchor={turnCtxMenu.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => turnCtxMenu.trigger}
+          items={[
+            acts?.view && !turnCtxMenu.deleted
+              ? {
+                  label: t('gch.open'),
+                  icon: <Eye size={16} />,
+                  onSelect: () => acts.view!(turnCtxMenu.path),
+                }
+              : null,
+            (acts?.reveal || acts?.open) && !turnCtxMenu.deleted
+              ? {
+                  label: t('convo.path.reveal'),
+                  icon: <FolderOpen size={16} />,
+                  onSelect: () => {
+                    if (acts.reveal) acts.reveal(turnCtxMenu.path)
+                    else acts.open!(parentDirOf(turnCtxMenu.path))
+                  },
+                }
+              : null,
+            {
+              label: turnCtxMenu.isOpen
+                ? t('convo.shell.collapse')
+                : getLang().startsWith('zh')
+                  ? '展开差异'
+                  : 'Expand diff',
+              icon: turnCtxMenu.isOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />,
+              separator: Boolean(!turnCtxMenu.deleted && (acts?.view || acts?.reveal || acts?.open)),
+              onSelect: () =>
+                setTurnOpen((prev) => ({ ...prev, [turnCtxMenu.path]: !turnCtxMenu.isOpen })),
+            },
+            {
+              label: t('convo.path.copy'),
+              icon: <Copy size={16} />,
+              separator: true,
+              onSelect: () => {
+                void copyText(turnCtxMenu.path).then((ok) => {
+                  if (ok) toast(t('common.copied'))
+                })
+              },
+            },
+          ].filter(Boolean) as MenuItem[]}
+          onClose={() => setTurnCtxMenu(null)}
         />
       )}
     </>

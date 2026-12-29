@@ -473,6 +473,7 @@ html.has-corrald-banner .wb-rail { padding-top: 0; }
   white-space: nowrap;
 }
 @media (forced-colors: active) { .wb-status-session-kind { border: 1px solid CanvasText; } }
+.wb-status-cwd { max-width: 200px; overflow: hidden; text-overflow: ellipsis; font-family: var(--font-mono); }
 .wb-status-branch { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 1099px) { .wb-quota-until { display: none; } }
 @media (max-width: 959px) {
@@ -480,6 +481,7 @@ html.has-corrald-banner .wb-rail { padding-top: 0; }
   .wb-status-left { --wb-status-gap: 12px; --wb-btn-bleed: 4px; }
   .wb-status-left > .wb-status-item:first-child { flex: 0 1 auto; max-width: 120px; }
   .wb-status-left > .wb-status-item.wb-status-session { max-width: min(200px, 34vw); }
+  .wb-status-cwd { max-width: 112px; }
   .wb-status-branch { max-width: 104px; }
   .wb-status-corrald { max-width: 180px; }
   .wb-quota { gap: 6px; }
@@ -548,7 +550,7 @@ html.has-corrald-banner .wb-rail { padding-top: 0; }
 .wb-quota-pop {
   position: fixed;
   z-index: 60;
-  width: 280px;
+  width: min(340px, calc(100vw - 24px));
   max-width: calc(100vw - 24px);
   max-height: calc(100vh - var(--wb-status) - 24px);
   overflow-y: auto;
@@ -562,14 +564,18 @@ html.has-corrald-banner .wb-rail { padding-top: 0; }
 .wb-quota-pop-groups { display: flex; flex-direction: column; gap: 12px; }
 .wb-quota-pop-group { display: flex; flex-direction: column; gap: 8px; }
 .wb-quota-pop-group-title { font-size: var(--fs-xs); line-height: var(--lh-xs); font-weight: 600; color: var(--fg); }
-.wb-quota-pop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.wb-quota-pop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
 .wb-quota-pop-title { font-size: var(--fs-sm); line-height: var(--lh-sm); font-weight: 600; color: var(--fg); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.wb-quota-pop-acts { display: inline-flex; align-items: center; gap: 8px; flex: none; font-size: var(--fs-xs); line-height: var(--lh-xs); }
+.wb-quota-pop-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 10px; margin-bottom: 10px; border-bottom: 1px solid var(--line); }
+.wb-quota-pop-acts { display: inline-flex; align-items: center; gap: 10px; flex: none; font-size: var(--fs-xs); line-height: var(--lh-xs); white-space: nowrap; }
+.wb-quota-pop-acts .link-btn { white-space: nowrap; }
 .wb-quota-pop-rows { display: flex; flex-direction: column; gap: 10px; }
 .wb-quota-pop-row { display: flex; flex-direction: column; gap: 4px; }
-.wb-quota-pop-row-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-xs); line-height: var(--lh-xs); }
-.wb-quota-pop-name { color: var(--fg-2); font-weight: 500; }
-.wb-quota-pop-pct { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
+.wb-quota-pop-row-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: var(--fs-xs); line-height: var(--lh-xs); }
+.wb-quota-pop-name { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; color: var(--fg-2); font-weight: 500; }
+.wb-quota-pop-win { white-space: nowrap; color: var(--fg); font-weight: 500; }
+.wb-quota-pop-model { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; background: var(--bg-2); color: var(--fg-3); font-size: var(--fs-micro); line-height: var(--lh-micro); font-weight: 500; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.wb-quota-pop-pct { flex: none; white-space: nowrap; text-align: right; color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
 .wb-quota-pop-row.is-warn .wb-quota-pop-pct { color: var(--warn); }
 .wb-quota-pop-row.is-danger .wb-quota-pop-pct { color: var(--danger); }
 .wb-quota-pop-track { height: 6px; border-radius: 999px; background: var(--bg-2); overflow: hidden; }

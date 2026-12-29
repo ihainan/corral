@@ -965,11 +965,15 @@ try {
   )
   assert.ok(sbHealthyZh.quotaAria.includes('Claude') && sbHealthyZh.quotaAria.includes('本周已用 38%') && sbHealthyZh.quotaAria.includes('5 天 2 小时后重置'))
   const composerDupCheck = await evalJson(`(() => ({
+    hasEnvFooter: !!document.querySelector('.composer-env-footer'),
     hasEnvHost: !!document.querySelector('.composer-env-host'),
     hasEnvCwd: !!document.querySelector('.composer-env-cwd'),
+    statusCwdText: document.querySelector('.wb-status-left .wb-status-cwd')?.innerText?.trim() || null,
   }))()`)
+  assert.equal(composerDupCheck.hasEnvFooter, false, 'single-pane desktop must hide .composer-env-footer when StatusBar shows host, cwd, and branch')
   assert.equal(composerDupCheck.hasEnvHost, false, 'single-pane desktop composer-env-footer must not duplicate host already in StatusBar')
-  assert.equal(composerDupCheck.hasEnvCwd, true, 'composer-env-footer must still show working directory')
+  assert.equal(composerDupCheck.hasEnvCwd, false, 'single-pane desktop must not duplicate working directory already in StatusBar')
+  assert.equal(composerDupCheck.statusCwdText, '/srv/corral', 'StatusBar must display working directory')
   await snap('agents-1440-zh-light.png')
 
   // Expand the collapsed work group and confirm active step IS visible inside the expanded body.

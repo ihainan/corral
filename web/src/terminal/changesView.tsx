@@ -9,10 +9,10 @@
 // the host's cap left out is read alone on asking.
 import { useEffectOnChange } from '../shown'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, ChevronDown, ChevronRight, Eye, FolderOpen, GitCompareArrows, MessageSquare, MessageSquarePlus, Pencil, Plus, RotateCw, Send, TextCursorInput, Trash2, Users } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Copy, Eye, FolderOpen, GitCompareArrows, MessageSquare, MessageSquarePlus, Pencil, Plus, RotateCw, Send, TextCursorInput, Trash2, Users } from 'lucide-react'
 import { api, ApiError } from '../api'
 import { t, type I18nKey, getLang } from '../i18n'
-import { Dialog, DialogHead, HeadTool, Menu, useMedia, type MenuItem } from '../components/ui'
+import { Dialog, DialogHead, HeadTool, Menu, MenuLayer, copyText, useMedia, useToast, type MenuItem } from '../components/ui'
 import { isDark, usePrefs } from '../prefs'
 import type { ConvoHunk } from './conversation'
 import type { ConversationSendOutcome } from './conversationSend'
@@ -82,7 +82,7 @@ type Changes = {
 
 // What can be done with a file of it, on its host: looked at, its folder
 // shown (absolute paths, the repository's top before them).
-export type ChangesActs = { view?: (path: string) => void; open?: (dir: string) => void }
+export type ChangesActs = { view?: (path: string) => void; open?: (dir: string) => void; reveal?: (path: string) => void }
 
 // (A file of more lines than this starts folded; so do all after the first this many lines shown.)
 const FOLD_LINES = 400
@@ -90,6 +90,11 @@ const OPEN_LINES = 2000
 const STATUS = new Set(['A', 'M', 'D', 'R', 'C', 'T', 'U'])
 
 const lineCount = (f: ChangedFile) => f.hunks?.reduce((n, h) => n + h.lines.length, 0) ?? 0
+const parentDirOf = (p: string) => {
+  const clean = p.replace(/\/+$/, '')
+  const i = clean.lastIndexOf('/')
+  return i <= 0 ? '/' : clean.slice(0, i)
+}
 
 function reasonText(r: string, base?: string): string {
   switch (r) {
@@ -404,8 +409,14 @@ export function ChangesBody({
   focusNonce?: number
   className?: string
 }) {
+  const toast = useToast()
   const { sid, pane, against, setAgainst, read, error, folded, alone, put, files, foldAtFirst, loadAlone, add, del, full } = c
   const setFolded = c.setFolded
+  const [ctxMenu, setCtxMenu] = useState<
+    | { kind: 'file'; file: ChangedFile; viewedState: DiffFileViewedState; canMarkViewed: boolean; open: boolean; anchor: DOMRect; trigger: HTMLElement | null }
+    | { kind: 'untracked'; path: string; anchor: DOMRect; trigger: HTMLElement | null }
+    | null
+  >(null)
   const shownBase = base ?? read?.base // (the dock's: known from the card's git, or from a reading against it)
   // Phone & tablet (< 1024px or coarse pointer) tap a row to reveal the Comment button rather than relying on hover.
   const compactTouch = useMedia('(pointer: coarse), (max-width: 1023px)')
@@ -990,7 +1001,23 @@ export function ChangesBody({
                 data-status={f.status}
                 data-viewed-state={viewedState}
               >
-                <div className="gch-file-head">
+                <div
+                  className="gch-file-head"
+                  onContextMenu={(e) => {
+                    if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setCtxMenu({
+                      kind: 'file',
+                      file: f,
+                      viewedState,
+                      canMarkViewed,
+                      open,
+                      anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                      trigger: e.currentTarget.querySelector<HTMLElement>('.gch-file-btn') ?? e.currentTarget,
+                    })
+                  }}
+                >
                   <button type="button" className="gch-file-btn" aria-expanded={open} onClick={() => put(setFolded, f.path, open)} title={f.from ? f.from + ' → ' + f.path : f.path}>
                     <ChevronRight size={14} className="gch-chev" aria-hidden="true" />
                     <span className={'gch-st is-' + f.status} title={t(stKey)}>{STATUS.has(f.status) ? f.status : 'M'}</span>
@@ -1202,11 +1229,40 @@ export function ChangesBody({
                   return (
                     <li key={p}>
                       {go ? (
-                        <button type="button" className="gch-ut" onClick={go} title={full(p)}>
+                        <button
+                          type="button"
+                          className="gch-ut"
+                          onClick={go}
+                          title={full(p)}
+                          onContextMenu={(e) => {
+                            if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                            e.preventDefault()
+                            e.stopPropagation()
+                            setCtxMenu({
+                              kind: 'untracked',
+                              path: p,
+                              anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                              trigger: e.currentTarget,
+                            })
+                          }}
+                        >
                           {dir ? <FolderOpen size={14} /> : <Eye size={14} />} <span className="gch-path">{p}</span>
                         </button>
                       ) : (
-                        <span className="gch-ut">
+                        <span
+                          className="gch-ut"
+                          onContextMenu={(e) => {
+                            if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                            e.preventDefault()
+                            e.stopPropagation()
+                            setCtxMenu({
+                              kind: 'untracked',
+                              path: p,
+                              anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                              trigger: e.currentTarget,
+                            })
+                          }}
+                        >
                           <span className="gch-path">{p}</span>
                         </span>
                       )}
@@ -1218,6 +1274,100 @@ export function ChangesBody({
             </section>
           )}
         </>
+      )}
+      {ctxMenu && (
+        <MenuLayer
+          label={ctxMenu.kind === 'file' ? ctxMenu.file.path : ctxMenu.path}
+          heading={ctxMenu.kind === 'file' ? ctxMenu.file.path : ctxMenu.path}
+          anchor={ctxMenu.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => ctxMenu.trigger}
+          items={(ctxMenu.kind === 'file'
+            ? [
+                acts?.view && ctxMenu.file.status !== 'D'
+                  ? {
+                      label: t('gch.open'),
+                      icon: <Eye size={16} />,
+                      onSelect: () => acts.view!(full(ctxMenu.file.path)),
+                    }
+                  : null,
+                (acts?.reveal || acts?.open) && ctxMenu.file.status !== 'D'
+                  ? {
+                      label: t('convo.path.reveal'),
+                      icon: <FolderOpen size={16} />,
+                      onSelect: () => {
+                        const targetFull = full(ctxMenu.file.path)
+                        if (acts.reveal) acts.reveal(targetFull)
+                        else acts.open!(parentDirOf(targetFull))
+                      },
+                    }
+                  : null,
+                {
+                  label: t(ctxMenu.viewedState === 'viewed' ? 'gch.viewed.unmarkTitle' : 'gch.viewed.mark'),
+                  icon: <Check size={16} />,
+                  checked: ctxMenu.viewedState === 'viewed',
+                  disabled: !ctxMenu.canMarkViewed && ctxMenu.viewedState !== 'viewed',
+                  separator: Boolean(ctxMenu.file.status !== 'D' && (acts?.view || acts?.reveal || acts?.open)),
+                  onSelect: () => toggleFileViewed(ctxMenu.file, ctxMenu.viewedState),
+                },
+                {
+                  label: ctxMenu.open
+                    ? t('convo.shell.collapse')
+                    : getLang().startsWith('zh')
+                      ? '展开差异'
+                      : 'Expand diff',
+                  icon: ctxMenu.open ? <ChevronDown size={16} /> : <ChevronRight size={16} />,
+                  onSelect: () => put(setFolded, ctxMenu.file.path, ctxMenu.open),
+                },
+                {
+                  label: t('convo.path.copy'),
+                  icon: <Copy size={16} />,
+                  separator: true,
+                  onSelect: () => {
+                    void copyText(ctxMenu.file.path).then((ok) => {
+                      if (ok) toast(t('common.copied'))
+                    })
+                  },
+                },
+              ]
+            : (() => {
+                const u = ctxMenu.path
+                const isDir = u.endsWith('/')
+                return [
+                  !isDir && acts?.view
+                    ? {
+                        label: t('gch.open'),
+                        icon: <Eye size={16} />,
+                        onSelect: () => acts.view!(full(u)),
+                      }
+                    : null,
+                  (isDir ? acts?.open : acts?.reveal || acts?.open)
+                    ? {
+                        label: t('convo.path.reveal'),
+                        icon: <FolderOpen size={16} />,
+                        onSelect: () => {
+                          if (isDir) acts!.open!(full(u).replace(/\/+$/, ''))
+                          else if (acts!.reveal) acts!.reveal(full(u))
+                          else acts!.open!(parentDirOf(full(u)))
+                        },
+                      }
+                    : null,
+                  {
+                    label: t('convo.path.copy'),
+                    icon: <Copy size={16} />,
+                    separator: Boolean((!isDir && acts?.view) || (isDir ? acts?.open : acts?.reveal || acts?.open)),
+                    onSelect: () => {
+                      void copyText(u).then((ok) => {
+                        if (ok) toast(t('common.copied'))
+                      })
+                    },
+                  },
+                ]
+              })()
+          ).filter(Boolean) as MenuItem[]}
+          onClose={() => setCtxMenu(null)}
+        />
       )}
       {previewOpen && (
         <Dialog

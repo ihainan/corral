@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, ChevronRight, Eye, EyeOff, Gauge, Info, RefreshCw } from 'lucide-react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { AlertTriangle, ChevronRight, Copy, Eye, EyeOff, Gauge, Info, RefreshCw } from 'lucide-react'
 import { api, ApiError, authGen, errorText, onAuthChange, type Host } from '../api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { useConnect } from '../connect'
 import { formatDateTime, getLang, t } from '../i18n'
 import { navigate } from '../router'
-import { BackButton, EmptyState, LoadError, useToast } from '../components/ui'
+import { BackButton, EmptyState, LoadError, MenuLayer, copyText, useToast, type MenuItem } from '../components/ui'
 import { AgentIcon } from '../terminal/agentIcons'
 import { emitSubscriptionQuotaInvalidate, emitSubscriptionQuotaSync, quotaPlanLabel } from '../terminal/quotaPlan'
 import { whenText } from './pageText'
@@ -281,6 +281,7 @@ export function SubscriptionCard({
   onRefresh,
   onOpenHost,
   onHide,
+  onContextMenu,
 }: {
   item: SubscriptionItem
   nowSec: number
@@ -291,6 +292,7 @@ export function SubscriptionCard({
   onRefresh: (item: SubscriptionItem) => void
   onOpenHost: (hostId: number) => void
   onHide?: (item: SubscriptionItem) => void
+  onContextMenu?: (e: ReactMouseEvent<HTMLElement>) => void
 }) {
   const lang = getLang()
   const refreshHintId = useId()
@@ -351,7 +353,10 @@ export function SubscriptionCard({
   const showSubRight = stale || unfetched || showCooldown || isUpdating || !!freshnessText
 
   return (
-    <article className={'subs-card' + (stale ? ' is-stale' : '') + (unfetched ? ' is-unfetched' : '')}>
+    <article
+      className={'subs-card' + (stale ? ' is-stale' : '') + (unfetched ? ' is-unfetched' : '')}
+      onContextMenu={onContextMenu}
+    >
       <header className="subs-card-head">
         <div className="subs-card-top">
           <div className="subs-id">
@@ -751,6 +756,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
   const [showHidden, setShowHidden] = useState(false)
   const [togglingKeys, setTogglingKeys] = useState<Record<string, boolean>>({})
+  const [ctxMenu, setCtxMenu] = useState<{ item: SubscriptionItem; anchor: DOMRect; trigger: HTMLElement | null } | null>(null)
   const hiddenSectionRef = useRef<HTMLDivElement | null>(null)
   const codexRecheckDoneRef = useRef(false)
   const pendingHiddenByKeyRef = useRef<Map<string, number>>(new Map())
@@ -1301,6 +1307,15 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
                     onRefresh={onRefresh}
                     onOpenHost={onOpenHost}
                     onHide={onHide}
+                    onContextMenu={(e) => {
+                      if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                      e.preventDefault()
+                      setCtxMenu({
+                        item,
+                        anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                        trigger: e.currentTarget,
+                      })
+                    }}
                   />
                 )
               })}
@@ -1373,7 +1388,19 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
                       item.updated_at > 0 ? whenText(item.updated_at, nowSec * 1000) : t('subs.notRefreshedYet')
                     const detailParts = [accountLabel, hostLabel, updatedWhen].filter(Boolean)
                     return (
-                      <div key={itemKey} className="subs-hidden-row">
+                      <div
+                        key={itemKey}
+                        className="subs-hidden-row"
+                        onContextMenu={(e) => {
+                          if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                          e.preventDefault()
+                          setCtxMenu({
+                            item,
+                            anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                            trigger: e.currentTarget,
+                          })
+                        }}
+                      >
                         <div className="subs-hidden-main">
                           <div className="subs-hidden-title">
                             <AgentIcon program={providerIconProgram(item.provider)} size={16} bare />
@@ -1404,6 +1431,62 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
           )}
         </>
       )}
+      {ctxMenu && (() => {
+        const it = ctxMenu.item
+        const key = subscriptionItemKey(it)
+        const hosts = subscriptionHostsSummary(it)
+        const copyVal = dedupedSubscriptionAccountLabel(it, hosts) || hosts[0] || subscriptionDisplayName(it)
+        const refreshDisabled =
+          refreshingAll ||
+          refreshingKey !== '' ||
+          !!it.refreshing ||
+          refreshCooldownRemaining(it.next_refresh_at, nowSec) > 0
+        const menuTitle = subscriptionDisplayName(it)
+        return (
+          <MenuLayer
+            label={menuTitle}
+            heading={menuTitle}
+            anchor={ctxMenu.anchor}
+            at="point"
+            sheet={false}
+            trigger={() => ctxMenu.trigger}
+            items={[
+              !it.hidden && it.can_refresh
+                ? {
+                    label: t('subs.refresh'),
+                    icon: <RefreshCw size={16} />,
+                    disabled: refreshDisabled,
+                    onSelect: () => void onRefresh(it),
+                  }
+                : null,
+              it.hidden
+                ? {
+                    label: t('subs.show'),
+                    icon: <Eye size={16} />,
+                    disabled: !!togglingKeys[key],
+                    onSelect: () => void setItemHidden(it, false),
+                  }
+                : {
+                    label: t('subs.hide'),
+                    icon: <EyeOff size={16} />,
+                    disabled: !!togglingKeys[key],
+                    onSelect: () => onHide(it),
+                  },
+              {
+                label: t('common.copy'),
+                icon: <Copy size={16} />,
+                separator: true,
+                onSelect: () => {
+                  void copyText(copyVal).then((ok) => {
+                    if (ok) toast(t('common.copied'))
+                  })
+                },
+              },
+            ].filter(Boolean) as MenuItem[]}
+            onClose={() => setCtxMenu(null)}
+          />
+        )
+      })()}
       {dialogs}
       </section>
     </>

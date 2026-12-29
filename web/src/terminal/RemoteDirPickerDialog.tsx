@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { ArrowUp, Check, ChevronRight, Eye, EyeOff, Folder, FolderPlus, GitBranch, House, RotateCw, Search, TriangleAlert, X } from 'lucide-react'
+import { ArrowUp, Check, ChevronRight, Copy, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitBranch, House, RotateCw, Search, TriangleAlert, X } from 'lucide-react'
 import { api, ApiError, errorText, type FileEntry, type FileListing } from '../api'
-import { Dialog } from '../components/ui'
+import { Dialog, MenuLayer, copyText, useToast, type MenuItem } from '../components/ui'
 import { getLang, hasKey, t } from '../i18n'
 import {
   buildBreadcrumbs,
@@ -130,6 +130,7 @@ export function RemoteDirPickerDialog({
     [hostId, mkdirDir, preferHostApi, sessionId],
   )
 
+  const toast = useToast()
   const [path, setPath] = useState<string | null>(null)
   const [listing, setListing] = useState<FileListing | null>(null)
   const [loading, setLoading] = useState(true)
@@ -139,6 +140,11 @@ export function RemoteDirPickerDialog({
   const [activeIdx, setActiveIdx] = useState(0)
   const [navGen, setNavGen] = useState(0)
   const [mkdirDraft, setMkdirDraft] = useState<InlineMkdirState | null>(null)
+  const [ctxMenu, setCtxMenu] = useState<
+    | { kind: 'row'; entry: FileEntry; anchor: DOMRect; trigger: HTMLElement | null }
+    | { kind: 'bg'; anchor: DOMRect; trigger: HTMLElement | null }
+    | null
+  >(null)
 
   const seq = useRef(0)
   const mkdirSeq = useRef(0)
@@ -158,6 +164,7 @@ export function RemoteDirPickerDialog({
       setError(null)
       setFilterText('')
       setMkdirDraft(null)
+      setCtxMenu(null)
       if (targetChild) {
         const { dirs: nextDirs } = extractVisibleDirs(l, showHidden)
         const hit = nextDirs.findIndex((d) => d.name === targetChild)
@@ -647,6 +654,18 @@ export function RemoteDirPickerDialog({
           role="listbox"
           aria-label={t('newAgent.dirPicker.listLabel')}
           tabIndex={0}
+          onContextMenu={(e) => {
+            if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+            if (!path || loading || error) return
+            const target = e.target as HTMLElement | null
+            if (target?.closest('.dir-picker-row, input, textarea, [contenteditable="true"]')) return
+            e.preventDefault()
+            setCtxMenu({
+              kind: 'bg',
+              anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+              trigger: listRef.current,
+            })
+          }}
         >
           {mkdirDraft && !error && (
             <div className={'dir-picker-mkdir-row' + (mkdirDraft.error ? ' has-error' : '')}>
@@ -787,6 +806,19 @@ export function RemoteDirPickerDialog({
                   onMouseEnter={() => setActiveIdx(idx)}
                   onFocus={() => setActiveIdx(idx)}
                   onClick={() => enterDir(d)}
+                  onContextMenu={(e) => {
+                    if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                    if (!path || loading || error) return
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setActiveIdx(idx)
+                    setCtxMenu({
+                      kind: 'row',
+                      entry: d,
+                      anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                      trigger: e.currentTarget,
+                    })
+                  }}
                 >
                   <Folder size={15} className="dir-picker-row-ic" aria-hidden="true" />
                   <span className="dir-picker-row-name">
@@ -833,6 +865,77 @@ export function RemoteDirPickerDialog({
           </div>
         </div>
       </div>
+      {ctxMenu && path && (
+        <MenuLayer
+          label={ctxMenu.kind === 'row' ? ctxMenu.entry.name : path}
+          heading={ctxMenu.kind === 'row' ? ctxMenu.entry.name : path}
+          anchor={ctxMenu.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => ctxMenu.trigger}
+          items={(ctxMenu.kind === 'row'
+            ? [
+                {
+                  label: t('files.open'),
+                  icon: <FolderOpen size={16} />,
+                  onSelect: () => enterDir(ctxMenu.entry),
+                },
+                {
+                  label: t('newAgent.dirPicker.select'),
+                  icon: <Check size={16} />,
+                  onSelect: () => {
+                    onSelect(joinDirPath(path || '/', ctxMenu.entry.name))
+                    onClose()
+                  },
+                },
+                {
+                  label: t('files.newFolder'),
+                  icon: <FolderPlus size={16} />,
+                  separator: true,
+                  onSelect: startMkdir,
+                },
+                {
+                  label: t('convo.path.copy'),
+                  icon: <Copy size={16} />,
+                  onSelect: () => {
+                    void copyText(joinDirPath(path || '/', ctxMenu.entry.name)).then((ok) => {
+                      if (ok) toast(t('common.copied'))
+                    })
+                  },
+                },
+              ]
+            : [
+                {
+                  label: t('files.newFolder'),
+                  icon: <FolderPlus size={16} />,
+                  onSelect: startMkdir,
+                },
+                {
+                  label: t('files.refresh'),
+                  icon: <RotateCw size={16} />,
+                  onSelect: () => void load(path, false),
+                },
+                {
+                  label: t('newAgent.dirPicker.showHidden'),
+                  icon: showHidden ? <Check size={16} /> : <span className="menu-icon-space" />,
+                  checked: showHidden,
+                  separator: true,
+                  onSelect: () => setShowHidden((v) => !v),
+                },
+                {
+                  label: t('convo.path.copy'),
+                  icon: <Copy size={16} />,
+                  separator: true,
+                  onSelect: () => {
+                    void copyText(path).then((ok) => {
+                      if (ok) toast(t('common.copied'))
+                    })
+                  },
+                },
+              ]) as MenuItem[]}
+          onClose={() => setCtxMenu(null)}
+        />
+      )}
     </Dialog>
   )
 }

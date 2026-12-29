@@ -5417,12 +5417,20 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const splitCrossHost =
       isSplitVisible &&
       new Set(visibleGroups.map((vg) => groupEntries.get(vg.id)?.s.host_id).filter((id): id is number => id !== undefined)).size > 1
+    const splitCrossCwd =
+      isSplitVisible &&
+      new Set(
+        visibleGroups
+          .map((vg) => groupEntries.get(vg.id)?.row?.a.cwd)
+          .filter((c): c is string => Boolean(c)),
+      ).size > 1
     return (
       <AgentChat
         key={ident.view + ' ' + gEntry.s.id}
         cur={gEntry}
         statusBarHostId={statusBarShowsCurHost ? cur!.s.host_id : undefined}
         splitCrossHost={splitCrossHost}
+        splitCrossCwd={splitCrossCwd}
         tabId={chatProtectId}
         workerTabId={chatTabId}
         onWorkerInputBlockChange={handleWorkerInputBlockChange}
@@ -6721,13 +6729,14 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
+function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
   cur: Entry
   statusBarHostId?: number
   splitCrossHost?: boolean
+  splitCrossCwd?: boolean
   tabId?: string
   workerTabId?: string
   onWorkerInputBlockChange?: (tabId: string, blocked: boolean) => void
@@ -11542,8 +11551,22 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
     row?.a.worktree?.branch ||
     (row?.a.cwd ? getCachedWorktreeForDir(cur.s.host_id, row.a.cwd, cur.s.id)?.branch : undefined) ||
     undefined
-  const envHostName = statusBarHostId !== undefined && cur.s.host_id === statusBarHostId && !splitCrossHost ? undefined : cur.s.host_name
-  const envGitBranch = externalSide && kActive && !isInSplit && convo.status === 'ready' && convo.meta?.branch ? undefined : paneGitBranch
+  const desktopStatusBar = statusBarHostId !== undefined
+  const envHostName = desktopStatusBar
+    ? isInSplit && splitCrossHost
+      ? cur.s.host_name
+      : undefined
+    : cur.s.host_name
+  const envCwd = desktopStatusBar
+    ? isInSplit && (!kActive || splitCrossCwd)
+      ? row?.a.cwd
+      : undefined
+    : row?.a.cwd
+  const envGitBranch = desktopStatusBar
+    ? isInSplit && (!kActive || splitCrossCwd)
+      ? paneGitBranch
+      : undefined
+    : paneGitBranch
   const composer = pi ? (
     <div className="composer is-readonly">
       <div className="composer-readonly" role="note">
@@ -11559,6 +11582,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
       sid={sid}
       hostId={cur.s.host_id}
       hostName={envHostName}
+      envCwd={envCwd}
       gitBranch={envGitBranch}
       curKey={cur.key}
       curPane={cur.pane}
@@ -11688,6 +11712,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
     {dragOver && <div className="term-drop">{t('term.dropHint')}</div>}
     <ConversationView
       statusSlotActive={statusBarHostId !== undefined}
+      fallbackBranch={paneGitBranch}
       onHostHistory={canHostHistory ? () => setHostHistory(true) : undefined}
       openRunsRequest={openRunsReq}
       convo={shownConvo}
@@ -12216,6 +12241,7 @@ interface ComposerBoxProps {
   sid: string
   hostId: number
   hostName?: string
+  envCwd?: string
   gitBranch?: string
   curKey: string
   curPane?: string
@@ -12317,6 +12343,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     sid,
     hostId,
     hostName,
+    envCwd,
     gitBranch,
     curKey,
     curPane,
@@ -12524,17 +12551,17 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     }
   }, [])
   const shortCwd = useMemo(() => {
-    if (!cwd) return ''
-    const cleaned = cwd.replace(/\/+$/, '') || '/'
+    if (!envCwd) return ''
+    const cleaned = envCwd.replace(/\/+$/, '') || '/'
     const homeMatch = /^\/(?:home|Users)\/[^/]+(\/.*)?$/.exec(cleaned)
     const display = homeMatch ? '~' + (homeMatch[1] ?? '') : cleaned
     const parts = display.split('/').filter(Boolean)
     if (parts.length <= 3) return display
     return (display.startsWith('~') ? '~/…/' : '…/') + parts.slice(-2).join('/')
-  }, [cwd])
+  }, [envCwd])
   const copyCwdNow = () => {
-    if (!cwd) return
-    void copyText(cwd).then((ok) => {
+    if (!envCwd) return
+    void copyText(envCwd).then((ok) => {
       if (!ok) return
       setCopiedCwd(true)
       if (copiedCwdTimer.current !== null) window.clearTimeout(copiedCwdTimer.current)
@@ -13452,20 +13479,20 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           })()}
         </div>
       </div>
-      {(hostName || cwd || gitBranch) && (
+      {(hostName || envCwd || gitBranch) && (
         <div className="composer-env-footer" data-composer-env="">
           {hostName && (
             <span className="composer-env-host" title={hostName}>
               {hostName}
             </span>
           )}
-          {cwd && (
+          {envCwd && (
             <>
               {hostName && <span className="composer-env-sep" aria-hidden="true">·</span>}
               <button
                 type="button"
                 className={'composer-env-cwd' + (copiedCwd ? ' is-copied' : '')}
-                title={cwd}
+                title={envCwd}
                 aria-label={copiedCwd ? t('convo.copiedPath') : t('convo.copyCwdTitle')}
                 onClick={copyCwdNow}
               >
@@ -13482,7 +13509,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           )}
           {gitBranch && (
             <>
-              {(hostName || cwd) && <span className="composer-env-sep composer-env-sep-branch" aria-hidden="true">·</span>}
+              {(hostName || envCwd) && <span className="composer-env-sep composer-env-sep-branch" aria-hidden="true">·</span>}
               <span className="composer-env-branch" title={t('convo.branchLabel', { branch: gitBranch })}>
                 <GitBranch size={11} aria-hidden="true" />
                 <span className="composer-env-branch-text">{gitBranch}</span>

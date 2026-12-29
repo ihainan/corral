@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { ClipboardPaste, Copy, SquareTerminal } from 'lucide-react'
 import '@xterm/xterm/css/xterm.css'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -9,7 +10,7 @@ import { openTerminalLink } from '../components/AppLink'
 import { t } from '../i18n'
 import { isActiveTerminalStatus, setLeaveGuardTerminal } from '../leaveGuard'
 import { termScheme, usePrefs } from '../prefs'
-import { copyText as copyToClipboard, isCoarse, useToast } from '../components/ui'
+import { MenuLayer, copyText as copyToClipboard, isCoarse, useToast, type MenuItem } from '../components/ui'
 import { modalShown } from '../shown'
 import { chromeVars, darkTheme } from './themes'
 import type { PanelLive } from './PanelWindow'
@@ -94,6 +95,7 @@ export function PaneTerminal({
   const [taking, setTaking] = useState(false)
   const [connSeq, setConnSeq] = useState(0)
   const [blankTrim, setBlankTrim] = useState<{ topPx: number; clipHeight?: number }>({ topPx: 0 })
+  const [ctxMenu, setCtxMenu] = useState<{ anchor: DOMRect; hasSelection: boolean; canPaste: boolean } | null>(null)
 
   const leaseRef = useRef<PaneLeaseSnapshot>(leaseState)
   const explicitTakeoverNextRef = useRef(false)
@@ -776,6 +778,17 @@ export function PaneTerminal({
             className="convo-pty-term"
             style={!live?.main && blankTrim.topPx ? { marginTop: `-${blankTrim.topPx}px` } : undefined}
             onMouseDown={() => canTypeNow && termRef.current?.focus()}
+            onContextMenu={(e) => {
+              if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+              if (isCoarse()) return
+              e.preventDefault()
+              e.stopPropagation()
+              setCtxMenu({
+                anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                hasSelection: Boolean(termRef.current?.hasSelection()),
+                canPaste: status === 'open' && canTransmitPaneAction(leaseRef.current, 'input'),
+              })
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Escape') e.stopPropagation()
             }}
@@ -819,6 +832,68 @@ export function PaneTerminal({
             onInputRef.current?.()
             sendBytes(seq)
           }}
+        />
+      )}
+      {ctxMenu && (
+        <MenuLayer
+          label={who}
+          heading={who}
+          anchor={ctxMenu.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => termRef.current?.textarea ?? hostRef.current}
+          items={[
+            {
+              label: t('common.copy'),
+              icon: <Copy size={16} />,
+              disabled: !ctxMenu.hasSelection,
+              onSelect: () => {
+                const term = termRef.current
+                const sel = term?.hasSelection() ? term.getSelection() : ''
+                if (!sel) return
+                void copyToClipboard(sel).then((ok) => {
+                  toastRef.current(ok ? t('common.copied') : t('term.remoteCopyFailed'), !ok)
+                  term?.clearSelection()
+                  if (canTransmitPaneAction(leaseRef.current, 'input')) term?.focus()
+                })
+              },
+            },
+            {
+              label: t('term.paste'),
+              icon: <ClipboardPaste size={16} />,
+              disabled: !ctxMenu.canPaste,
+              onSelect: () => {
+                if (!navigator.clipboard?.readText) {
+                  toastRef.current(t('term.pasteFailed'), true)
+                  return
+                }
+                void navigator.clipboard
+                  .readText()
+                  .then((text) => {
+                    if (!text) return
+                    if (!canTransmitPaneAction(leaseRef.current, 'input')) return
+                    onInputRef.current?.()
+                    sendBytesRef.current(text)
+                    termRef.current?.focus()
+                  })
+                  .catch(() => {
+                    toastRef.current(t('term.pasteFailed'), true)
+                  })
+              },
+            },
+            fullAction || live?.onFull
+              ? {
+                  label: t('convo.openTerminal'),
+                  icon: <SquareTerminal size={16} />,
+                  separator: true,
+                  onSelect: () => {
+                    const goFull = fullAction ?? live?.onFull
+                    goFull?.()
+                  },
+                }
+              : null,
+          ].filter(Boolean) as MenuItem[]}
+          onClose={() => setCtxMenu(null)}
         />
       )}
     </div>

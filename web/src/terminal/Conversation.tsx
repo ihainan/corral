@@ -818,6 +818,7 @@ export function ConversationView({
   dictationActive,
   workerAutoCloseBanner,
   statusSlotActive,
+  fallbackBranch,
 }: {
   convo: Convo
   agent: ConvoAgent | null
@@ -902,6 +903,7 @@ export function ConversationView({
   dictationActive?: boolean
   workerAutoCloseBanner?: ReactNode
   statusSlotActive?: boolean
+  fallbackBranch?: string
 }) {
   const kActive = keysActive ?? active
   const { working, waits } = resolveWorkRunningState(agent?.status, Boolean(awaitingApproval))
@@ -5192,8 +5194,8 @@ export function ConversationView({
         </LazyDialogSlot>
       )}
       </div>
-      {/* (The pane the keys go to says its branch and quota on the status bar — in its terminal view too.) */}
-      {inWb && kActive && wbSlot && createPortal(<StatusFacts runsRef={setRunsSlot} of={convo.status === 'ready' ? convo.of : undefined} meta={convo.status === 'ready' ? convo.meta : undefined} bind={convo.status === 'ready' ? convo.bind : undefined} gen={convo.gen} agentStatus={agent?.status} via={convo.bind?.via} auth={convo.bind?.auth} quota={convo.status === 'ready' ? quotaOf : undefined} />, wbSlot)}
+      {/* (The pane the keys go to says its cwd, branch and quota on the status bar — in its terminal view too.) */}
+      {inWb && kActive && wbSlot && createPortal(<StatusFacts runsRef={setRunsSlot} of={convo.status === 'ready' ? convo.of : undefined} meta={convo.status === 'ready' ? convo.meta : undefined} bind={convo.status === 'ready' ? convo.bind : undefined} gen={convo.gen} agentStatus={agent?.status} cwd={agent?.cwd} fallbackBranch={fallbackBranch} via={convo.bind?.via} auth={convo.bind?.auth} quota={convo.status === 'ready' ? quotaOf : undefined} />, wbSlot)}
       </div>
       {splitShown && splitPane && (
         <>
@@ -8211,7 +8213,7 @@ const quotaTone = (used: number) => (used >= 95 ? ' is-danger' : used >= 80 ? ' 
 // behind another tab. (A Codex's: as its log said it, nothing read; an agy's:
 // reads gateway cache first, then triggers a watched live refresh at most once
 // per 15 min per host only while visible and window-focused.)
-const QUOTA_POP_WIDTH = 280
+const QUOTA_POP_WIDTH = 340
 const QUOTA_POP_EDGE = 12
 
 function computeQuotaPopPos(anchor: HTMLElement | null): { left: number; bottom: number } | null {
@@ -8428,8 +8430,13 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     const remainingText = t(kind === 'five_hour' ? 'wb.quotaRemainingFiveHour' : 'wb.quotaRemainingWeekly', { n: remainingPct })
     const displayText = quotaMode === 'remaining' ? remainingText : usedText
     const altText = quotaMode === 'remaining' ? usedText : remainingText
+    const popPctText = isExpired
+      ? t('wb.quotaOverviewReset')
+      : quotaMode === 'remaining'
+        ? t('wb.quotaOverviewRemaining', { n: remainingPct })
+        : t('wb.quotaOverviewUsed', { n: pct })
     const resetText = !isExpired && end > now ? t('wb.quotaResetsIn', { d: untilShort(end - now) }) : ''
-    return { name, kind, used, pct, remainingPct, fmt, isExpired, end, tone, fcText, usedText, remainingText, displayText, altText, resetText, groupName }
+    return { name, kind, used, pct, remainingPct, fmt, isExpired, end, tone, fcText, usedText, remainingText, displayText, altText, popPctText, resetText, groupName }
   })
   const agentProgram = codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'antigravity' : 'claude'
   const agentName = agentProgram === 'codex' ? 'Codex' : agentProgram === 'antigravity' ? 'Antigravity' : 'Claude'
@@ -8489,9 +8496,13 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
             style={{ left: `${popPos.left}px`, bottom: `${popPos.bottom}px` }}
           >
             <div className="wb-quota-pop-head">
-              <span className="wb-quota-pop-title">{quotaTitleText(agentName, shown?.plan)}</span>
+              <span className="wb-quota-pop-title" title={quotaTitleText(agentName, shown?.plan)}>
+                {quotaTitleText(agentName, shown?.plan)}
+              </span>
+            </div>
+            <div className="wb-quota-pop-toolbar">
+              <QuotaModeToggle mode={quotaMode} onChange={setQuotaMode} />
               <div className="wb-quota-pop-acts">
-                <QuotaModeToggle mode={quotaMode} onChange={setQuotaMode} />
                 {!codex && (
                   <button type="button" className="link-btn" disabled={refreshing} onClick={refreshNow}>
                     {refreshing ? t('common.loading') : t('preview.reload')}
@@ -8510,11 +8521,14 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
               </div>
             </div>
             <div className="wb-quota-pop-rows">
-              {winViews.map(({ name, pct, displayText, altText, resetText, tone, fcText, groupName }) => (
+              {winViews.map(({ name, pct, popPctText, altText, resetText, tone, fcText, groupName }) => (
                 <div key={name} className={'wb-quota-pop-row' + (tone ? ' is-' + tone : '')}>
                   <div className="wb-quota-pop-row-top">
-                    <span className="wb-quota-pop-name">{groupName ? `${t(name)} (${groupName})` : t(name)}</span>
-                    <span className="wb-quota-pop-pct">{displayText}</span>
+                    <span className="wb-quota-pop-name">
+                      <span className="wb-quota-pop-win">{t(name)}</span>
+                      {groupName && <span className="wb-quota-pop-model" title={groupName}>{groupName}</span>}
+                    </span>
+                    <span className="wb-quota-pop-pct">{popPctText}</span>
                   </div>
                   <div className="wb-quota-pop-track" aria-hidden="true">
                     <div className="wb-quota-pop-fill" style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} />
@@ -8972,9 +8986,13 @@ export function GlobalQuotaOverviewChip({ compact = false }: { compact?: boolean
             style={{ left: `${popPos.left}px`, bottom: `${popPos.bottom}px` }}
           >
             <div className="wb-quota-pop-head">
-              <span className="wb-quota-pop-title">{t('wb.quotaOverviewTitle')}</span>
+              <span className="wb-quota-pop-title" title={t('wb.quotaOverviewTitle')}>
+                {t('wb.quotaOverviewTitle')}
+              </span>
+            </div>
+            <div className="wb-quota-pop-toolbar">
+              <QuotaModeToggle mode={quotaMode} onChange={setQuotaMode} />
               <div className="wb-quota-pop-acts">
-                <QuotaModeToggle mode={quotaMode} onChange={setQuotaMode} />
                 <button
                   type="button"
                   className="link-btn"
@@ -8993,15 +9011,20 @@ export function GlobalQuotaOverviewChip({ compact = false }: { compact?: boolean
                   <div className="wb-quota-pop-group-title">{quotaTitleText(p.label, p.plan)}</div>
                   <div className="wb-quota-pop-rows">
                     {p.windows.map((w) => {
-                      const primaryText = quotaMode === 'remaining' ? w.remainingText : w.usedText
+                      const popPctText = w.isExpired
+                        ? t('wb.quotaOverviewReset')
+                        : quotaMode === 'remaining'
+                          ? t('wb.quotaOverviewRemaining', { n: w.remainingPct })
+                          : t('wb.quotaOverviewUsed', { n: w.pct })
                       const secondaryText = quotaMode === 'remaining' ? w.usedText : w.remainingText
                       return (
                         <div key={w.kind} className={'wb-quota-pop-row' + (w.tone ? ' is-' + w.tone : '')}>
                           <div className="wb-quota-pop-row-top">
                             <span className="wb-quota-pop-name">
-                              {w.groupName ? `${t(w.nameKey)} (${w.groupName})` : t(w.nameKey)}
+                              <span className="wb-quota-pop-win">{t(w.nameKey)}</span>
+                              {w.groupName && <span className="wb-quota-pop-model" title={w.groupName}>{w.groupName}</span>}
                             </span>
-                            <span className="wb-quota-pop-pct">{primaryText}</span>
+                            <span className="wb-quota-pop-pct">{popPctText}</span>
                           </div>
                           <div className="wb-quota-pop-track" aria-hidden="true">
                             <div className="wb-quota-pop-fill" style={{ width: `${Math.max(0, Math.min(100, w.pct))}%` }} />
@@ -9254,18 +9277,74 @@ function useUpstream(
   return fallback.hit ? fallback.up : null
 }
 
-// What the pane in front says on the workbench's status bar: its branch,
+// What the pane in front says on the workbench's status bar: its cwd, branch,
 // where its requests go, the subscription's quota.
-function StatusFacts({ runsRef, of, meta, bind, gen, agentStatus, via, auth, quota }: { runsRef?: (el: HTMLElement | null) => void; of?: string; meta?: ConvoMeta; bind?: ConvoBind; gen?: number; agentStatus?: string; via?: string; auth?: string; quota?: QuotaOf }) {
+function StatusFacts({ runsRef, of, meta, bind, gen, agentStatus, cwd, fallbackBranch, via, auth, quota }: { runsRef?: (el: HTMLElement | null) => void; of?: string; meta?: ConvoMeta; bind?: ConvoBind; gen?: number; agentStatus?: string; cwd?: string; fallbackBranch?: string; via?: string; auth?: string; quota?: QuotaOf }) {
   const where = via || (auth === 'bedrock' ? 'Amazon Bedrock' : auth === 'vertex' ? 'Google Vertex AI' : '')
-  const up = useUpstream(of, meta?.branch, bind, gen, agentStatus)
+  const branch = meta?.branch || fallbackBranch
+  const up = useUpstream(of, branch, bind, gen, agentStatus)
   const ab = up ? [up.ahead ? '↑' + up.ahead : '', up.behind ? '↓' + up.behind : ''].filter(Boolean).join(' ') : ''
+  const [copiedCwd, setCopiedCwd] = useState(false)
+  const copiedCwdTimer = useRef<number | null>(null)
+  useEffect(() => {
+    setCopiedCwd(false)
+    if (copiedCwdTimer.current !== null) {
+      window.clearTimeout(copiedCwdTimer.current)
+      copiedCwdTimer.current = null
+    }
+    return () => {
+      if (copiedCwdTimer.current !== null) {
+        window.clearTimeout(copiedCwdTimer.current)
+        copiedCwdTimer.current = null
+      }
+    }
+  }, [cwd])
+  const shortCwd = useMemo(() => {
+    if (!cwd) return ''
+    const cleaned = cwd.replace(/\/+$/, '') || '/'
+    const homeMatch = /^\/(?:home|Users)\/[^/]+(\/.*)?$/.exec(cleaned)
+    const display = homeMatch ? '~' + (homeMatch[1] ?? '') : cleaned
+    const parts = display.split('/').filter(Boolean)
+    if (parts.length <= 3) return display
+    return (display.startsWith('~') ? '~/…/' : '…/') + parts.slice(-2).join('/')
+  }, [cwd])
+  const copyCwdNow = () => {
+    if (!cwd) return
+    void copyText(cwd).then((ok) => {
+      if (!ok) return
+      setCopiedCwd(true)
+      if (copiedCwdTimer.current !== null) window.clearTimeout(copiedCwdTimer.current)
+      copiedCwdTimer.current = window.setTimeout(() => {
+        copiedCwdTimer.current = null
+        setCopiedCwd(false)
+      }, 1500)
+    })
+  }
   return (
     <>
-      {meta?.branch && (
-        <StatusItem title={t('convo.branch', { b: meta.branch }) + (ab && up ? ' · ' + [up.ahead ? t('card.ahead', { n: up.ahead }) : '', up.behind ? t('card.behind', { n: up.behind }) : ''].filter(Boolean).join(' ') + ' ' + up.upstream : '')}>
+      {cwd && (
+        <StatusItem
+          title={cwd}
+          ariaLabel={copiedCwd ? t('convo.copiedPath') : `${t('convo.copyCwdTitle')}: ${cwd}`}
+          onClick={copyCwdNow}
+        >
+          {copiedCwd ? (
+            <>
+              <Check size={12} aria-hidden="true" />
+              <span className="wb-status-cwd">{t('convo.copiedPath')}</span>
+            </>
+          ) : (
+            <>
+              <Folder size={12} aria-hidden="true" />
+              <span className="wb-status-cwd">{shortCwd}</span>
+            </>
+          )}
+        </StatusItem>
+      )}
+      {branch && (
+        <StatusItem title={t('convo.branch', { b: branch }) + (ab && up ? ' · ' + [up.ahead ? t('card.ahead', { n: up.ahead }) : '', up.behind ? t('card.behind', { n: up.behind }) : ''].filter(Boolean).join(' ') + ' ' + up.upstream : '')}>
           <GitBranch size={12} aria-hidden="true" />
-          <span className="wb-status-branch">{meta.branch}</span>
+          <span className="wb-status-branch">{branch}</span>
           {ab && <span className="wb-status-ab">{ab}</span>}
         </StatusItem>
       )}
@@ -12978,26 +13057,54 @@ export function fullPath(p: string): string | null {
 function PathCode({ path, lines, text, copy = text }: { path: string; lines?: LineSpan; text: string; copy?: string }) {
   const acts = useContext(FileActsOf)!
   const copyOf = useContext(CopyOf)
+  const [ctx, setCtx] = useState<{ anchor: DOMRect; el: HTMLElement | null } | null>(null)
   const dir = path.endsWith('/')
   const at = lines ? ':' + lines.from + (lines.to > lines.from ? '-' + lines.to : '') : ''
+  const menuItems = (): MenuItem[] =>
+    [
+      { label: t('convo.path.copy'), icon: <Copy size={16} />, onSelect: () => copyOf?.(copy) },
+      !dir && previewable(path) ? { label: t(IMAGE_EXT.test(path) ? 'convo.path.view' : 'preview.item'), icon: IMAGE_EXT.test(path) ? <ImageIcon size={16} /> : <Eye size={16} />, onSelect: () => acts.view(path, undefined, lines) } : null,
+      { label: t('convo.path.reveal'), icon: <FolderOpen size={16} />, onSelect: () => acts.reveal(dir ? path.replace(/\/+$/, '') || '/' : path) },
+      dir ? null : { label: t('convo.path.download'), icon: <Download size={16} />, onSelect: () => acts.download(path) },
+    ].filter(Boolean) as MenuItem[]
   return (
-    <Menu
-      label={path + at}
-      heading={path + at}
-      items={() =>
-        [
-          { label: t('convo.path.copy'), icon: <Copy size={16} />, onSelect: () => copyOf?.(copy) },
-          !dir && previewable(path) ? { label: t(IMAGE_EXT.test(path) ? 'convo.path.view' : 'preview.item'), icon: IMAGE_EXT.test(path) ? <ImageIcon size={16} /> : <Eye size={16} />, onSelect: () => acts.view(path, undefined, lines) } : null,
-          { label: t('convo.path.reveal'), icon: <FolderOpen size={16} />, onSelect: () => acts.reveal(dir ? path.replace(/\/+$/, '') || '/' : path) },
-          dir ? null : { label: t('convo.path.download'), icon: <Download size={16} />, onSelect: () => acts.download(path) },
-        ].filter(Boolean) as MenuItem[]
-      }
-      button={(open, toggle) => (
-        <button type="button" className="md-path" aria-expanded={open} aria-haspopup="menu" onClick={toggle} title={t('convo.path.menu')}>
-          <code>{text}</code>
-        </button>
+    <>
+      <Menu
+        label={path + at}
+        heading={path + at}
+        items={menuItems}
+        button={(open, toggle) => (
+          <button
+            type="button"
+            className="md-path"
+            aria-expanded={open}
+            aria-haspopup="menu"
+            onClick={toggle}
+            onContextMenu={(e) => {
+              if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+              e.preventDefault()
+              e.stopPropagation()
+              setCtx({ anchor: new DOMRect(e.clientX, e.clientY, 0, 0), el: e.currentTarget })
+            }}
+            title={t('convo.path.menu')}
+          >
+            <code>{text}</code>
+          </button>
+        )}
+      />
+      {ctx && (
+        <MenuLayer
+          label={path + at}
+          heading={path + at}
+          anchor={ctx.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => ctx.el}
+          items={menuItems()}
+          onClose={() => setCtx(null)}
+        />
       )}
-    />
+    </>
   )
 }
 const CopyOf = createContext<((s: string) => void) | undefined>(undefined)
@@ -13785,6 +13892,41 @@ function PicTile({ path, n, one, thumb, onOpen }: { path: string | null; n: numb
   )
 }
 
+function shouldOpenTurnContextMenu(e: React.MouseEvent<HTMLElement>): boolean {
+  if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return false
+  if (e.defaultPrevented) return false
+  if (typeof window !== 'undefined' && window.getSelection()?.toString().trim()) return false
+  const tgt = e.target instanceof Element ? e.target : null
+  if (tgt?.closest('a[href], input, textarea, [contenteditable="true"]')) return false
+  return true
+}
+
+function buildMetaActItems({
+  copy,
+  fork,
+  rewind,
+}: {
+  copy?: () => void
+  fork?: () => void
+  rewind?: { disabled: boolean; panel?: boolean; onSelect: () => void }
+}): MenuItem[] {
+  const rewindLabel = rewind?.panel ? t('rewind.openPanel') : t('rewind.at')
+  const rewindHint = rewind
+    ? rewind.panel
+      ? rewind.disabled
+        ? t('rewind.openPanelOnlyIdle')
+        : t('rewind.openPanelHint')
+      : rewind.disabled
+        ? t('rewind.onlyIdle')
+        : t('rewind.atHint')
+    : ''
+  return [
+    copy ? { label: t('common.copy'), icon: <Copy size={16} />, onSelect: copy } : null,
+    fork ? { label: t('fork.at'), icon: <GitBranch size={16} />, hint: t('fork.atHint'), onSelect: fork } : null,
+    rewind ? { label: rewindLabel, icon: <RotateCcw size={16} />, hint: rewindHint, disabled: rewind.disabled, onSelect: rewind.onSelect } : null,
+  ].filter(Boolean) as MenuItem[]
+}
+
 function BangUserTurn({ e, bang, canFork, onCopy, onDraft }: { e: ConvoEntry; bang: BangCardData; canFork?: boolean; onCopy: (s: string) => void; onDraft?: (text: string) => void }) {
   const text = e.parts
     .filter((p) => p.kind === 'text')
@@ -13792,31 +13934,49 @@ function BangUserTurn({ e, bang, canFork, onCopy, onDraft }: { e: ConvoEntry; ba
     .join('\n')
   const forkAt = useContext(ForkAtOf)
   const rewindAt = useContext(RewindAtOf)
+  const [ctx, setCtx] = useState<{ anchor: DOMRect; el: HTMLElement | null } | null>(null)
   const allowFork = !!forkAt && !e.mid && !e.gone && !!e.id && (canFork !== undefined ? canFork : forkAt.can(e))
-  const metaActs = (
-    <MetaActs
-      copy={text ? () => onCopy(text) : undefined}
-      fork={allowFork ? () => forkAt.go(e) : undefined}
-      rewind={rewindAt && !e.mid && !e.gone && e.id && text.trim() ? { disabled: !rewindAt.idle, panel: rewindAt.panel, onSelect: () => rewindAt.go(e, text) } : undefined}
-    />
-  )
+  const copyAct = text ? () => onCopy(text) : undefined
+  const forkAct = allowFork ? () => forkAt.go(e) : undefined
+  const rewindAct = rewindAt && !e.mid && !e.gone && e.id && text.trim() ? { disabled: !rewindAt.idle, panel: rewindAt.panel, onSelect: () => rewindAt.go(e, text) } : undefined
+  const ctxItems = buildMetaActItems({ copy: copyAct, fork: forkAct, rewind: rewindAct })
+  const metaActs = <MetaActs copy={copyAct} fork={forkAct} rewind={rewindAct} />
   return (
-    <ShellCommandCard
-      cmd={bang.cmd}
-      shell={bang.shell}
-      running={bang.running}
-      time={clock(e.ts)}
-      mid={e.mid}
-      truncated={e.parts.some((p) => p.truncated)}
-      onCopy={onCopy}
-      onDraftFix={onDraft}
-      meta={
-        <div className="convo-meta">
-          {e.mid && <span>{t('convo.midSent')}</span>}
-          {metaActs}
-        </div>
-      }
-    />
+    <div
+      onContextMenu={(ev) => {
+        if (!ctxItems.length || !shouldOpenTurnContextMenu(ev)) return
+        ev.preventDefault()
+        setCtx({ anchor: new DOMRect(ev.clientX, ev.clientY, 0, 0), el: ev.currentTarget })
+      }}
+    >
+      <ShellCommandCard
+        cmd={bang.cmd}
+        shell={bang.shell}
+        running={bang.running}
+        time={clock(e.ts)}
+        mid={e.mid}
+        truncated={e.parts.some((p) => p.truncated)}
+        onCopy={onCopy}
+        onDraftFix={onDraft}
+        meta={
+          <div className="convo-meta">
+            {e.mid && <span>{t('convo.midSent')}</span>}
+            {metaActs}
+          </div>
+        }
+      />
+      {ctx && ctxItems.length > 0 && (
+        <MenuLayer
+          label={t('common.more')}
+          anchor={ctx.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => ctx.el}
+          items={ctxItems}
+          onClose={() => setCtx(null)}
+        />
+      )}
+    </div>
   )
 }
 
@@ -13864,9 +14024,21 @@ function UserTurn({ e, canFork, onCopy }: { e: ConvoEntry; canFork?: boolean; on
   const long = written ? text.split('\n').length > 4 || text.length > 280 : text.split('\n').length > LONG_LINES || text.length > LONG_CHARS
   const [whole, setWhole] = useState(false)
   const [reviewOpen, setReviewOpen] = useState(false)
+  const [ctx, setCtx] = useState<{ anchor: DOMRect; el: HTMLElement | null } | null>(null)
   const words = written ? <Markdown text={text} /> : shown
+  const copyAct = text ? () => onCopy(text) : undefined
+  const forkAct = forkAt && !e.mid && !e.gone && e.id && (canFork !== undefined ? canFork : forkAt.can(e)) ? () => forkAt.go(e) : undefined
+  const rewindAct = rewindAt && !e.mid && !e.gone && !e.no_rewind && e.id && (text.trim() || images > 0) ? { disabled: !rewindAt.idle, panel: rewindAt.panel, onSelect: () => rewindAt.go(e, text) } : undefined
+  const ctxItems = buildMetaActItems({ copy: copyAct, fork: forkAct, rewind: rewindAct })
   return (
-    <div className={'convo-user' + (e.mid ? ' is-mid' : '')}>
+    <div
+      className={'convo-user' + (e.mid ? ' is-mid' : '')}
+      onContextMenu={(ev) => {
+        if (!ctxItems.length || !shouldOpenTurnContextMenu(ev)) return
+        ev.preventDefault()
+        setCtx({ anchor: new DOMRect(ev.clientX, ev.clientY, 0, 0), el: ev.currentTarget })
+      }}
+    >
       {grid && <PicGrid paths={grid} thumb={acts!.thumb!} onOpen={(p) => acts!.view(p, group)} />}
       {(text.trim() || !grid) && (
       <div className={'convo-user-text' + (shell ? ' is-shell' : '') + (written ? ' convo-md is-written' : '') + (parsedReview ? ' is-review-card' : '')}>
@@ -13927,12 +14099,19 @@ function UserTurn({ e, canFork, onCopy }: { e: ConvoEntry; canFork?: boolean; on
       <div className="convo-meta">
         {e.mid && <span>{t('convo.midSent')}</span>}
         <span>{clock(e.ts)}</span>
-        <MetaActs
-          copy={text ? () => onCopy(text) : undefined}
-          fork={forkAt && !e.mid && !e.gone && e.id && (canFork !== undefined ? canFork : forkAt.can(e)) ? () => forkAt.go(e) : undefined}
-          rewind={rewindAt && !e.mid && !e.gone && !e.no_rewind && e.id && (text.trim() || images > 0) ? { disabled: !rewindAt.idle, panel: rewindAt.panel, onSelect: () => rewindAt.go(e, text) } : undefined}
-        />
+        <MetaActs copy={copyAct} fork={forkAct} rewind={rewindAct} />
       </div>
+      {ctx && ctxItems.length > 0 && (
+        <MenuLayer
+          label={t('common.more')}
+          anchor={ctx.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => ctx.el}
+          items={ctxItems}
+          onClose={() => setCtx(null)}
+        />
+      )}
     </div>
   )
 }
@@ -13981,11 +14160,7 @@ function MetaActs({ copy, fork, rewind }: { copy?: () => void; fork?: () => void
       </span>
       <Menu
         label={t('common.more')}
-        items={() => [
-          copy ? { label: t('common.copy'), icon: <Copy size={16} />, onSelect: copy } : null,
-          fork ? { label: t('fork.at'), icon: <GitBranch size={16} />, hint: t('fork.atHint'), onSelect: fork } : null,
-          rewind ? { label: rewindLabel, icon: <RotateCcw size={16} />, hint: rewindHint, disabled: rewind.disabled, onSelect: rewind.onSelect } : null,
-        ]}
+        items={() => buildMetaActItems({ copy, fork, rewind })}
         button={(open, toggle) => (
           <button type="button" className="convo-meta-more" aria-expanded={open} aria-haspopup="menu" onClick={toggle} aria-label={t('common.more')}>
             <MoreHorizontal size={16} aria-hidden="true" />
@@ -14042,9 +14217,66 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
   const [open, setOpen] = useState(false)
   const [showAllFiles, setShowAllFiles] = useState(false)
   const [openFiles, setOpenFiles] = useState<Record<string, boolean>>({})
+  const [fileCtx, setFileCtx] = useState<{ file: Edits['files'][number]; anchor: DOMRect; el: HTMLElement | null } | null>(null)
+  const acts = useContext(FileActsOf)
+  const copyOf = useContext(CopyOf)
   const canOpenDock = Boolean(onShow && onShow !== noShow)
   const { totalFiles, allDeletedUncounted, uncountedNote } = describeEditsBadge(edits, t)
   const toggleFile = (path: string) => setOpenFiles((prev) => ({ ...prev, [path]: !prev[path] }))
+  const openFileCtx = (e: React.MouseEvent<HTMLElement>, f: Edits['files'][number]) => {
+    if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+    e.preventDefault()
+    e.stopPropagation()
+    setFileCtx({ file: f, anchor: new DOMRect(e.clientX, e.clientY, 0, 0), el: e.currentTarget })
+  }
+  const fileCtxLayer = (() => {
+    if (!fileCtx) return null
+    const f = fileCtx.file
+    const full = fullPath(f.path)
+    const itemsList: MenuItem[] = []
+    if (canOpenDock && onShow) {
+      itemsList.push({
+        label: t('turnEdits.openDiff'),
+        icon: <FilePen size={16} />,
+        onSelect: () => onShow(turnKey, f.deleted ? undefined : f.path),
+      })
+    }
+    if (acts && full && !f.deleted && previewable(full)) {
+      itemsList.push({
+        label: t(IMAGE_EXT.test(full) ? 'convo.path.view' : 'preview.item'),
+        icon: IMAGE_EXT.test(full) ? <ImageIcon size={16} /> : <Eye size={16} />,
+        onSelect: () => acts.view(full),
+      })
+    }
+    if (acts && full) {
+      itemsList.push({
+        label: t('convo.path.reveal'),
+        icon: <FolderOpen size={16} />,
+        onSelect: () => acts.reveal(full),
+      })
+    }
+    itemsList.push({
+      label: t('convo.path.copy'),
+      icon: <Copy size={16} />,
+      separator: itemsList.length > 0,
+      onSelect: () => {
+        if (copyOf) copyOf(full ?? f.path)
+        else void copyText(full ?? f.path)
+      },
+    })
+    return (
+      <MenuLayer
+        label={f.path}
+        heading={f.path}
+        anchor={fileCtx.anchor}
+        at="point"
+        sheet={false}
+        trigger={() => fileCtx.el}
+        items={itemsList}
+        onClose={() => setFileCtx(null)}
+      />
+    )
+  })()
 
   const renderInlineDiff = (f: Edits['files'][number]) => (
     <div className="convo-inline-diff" data-inline-diff={f.path}>
@@ -14094,10 +14326,12 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
             type="button"
             className="convo-edits-pill is-single-direct"
             onClick={() => onShow(turnKey, f.deleted ? undefined : f.path)}
+            onContextMenu={(e) => openFileCtx(e, f)}
             title={f.path}
           >
             {singleInner}
           </button>
+          {fileCtxLayer}
         </div>
       )
     }
@@ -14108,11 +14342,13 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
           className="convo-edits-pill is-single-direct"
           aria-expanded={open}
           onClick={() => setOpen((v) => !v)}
+          onContextMenu={(e) => openFileCtx(e, f)}
           title={f.path}
         >
           {singleInner}
         </button>
         {open && <div className="convo-changes convo-edits-drawer">{renderInlineDiff(f)}</div>}
+        {fileCtxLayer}
       </div>
     )
   }
@@ -14185,7 +14421,7 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
             if (canOpenDock && onShow) {
               if (f.deleted) {
                 return (
-                  <div key={f.path} className="convo-changes-file is-deleted" title={f.path}>
+                  <div key={f.path} className="convo-changes-file is-deleted" onContextMenu={(e) => openFileCtx(e, f)} title={f.path}>
                     <span className="convo-edits-fname">{name}</span>
                     {dir && <span className="convo-edits-dir">{dir}</span>}
                     <span className="convo-edits-spacer" />
@@ -14200,6 +14436,7 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
                   type="button"
                   className="convo-changes-file is-direct"
                   onClick={() => onShow(turnKey, f.path)}
+                  onContextMenu={(e) => openFileCtx(e, f)}
                   title={f.path}
                 >
                   <span className="convo-edits-fname">{name}</span>
@@ -14218,6 +14455,7 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
                   className={'convo-changes-file is-direct' + (f.deleted ? ' is-deleted' : '')}
                   aria-expanded={fileOpen}
                   onClick={() => toggleFile(f.path)}
+                  onContextMenu={(e) => openFileCtx(e, f)}
                   title={f.path}
                 >
                   <ChevronRight size={13} className="convo-chev" aria-hidden="true" />
@@ -14243,6 +14481,7 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
           )}
         </div>
       )}
+      {fileCtxLayer}
     </div>
   )
 }
@@ -14268,8 +14507,18 @@ function TurnFooter({ it, onShow }: { it: Extract<Item, { kind: 'turnFooter' }>;
 
 function Answer({ it, onCopy, onShow }: { it: Extract<Item, { kind: 'answer' }>; onCopy: (s: string) => void; onShow?: (key: string, path?: string) => void }) {
   const apiErr = useMemo(() => parseApiError(it.text), [it.text])
+  const [ctx, setCtx] = useState<{ anchor: DOMRect; el: HTMLElement | null } | null>(null)
+  const copyAct = it.text ? () => onCopy(it.text) : undefined
+  const ctxItems = buildMetaActItems({ copy: copyAct })
   return (
-    <div className="convo-answer">
+    <div
+      className="convo-answer"
+      onContextMenu={(ev) => {
+        if (!ctxItems.length || !shouldOpenTurnContextMenu(ev)) return
+        ev.preventDefault()
+        setCtx({ anchor: new DOMRect(ev.clientX, ev.clientY, 0, 0), el: ev.currentTarget })
+      }}
+    >
       {apiErr ? (
         <ApiErrorCard err={apiErr} onCopy={onCopy} />
       ) : (
@@ -14281,9 +14530,20 @@ function Answer({ it, onCopy, onShow }: { it: Extract<Item, { kind: 'answer' }>;
       {it.edits && <TurnEditsBadge edits={it.edits} turnKey={it.key} onShow={onShow} />}
       <div className="convo-meta">
         <span>{clock(it.ts)}</span>
-        <MetaActs copy={() => onCopy(it.text)} />
+        <MetaActs copy={copyAct} />
       </div>
       {it.span !== undefined && <WorkedDivider span={it.span} />}
+      {ctx && ctxItems.length > 0 && (
+        <MenuLayer
+          label={t('common.more')}
+          anchor={ctx.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => ctx.el}
+          items={ctxItems}
+          onClose={() => setCtx(null)}
+        />
+      )}
     </div>
   )
 }
