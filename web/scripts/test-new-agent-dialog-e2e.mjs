@@ -1226,7 +1226,9 @@ try {
     await evalJson(`(() => {
       window.__outgoing = true;
       try {
+        window.dispatchEvent(new PageTransitionEvent('pagehide'));
         localStorage.clear();
+        sessionStorage.clear();
         const seed = ${JSON.stringify(seedStorage)};
         if (seed) for (const [k, v] of Object.entries(seed)) localStorage.setItem(k, v);
       } catch {}
@@ -1490,11 +1492,11 @@ try {
     },
   })
   // Close any auto-opened conversation tab so genuinely NO conversation is in view
-  await waitFor(`Boolean(document.querySelector('.term-tab-x') || !document.querySelector('.composer'))`, 'agents tabs ready')
+  await waitFor(`Boolean(document.querySelector('.term-tab-x'))`, 'agents auto-opened tab ready')
   await evalJson(`(() => {
     for (const btn of [...document.querySelectorAll('.term-tab-x')]) btn.click();
   })()`)
-  await waitFor(`!document.querySelector('.composer')`, 'no conversation in view')
+  await waitFor(`!document.querySelector('.term-tab-x') && !document.querySelector('.composer')`, 'no conversation in view')
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('Item 9 no convo default dir')
   const noConvoDir = await evalJson(`document.getElementById('new-agent-dir-input')?.value || ''`)
@@ -2158,7 +2160,7 @@ try {
   })
   await setViewport(1440, 900, false, 'light')
   await setGate({ name: 'sessions', hold: true, resetArrivals: true })
-  await evalJson(`(() => { window.__outgoing = true; try { localStorage.clear(); } catch {} })()`)
+  await evalJson(`(() => { window.__outgoing = true; try { window.dispatchEvent(new PageTransitionEvent('pagehide')); localStorage.clear(); sessionStorage.clear(); } catch {} })()`)
   await cdp('Page.navigate', { url: `${baseUrl}/t/sess-b?_r=${++navSeq}` })
   await waitFor(`!window.__outgoing && location.pathname === '/t/sess-b' && Boolean(document.querySelector('.term-bar button'))`, 'R3-1a: /t/sess-b mounted while sessions gated')
   await waitForFn(async () => (await getGates()).sessions.arrivals >= 1, 'R3-1a: /api/sessions held at server gate')
@@ -2691,7 +2693,7 @@ try {
   //        running agent works in once they are.
   await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false, route: '/agents' })
   await setGate({ name: 'sessions', hold: true, resetArrivals: true })
-  await evalJson(`(() => { window.__outgoing = true; try { localStorage.clear(); } catch {} })()`)
+  await evalJson(`(() => { window.__outgoing = true; try { window.dispatchEvent(new PageTransitionEvent('pagehide')); localStorage.clear(); sessionStorage.clear(); } catch {} })()`)
   await cdp('Page.navigate', { url: `${baseUrl}/t/sess-b?_r=${++navSeq}` })
   await waitFor(`!window.__outgoing && location.pathname === '/t/sess-b' && Boolean(document.querySelector('.term-bar button'))`, 'R3-5a: /t/sess-b mounted while sessions gated')
   await waitForFn(async () => (await getGates()).sessions.arrivals >= 1, 'R3-5a: /api/sessions held at server gate')

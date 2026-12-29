@@ -1520,10 +1520,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
     setHostPickerMode('herdr')
   }
+  const openDraftTabRef = useRef(openDraftTab)
+  openDraftTabRef.current = openDraftTab
   useEffect(() => {
     const handleNewAsk = (ask: ReturnType<typeof takeNewAgentAsk>) => {
       if (!stack) {
-        openDraftTab(undefined, ask ?? undefined)
+        openDraftTabRef.current(undefined, ask ?? undefined)
         return
       }
       if (ask && (ask.hostId || ask.sessionId || ask.terminalSessionId || ask.dir || ask.kind)) {
@@ -1544,7 +1546,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return () => {
       window.removeEventListener(NEW_AGENT, on)
     }
-  }, [active])
+  }, [active, stack])
   useEffect(() => {
     const on = () => {
       if (!active) return
