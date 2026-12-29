@@ -25,6 +25,11 @@ const listInFlight = new Map<string, Promise<GitWorktreesResponse>>()
 // Target-namespaced ("host:<id>" vs "sess:<id>") known linked-worktree metadata
 // harvested from SessionCard (`GET .../git`) and WorktreePicker (`GET .../git/worktrees`).
 const agentStateCache = new Map<string, CachedWorktreeState>()
+// Secondary host-scoped mirror of session-harvested worktree metadata so peer
+// sessions on the same hostId can share known worktree hints (e.g. NewAgentDialog
+// opened on sess-a2 typing a folder belonging to sess-a1) without ever leaking
+// into host:<id> targets (sessionId === undefined).
+const peerHostStateCache = new Map<string, CachedWorktreeState>()
 const listeners = new Set<() => void>()
 let stateVersion = 0
 
@@ -55,15 +60,16 @@ export function getWorktreeCacheVersion(): number {
   return stateVersion
 }
 
-function putAgentState(
-  hostId: number,
+function putScopedState(
+  cache: Map<string, CachedWorktreeState>,
+  scope: string,
   dir: string,
   state: CachedWorktreeState,
-  sessionId?: string,
 ): boolean {
-  if ((!sessionId && !hostId) || !dir) return false
-  const k = listCacheKey(sessionId, hostId, dir)
-  const prev = agentStateCache.get(k)
+  const norm = normalizeDirPath(dir)
+  if (!norm) return false
+  const k = `${scope}\x00${norm}`
+  const prev = cache.get(k)
   if (
     prev &&
     prev.worktree === state.worktree &&
@@ -73,29 +79,80 @@ function putAgentState(
   ) {
     return false
   }
-  if (agentStateCache.size >= AGENT_STATE_MAX && !agentStateCache.has(k)) {
-    const oldest = agentStateCache.keys().next().value
-    if (oldest !== undefined) agentStateCache.delete(oldest)
+  if (cache.size >= AGENT_STATE_MAX && !cache.has(k)) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
   }
-  agentStateCache.set(k, state)
+  cache.set(k, state)
   return true
+}
+
+function putAgentState(
+  hostId: number,
+  dir: string,
+  state: CachedWorktreeState,
+  sessionId?: string,
+): boolean {
+  if ((!sessionId && !hostId) || !dir) return false
+  let changed = putScopedState(agentStateCache, targetScope(sessionId, hostId), dir, state)
+  if (sessionId && hostId > 0) {
+    changed = putScopedState(peerHostStateCache, String(hostId), dir, state) || changed
+  }
+  return changed
+}
+
+function deleteScopedStateForDir(
+  cache: Map<string, CachedWorktreeState>,
+  scope: string,
+  norm: string,
+): boolean {
+  const prefix = `${scope}\x00`
+  let changed = false
+  for (const k of [...cache.keys()]) {
+    if (!k.startsWith(prefix)) continue
+    const root = k.slice(prefix.length)
+    if (root === norm || (root && root !== '/' && norm.startsWith(root + '/'))) {
+      cache.delete(k)
+      changed = true
+    }
+  }
+  return changed
 }
 
 function deleteAgentStateForDir(hostId: number, dir: string, sessionId?: string): boolean {
   if ((!sessionId && !hostId) || !dir) return false
   const norm = normalizeDirPath(dir)
   if (!norm) return false
-  const prefix = `${targetScope(sessionId, hostId)}\x00`
-  let changed = false
-  for (const k of [...agentStateCache.keys()]) {
-    if (!k.startsWith(prefix)) continue
-    const root = k.slice(prefix.length)
-    if (root === norm || (root && root !== '/' && norm.startsWith(root + '/'))) {
-      agentStateCache.delete(k)
-      changed = true
-    }
+  let changed = deleteScopedStateForDir(agentStateCache, targetScope(sessionId, hostId), norm)
+  if (sessionId && hostId > 0) {
+    changed = deleteScopedStateForDir(peerHostStateCache, String(hostId), norm) || changed
   }
   return changed
+}
+
+function lookupScopedState(
+  cache: Map<string, CachedWorktreeState>,
+  scope: string,
+  norm: string,
+): CachedWorktreeState | null {
+  const prefix = `${scope}\x00`
+  const exact = cache.get(`${prefix}${norm}`)
+  if (exact) return exact
+  // Check if cwd is a subdirectory of a known worktree root for this scope
+  // using longest-prefix match so a linked worktree nested under the main repo
+  // does not inherit the main repo's non-worktree entry.
+  let bestLen = -1
+  let best: CachedWorktreeState | null = null
+  for (const [k, v] of cache) {
+    if (!k.startsWith(prefix)) continue
+    const root = k.slice(prefix.length)
+    if (!root || root === '/') continue
+    if (norm.startsWith(root + '/') && root.length > bestLen) {
+      bestLen = root.length
+      best = v
+    }
+  }
+  return best
 }
 
 export function getCachedWorktreeForDir(
@@ -106,24 +163,17 @@ export function getCachedWorktreeForDir(
   if ((!sessionId && !hostId) || !cwd) return null
   const norm = normalizeDirPath(cwd)
   if (!norm) return null
-  const prefix = `${targetScope(sessionId, hostId)}\x00`
-  const exact = agentStateCache.get(`${prefix}${norm}`)
-  if (exact) return exact
-  // Check if cwd is a subdirectory of a known worktree root for this target
-  // using longest-prefix match so a linked worktree nested under the main repo
-  // does not inherit the main repo's non-worktree entry.
-  let bestLen = -1
-  let best: CachedWorktreeState | null = null
-  for (const [k, v] of agentStateCache) {
-    if (!k.startsWith(prefix)) continue
-    const root = k.slice(prefix.length)
-    if (!root || root === '/') continue
-    if (norm.startsWith(root + '/') && root.length > bestLen) {
-      bestLen = root.length
-      best = v
-    }
-  }
-  return best
+  const own = lookupScopedState(agentStateCache, targetScope(sessionId, hostId), norm)
+  if (own) return own
+  // Never leak session-harvested worktree metadata into host:<id> lookups
+  // (sessionId === undefined), so an edited host's old session cannot pollute
+  // a newly opened dialog targeting the updated host config.
+  if (!sessionId || !(hostId > 0)) return null
+  // Never let a peer session override this session's own fresh authoritative
+  // non-repo response for this directory.
+  const ownList = peekCachedWorktrees(hostId, norm, sessionId)
+  if (ownList && !ownList.repo && ownList.reason !== 'timeout') return null
+  return lookupScopedState(peerHostStateCache, String(hostId), norm)
 }
 
 // recordGitInfoWorktree harvests linked-worktree metadata already returned by

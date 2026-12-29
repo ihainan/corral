@@ -292,6 +292,85 @@ const termCss = readSrc('../src/styles/terminal.css')
   assert.equal(wtCache.peekCachedWorktrees(42, '/home/dev/current', undefined)?.repo, false)
   assert.equal(wtCache.getCachedWorktreeForDir(42, '/home/dev/current', 'sess-old')?.mainPath, '/home/dev/old')
   assert.equal(wtCalls.length, 2)
+
+  // Peer-session sharing on same host (10c-2) + authoritative norepo override guard:
+  wtCache.recordAgentWorktreesFromSessions([
+    {
+      id: 'sess-a1',
+      host_id: 1,
+      meta: {
+        t: 'herdr',
+        workspaces: [
+          {
+            agents: [
+              {
+                cwd: '/home/dev/projects/repo-b-wt',
+                worktree: {
+                  path: '/home/dev/projects/repo-b-wt',
+                  main: '/home/dev/projects/repo-b',
+                  branch: 'feat/repo-b',
+                },
+              },
+            ],
+          },
+        ],
+      },
+    },
+  ])
+  assert.deepEqual(
+    wtCache.getCachedWorktreeForDir(1, '/home/dev/projects/repo-b-wt', 'sess-a2'),
+    {
+      worktree: true,
+      path: '/home/dev/projects/repo-b-wt',
+      mainPath: '/home/dev/projects/repo-b',
+      branch: 'feat/repo-b',
+    },
+    'peer session sess-a2 on host 1 must share sess-a1 harvested worktree metadata',
+  )
+  assert.equal(
+    wtCache.getCachedWorktreeForDir(1, '/home/dev/projects/repo-b-wt', undefined),
+    null,
+    'host:1 target (sessionId === undefined) must NEVER inherit peer session metadata',
+  )
+  globalThis.__wtIntApi = async (_m, url) => {
+    wtCalls.push(url)
+    return { repo: false, reason: 'norepo' }
+  }
+  const peerNoRepo = await wtCache.fetchHostWorktrees('sess-a2', 1, '/home/dev/projects/repo-b-wt')
+  assert.equal(peerNoRepo.repo, false)
+  assert.equal(
+    wtCache.getCachedWorktreeForDir(1, '/home/dev/projects/repo-b-wt', 'sess-a2'),
+    null,
+    'sess-a2 authoritative norepo must clear peer-host fallback',
+  )
+  wtCache.recordAgentWorktreesFromSessions([
+    {
+      id: 'sess-a1',
+      host_id: 1,
+      meta: {
+        t: 'herdr',
+        workspaces: [
+          {
+            agents: [
+              {
+                cwd: '/home/dev/projects/repo-b-wt',
+                worktree: {
+                  path: '/home/dev/projects/repo-b-wt',
+                  main: '/home/dev/projects/repo-b',
+                  branch: 'feat/repo-b',
+                },
+              },
+            ],
+          },
+        ],
+      },
+    },
+  ])
+  assert.equal(
+    wtCache.getCachedWorktreeForDir(1, '/home/dev/projects/repo-b-wt', 'sess-a2'),
+    null,
+    'sess-a1 refresh must NOT override sess-a2 fresh authoritative norepo',
+  )
   assert.match(newAgentSrc, /const wtScope =\s*preferHostBrowseApi \|\| !browseSessionId[\s\S]*?const wtTargetKey = `\$\{wtScope\}\\0/)
   assert.match(newAgentSrc, /getCachedWorktreeForDir\(activeHostId, dir, browseSessionId\)/)
   assert.match(newAgentSrc, /const wtExplicitNoRepo = Boolean\(wtResolvedData && !wtResolvedData\.repo\)/)
