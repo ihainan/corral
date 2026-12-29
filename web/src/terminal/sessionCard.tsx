@@ -205,7 +205,7 @@ function useGit(
           resolved = latest.value as GitInfo
         }
         setGitState({ key: swrKey, git: resolved })
-        recordGitInfoWorktree(hostId, resolved)
+        recordGitInfoWorktree(hostId, resolved, sid)
         fetchPR(resolved)
       },
       (e) => !ctl.signal.aborted && setError(e instanceof ApiError && e.code === 'busy' ? t('card.gitBusy') : t('card.gitFailed')),

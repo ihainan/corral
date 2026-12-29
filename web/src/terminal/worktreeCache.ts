@@ -132,16 +132,17 @@ export function getCachedWorktreeForDir(
 export function recordGitInfoWorktree(
   hostId: number | undefined,
   git: { repo?: boolean; dir?: string; root?: string; branch?: string; worktree?: boolean; worktree_main?: string },
+  sessionId?: string,
 ) {
-  if (!hostId || !git.repo) return
+  if ((!sessionId && !hostId) || !git.repo) return
   const root = git.root || git.dir || ''
   if (!root) return
   const state: CachedWorktreeState = git.worktree
     ? { worktree: true, path: root, mainPath: git.worktree_main || undefined, branch: git.branch || undefined }
     : { worktree: false, path: root }
-  let changed = putAgentState(hostId, root, state)
+  let changed = putAgentState(hostId ?? 0, root, state, sessionId)
   if (git.dir && normalizeDirPath(git.dir) !== normalizeDirPath(root)) {
-    changed = putAgentState(hostId, git.dir, state) || changed
+    changed = putAgentState(hostId ?? 0, git.dir, state, sessionId) || changed
   }
   if (changed) notifyStateChange()
 }
@@ -153,8 +154,9 @@ export function recordAgentWorktree(
   hostId: number | undefined,
   cwd: string | undefined,
   worktree: AgentWorktreeLike | null | undefined,
+  sessionId?: string,
 ): boolean {
-  if (!hostId || !worktree?.path) return false
+  if ((!sessionId && !hostId) || !worktree?.path) return false
   const root = worktree.path.trim()
   if (!root) return false
   const state: CachedWorktreeState = {
@@ -163,9 +165,9 @@ export function recordAgentWorktree(
     mainPath: worktree.main?.trim() || undefined,
     branch: worktree.branch?.trim() || undefined,
   }
-  let changed = putAgentState(hostId, root, state)
+  let changed = putAgentState(hostId ?? 0, root, state, sessionId)
   if (cwd && normalizeDirPath(cwd) !== normalizeDirPath(root)) {
-    changed = putAgentState(hostId, cwd, state) || changed
+    changed = putAgentState(hostId ?? 0, cwd, state, sessionId) || changed
   }
   if (changed) notifyStateChange()
   return changed
@@ -173,10 +175,12 @@ export function recordAgentWorktree(
 
 // recordAgentWorktreesFromSessions harvests gateway-reported agent worktrees
 // across active herdr/tmux sessions into the shared cache, notifying
-// subscribers at most once per batch.
+// subscribers at most once per batch. When session id is present, writes into
+// sess:<id> so an old session on an edited host can never re-pollute host:<id>.
 export function recordAgentWorktreesFromSessions(
   sessions:
     | readonly {
+        id?: string
         host_id?: number
         meta?: {
           t?: string
@@ -192,7 +196,7 @@ export function recordAgentWorktreesFromSessions(
   let changed = false
   for (const s of sessions) {
     const hostId = s.host_id
-    if (!hostId) continue
+    if (!hostId && !s.id) continue
     const meta = s.meta
     if (!meta || (meta.t !== 'herdr' && meta.t !== 'tmux') || !Array.isArray(meta.workspaces)) continue
     for (const w of meta.workspaces) {
@@ -208,9 +212,9 @@ export function recordAgentWorktreesFromSessions(
           mainPath: wt.main?.trim() || undefined,
           branch: wt.branch?.trim() || undefined,
         }
-        if (putAgentState(hostId, root, state)) changed = true
+        if (putAgentState(hostId ?? 0, root, state, s.id)) changed = true
         if (a.cwd && normalizeDirPath(a.cwd) !== normalizeDirPath(root)) {
-          if (putAgentState(hostId, a.cwd, state)) changed = true
+          if (putAgentState(hostId ?? 0, a.cwd, state, s.id)) changed = true
         }
       }
     }
@@ -221,14 +225,25 @@ export function recordAgentWorktreesFromSessions(
 
 // recordCreatedWorktree records a herdr-created worktree returned directly by
 // POST /api/sessions/{id}/agents so the agent list recognizes it immediately.
-export function recordCreatedWorktree(hostId: number | undefined, wtPath: string | undefined, mainPath: string | undefined, branch?: string) {
-  if (!hostId || !wtPath) return
-  const changed = putAgentState(hostId, wtPath, {
-    worktree: true,
-    path: wtPath,
-    mainPath: mainPath || undefined,
-    branch: branch || undefined,
-  })
+export function recordCreatedWorktree(
+  hostId: number | undefined,
+  wtPath: string | undefined,
+  mainPath: string | undefined,
+  branch?: string,
+  sessionId?: string,
+) {
+  if ((!sessionId && !hostId) || !wtPath) return
+  const changed = putAgentState(
+    hostId ?? 0,
+    wtPath,
+    {
+      worktree: true,
+      path: wtPath,
+      mainPath: mainPath || undefined,
+      branch: branch || undefined,
+    },
+    sessionId,
+  )
   if (changed) notifyStateChange()
 }
 

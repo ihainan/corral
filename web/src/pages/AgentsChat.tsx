@@ -1682,12 +1682,21 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const sMissing = !sList || sList.some(summaryMissing)
     const sById = new Map((sList ?? []).map((x) => [x.id, x]))
     const nowMs = Date.now()
+    const reconnectingClosed = new Set(
+      closedTabsRef.current
+        .filter((e) => {
+          const s = sById.get(e.tab.s)
+          return Boolean(s && (s.state === 'reconnecting' || summaryMissing(s)))
+        })
+        .map((e) => e.tab.key),
+    )
     syncClosedMissingSince(
       closedTabsRef.current.map((e) => e.tab.key),
       liveKeys,
       !sMissing,
       closedMissingSinceRef.current,
       nowMs,
+      reconnectingClosed,
     )
     // Distinguish confirmed-gone sessions from hosts that are currently reconnecting,
     // loading summaries, empty during gateway restart, or within the 15s grace window
@@ -2963,12 +2972,22 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [missingSig, missTick]) // (each due in its turn: the next one set once the first has come)
   useEffect(() => {
+    const sById = new Map((sessions ?? []).map((x) => [x.id, x]))
+    const reconnectingClosed = new Set(
+      closedTabs
+        .filter((e) => {
+          const s = sById.get(e.tab.s)
+          return Boolean(s && (s.state === 'reconnecting' || summaryMissing(s)))
+        })
+        .map((e) => e.tab.key),
+    )
     syncClosedMissingSince(
       closedTabs.map((e) => e.tab.key),
       new Set(entries.map((e) => e.key)),
       Boolean(sessions) && !summariesMissing,
       closedMissingSinceRef.current,
       Date.now(),
+      reconnectingClosed,
     )
   }, [entries, sessions, summariesMissing, closedTabs])
   const longMissing = (k: string) => {
@@ -3825,7 +3844,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           label: row.worktree?.label,
         }
       }
-      const cached = hostId && cwd ? getCachedWorktreeForDir(hostId, cwd) : null
+      const cached = hostId && cwd ? getCachedWorktreeForDir(hostId, cwd, e?.s.id) : null
       if (cached) {
         if (!cached.worktree) return undefined
         return {
@@ -6549,7 +6568,7 @@ function buildAgentListRows(opts: {
         parentKey,
         lineageSource: r.lost ? undefined : r.a.lineage_source,
         waitKind,
-        worktree: resolveAgentWorktreeBadge(r.a.cwd, getCachedWorktreeForDir(e.s.host_id, r.a.cwd), r.a.worktree) ?? undefined,
+        worktree: resolveAgentWorktreeBadge(r.a.cwd, getCachedWorktreeForDir(e.s.host_id, r.a.cwd, e.s.id), r.a.worktree) ?? undefined,
         onPick: (how) => onPick(e, how),
         ...(menuOf ? { menu: () => menuOf(e) } : {}),
       }
@@ -11248,7 +11267,7 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
   const paneGitBranch =
     convo.meta?.branch ||
     row?.a.worktree?.branch ||
-    (row?.a.cwd ? getCachedWorktreeForDir(cur.s.host_id, row.a.cwd)?.branch : undefined) ||
+    (row?.a.cwd ? getCachedWorktreeForDir(cur.s.host_id, row.a.cwd, cur.s.id)?.branch : undefined) ||
     undefined
   const composer = pi ? (
     <div className="composer is-readonly">

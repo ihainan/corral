@@ -229,14 +229,16 @@ export interface ClassifyClosedTabParams {
 }
 
 // Track first-observed absence timestamp for closed tabs on ready, non-empty
-// session lists (resetting whenever summaries are unavailable or empty during a
-// gateway restart). Never falls back to entry.closedAt (Round 3 fix).
+// session lists (resetting whenever summaries are unavailable, empty during a
+// gateway restart, or while the closed tab's session is reconnecting). Never
+// falls back to entry.closedAt (Round 3/4 fix).
 export function syncClosedMissingSince(
   closedKeys: readonly string[],
   liveKeys: ReadonlySet<string>,
   ready: boolean,
   missingMap: Map<string, number>,
   nowMs: number,
+  reconnectingKeys?: ReadonlySet<string>,
 ): void {
   if (!ready || liveKeys.size === 0) {
     missingMap.clear()
@@ -244,10 +246,10 @@ export function syncClosedMissingSince(
   }
   const closedSet = new Set(closedKeys)
   for (const k of [...missingMap.keys()]) {
-    if (!closedSet.has(k) || liveKeys.has(k)) missingMap.delete(k)
+    if (!closedSet.has(k) || liveKeys.has(k) || reconnectingKeys?.has(k)) missingMap.delete(k)
   }
   for (const k of closedSet) {
-    if (!liveKeys.has(k) && !missingMap.has(k)) {
+    if (!liveKeys.has(k) && !reconnectingKeys?.has(k) && !missingMap.has(k)) {
       missingMap.set(k, nowMs)
     }
   }

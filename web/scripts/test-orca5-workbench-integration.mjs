@@ -251,9 +251,52 @@ const termCss = readSrc('../src/styles/terminal.css')
   )
   // sess-old remains intact in its own namespace.
   assert.equal(wtCache.getCachedWorktreeForDir(42, '/home/dev/current', 'sess-old')?.mainPath, '/home/dev/old')
+  // Round-4 P1: When sess-old summary & sessionCard git info refresh AGAIN after host:42 returned norepo,
+  // they write into sess:sess-old ONLY and MUST NEVER re-pollute host:42!
+  wtCache.recordAgentWorktreesFromSessions([
+    {
+      id: 'sess-old',
+      host_id: 42,
+      meta: {
+        t: 'herdr',
+        workspaces: [
+          {
+            agents: [
+              {
+                cwd: '/home/dev/current',
+                worktree: { path: '/home/dev/current', main: '/home/dev/old', branch: 'feat/old' },
+              },
+            ],
+          },
+        ],
+      },
+    },
+  ])
+  wtCache.recordGitInfoWorktree(
+    42,
+    {
+      repo: true,
+      dir: '/home/dev/current',
+      root: '/home/dev/current',
+      worktree: true,
+      worktree_main: '/home/dev/old',
+      branch: 'feat/old',
+    },
+    'sess-old',
+  )
+  assert.equal(
+    wtCache.getCachedWorktreeForDir(42, '/home/dev/current', undefined),
+    null,
+    'sess-old summary & git info refresh must NEVER re-pollute host:42 after norepo',
+  )
+  assert.equal(wtCache.peekCachedWorktrees(42, '/home/dev/current', undefined)?.repo, false)
+  assert.equal(wtCache.getCachedWorktreeForDir(42, '/home/dev/current', 'sess-old')?.mainPath, '/home/dev/old')
   assert.equal(wtCalls.length, 2)
   assert.match(newAgentSrc, /const wtScope =\s*preferHostBrowseApi \|\| !browseSessionId[\s\S]*?const wtTargetKey = `\$\{wtScope\}\\0/)
   assert.match(newAgentSrc, /getCachedWorktreeForDir\(activeHostId, dir, browseSessionId\)/)
+  assert.match(newAgentSrc, /const wtExplicitNoRepo = Boolean\(wtResolvedData && !wtResolvedData\.repo\)/)
+  assert.match(newAgentSrc, /const effectiveLinkedWtInfo = wtExplicitNoRepo \? null : linkedWtInfo/)
+  assert.match(readSrc('../src/terminal/sessionCard.tsx'), /recordGitInfoWorktree\(hostId, resolved, sid\)/)
 
   // P1-3: Initial prompt sent flag derived strictly from r.prompt_sent === true (never unsent composer draft).
   assert.match(newAgentSrc, /const initialPromptSent = Boolean\(launchFirst\.trim\(\)\) && r\.prompt_sent === true/)

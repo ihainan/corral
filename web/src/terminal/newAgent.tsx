@@ -2986,7 +2986,7 @@ export function NewAgentDialog({
     setIntentLockMsg('')
     setIntentLockResend(false)
     if (r.worktree_path) {
-      recordCreatedWorktree(targetSess.host_id, r.worktree_path, useDir, r.worktree_branch)
+      recordCreatedWorktree(targetSess.host_id, r.worktree_path, useDir, r.worktree_branch, targetSess.id)
     }
     writeRecentDirForHost(local, targetSess.host_id, useDir)
     keepLastSession(targetSess.id)
@@ -3966,17 +3966,22 @@ export function NewAgentDialog({
     })
   }
   const isDraftComposer = mode === 'tab' && !parent
-  const wtListSource = activeWtPopData?.repo ? activeWtPopData : cachedWtList
-  const mainWtEntry = wtListSource?.repo ? wtListSource.worktrees?.find((w) => w.main) : undefined
-  const mainCheckoutPath = (activeWtPopData?.main_path || cachedWtList?.main_path || linkedWtInfo?.mainPath || mainWtEntry?.path || '').trim()
-  const isLinkedWt = !inWorktree && linkedWtInfo?.worktree === true
+  const wtResolvedData = activeWtPopData ?? cachedWtList
+  const wtExplicitNoRepo = Boolean(wtResolvedData && !wtResolvedData.repo)
+  const effectiveLinkedWtInfo = wtExplicitNoRepo ? null : linkedWtInfo
+  const wtListSource = wtResolvedData?.repo ? wtResolvedData : null
+  const mainWtEntry = wtListSource?.worktrees?.find((w) => w.main)
+  const mainCheckoutPath = wtExplicitNoRepo
+    ? ''
+    : (wtListSource?.main_path || effectiveLinkedWtInfo?.mainPath || mainWtEntry?.path || '').trim()
+  const isLinkedWt = !inWorktree && effectiveLinkedWtInfo?.worktree === true
   const isWtActive = inWorktree || isLinkedWt
   const wtTriggerLabel = inWorktree
     ? worktreeBranch.trim()
       ? `+ ${worktreeBranch.trim()}`
       : `+ ${t('newAgent.wtInline.newShort')}`
     : isLinkedWt
-      ? linkedWtInfo?.branch?.trim() || formatShortDir(linkedWtInfo?.path || dir)
+      ? effectiveLinkedWtInfo?.branch?.trim() || formatShortDir(effectiveLinkedWtInfo?.path || dir)
       : mainWtEntry?.branch?.trim() || t('newAgent.wtInline.localShort')
   const linkedWorktrees = activeWtPopData?.repo
     ? (activeWtPopData.worktrees ?? []).filter((w) => !w.main && !w.bare && !w.prunable)
@@ -4107,7 +4112,7 @@ export function NewAgentDialog({
                   cancelPendingStart()
                   setWorktree(false)
                   setWorktreeBranch('')
-                  if (linkedWtInfo?.worktree && mainCheckoutPath) {
+                  if (effectiveLinkedWtInfo?.worktree && mainCheckoutPath) {
                     pickDir(mainCheckoutPath)
                   }
                   setWtMenuOpen(false)
@@ -4132,7 +4137,7 @@ export function NewAgentDialog({
                   onClick={() => {
                     cancelPendingStart()
                     setWorktree(true)
-                    if (linkedWtInfo?.worktree && mainCheckoutPath) {
+                    if (effectiveLinkedWtInfo?.worktree && mainCheckoutPath) {
                       pickDir(mainCheckoutPath)
                     }
                     if (!canCustomWorktreeBranch) {

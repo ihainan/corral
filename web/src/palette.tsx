@@ -382,7 +382,7 @@ function Palette({
   const currentRow = useMemo(() => (currentAgentKey ? rows.find((r) => r.key === currentAgentKey) ?? null : null), [rows, currentAgentKey])
   const currentWtInfo = useMemo(() => {
     if (!currentRow) return null
-    const cached = currentRow.a.cwd ? getCachedWorktreeForDir(currentRow.s.host_id, currentRow.a.cwd) : null
+    const cached = currentRow.a.cwd ? getCachedWorktreeForDir(currentRow.s.host_id, currentRow.a.cwd, currentRow.s.id) : null
     return {
       mainDir: currentRow.a.worktree?.main || cached?.mainPath || '',
       branch: currentRow.a.worktree?.branch || cached?.branch || '',
@@ -438,7 +438,7 @@ function Palette({
       ? filterPaletteAgents(
           sortPaletteAgents(
             rows.map((r) => {
-              const cachedWt = r.a.cwd ? getCachedWorktreeForDir(r.s.host_id, r.a.cwd) : null
+              const cachedWt = r.a.cwd ? getCachedWorktreeForDir(r.s.host_id, r.a.cwd, r.s.id) : null
               const wtBranch = r.a.worktree?.branch || cachedWt?.branch || ''
               const wtMainDir = r.a.worktree?.main || cachedWt?.mainPath || ''
               const isCur = r.key === currentAgentKey

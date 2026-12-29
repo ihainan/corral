@@ -550,6 +550,50 @@ const i18n = await import(i18nUrl)
   // Empty list resets missing map so gateway restart never ages out closed tabs.
   closed.syncClosedMissingSince(['k-gone'], new Set(), true, closedMiss, t0 + 15_000)
   assert.equal(closedMiss.size, 0)
+
+  // Round-4 Fix 2: Session in 'reconnecting' for 16s must NOT tick the 15s missing clock;
+  // once it transitions back to 'running' with partial list [B], A gets a fresh 15s grace!
+  const reconMiss = new Map()
+  closed.syncClosedMissingSince(['k-a'], new Set(['k-b']), true, reconMiss, t0, new Set(['k-a']))
+  assert.equal(reconMiss.has('k-a'), false, 'reconnecting session must not record missing timestamp')
+  closed.syncClosedMissingSince(['k-a'], new Set(['k-b']), true, reconMiss, t0 + 16_000, new Set(['k-a']))
+  assert.equal(reconMiss.has('k-a'), false, 'still reconnecting after 16s -> timer stays clear')
+  // Transitions to running at t0 + 16_000 while still missing from partial list [B]
+  closed.syncClosedMissingSince(['k-a'], new Set(['k-b']), true, reconMiss, t0 + 16_000, new Set())
+  assert.equal(reconMiss.get('k-a'), t0 + 16_000, '15s grace starts fresh when reconnecting ends')
+  const popAfterRecon = closed.popReopenableTab(stackAB, new Set(), {
+    classifyEntry: (e) =>
+      closed.classifyClosedTabAvailability({
+        key: e.tab.key,
+        goneKeys: new Set(),
+        liveKeys: new Set(['k-b']),
+        summariesMissing: false,
+        entriesEmpty: false,
+        firstObservedMissingAt: reconMiss.get(e.tab.key),
+        nowMs: t0 + 25_000,
+      }),
+    groups,
+    activeGroupId: 'g1',
+  })
+  assert.equal(popAfterRecon.entry?.tab.key, 'k-b')
+  assert.deepEqual(
+    popAfterRecon.nextStack.map((x) => x.tab.key),
+    ['k-a'],
+    'A is still within fresh 15s grace after 16s reconnect and must NOT be dropped',
+  )
+  assert.equal(
+    closed.classifyClosedTabAvailability({
+      key: 'k-a',
+      goneKeys: new Set(),
+      liveKeys: new Set(['k-b']),
+      summariesMissing: false,
+      entriesEmpty: false,
+      firstObservedMissingAt: reconMiss.get('k-a'),
+      nowMs: t0 + 31_000,
+    }),
+    'confirmed_gone',
+    'after full 15s post-reconnect absence, A becomes confirmed_gone',
+  )
 }
 
 // ============================================================================
