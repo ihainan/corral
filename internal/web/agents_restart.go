@@ -240,7 +240,8 @@ func normalizeRestartAgentKind(raw string) (string, bool) {
 var restartCodexConfigValRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+=[A-Za-z0-9_.:/@"-]{1,96}$`)
 
 // matchAgentExecName strictly matches an executable basename (never arbitrary
-// file arguments like "CLAUDE.md" or "codex.json") to a restartable agent kind.
+// file arguments like "CLAUDE.md" or wrapper scripts like "codex-review") to
+// a restartable agent kind.
 func matchAgentExecName(name string) string {
 	base := strings.ToLower(strings.TrimLeft(path.Base(strings.TrimSpace(name)), "-"))
 	switch {
@@ -248,11 +249,20 @@ func matchAgentExecName(name string) string {
 		return ""
 	case base == "claude" || base == "claude-code":
 		return "claude"
-	case base == "codex" || (strings.HasPrefix(base, "codex-") && !strings.Contains(base, ".")):
+	case base == "codex" ||
+		strings.HasPrefix(base, "codex-x86_64-") ||
+		strings.HasPrefix(base, "codex-aarch64-") ||
+		strings.HasPrefix(base, "codex-arm64-") ||
+		strings.HasPrefix(base, "codex-linux-") ||
+		strings.HasPrefix(base, "codex-darwin-"):
 		return "codex"
 	case base == "agy" || base == "antigravity" || base == "antigravity-cli":
 		return "agy"
-	case base == "opencode" || (strings.HasPrefix(base, "opencode-") && !strings.Contains(base, ".")):
+	case base == "opencode" ||
+		strings.HasPrefix(base, "opencode-linux-") ||
+		strings.HasPrefix(base, "opencode-darwin-") ||
+		strings.HasPrefix(base, "opencode-x64") ||
+		strings.HasPrefix(base, "opencode-arm64"):
 		return "opencode"
 	case base == "devin" || base == "devin-cli":
 		return "devin"
@@ -270,9 +280,10 @@ func isRestartInterpreterExec(base string) bool {
 }
 
 // inferRestartKindFromProc identifies the agent kind strictly from the
-// executable name (comm / argv[0], or the launched script arg ONLY when
-// argv[0] is an interpreter/env wrapper). File arguments to non-agent programs
-// (e.g. `vim CLAUDE.md`, `less codex.json`) always return "".
+// executable name (comm / argv[0], or the first positional script argument ONLY
+// when argv[0] is an interpreter/env wrapper). Wrapper scripts like
+// `codex-review`, inline interpreter code (`python3 - codex`), preload flags
+// (`node -r ./claude app.js`), and file args (`vim CLAUDE.md`) return "".
 func inferRestartKindFromProc(name string, argv []string) string {
 	if k := matchAgentExecName(name); k != "" {
 		return k
@@ -312,6 +323,17 @@ func inferRestartKindFromProc(name string, argv []string) string {
 			a := argv[idx]
 			if a == "--" {
 				idx++
+				if idx < len(argv) {
+					return matchAgentExecName(argv[idx])
+				}
+				return ""
+			}
+			if a == "-" || a == "-c" || a == "-e" || a == "-m" || a == "--eval" || a == "--print" ||
+				strings.HasPrefix(a, "--eval=") || strings.HasPrefix(a, "--print=") {
+				return ""
+			}
+			if a == "-r" || a == "--require" || a == "--import" || a == "--loader" || a == "-C" || a == "--conditions" {
+				idx += 2
 				continue
 			}
 			if strings.HasPrefix(a, "-") {
@@ -478,7 +500,8 @@ func extractRestartKeptFlags(kind string, argv []string) []string {
 	var kept []string
 	seenBool := map[string]bool{}
 	seenVal := map[string]bool{}
-	seenRepeat := map[string]bool{}
+	repeatCount := 0
+	const maxRepeatFlags = 32
 	safeVal := func(v string) bool {
 		return v != "" && !strings.HasPrefix(v, "-") && restartSafeFlagValRE.MatchString(v)
 	}
@@ -507,8 +530,8 @@ func extractRestartKeptFlags(kind string, argv []string) []string {
 		if canon, ok := repeatFlags[a]; ok {
 			if i+1 < len(argv) {
 				v := argv[i+1]
-				if safeConfigVal(v) && !seenRepeat[canon+"\x00"+v] {
-					seenRepeat[canon+"\x00"+v] = true
+				if safeConfigVal(v) && repeatCount < maxRepeatFlags {
+					repeatCount++
 					kept = append(kept, canon, v)
 				}
 				i++
@@ -531,8 +554,8 @@ func extractRestartKeptFlags(kind string, argv []string) []string {
 				continue
 			}
 			if canon, ok := repeatFlags[flag]; ok && safeConfigVal(val) {
-				if !seenRepeat[canon+"\x00"+val] {
-					seenRepeat[canon+"\x00"+val] = true
+				if repeatCount < maxRepeatFlags {
+					repeatCount++
 					kept = append(kept, canon, val)
 				}
 				continue
@@ -684,7 +707,11 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 		if xerr != nil {
 			return nil, xerr
 		}
-		return parseHerdrPaneProcFallback(pane, res.Out), nil
+		parsed := parseHerdrPaneProcFallback(pane, res.Out)
+		if parsed == nil {
+			return nil, errors.New("invalid pane process info fallback output")
+		}
+		return parsed, nil
 	}
 	sendKeys := func(cctx context.Context, keys []string) error {
 		if ops != nil && ops.sendStopKeys != nil {
@@ -1350,6 +1377,12 @@ func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r 
 	}
 
 	s.markIntentionalRestart(sess.OwnerID, sess.HostID, srvKey, pane, oldPID, restartSuppressTTL)
+	if oldPID > 0 {
+		// tmuxRestartPaneCommand stops oldPID and launches the new process in one
+		// SSH command; immediately require exact oldPID match so a fast procPID==0
+		// crash of the newly started process is never suppressed.
+		s.markRestartNewLaunching(sess.OwnerID, sess.HostID, srvKey, pane)
+	}
 	s.unbindConvoPIDForRestart(sess, pane)
 
 	cmd := tmuxRestartPaneCommand(tmuxSock, tmuxSID, tmuxName, pane, cwd, kind, home, how, expectedPanePID, expectedFgPGID)
@@ -1417,7 +1450,7 @@ func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r 
 // passed shell-quoted.
 func herdrPaneProcFallbackCommand(socket, pane string) string {
 	q := sshx.QuoteShell
-	return `command -v python3 >/dev/null 2>&1 || exit 0
+	return `command -v python3 >/dev/null 2>&1 || exit 127
 exec python3 -I -c ` + q(herdrPaneProcFallbackScript) + ` ` + q(socket) + ` ` + q(pane)
 }
 
@@ -1485,9 +1518,12 @@ sys.stdout.write(json.dumps({
 `
 
 func parseHerdrPaneProcFallback(pane string, raw []byte) *herdr.PaneProcessInfoResult {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
 	var res herdr.PaneProcessInfoResult
 	if json.Unmarshal(raw, &res) != nil {
-		return &herdr.PaneProcessInfoResult{PaneID: pane}
+		return nil
 	}
 	if res.PaneID == "" {
 		res.PaneID = pane
@@ -1585,11 +1621,16 @@ def match_agent_exec(name):
         return ''
     if base in ('claude', 'claude-code'):
         return 'claude'
-    if base == 'codex' or (base.startswith('codex-') and '.' not in base):
+    if base == 'codex' or base.startswith((
+        'codex-x86_64-', 'codex-aarch64-', 'codex-arm64-',
+        'codex-linux-', 'codex-darwin-',
+    )):
         return 'codex'
     if base in ('agy', 'antigravity', 'antigravity-cli'):
         return 'agy'
-    if base == 'opencode' or (base.startswith('opencode-') and '.' not in base):
+    if base == 'opencode' or base.startswith((
+        'opencode-linux-', 'opencode-darwin-', 'opencode-x64', 'opencode-arm64',
+    )):
         return 'opencode'
     if base in ('devin', 'devin-cli'):
         return 'devin'
@@ -1626,7 +1667,15 @@ def detect_kind(comm, argv):
     if base0 in ('node', 'nodejs', 'bun', 'deno', 'python', 'python3'):
         while idx < len(argv):
             a = argv[idx]
-            if a == '--' or a.startswith('-'):
+            if a == '--':
+                idx += 1
+                return match_agent_exec(argv[idx]) if idx < len(argv) else ''
+            if a in ('-', '-c', '-e', '-m', '--eval', '--print') or a.startswith('--eval=') or a.startswith('--print='):
+                return ''
+            if a in ('-r', '--require', '--import', '--loader', '-C', '--conditions'):
+                idx += 2
+                continue
+            if a.startswith('-'):
                 idx += 1
                 continue
             return match_agent_exec(a)

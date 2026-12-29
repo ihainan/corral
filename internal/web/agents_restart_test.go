@@ -52,8 +52,10 @@ func TestExtractRestartKeptFlags(t *testing.T) {
 		"--full-auto",
 		"-a", "on-request",
 		"-s", "read-only",
+		"-c", "sandbox_mode=read-only",
+		"-c", "sandbox_mode=workspace-write",
+		"-c", "sandbox_mode=read-only",
 		"-c", `model_reasoning_effort="high"`,
-		"-c", "approval_policy=on-request",
 		"-m", "gpt-6.3-astra",
 	}
 	gotCodex := extractRestartKeptFlags("codex", codexArgv)
@@ -61,8 +63,10 @@ func TestExtractRestartKeptFlags(t *testing.T) {
 		"--full-auto",
 		"--ask-for-approval", "on-request",
 		"--sandbox", "read-only",
+		"-c", "sandbox_mode=read-only",
+		"-c", "sandbox_mode=workspace-write",
+		"-c", "sandbox_mode=read-only",
 		"-c", `model_reasoning_effort="high"`,
-		"-c", "approval_policy=on-request",
 		"--model", "gpt-6.3-astra",
 	}
 	if strings.Join(gotCodex, "|") != strings.Join(wantCodex, "|") {
@@ -76,7 +80,8 @@ func TestExtractRestartKeptFlags(t *testing.T) {
 		t.Fatalf("opencode kept flags = %v, want [--model claude-opus-5-5]", gotOC)
 	}
 
-	// P1-3: Strict executable-only agent detection (never misclassify file args).
+	// P1-3: Strict executable-only agent detection (never misclassify file args,
+	// wrapper scripts like codex-review, stdin/eval scripts, or preload flags).
 	for _, tc := range []struct {
 		name string
 		argv []string
@@ -85,14 +90,24 @@ func TestExtractRestartKeptFlags(t *testing.T) {
 		{"vim", []string{"vim", "CLAUDE.md"}, ""},
 		{"less", []string{"less", "codex.json"}, ""},
 		{"cat", []string{"cat", "devin.log"}, ""},
+		{"codex-review", []string{"codex-review", "-e", "high"}, ""},
+		{"python3", []string{"python3", "-", "codex"}, ""},
+		{"node", []string{"node", "-r", "./claude", "app.js"}, ""},
+		{"node", []string{"node", "-e", "console.log(1)", "claude"}, ""},
 		{"node", []string{"node", "/usr/local/bin/claude", "--resume", "abc"}, "claude"},
 		{"env", []string{"env", "FOO=bar", "node", "/opt/bin/codex", "resume"}, "codex"},
+		{"codex-x86_64-unknown-linux-gnu", []string{"codex-x86_64-unknown-linux-gnu", "resume"}, "codex"},
 		{"claude", []string{"claude", "--model", "opus"}, "claude"},
 		{"agy", []string{"agy", "--conversation", "abc"}, "agy"},
 	} {
 		if got := inferRestartKindFromProc(tc.name, tc.argv); got != tc.want {
 			t.Errorf("inferRestartKindFromProc(%q, %v) = %q, want %q", tc.name, tc.argv, got, tc.want)
 		}
+	}
+
+	// parseHerdrPaneProcFallback must fail closed (nil) on empty or invalid output.
+	if parseHerdrPaneProcFallback("w1:p1", nil) != nil || parseHerdrPaneProcFallback("w1:p1", []byte("not-json")) != nil {
+		t.Fatalf("parseHerdrPaneProcFallback must return nil on empty/malformed output")
 	}
 
 	agyArgv := []string{
@@ -715,6 +730,9 @@ exec(head, ns)
 dk = ns['detect_kind']
 assert dk('vim', ['vim', 'CLAUDE.md']) == '', dk('vim', ['vim', 'CLAUDE.md'])
 assert dk('less', ['less', 'codex.json']) == '', dk('less', ['less', 'codex.json'])
+assert dk('codex-review', ['codex-review', '-e', 'high']) == '', dk('codex-review', ['codex-review', '-e', 'high'])
+assert dk('python3', ['python3', '-', 'codex']) == '', dk('python3', ['python3', '-', 'codex'])
+assert dk('node', ['node', '-r', './claude', 'app.js']) == '', dk('node', ['node', '-r', './claude', 'app.js'])
 assert dk('node', ['node', '/usr/local/bin/claude', '--resume', 'x']) == 'claude'
 assert dk('env', ['env', 'A=1', 'codex', 'resume', 'x']) == 'codex'
 
