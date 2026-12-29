@@ -1078,48 +1078,71 @@ func TestHostObserverHerdrPopulatesColdStartSinceFromLocate(t *testing.T) {
 	const hostSkewSec int64 = 5
 	const hostNowSec int64 = gwNowSec + hostSkewSec
 
-	nowVal := time.Unix(gwNowSec, 0)
-	h.srv.observer.nowFn = func() time.Time { return nowVal }
+	var gwNowMs atomic.Int64
+	gwNowMs.Store(gwNowSec * 1000)
+	h.srv.observer.nowFn = func() time.Time { return time.UnixMilli(gwNowMs.Load()) }
 	h.srv.observer.dialFn = func(context.Context, int64, int64, *store.Host) (*ssh.Client, error) {
 		return nil, nil
 	}
 
 	const (
+		oneHourSec   int64 = 3600
 		twoHoursSec  int64 = 2 * 3600
 		threeDaysSec int64 = 3 * 24 * 3600
+		fourDaysSec  int64 = 4 * 24 * 3600
 		tenSec       int64 = 10
 		sidIdle2h          = "11111111-2222-3333-4444-555555555551"
 		sidCand3d          = "11111111-2222-3333-4444-555555555552"
 		sidActive10s       = "11111111-2222-3333-4444-555555555553"
+		sidBlocked1h       = "11111111-2222-3333-4444-555555555554"
+		sidResume4d        = "11111111-2222-3333-4444-555555555555"
 		sockPath           = "/run/herdr/default.sock"
 	)
 
 	herdrJSON := `{"sessions":[{"name":"default","default":true,"running":true,"socket_path":"` + sockPath + `","session_dir":"/run/herdr/default"}]}`
 	herdrProcRec := func(pid int, pane, agent, cwd, sid string, logMtime int64) string {
+		logPath := ""
+		if sid != "" {
+			logPath = "/tmp/" + sid + ".jsonl"
+		}
 		return fmt.Sprintf(
-			"pid=%d\nstart=100\nbtime=%d\nhz=100\nfg=1\nprocstart=100\nsid=%s\nlog=/tmp/%s.jsonl\nlogmtime=%d\nlogts=0\ntty=/dev/pts/1\ncwd=%s\nanc=\nagent=%s\nvia=\nep=\nauth=\nac=\nprocstatus=idle\nwaitingfor=\nlogstate=\nHERDR_PANE_ID=%s\nHERDR_SOCKET_PATH=%s",
-			pid, hostNowSec-threeDaysSec-60, sid, sid, logMtime, cwd, agent, pane, sockPath,
+			"pid=%d\nstart=100\nbtime=%d\nhz=100\nfg=1\nprocstart=100\nsid=%s\nlog=%s\nlogmtime=%d\nlogts=0\ntty=/dev/pts/1\ncwd=%s\nanc=\nagent=%s\nvia=\nep=\nauth=\nac=\nprocstatus=idle\nwaitingfor=\nlogstate=\nHERDR_PANE_ID=%s\nHERDR_SOCKET_PATH=%s",
+			pid, hostNowSec-fourDaysSec-60, sid, logPath, logMtime, cwd, agent, pane, sockPath,
 		)
 	}
-	candRec := fmt.Sprintf(
+	candRec3d := fmt.Sprintf(
 		"cand=/home/alice/.codex/sessions/2023/11/10/rollout-2023-11-10T00-00-00-%s.jsonl\ncandcwd=/repo/old-codex\ncandts=2023-11-10T00:00:00Z\ncandmtime=%d\ncandfork=",
 		sidCand3d, hostNowSec-threeDaysSec,
 	)
+	candRec4d := fmt.Sprintf(
+		"cand=/home/alice/.codex/sessions/2023/11/09/rollout-2023-11-09T00-00-00-%s.jsonl\ncandcwd=/repo/resume-codex\ncandts=2023-11-09T00:00:00Z\ncandmtime=%d\ncandfork=",
+		sidResume4d, hostNowSec-fourDaysSec,
+	)
 
-	probePayload := strings.Join([]string{
-		"obsherdr=" + herdrJSON,
-		fmt.Sprintf("hostnow=%d", hostNowSec),
-		// Pane p-idle-2h: idle Claude pane whose log was written 2h ago (from /proc logmtime).
-		herdrProcRec(401, "p-idle-2h", "claude", "/repo/old-claude", sidIdle2h, hostNowSec-twoHoursSec),
-		// Pane p-active-10s: active Claude pane written 10s ago.
-		herdrProcRec(402, "p-active-10s", "claude", "/repo/active", sidActive10s, hostNowSec-tenSec),
-		// Pane p-cand-3d has NO open logmtime in /proc (resumed Codex app-server daemon),
-		// matched solely via AgentSession -> located.cands!
-		candRec,
-	}, "\x00") + "\x00"
+	var currentHostNow atomic.Int64
+	currentHostNow.Store(hostNowSec)
 
 	h.srv.observer.probeFn = func(context.Context, *ssh.Client, string) ([]byte, error) {
-		return []byte(probePayload), nil
+		payload := strings.Join([]string{
+			"obsherdr=" + herdrJSON,
+			fmt.Sprintf("hostnow=%d", currentHostNow.Load()),
+			// Pane p-idle-2h: idle Claude pane whose log was written 2h ago (from /proc logmtime).
+			herdrProcRec(401, "p-idle-2h", "claude", "/repo/old-claude", sidIdle2h, hostNowSec-twoHoursSec),
+			// Pane p-active-10s: active Claude pane written 10s ago.
+			herdrProcRec(402, "p-active-10s", "claude", "/repo/active", sidActive10s, hostNowSec-tenSec),
+			// Pane p-blocked-1h: blocked Claude pane waiting for approval (must not drift across polls!).
+			herdrProcRec(403, "p-blocked-1h", "claude", "/repo/blocked", sidBlocked1h, hostNowSec-oneHourSec),
+			// Pane p-resume-only: Codex started with `codex resume <sidResume4d>` whose lp.sid is
+			// convoNoSession (zero UUID) and logmtime is 0 -> gets fallback Since from candRec4d,
+			// while ag.Session stays empty!
+			herdrProcRec(404, "p-resume-only", "codex", "/repo/resume-codex", convoNoSession, 0),
+			fmt.Sprintf("resumeof=404 %s", sidResume4d),
+			// Pane p-cand-3d has NO open logmtime in /proc (resumed Codex app-server daemon),
+			// matched solely via AgentSession -> located.cands!
+			candRec3d,
+			candRec4d,
+		}, "\x00") + "\x00"
+		return []byte(payload), nil
 	}
 	h.srv.observer.herdrSnapFn = func(context.Context, *ssh.Client, string) (*herdr.Snapshot, error) {
 		panes := []herdr.Pane{
@@ -1127,6 +1150,8 @@ func TestHostObserverHerdrPopulatesColdStartSinceFromLocate(t *testing.T) {
 			{ID: "p-cand-3d", WorkspaceID: "w2", Agent: "codex", AgentStatus: herdr.StatusIdle, Cwd: "/repo/old-codex", Title: "Old Codex", TerminalID: "t2",
 				AgentSession: &herdr.AgentSessionInfo{Value: sidCand3d, Source: "codex", Agent: "codex"}},
 			{ID: "p-active-10s", WorkspaceID: "w3", Agent: "claude", AgentStatus: herdr.StatusWorking, Cwd: "/repo/active", Title: "Active Task", TerminalID: "t3"},
+			{ID: "p-blocked-1h", WorkspaceID: "w4", Agent: "claude", AgentStatus: herdr.StatusBlocked, Cwd: "/repo/blocked", Title: "Blocked Task", TerminalID: "t4"},
+			{ID: "p-resume-only", WorkspaceID: "w5", Agent: "codex", AgentStatus: herdr.StatusIdle, Cwd: "/repo/resume-codex", Title: "Resumed Codex", TerminalID: "t5"},
 		}
 		return &herdr.Snapshot{
 			Version:  "0.9.5",
@@ -1135,6 +1160,8 @@ func TestHostObserverHerdrPopulatesColdStartSinceFromLocate(t *testing.T) {
 				{ID: "w1", Label: "old-claude", Number: 1},
 				{ID: "w2", Label: "old-codex", Number: 2},
 				{ID: "w3", Label: "active", Number: 3, Focused: true},
+				{ID: "w4", Label: "blocked", Number: 4},
+				{ID: "w5", Label: "resume-codex", Number: 5},
 			},
 			Panes:  panes,
 			Agents: panes,
@@ -1144,36 +1171,42 @@ func TestHostObserverHerdrPopulatesColdStartSinceFromLocate(t *testing.T) {
 		return map[string]*GitLandedInfo{}, nil
 	}
 
-	if err := h.srv.observer.ObserveHostOnce(ctx, uid, hostID); err != nil {
-		t.Fatalf("ObserveHostOnce: %v", err)
-	}
-
-	sr := alice.do("GET", "/api/sessions", nil)
-	mustStatus(t, sr, http.StatusOK, "GET /api/sessions")
-	var sessions []term.Info
-	if err := json.Unmarshal([]byte(sr.Body), &sessions); err != nil {
-		t.Fatalf("unmarshal sessions: %v", err)
-	}
-	if len(sessions) != 1 {
-		t.Fatalf("expected 1 observed herdr session, got %d: %s", len(sessions), sr.Body)
-	}
-	var sum herdrSummary
-	if err := json.Unmarshal(sessions[0].Meta, &sum); err != nil {
-		t.Fatalf("unmarshal herdr summary: %v (%s)", err, string(sessions[0].Meta))
-	}
-
-	sinceByPane := map[string]int64{}
-	for _, w := range sum.Workspaces {
-		for _, ag := range w.Agents {
-			sinceByPane[ag.PaneID] = ag.Since
+	readSummary := func() map[string]herdrAgent {
+		t.Helper()
+		sr := alice.do("GET", "/api/sessions", nil)
+		mustStatus(t, sr, http.StatusOK, "GET /api/sessions")
+		var sessions []term.Info
+		if err := json.Unmarshal([]byte(sr.Body), &sessions); err != nil {
+			t.Fatalf("unmarshal sessions: %v", err)
 		}
+		if len(sessions) != 1 {
+			t.Fatalf("expected 1 observed herdr session, got %d: %s", len(sessions), sr.Body)
+		}
+		var sum herdrSummary
+		if err := json.Unmarshal(sessions[0].Meta, &sum); err != nil {
+			t.Fatalf("unmarshal herdr summary: %v (%s)", err, string(sessions[0].Meta))
+		}
+		out := map[string]herdrAgent{}
+		for _, w := range sum.Workspaces {
+			for _, ag := range w.Agents {
+				out[ag.PaneID] = ag
+			}
+		}
+		return out
 	}
+
+	// Scan #1: cold start.
+	if err := h.srv.observer.ObserveHostOnce(ctx, uid, hostID); err != nil {
+		t.Fatalf("ObserveHostOnce #1: %v", err)
+	}
+	scan1 := readSummary()
+
 	// hostNow = hostNowSec*1000 + 999, gwNow = gwNowSec*1000 => clockOff = hostSkewSec*1000 + 999.
 	// So calibrated Since for a log written `age` seconds before hostNowSec is:
 	// (hostNowSec - age)*1000 - (hostSkewSec*1000 + 999) = (gwNowSec - age)*1000 - 999.
 	wantAge := func(pane string, ageSec int64) {
 		t.Helper()
-		got := sinceByPane[pane]
+		got := scan1[pane].Since
 		if got <= 0 {
 			t.Fatalf("pane %s cold-start Since = %d, want non-zero calibrated timestamp", pane, got)
 		}
@@ -1185,4 +1218,27 @@ func TestHostObserverHerdrPopulatesColdStartSinceFromLocate(t *testing.T) {
 	wantAge("p-idle-2h", twoHoursSec)
 	wantAge("p-cand-3d", threeDaysSec)
 	wantAge("p-active-10s", tenSec)
+	wantAge("p-blocked-1h", oneHourSec)
+	wantAge("p-resume-only", fourDaysSec)
+
+	// P1-2: argv resumeOf must ONLY provide fallback Since and NEVER pollute ag.Session!
+	if got := scan1["p-resume-only"].Session; got != "" {
+		t.Fatalf("p-resume-only ag.Session = %q, want empty (argv resumeOf must not pollute Session)", got)
+	}
+
+	// P1-1: Scan #2 with gateway now advancing 15.37s (sub-second ms shift) and remote
+	// integer-second hostNow advancing 15s while raw log mtimes stay unchanged.
+	// Every unchanged pane (especially blocked & idle) MUST keep bitwise identical Since (0ms drift).
+	gwNowMs.Store((gwNowSec+15)*1000 + 370)
+	currentHostNow.Store(hostNowSec + 15)
+	if err := h.srv.observer.ObserveHostOnce(ctx, uid, hostID); err != nil {
+		t.Fatalf("ObserveHostOnce #2: %v", err)
+	}
+	scan2 := readSummary()
+	for _, pane := range []string{"p-idle-2h", "p-cand-3d", "p-active-10s", "p-blocked-1h", "p-resume-only"} {
+		if scan2[pane].Since != scan1[pane].Since {
+			t.Fatalf("pane %s Since drifted across polls with unchanged log: scan1=%d scan2=%d (delta=%dms)",
+				pane, scan1[pane].Since, scan2[pane].Since, scan2[pane].Since-scan1[pane].Since)
+		}
+	}
 }

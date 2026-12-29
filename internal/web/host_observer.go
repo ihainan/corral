@@ -173,6 +173,7 @@ type hostObserver struct {
 	herdrSnaps       map[string]*herdr.Snapshot     // obs_* ID -> latest snapshot
 	herdrSnapAt      map[string]time.Time
 	herdrTimes       map[string]*agentTimes
+	herdrWroteMemo   map[string]map[string]rawAdjWrote // obs_* ID -> pane -> last raw/calibrated wrote ms
 	herdrLineage     map[string]*lineageTracker
 	cachedHerdrList  []herdr.SessionInfo
 	prevAgentStatus  map[string]string // obsID+"\x00"+pane -> last status (for completion -> git landed trigger)
@@ -458,6 +459,7 @@ func (m *hostObserverManager) SyncUserHosts(ctx context.Context, ownerID int64) 
 			herdrSnaps:      map[string]*herdr.Snapshot{},
 			herdrSnapAt:     map[string]time.Time{},
 			herdrTimes:      map[string]*agentTimes{},
+			herdrWroteMemo:  map[string]map[string]rawAdjWrote{},
 			herdrLineage:    map[string]*lineageTracker{},
 			prevAgentStatus: map[string]string{},
 			lastEmittedHash: map[string]string{},
@@ -1243,12 +1245,12 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 		}
 		o.mu.Unlock()
 
-		// Backfill missing Session IDs on observed herdr panes from located /proc
-		// processes (e.g. agy panes whose herdr snapshot omits AgentSession) so
-		// cold-start log timestamp lookup, SQLite seeding, and batch title lookup
-		// can match them.
+		// Backfill missing Session IDs on observed herdr panes strictly from
+		// located /proc lp.sid (never argv resumeOf, which can go stale after
+		// in-process /new) so cold-start SQLite seeding and batch title lookup
+		// match the live session.
 		procSIDByPane := map[string]string{}
-		at := map[string]int64{}
+		rawAt := map[string]int64{}
 		for _, lp := range located.procs {
 			if !herdrPane.MatchString(lp.herdrPane) {
 				continue
@@ -1256,28 +1258,41 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 			if lp.herdrSocket != "" && lp.herdrSocket != hi.SocketPath {
 				continue
 			}
-			sid := lp.sid
-			if sid == "" || isZeroSessionUUID(sid) {
-				if rsid := located.resumeOf[lp.pid]; rsid != "" && !isZeroSessionUUID(rsid) {
-					sid = rsid
-				}
-			}
-			if sid != "" && !isZeroSessionUUID(sid) {
+			hasLiveSID := lp.sid != "" && !isZeroSessionUUID(lp.sid)
+			if hasLiveSID {
 				if _, exists := procSIDByPane[lp.herdrPane]; !exists {
-					procSIDByPane[lp.herdrPane] = sid
+					procSIDByPane[lp.herdrPane] = lp.sid
 				}
 			}
-			w := procWrote(lp, located.cands)
-			if w == 0 && sid != "" && !isZeroSessionUUID(sid) {
-				w = candWroteBySID[strings.ToLower(sid)]
+			// Timestamp priority:
+			// 1) direct open log mtime (lp.wrote)
+			// 2) exact live lp.sid match in located.cands
+			// 3) same-cwd post-start candidate heuristic (procWrote)
+			// 4) timestamp-only fallback via argv resumeOf (never assigned to ag.Session)
+			w := lp.wrote
+			if w == 0 && hasLiveSID {
+				w = candWroteBySID[strings.ToLower(lp.sid)]
 			}
-			if w > at[lp.herdrPane] {
-				at[lp.herdrPane] = w
+			if w == 0 {
+				w = procWrote(lp, located.cands)
+			}
+			if w == 0 {
+				if rsid := located.resumeOf[lp.pid]; rsid != "" && !isZeroSessionUUID(rsid) {
+					w = candWroteBySID[strings.ToLower(rsid)]
+				}
+			}
+			if w > rawAt[lp.herdrPane] {
+				rawAt[lp.herdrPane] = w
 			}
 		}
+		liveSnapPanes := map[string]struct{}{}
 		for _, list := range [][]herdr.Pane{snap.Panes, snap.Agents} {
 			for _, p := range list {
-				if p.ID == "" || at[p.ID] > 0 {
+				if p.ID == "" {
+					continue
+				}
+				liveSnapPanes[p.ID] = struct{}{}
+				if rawAt[p.ID] > 0 {
 					continue
 				}
 				sid := agentSession(p)
@@ -1286,30 +1301,64 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 				}
 				if sid != "" && !isZeroSessionUUID(sid) {
 					if w := candWroteBySID[strings.ToLower(sid)]; w > 0 {
-						at[p.ID] = w
+						rawAt[p.ID] = w
 					}
 				}
 			}
 		}
-		if len(at) > 0 {
-			if located.hostNow > 0 {
-				nowMs := now.UnixMilli()
-				clockOff := located.hostNow - nowMs
-				for pane, w := range at {
-					if w <= 0 {
-						continue
+		if len(rawAt) > 0 {
+			at := make(map[string]int64, len(rawAt))
+			nowMs := now.UnixMilli()
+			hasHostNow := located.hostNow > 0
+			var clockOff int64
+			if hasHostNow {
+				clockOff = located.hostNow - nowMs
+			}
+			o.mu.Lock()
+			if o.herdrWroteMemo == nil {
+				o.herdrWroteMemo = map[string]map[string]rawAdjWrote{}
+			}
+			memo := o.herdrWroteMemo[obsID]
+			if memo == nil {
+				memo = map[string]rawAdjWrote{}
+				o.herdrWroteMemo[obsID] = memo
+			}
+			for pane := range memo {
+				if _, ok := liveSnapPanes[pane]; !ok {
+					if _, inRaw := rawAt[pane]; !inRaw {
+						delete(memo, pane)
 					}
-					adj := w - clockOff
+				}
+			}
+			for pane, rawW := range rawAt {
+				if rawW <= 0 {
+					continue
+				}
+				prev, hasPrev := memo[pane]
+				if hasPrev && prev.raw == rawW && prev.adj > 0 {
+					at[pane] = prev.adj
+					continue
+				}
+				adj := rawW
+				if hasHostNow {
+					adj = rawW - clockOff
 					if adj <= 0 {
 						adj = 1
 					}
 					if adj > nowMs {
 						adj = nowMs
 					}
-					at[pane] = adj
 				}
+				if hasPrev && prev.adj > 0 && rawW > prev.raw && adj < prev.adj {
+					adj = prev.adj
+				}
+				memo[pane] = rawAdjWrote{raw: rawW, adj: adj}
+				at[pane] = adj
 			}
-			times.found(at, now)
+			o.mu.Unlock()
+			if len(at) > 0 {
+				times.found(at, now)
+			}
 		}
 
 		sum := summarize(muxSession, snap, times, false, false)
@@ -1600,6 +1649,7 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 			delete(o.herdrSnaps, id)
 			delete(o.herdrSnapAt, id)
 			delete(o.herdrTimes, id)
+			delete(o.herdrWroteMemo, id)
 			delete(o.herdrLineage, id)
 			delete(o.tmuxTrackers, id)
 		}
@@ -2459,6 +2509,7 @@ func (o *hostObserver) clearAllObservedLocked() map[string]*term.Session {
 	o.herdrSnaps = map[string]*herdr.Snapshot{}
 	o.herdrSnapAt = map[string]time.Time{}
 	o.herdrTimes = map[string]*agentTimes{}
+	o.herdrWroteMemo = map[string]map[string]rawAdjWrote{}
 	o.herdrLineage = map[string]*lineageTracker{}
 	o.tmuxTrackers = map[string]*tmuxSessionTracker{}
 	o.mu.Unlock()
@@ -2776,6 +2827,14 @@ func (s *Server) attachObservedUnderGate(ctx context.Context, w http.ResponseWri
 		"persistence": live.CurrentPersistence(),
 	})
 	writeJSON(w, http.StatusCreated, live.Info())
+}
+
+// rawAdjWrote memoizes the last raw remote log write timestamp and its
+// gateway-calibrated value per pane so unchanged logs keep exact 0ms drift
+// across polls despite integer-second remote hostNow jitter.
+type rawAdjWrote struct {
+	raw int64
+	adj int64
 }
 
 // candLogSessionID extracts the lowercased session UUID from a candidate log
