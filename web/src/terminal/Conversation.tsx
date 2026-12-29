@@ -47,8 +47,9 @@ import { advanceSubagentTrail, supportsSubScan, useSubScan, type SubScanAgent } 
 import { deduplicateSubagentTools, isPureSubagentWorkGroup, isSubagentDispatchTool, isSubBatchExpanded, setSubBatchExpanded, subBatchExpandKey, summarizeDispatchedSubagents } from './subagentSummary'
 import { NEW_AGENT } from './newAgent'
 import { Code } from './Code'
-import { ConvoSearchPanel } from './convoSearchPanel'
-import { ConvoTurnsPanel } from './convoTurnsPanel'
+import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
+const ConvoSearchPanel = lazyRetry(() => import('./convoSearchPanel').then((m) => ({ default: m.ConvoSearchPanel })))
+const ConvoTurnsPanel = lazyRetry(() => import('./convoTurnsPanel').then((m) => ({ default: m.ConvoTurnsPanel })))
 import { ConvoRail, railCell, type RailTurn } from './convoRail'
 import { IMAGE_EXT, previewable } from './filePreviewMeta'
 import { readError, useObjectURL } from './pictureMeta'
@@ -5152,27 +5153,43 @@ export function ConversationView({
         </div>
       )}
       {active && turnsShown && convo.of && (
-        <ConvoTurnsPanel
-          of={convo.of}
-          gen={convo.gen}
-          list={list}
-          older={convo.older && !convo.olderCut ? { can: true, busy: convo.loadingOlder } : undefined}
-          onOlder={() => convo.loadOlder()}
-          onGo={goTo}
-          onClose={() => setTurnsShown(false)}
-          returnFocus={() => mainEl.current?.querySelector<HTMLElement>('.convo-bar-more') ?? null}
-        />
+        <LazyDialogSlot
+          reset={ConvoTurnsPanel.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setTurnsShown(false)
+          }}
+        >
+          <ConvoTurnsPanel
+            of={convo.of}
+            gen={convo.gen}
+            list={list}
+            older={convo.older && !convo.olderCut ? { can: true, busy: convo.loadingOlder } : undefined}
+            onOlder={() => convo.loadOlder()}
+            onGo={goTo}
+            onClose={() => setTurnsShown(false)}
+            returnFocus={() => mainEl.current?.querySelector<HTMLElement>('.convo-bar-more') ?? null}
+          />
+        </LazyDialogSlot>
       )}
       {active && searching && (
-        <ConvoSearchPanel
-          list={list}
-          of={(convo.of ?? '') + ':' + convo.gen}
-          onGo={goTo}
-          older={convo.older && !convo.olderCut ? { can: true, busy: convo.loadingOlder } : undefined}
-          onOlder={() => convo.loadOlder()}
-          onClose={() => setSearching(false)}
-          returnFocus={() => mainEl.current?.querySelector<HTMLElement>('.convo-bar-more') ?? null}
-        />
+        <LazyDialogSlot
+          reset={ConvoSearchPanel.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setSearching(false)
+          }}
+        >
+          <ConvoSearchPanel
+            list={list}
+            of={(convo.of ?? '') + ':' + convo.gen}
+            onGo={goTo}
+            older={convo.older && !convo.olderCut ? { can: true, busy: convo.loadingOlder } : undefined}
+            onOlder={() => convo.loadOlder()}
+            onClose={() => setSearching(false)}
+            returnFocus={() => mainEl.current?.querySelector<HTMLElement>('.convo-bar-more') ?? null}
+          />
+        </LazyDialogSlot>
       )}
       </div>
       {/* (The pane the keys go to says its branch and quota on the status bar — in its terminal view too.) */}
@@ -14060,6 +14077,16 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
     const f = edits.files[0]
     const { name, dir } = splitFilePathParts(f.path)
     const omitCounts = !!f.uncounted && f.add === 0 && f.del === 0
+    const singleInner = (
+      <>
+        <FilePen size={13} className="convo-edits-ic" aria-hidden="true" />
+        <span className="convo-edits-fname">{name}</span>
+        {dir && <span className="convo-edits-dir">{dir}</span>}
+        {f.deleted && <span className="convo-del-tag">{t('convo.deletedFile')}</span>}
+        {!omitCounts && <LineCounts add={f.add} del={f.del} />}
+        <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
+      </>
+    )
     if (canOpenDock && onShow) {
       return (
         <div className="convo-edits-wrap is-single" data-turn-edits={turnKey}>
@@ -14069,12 +14096,7 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
             onClick={() => onShow(turnKey, f.deleted ? undefined : f.path)}
             title={f.path}
           >
-            <FilePen size={13} className="convo-edits-ic" aria-hidden="true" />
-            <span className="convo-edits-fname">{name}</span>
-            {dir && <span className="convo-edits-dir">{dir}</span>}
-            {f.deleted && <span className="convo-del-tag">{t('convo.deletedFile')}</span>}
-            {!omitCounts && <LineCounts add={f.add} del={f.del} />}
-            <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
+            {singleInner}
           </button>
         </div>
       )
@@ -14088,12 +14110,7 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
           onClick={() => setOpen((v) => !v)}
           title={f.path}
         >
-          <FilePen size={13} className="convo-edits-ic" aria-hidden="true" />
-          <span className="convo-edits-fname">{name}</span>
-          {dir && <span className="convo-edits-dir">{dir}</span>}
-          {f.deleted && <span className="convo-del-tag">{t('convo.deletedFile')}</span>}
-          {!omitCounts && <LineCounts add={f.add} del={f.del} />}
-          <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
+          {singleInner}
         </button>
         {open && <div className="convo-changes convo-edits-drawer">{renderInlineDiff(f)}</div>}
       </div>
@@ -14103,6 +14120,20 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
   const visibleFiles = showAllFiles ? edits.files : edits.files.slice(0, TURN_EDITS_INIT_LIMIT)
   const hiddenLocalCount = Math.max(0, edits.files.length - visibleFiles.length)
   const showLines = edits.add > 0 || edits.del > 0
+  const multiSummary = (
+    <>
+      <FilePen size={13} className="convo-edits-ic" aria-hidden="true" />
+      <span className="convo-edits-count">
+        {t(totalFiles === 1 ? 'turnEdits.summaryOne' : 'turnEdits.summary', { n: totalFiles })}
+      </span>
+      {allDeletedUncounted ? (
+        <span className="convo-del-tag">{t('convo.deletedFile')}</span>
+      ) : (
+        showLines && <LineCounts add={edits.add} del={edits.del} />
+      )}
+      {uncountedNote && <span className="convo-edits-uncounted">· {uncountedNote}</span>}
+    </>
+  )
 
   return (
     <div className={'convo-edits-wrap' + (open ? ' is-open' : '')} data-turn-edits={turnKey}>
@@ -14114,16 +14145,7 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
             onClick={() => onShow(turnKey)}
             title={t('turnEdits.openDiff')}
           >
-            <FilePen size={13} className="convo-edits-ic" aria-hidden="true" />
-            <span className="convo-edits-count">
-              {t(totalFiles === 1 ? 'turnEdits.summaryOne' : 'turnEdits.summary', { n: totalFiles })}
-            </span>
-            {allDeletedUncounted ? (
-              <span className="convo-del-tag">{t('convo.deletedFile')}</span>
-            ) : (
-              showLines && <LineCounts add={edits.add} del={edits.del} />
-            )}
-            {uncountedNote && <span className="convo-edits-uncounted">· {uncountedNote}</span>}
+            {multiSummary}
           </button>
           <span className="convo-edits-sep" aria-hidden="true" />
           <button
@@ -14151,16 +14173,7 @@ function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: str
           aria-expanded={open}
           onClick={() => setOpen((v) => !v)}
         >
-          <FilePen size={13} className="convo-edits-ic" aria-hidden="true" />
-          <span className="convo-edits-count">
-            {t(totalFiles === 1 ? 'turnEdits.summaryOne' : 'turnEdits.summary', { n: totalFiles })}
-          </span>
-          {allDeletedUncounted ? (
-            <span className="convo-del-tag">{t('convo.deletedFile')}</span>
-          ) : (
-            showLines && <LineCounts add={edits.add} del={edits.del} />
-          )}
-          {uncountedNote && <span className="convo-edits-uncounted">· {uncountedNote}</span>}
+          {multiSummary}
           <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
         </button>
       )}
@@ -14694,6 +14707,19 @@ function Work({
       </div>
     )
   }
+  const liveBusyHead =
+    showBusyInHead && asks ? (
+      <span className="convo-work-text is-live is-asking">
+        <span className="convo-asking-text">{waitText(busy!.tool)}</span>
+        {since > 0 && now >= since && <span className="convo-live-time">{t('convo.waitedFor', { d: duration(now - since) })}</span>}
+      </span>
+    ) : showBusyInHead ? (
+      <span className="convo-work-text is-live">
+        <span ref={setShine} className="convo-shimmer">{busy!.tool ? liveText(busy!.tool) : t('convo.live.thinking')}</span>
+        <LiveFigures secs={secs} live={!!it.live} thinking={thinking} />
+      </span>
+    ) : null
+
   // (Nothing yet to open — the agent just begun, its step under way said on this line: a line, not a
   // button that opens on nothing. 11-13: "Working ›" opened on an empty run every time.)
   if (!isSolo && vis.bodySteps.length === 0)
@@ -14701,23 +14727,15 @@ function Work({
       <div ref={setWorkEl} className="convo-work" data-work={it.key}>
         <div className={'convo-work-head is-static' + ((showBusyInHead && !asks) || between ? ' is-live' : '')}>
           <Mark size={16} strokeWidth={1.75} className="convo-step-ic" aria-hidden="true" />
-          {showBusyInHead && asks ? (
-            <span className="convo-work-text is-live is-asking">
-              <span className="convo-asking-text">{waitText(busy!.tool)}</span>
-              {since > 0 && now >= since && <span className="convo-live-time">{t('convo.waitedFor', { d: duration(now - since) })}</span>}
-            </span>
-          ) : showBusyInHead ? (
-            <span className="convo-work-text is-live">
-              <span ref={setShine} className="convo-shimmer">{busy!.tool ? liveText(busy!.tool) : t('convo.live.thinking')}</span>
-              <LiveFigures secs={secs} live={!!it.live} thinking={thinking} />
-            </span>
-          ) : between ? (
-            <span className="convo-work-text is-live">
-              <span ref={setShine} className="convo-shimmer">{resolvedHead.text}</span>
-              <LiveFigures secs="" live={!!it.live} thinking={false} />
-            </span>
-          ) : (
-            <span className="convo-work-text">{resolvedHead.text}</span>
+          {liveBusyHead ?? (
+            between ? (
+              <span className="convo-work-text is-live">
+                <span ref={setShine} className="convo-shimmer">{resolvedHead.text}</span>
+                <LiveFigures secs="" live={!!it.live} thinking={false} />
+              </span>
+            ) : (
+              <span className="convo-work-text">{resolvedHead.text}</span>
+            )
           )}
         </div>
       </div>
@@ -14750,17 +14768,7 @@ function Work({
         <button type="button" className={'convo-work-head' + ((showBusyInHead && !asks) || between ? ' is-live' : '') + (!showBusyInHead && failed > 0 ? ' is-failed' : '')} aria-expanded={open} onClick={() => onToggle(it.key, !open)} title={isTouchOnly ? undefined : t(open ? (mac ? 'convo.foldHint' : 'convo.foldHintPlain') : mac ? 'convo.openHint' : 'convo.openHintPlain')}>
           <ChevronRight size={14} strokeWidth={1.75} className="convo-chev" aria-hidden="true" />
           <Mark size={16} strokeWidth={1.75} className="convo-step-ic" aria-hidden="true" />
-          {showBusyInHead && asks ? (
-            <span className="convo-work-text is-live is-asking">
-              <span className="convo-asking-text">{waitText(busy!.tool)}</span>
-              {since > 0 && now >= since && <span className="convo-live-time">{t('convo.waitedFor', { d: duration(now - since) })}</span>}
-            </span>
-          ) : showBusyInHead ? (
-            <span className="convo-work-text is-live">
-              <span ref={setShine} className="convo-shimmer">{busy!.tool ? liveText(busy!.tool) : t('convo.live.thinking')}</span>
-              <LiveFigures secs={secs} live={!!it.live} thinking={thinking} />
-            </span>
-          ) : (
+          {liveBusyHead ?? (
             <span className={'convo-work-text' + (resolvedHead.isThoughtTitle ? ' is-thought' : '')}>
               {/* (Thinking: the mark says it was; the words are its first line.) */}
               {resolvedHead.isThoughtTitle && <span className="sr-only">{t('convo.thinking')} </span>}

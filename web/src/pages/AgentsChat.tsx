@@ -5093,6 +5093,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         </div>
       )
     }
+    const dismissMissingBtn = (cls: string) =>
+      stack ? (
+        <button type="button" className={cls} onClick={backToPhoneList}>
+          {t('agents.backToList')}
+        </button>
+      ) : gFrontTab ? (
+        <button type="button" className={cls} onClick={() => closeTabs(new Set([gFrontTab.id]))}>
+          {t('agentTabs.close')}
+        </button>
+      ) : null
     if (missingKind === 'reconnecting') {
       const reconnectSid = isFocused ? pick?.s : gFrontTab?.s
       return (
@@ -5112,15 +5122,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                 {t('term.retryNow')}
               </button>
             )}
-            {stack ? (
-              <button type="button" className="btn btn-ghost" onClick={backToPhoneList}>
-                {t('agents.backToList')}
-              </button>
-            ) : gFrontTab ? (
-              <button type="button" className="btn btn-ghost" onClick={() => closeTabs(new Set([gFrontTab.id]))}>
-                {t('agentTabs.close')}
-              </button>
-            ) : null}
+            {dismissMissingBtn('btn btn-ghost')}
           </div>
         </div>
       )
@@ -5133,15 +5135,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             <button type="button" className="btn btn-primary" onClick={() => readSessionsNow()}>
               {t('agents.refreshStatus')}
             </button>
-            {stack ? (
-              <button type="button" className="btn btn-ghost" onClick={backToPhoneList}>
-                {t('agents.backToList')}
-              </button>
-            ) : gFrontTab ? (
-              <button type="button" className="btn btn-ghost" onClick={() => closeTabs(new Set([gFrontTab.id]))}>
-                {t('agentTabs.close')}
-              </button>
-            ) : null}
+            {dismissMissingBtn('btn btn-ghost')}
           </div>
         </div>
       )
@@ -5151,15 +5145,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         <div className="agents-chat-empty">
           <p>{t(stack ? 'agents.phoneEnded' : 'agentTabs.endedShort')}</p>
           <div className="agents-chat-empty-acts">
-            {stack ? (
-              <button type="button" className="btn btn-primary" onClick={backToPhoneList}>
-                {t('agents.backToList')}
-              </button>
-            ) : gFrontTab ? (
-              <button type="button" className="btn btn-primary" onClick={() => closeTabs(new Set([gFrontTab.id]))}>
-                {t('agentTabs.close')}
-              </button>
-            ) : null}
+            {dismissMissingBtn('btn btn-primary')}
           </div>
         </div>
       )
@@ -8493,6 +8479,16 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
       keepDraft(k, getDraft(k) + quoted + ' ')
     }
   }
+  const quoteSelection = pi
+    ? undefined
+    : (quote: string) => {
+        onInteract?.()
+        const d = composerRef.current ? composerRef.current.getLatestDraft() : getDraft(draftKeyNow.current)
+        const next = d.trim() ? d.replace(/\s*$/, '\n\n') + quote : quote
+        if (composerRef.current) composerRef.current.setDraftAndFocusEnd(next)
+        else keepDraft(draftKeyNow.current, next)
+        toast(t('preview.quotedToast'))
+      }
   const insertPathNow = useRef(insertPath)
   insertPathNow.current = insertPath
   const dockSink = useMemo(() => ({ set: (s: DockSink | null) => void (dock.current = s), insert: (p: string) => insertPathNow.current(p) }), [])
@@ -8893,6 +8889,38 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
     setDraftActionBusy('')
     setDraftCardError('')
   }, [bindKey])
+  const handleDraftCardError = (e: unknown, b: NonNullable<typeof convo.bind>, startBind: string) => {
+    if (e instanceof ApiError && e.code === 'screen_changed') {
+      const nextDraft = typeof e.extra.draft === 'string' ? e.extra.draft : ''
+      const nextDigest = typeof e.extra.digest === 'string' ? e.extra.digest : ''
+      const nextComplete = typeof e.extra.complete === 'boolean' ? e.extra.complete : undefined
+      const nextTruncated = typeof e.extra.truncated === 'boolean' ? e.extra.truncated : undefined
+      if (nextDraft && nextDigest) {
+        const draftComplete = nextComplete === false || nextTruncated === true ? false : nextComplete === true ? true : undefined
+        setBlocker((prev) => {
+          if (!prev || prev.bind !== startBind) return prev
+          if (canUseDraftCard({ code: prev.reason, agent: b.agent, draft: nextDraft, digest: nextDigest, complete: nextComplete, truncated: nextTruncated })) {
+            return { ...prev, draft: nextDraft, digest: nextDigest, draftComplete }
+          }
+          return { ...prev, mode: 'terminal', draft: undefined, digest: undefined, draftComplete: false }
+        })
+      } else {
+        checkBlockerNow.current?.()
+      }
+      setDraftCardError(t('draftCard.changed'))
+      return
+    }
+    if (e instanceof ApiError) {
+      const liveRes = applyLive(e.code, b.agent, e.extra)
+      const msg = refusal(e, false)
+      setDraftCardError(msg)
+      if (liveRes.decision !== 'draft_card' && activeNow.current) toast(msg, true, liveRes.action)
+      return
+    }
+    const msg = errorText(e)
+    setDraftCardError(msg)
+    if (activeNow.current) toast(msg, true)
+  }
   const actOnDraft = (action: 'send' | 'clear') => {
     const b = convo.bind
     const cur = activeBlocker
@@ -8928,36 +8956,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
           if (activeNow.current) toast(t('draftCard.alreadyGone'))
           return
         }
-        if (e instanceof ApiError && e.code === 'screen_changed') {
-          const nextDraft = typeof e.extra.draft === 'string' ? e.extra.draft : ''
-          const nextDigest = typeof e.extra.digest === 'string' ? e.extra.digest : ''
-          const nextComplete = typeof e.extra.complete === 'boolean' ? e.extra.complete : undefined
-          const nextTruncated = typeof e.extra.truncated === 'boolean' ? e.extra.truncated : undefined
-          if (nextDraft && nextDigest) {
-            const draftComplete = nextComplete === false || nextTruncated === true ? false : nextComplete === true ? true : undefined
-            setBlocker((prev) => {
-              if (!prev || prev.bind !== startBind) return prev
-              if (canUseDraftCard({ code: prev.reason, agent: b.agent, draft: nextDraft, digest: nextDigest, complete: nextComplete, truncated: nextTruncated })) {
-                return { ...prev, draft: nextDraft, digest: nextDigest, draftComplete }
-              }
-              return { ...prev, mode: 'terminal', draft: undefined, digest: undefined, draftComplete: false }
-            })
-          } else {
-            checkBlockerNow.current?.()
-          }
-          setDraftCardError(t('draftCard.changed'))
-          return
-        }
-        if (e instanceof ApiError) {
-          const liveRes = applyLive(e.code, b.agent, e.extra)
-          const msg = refusal(e, false)
-          setDraftCardError(msg)
-          if (liveRes.decision !== 'draft_card' && activeNow.current) toast(msg, true, liveRes.action)
-          return
-        }
-        const msg = errorText(e)
-        setDraftCardError(msg)
-        if (activeNow.current) toast(msg, true)
+        handleDraftCardError(e, b, startBind)
       })
       .finally(() => {
         if (alive.current && authGen() === startAccount && bindKeyNow.current === startBind) setDraftActionBusy('')
@@ -9004,36 +9003,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
       })
       .catch((e) => {
         if (!stillHere()) return
-        if (e instanceof ApiError && e.code === 'screen_changed') {
-          const nextDraft = typeof e.extra.draft === 'string' ? e.extra.draft : ''
-          const nextDigest = typeof e.extra.digest === 'string' ? e.extra.digest : ''
-          const nextComplete = typeof e.extra.complete === 'boolean' ? e.extra.complete : undefined
-          const nextTruncated = typeof e.extra.truncated === 'boolean' ? e.extra.truncated : undefined
-          if (nextDraft && nextDigest) {
-            const draftComplete = nextComplete === false || nextTruncated === true ? false : nextComplete === true ? true : undefined
-            setBlocker((prev) => {
-              if (!prev || prev.bind !== startBind) return prev
-              if (canUseDraftCard({ code: prev.reason, agent: b.agent, draft: nextDraft, digest: nextDigest, complete: nextComplete, truncated: nextTruncated })) {
-                return { ...prev, draft: nextDraft, digest: nextDigest, draftComplete }
-              }
-              return { ...prev, mode: 'terminal', draft: undefined, digest: undefined, draftComplete: false }
-            })
-          } else {
-            checkBlockerNow.current?.()
-          }
-          setDraftCardError(t('draftCard.changed'))
-          return
-        }
-        if (e instanceof ApiError) {
-          const liveRes = applyLive(e.code, b.agent, e.extra)
-          const msg = refusal(e, false)
-          setDraftCardError(msg)
-          if (liveRes.decision !== 'draft_card' && activeNow.current) toast(msg, true, liveRes.action)
-          return
-        }
-        const msg = errorText(e)
-        setDraftCardError(msg)
-        if (activeNow.current) toast(msg, true)
+        handleDraftCardError(e, b, startBind)
       })
       .finally(() => {
         if (alive.current && authGen() === startAccount && bindKeyNow.current === startBind) setDraftActionBusy('')
@@ -9538,6 +9508,11 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
       _autoContinued?: boolean
     },
   ): Promise<ConversationSendOutcome> => {
+    const rejectSend = (error: string, errorCode?: string): Promise<ConversationSendOutcome> =>
+      Promise.resolve({ ok: false, status: 'rejected', error, ...(errorCode ? { errorCode } : {}) })
+    const skipSend = (error: string, errorCode?: string): Promise<ConversationSendOutcome> =>
+      Promise.resolve({ ok: false, status: 'skipped', error, ...(errorCode ? { errorCode } : {}) })
+    const sentOk = (): Promise<ConversationSendOutcome> => Promise.resolve({ ok: true, status: 'sent' })
     const fromComposer = !!opts?.fromComposer
     const silentTransient = !!opts?.silentTransientStartup
     const queue = opts?.queue
@@ -9547,28 +9522,28 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
     if (fromComposer && composerRef.current?.isDictationBusy()) {
       const msg = t('speech.waitFinish')
       toast(msg, true)
-      return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+      return rejectSend(msg)
     }
     if (pi) {
       const msg = t('convo.piReadOnly')
       if (fromComposer) toast(msg, true)
-      return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+      return rejectSend(msg)
     }
     const rawBind = convo.bind
     if (sending) {
-      return Promise.resolve({ ok: false, status: 'rejected', error: t('broadcast.reason.sending'), errorCode: 'sending' })
+      return rejectSend(t('broadcast.reason.sending'), 'sending')
     }
     if (fromComposer ? !rawText.trim() && !composerUploadActive : !rawText.trim()) {
-      return Promise.resolve({ ok: false, status: 'rejected', error: t('convo.err.textInvalid'), errorCode: 'text_invalid' })
+      return rejectSend(t('convo.err.textInvalid'), 'text_invalid')
     }
     if (expectedIdentity) {
       if (!rawBind) {
-        return Promise.resolve({ ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged'), errorCode: 'agent_changed' })
+        return skipSend(t('broadcast.skippedAgentChanged'), 'agent_changed')
       }
       const checkedBind = pinBroadcastBind(expectedIdentity, rawBind, { terminalId: cur.row?.a.terminal_id })
       if (!checkedBind) {
         convo.refresh()
-        return Promise.resolve({ ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged'), errorCode: 'agent_changed' })
+        return skipSend(t('broadcast.skippedAgentChanged'), 'agent_changed')
       }
     }
     const b = expectedIdentity && rawBind
@@ -9577,17 +9552,17 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
     if (effBlocked || !b) {
       const msg = effBlocked ?? t('agents.cannotSend')
       if (fromComposer) toast(msg, true)
-      return Promise.resolve({ ok: false, status: 'rejected', error: msg, errorCode: 'blocked' })
+      return rejectSend(msg, 'blocked')
     }
     if (fromComposer && composerUploadActive) {
       const msg = t('term.waitUpload')
       toast(msg, true) // (its path is not in the draft yet; nor, while it goes up, in an empty one)
-      return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+      return rejectSend(msg)
     }
     const prepared = prepareConversationSendText({ rawText, hostId: cur.s.host_id, agent: b.agent })
     if (!prepared.ok) {
       if (fromComposer) toast(prepared.message, true)
-      return Promise.resolve({ ok: false, status: 'rejected', error: prepared.message })
+      return rejectSend(prepared.message)
     }
     const { text, shown } = prepared
     const was = rawText // (what is typed meanwhile is a new draft: it stays)
@@ -9608,38 +9583,38 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
             const targetKind: AgyRunsKind = agyRoute.kind === 'effort' ? (canEffort && !canModel ? 'effort' : 'model') : agyRoute.kind
             clearComposerDraft()
             openRuns(targetKind)
-            return Promise.resolve({ ok: true, status: 'sent' })
+            return sentOk()
           }
           case 'pick_model': {
             clearComposerDraft()
             pickModel(agyRoute.model)
-            return Promise.resolve({ ok: true, status: 'sent' })
+            return sentOk()
           }
           case 'pick_effort': {
             clearComposerDraft()
             pickEffort(agyRoute.effort)
-            return Promise.resolve({ ok: true, status: 'sent' })
+            return sentOk()
           }
           case 'invalid_effort': {
             const msg = t('convo.agyInvalidEffort')
             toast(msg, true)
-            return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+            return rejectSend(msg)
           }
           case 'pick_mode': {
             clearComposerDraft()
             pickMode(agyRoute.mode)
-            return Promise.resolve({ ok: true, status: 'sent' })
+            return sentOk()
           }
           case 'invalid_mode': {
             const msg = t('convo.agyInvalidMode')
             toast(msg, true)
-            return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+            return rejectSend(msg)
           }
           case 'host_history': {
             if (canHostHistory) {
               clearComposerDraft()
               setHostHistory(true)
-              return Promise.resolve({ ok: true, status: 'sent' })
+              return sentOk()
             }
             // Fall through to Tier C when host history dialog is unavailable.
             break
@@ -9647,14 +9622,14 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
           case 'rewind_hint': {
             const msg = t('convo.agyUndoHint')
             toast(msg)
-            return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+            return rejectSend(msg)
           }
         }
       } else if (agyRoute.tier === 'B') {
         if (isWorkingNow) {
           const msg = t('ops.onlyIdle')
           toast(msg, true)
-          return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+          return rejectSend(msg)
         }
         const key = draftKey
         const wentDraft = clearComposerDraft()
@@ -10312,22 +10287,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
   const sendFromComposer = useCallback((rawText: string, queue?: true) => {
     void sendMessageRef.current(rawText, { queue, fromComposer: true })
   }, [])
-  const liveHandleRef = useRef<LiveAgentHandle>({
-    sendDirect: (rawText, opts) => sendMessage(rawText, { queue: opts?.queue, queueIfBusy: opts?.queueIfBusy, expectedIdentity: opts?.expectedIdentity, fromComposer: false }),
-    getLiveState: () => ({
-      blockerReason: activeBlocker?.reason ?? (agent?.dialog ? 'dialog_open' : null),
-      hasHeldPerm: structuredPerms.length > 0,
-      asking: Boolean(waits || agent?.status === 'blocked'),
-      agentStatus: convo.agentStatus,
-      waitingFor: convo.waitingFor,
-      convoAvailable: convo.status === 'ready' ? true : convo.status === 'none' ? false : undefined,
-      convoReason: convo.reason,
-      hasBind: !!convo.bind,
-      bind: convo.bind,
-      sending,
-    }),
-  })
-  liveHandleRef.current = {
+  const liveHandle: LiveAgentHandle = {
     sendDirect: (rawText, opts) => sendMessage(rawText, { queue: opts?.queue, queueIfBusy: opts?.queueIfBusy, expectedIdentity: opts?.expectedIdentity, fromComposer: false }),
     getLiveState: () => ({
       blockerReason: activeBlocker?.reason ?? (agent?.dialog ? 'dialog_open' : null),
@@ -10343,6 +10303,8 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
     }),
     refresh: () => convo.refresh(),
   }
+  const liveHandleRef = useRef<LiveAgentHandle>(liveHandle)
+  liveHandleRef.current = liveHandle
   useEffect(() => {
     if (!liveAgentsRef) return
     const key = cur.key
@@ -11991,18 +11953,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
             setReading(null)
             setFilesAt(reading)
           }}
-          onQuoteSelection={
-            pi
-              ? undefined
-              : (quote) => {
-                  onInteract?.()
-                  const d = composerRef.current ? composerRef.current.getLatestDraft() : getDraft(draftKeyNow.current)
-                  const next = d.trim() ? d.replace(/\s*$/, '\n\n') + quote : quote
-                  if (composerRef.current) composerRef.current.setDraftAndFocusEnd(next)
-                  else keepDraft(draftKeyNow.current, next)
-                  toast(t('preview.quotedToast'))
-                }
-          }
+          onQuoteSelection={quoteSelection}
         />
       </LazyDialogSlot>
     )}
@@ -12024,18 +11975,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, tabId, workerTabId, o
             setFilesAt(null)
             insertPath(p)
           }}
-          onQuoteSelection={
-            pi
-              ? undefined
-              : (quote) => {
-                  onInteract?.()
-                  const d = composerRef.current ? composerRef.current.getLatestDraft() : getDraft(draftKeyNow.current)
-                  const next = d.trim() ? d.replace(/\s*$/, '\n\n') + quote : quote
-                  if (composerRef.current) composerRef.current.setDraftAndFocusEnd(next)
-                  else keepDraft(draftKeyNow.current, next)
-                  toast(t('preview.quotedToast'))
-                }
-          }
+          onQuoteSelection={quoteSelection}
           onClose={() => setFilesAt(null)}
         />
       </LazyDialogSlot>

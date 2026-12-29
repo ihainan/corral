@@ -344,18 +344,7 @@ function formatHistoryRowTime(ms: number, searchMode: boolean): string {
   const dk = localDayKey(ms)
   if (dk === localDayKey(nowMs)) return formatHistoryHHMM(ms)
   if (dk === localDayKey(nowMs - 86400 * 1000)) return `${t('newAgent.history.yesterday')} ${formatHistoryHHMM(ms)}`
-  try {
-    const d = new Date(ms)
-    const now = new Date(nowMs)
-    const loc = historyLocale()
-    if (loc.startsWith('zh')) {
-      const yr = d.getFullYear() === now.getFullYear() ? '' : `${d.getFullYear()} 年 `
-      return `${yr}${d.getMonth() + 1} 月 ${d.getDate()} 日`
-    }
-    return new Intl.DateTimeFormat(loc, d.getFullYear() === now.getFullYear() ? { month: 'short', day: 'numeric' } : { year: 'numeric', month: 'short', day: 'numeric' }).format(d)
-  } catch {
-    return formatShortDate(ms)
-  }
+  return formatHistorySinceDate(ms)
 }
 
 function formatHistorySinceDate(ms: number): string {

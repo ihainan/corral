@@ -274,7 +274,7 @@ const HEX64 = 'a'.repeat(64)
 // ============================================================================
 {
   i18n.setLang('zh-CN')
-  assert.match(sendView.viewRefusal('proactive_feedback') ?? '', /跳过评价/)
+  assert.match(sendView.viewRefusal('proactive_feedback') ?? '', /选择评价或跳过/)
   assert.match(sendView.viewRefusal('subagent_detail') ?? '', /返回主对话（Esc）/)
   assert.match(sendView.viewRefusal('transcript_view') ?? '', /退出记录浏览（Esc）/)
   assert.equal(sendView.needsTerminalActionOnSendError('proactive_feedback'), false)
@@ -285,7 +285,7 @@ const HEX64 = 'a'.repeat(64)
   assert.equal(busyCode.isNothingPressedCode('transcript_view'), true)
 
   i18n.setLang('en')
-  assert.match(sendView.viewRefusal('proactive_feedback') ?? '', /Skip prompt/)
+  assert.match(sendView.viewRefusal('proactive_feedback') ?? '', /Choose a rating or skip/)
   assert.match(sendView.viewRefusal('subagent_detail') ?? '', /Return to main chat \(Esc\)/)
   assert.match(sendView.viewRefusal('transcript_view') ?? '', /Exit transcript view \(Esc\)/)
 }
