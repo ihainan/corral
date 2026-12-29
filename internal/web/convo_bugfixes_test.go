@@ -2,17 +2,25 @@ package web
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
 
@@ -741,4 +749,208 @@ c1.commit(); c1.close()
 			t.Fatalf("opencode non-empty must fail closed: got (%d, %q, %v)", rec3.Code, code3, body3)
 		}
 	})
+}
+
+func TestBug5_HostObserverIgnoresClaudeHourlyMtimeTouch(t *testing.T) {
+	const (
+		sockPath    = "/run/herdr/default.sock"
+		paneID      = "p-old-claude"
+		claudeSID   = "55555555-6666-4777-8888-999999999999"
+		claudeLog   = "/home/alice/.claude/projects/-repo/" + claudeSID + ".jsonl"
+		baseNowSec  = int64(1735000000)
+		eighteenDay = int64(18 * 24 * 3600)
+	)
+
+	var (
+		stateMu     sync.Mutex
+		nowSec      = baseNowSec
+		logMtimeSec = baseNowSec
+		logTSSec    = baseNowSec - eighteenDay
+		locateCalls []proto.AgentLocateParams
+	)
+
+	env := newFakeGatedEnvWithFeatures(t, proto.DefaultFeatures(), func(conn net.Conn, req proto.Request) {
+		if req.Method != proto.MethodAgentLocate {
+			return
+		}
+		var p proto.AgentLocateParams
+		_ = json.Unmarshal(req.Params, &p)
+
+		stateMu.Lock()
+		locateCalls = append(locateCalls, p)
+		curNow := nowSec
+		curMtime := logMtimeSec
+		curLogTS := logTSSec
+		stateMu.Unlock()
+
+		ltField := ""
+		if p.Times && curLogTS > 0 {
+			ltField = time.Unix(curLogTS, 0).UTC().Format(time.RFC3339Nano)
+		}
+		rec := fmt.Sprintf(
+			"pid=501\nstart=100\nbtime=%d\nhz=100\nfg=1\nprocstart=100\nsid=%s\nlog=%s\nlogmtime=%d\nlogts=%s\ntty=/dev/pts/1\ncwd=/repo/dgx-spark\nanc=\nagent=claude\nvia=\nep=\nauth=\nac=\nprocstatus=idle\nwaitingfor=\nlogstate=\nHERDR_PANE_ID=%s\nHERDR_SOCKET_PATH=%s",
+			baseNowSec-eighteenDay-600, claudeSID, claudeLog, curMtime, ltField, paneID, sockPath,
+		)
+		payload := strings.Join([]string{
+			"tmuxpanes=",
+			fmt.Sprintf("hostnow=%d", curNow),
+			rec,
+		}, "\x00") + "\x00"
+		resBytes, _ := json.Marshal(proto.AgentLocateResult{Out: []byte(payload)})
+		_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+	})
+
+	ctx := t.Context()
+	credID, err := env.srv.store.ReserveCredential(ctx, env.userID, "bug5-key", store.CredPrivateKey, "ssh-ed25519 AAAA")
+	if err != nil {
+		t.Fatalf("ReserveCredential: %v", err)
+	}
+	if err := env.srv.store.FillCredential(ctx, env.userID, credID, []byte("secret"), []byte("wrapped"), "k1"); err != nil {
+		t.Fatalf("FillCredential: %v", err)
+	}
+	hostRow, err := env.srv.store.Host(ctx, env.userID, env.hostID)
+	if err != nil {
+		t.Fatalf("Host: %v", err)
+	}
+	hostRow.Auth = "key"
+	hostRow.CredentialID = &credID
+	hostRow.AutoDiscoverAgents = true
+	if err := env.srv.store.UpdateHost(ctx, hostRow, false); err != nil {
+		t.Fatalf("UpdateHost: %v", err)
+	}
+	if err := env.srv.store.PinHostKey(ctx, env.userID, env.hostID, &store.HostKey{
+		KeyType: "ssh-ed25519", KeyData: []byte("k"), Fingerprint: "fp-gated",
+	}); err != nil {
+		t.Fatalf("PinHostKey: %v", err)
+	}
+
+	env.srv.herdrSocks = herdrSockets{path: map[string]string{}}
+	obs := newHostObserverManager(env.srv)
+	t.Cleanup(func() { obs.Close() })
+	env.srv.observer = obs
+
+	obs.nowFn = func() time.Time {
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		return time.Unix(nowSec, 0)
+	}
+	obs.dialFn = func(context.Context, int64, int64, *store.Host) (*ssh.Client, error) {
+		return nil, nil
+	}
+	obs.herdrSnapFn = func(context.Context, *ssh.Client, string) (*herdr.Snapshot, error) {
+		p := herdr.Pane{
+			ID:          paneID,
+			WorkspaceID: "w1",
+			Agent:       "claude",
+			AgentStatus: herdr.StatusIdle,
+			Cwd:         "/repo/dgx-spark",
+			Title:       "DGX Spark",
+			TerminalID:  "t1",
+		}
+		return &herdr.Snapshot{
+			Version:    "0.9.5",
+			ServerID:   "srv-bug5",
+			Workspaces: []herdr.Workspace{{ID: "w1", Label: "dgx", Number: 1}},
+			Panes:      []herdr.Pane{p},
+			Agents:     []herdr.Pane{p},
+		}, nil
+	}
+	obs.gitLandedFn = func(context.Context, *ssh.Client, []string, time.Time) (map[string]*GitLandedInfo, error) {
+		return map[string]*GitLandedInfo{}, nil
+	}
+
+	readAgentSince := func() int64 {
+		t.Helper()
+		infos := obs.ListObservedInfos(env.userID)
+		if len(infos) != 1 {
+			t.Fatalf("expected 1 observed session, got %d", len(infos))
+		}
+		var sum herdrSummary
+		if err := json.Unmarshal(infos[0].Meta, &sum); err != nil {
+			t.Fatalf("unmarshal herdrSummary: %v", err)
+		}
+		for _, w := range sum.Workspaces {
+			for _, ag := range w.Agents {
+				if ag.PaneID == paneID {
+					return ag.Since
+				}
+			}
+		}
+		t.Fatalf("pane %s not found in observed summary", paneID)
+		return 0
+	}
+
+	takeLocateCalls := func() []proto.AgentLocateParams {
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		out := append([]proto.AgentLocateParams(nil), locateCalls...)
+		locateCalls = nil
+		return out
+	}
+
+	// hostNow = nowSec*1000 + 999, gwNow = nowSec*1000 => clockOff = 999ms.
+	wantOldSince := (baseNowSec-eighteenDay)*1000 - 999
+
+	// Scan 1: cold start -> Locate called with Times=true; ag.Since uses logts (now-18d), NOT logmtime (now).
+	if err := obs.ObserveHostOnce(ctx, env.userID, env.hostID); err != nil {
+		t.Fatalf("ObserveHostOnce #1: %v", err)
+	}
+	calls1 := takeLocateCalls()
+	if len(calls1) != 1 || !calls1[0].Times {
+		t.Fatalf("scan #1 locate calls = %+v, want 1 call with Times=true", calls1)
+	}
+	if got := readAgentSince(); got != wantOldSince {
+		t.Fatalf("scan #1 ag.Since = %d, want %d (now-18d, not logmtime=%d)", got, wantOldSince, baseNowSec*1000)
+	}
+
+	// Scan 2 (5s later, unchanged logmtime): Locate called once with Times=false; ag.Since stays now-18d via logTSMemo.
+	stateMu.Lock()
+	nowSec = baseNowSec + 5
+	stateMu.Unlock()
+	if err := obs.ObserveHostOnce(ctx, env.userID, env.hostID); err != nil {
+		t.Fatalf("ObserveHostOnce #2: %v", err)
+	}
+	calls2 := takeLocateCalls()
+	if len(calls2) != 1 || calls2[0].Times {
+		t.Fatalf("scan #2 locate calls = %+v, want 1 call with Times=false", calls2)
+	}
+	if got := readAgentSince(); got != wantOldSince {
+		t.Fatalf("scan #2 ag.Since = %d, want %d (preserved via logTSMemo)", got, wantOldSince)
+	}
+
+	// Scan 3 (10s later, Claude hourly empty touch bumps logmtime to now+10s while logts stays now-18d):
+	// fast scan sees rawMtime change and immediately re-queries Times=true in the same scan -> zero 0m jump!
+	stateMu.Lock()
+	nowSec = baseNowSec + 10
+	logMtimeSec = baseNowSec + 10
+	stateMu.Unlock()
+	if err := obs.ObserveHostOnce(ctx, env.userID, env.hostID); err != nil {
+		t.Fatalf("ObserveHostOnce #3: %v", err)
+	}
+	calls3 := takeLocateCalls()
+	if len(calls3) != 2 || calls3[0].Times || !calls3[1].Times {
+		t.Fatalf("scan #3 locate calls = %+v, want [Times=false, Times=true]", calls3)
+	}
+	if got := readAgentSince(); got != wantOldSince {
+		t.Fatalf("scan #3 ag.Since = %d, want %d (hourly empty mtime touch must not reset Since)", got, wantOldSince)
+	}
+
+	// Scan 4 (15s later, real turn advances both logmtime and logts to now+15s):
+	// fast scan sees rawMtime change, re-queries Times=true, and ag.Since updates immediately to now+15s!
+	wantNewSince := (baseNowSec+15)*1000 - 999
+	stateMu.Lock()
+	nowSec = baseNowSec + 15
+	logMtimeSec = baseNowSec + 15
+	logTSSec = baseNowSec + 15
+	stateMu.Unlock()
+	if err := obs.ObserveHostOnce(ctx, env.userID, env.hostID); err != nil {
+		t.Fatalf("ObserveHostOnce #4: %v", err)
+	}
+	calls4 := takeLocateCalls()
+	if len(calls4) != 2 || calls4[0].Times || !calls4[1].Times {
+		t.Fatalf("scan #4 locate calls = %+v, want [Times=false, Times=true]", calls4)
+	}
+	if got := readAgentSince(); got != wantNewSince {
+		t.Fatalf("scan #4 ag.Since = %d, want %d (real turn must advance Since immediately)", got, wantNewSince)
+	}
 }

@@ -759,7 +759,9 @@ assert.equal(picked?.window.used, 82)
     const RunbarShown = React.createContext(false);
     const WorkStepCtx = React.createContext({ scope: 's1', agent: 'claude', waitingToolName: undefined });
     const WaitSince = React.createContext(0);
+    const ConvoActiveOf = React.createContext(true);
     const useSeen = () => __st.seen;
+    const useInViewport = () => __st.seen;
     const useRunWhileSeen = () => {};
     const useTick = () => 2000;
     const useThoughtTranslation = (text, opts) => {

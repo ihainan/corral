@@ -149,6 +149,12 @@ type hostObserverKey struct {
 	hostID  int64
 }
 
+type cachedObsLogTS struct {
+	rawMtime  int64
+	logTS     int64
+	wroteTold bool
+}
+
 type hostObserver struct {
 	mgr     *hostObserverManager
 	key     hostObserverKey
@@ -159,30 +165,32 @@ type hostObserver struct {
 
 	scanMu sync.Mutex // serializes scanOnce for this host
 
-	mu               sync.Mutex
-	host             *store.Host
-	hostCfg          string
-	ownClient        *ssh.Client // dedicated background SSH client owned exclusively by this observer
-	hostKeyFrozen    bool
-	failCount        int
-	backoffUntil     time.Time
-	explicitWake     bool
-	sessions         map[string]*term.Session // obs_* ID -> *term.Session
-	shells           []DiscoveredShell
-	tmuxTrackers     map[string]*tmuxSessionTracker // identity key -> tracker
-	herdrSnaps       map[string]*herdr.Snapshot     // obs_* ID -> latest snapshot
-	herdrSnapAt      map[string]time.Time
-	herdrTimes       map[string]*agentTimes
-	herdrWroteMemo   map[string]map[string]rawAdjWrote // obs_* ID -> pane -> last raw/calibrated wrote ms
-	herdrLineage     map[string]*lineageTracker
-	cachedHerdrList  []herdr.SessionInfo
-	prevAgentStatus  map[string]string // obsID+"\x00"+pane -> last status (for completion -> git landed trigger)
-	lastEmittedHash  map[string]string // exposed obs_* ID -> canonical Info SHA-256
-	lastEmittedShell int
-	metaCache        hostMetaCache
-	probedTitleSIDs  map[string]time.Time // "agy:"+sid or "codex:"+sid -> last probed at
-	lastTitleProbeAt time.Time
-	hasActiveAgent   bool
+	mu                sync.Mutex
+	host              *store.Host
+	hostCfg           string
+	ownClient         *ssh.Client // dedicated background SSH client owned exclusively by this observer
+	hostKeyFrozen     bool
+	failCount         int
+	backoffUntil      time.Time
+	explicitWake      bool
+	sessions          map[string]*term.Session // obs_* ID -> *term.Session
+	shells            []DiscoveredShell
+	tmuxTrackers      map[string]*tmuxSessionTracker // identity key -> tracker
+	herdrSnaps        map[string]*herdr.Snapshot     // obs_* ID -> latest snapshot
+	herdrSnapAt       map[string]time.Time
+	herdrTimes        map[string]*agentTimes
+	herdrWroteMemo    map[string]map[string]rawAdjWrote // obs_* ID -> pane -> last raw/calibrated wrote ms
+	herdrLineage      map[string]*lineageTracker
+	cachedHerdrList   []herdr.SessionInfo
+	lastTimesLocateAt time.Time
+	logTSMemo         map[string]cachedObsLogTS // .jsonl log path -> memoized (rawMtime, logTS)
+	prevAgentStatus   map[string]string         // obsID+"\x00"+pane -> last status (for completion -> git landed trigger)
+	lastEmittedHash   map[string]string         // exposed obs_* ID -> canonical Info SHA-256
+	lastEmittedShell  int
+	metaCache         hostMetaCache
+	probedTitleSIDs   map[string]time.Time // "agy:"+sid or "codex:"+sid -> last probed at
+	lastTitleProbeAt  time.Time
+	hasActiveAgent    bool
 }
 
 type hostObserverManager struct {
@@ -461,6 +469,7 @@ func (m *hostObserverManager) SyncUserHosts(ctx context.Context, ownerID int64) 
 			herdrTimes:      map[string]*agentTimes{},
 			herdrWroteMemo:  map[string]map[string]rawAdjWrote{},
 			herdrLineage:    map[string]*lineageTracker{},
+			logTSMemo:       map[string]cachedObsLogTS{},
 			prevAgentStatus: map[string]string{},
 			lastEmittedHash: map[string]string{},
 		}
@@ -1092,16 +1101,85 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 	usedCorrald := false
 	if o.mgr.probeFn == nil && o.mgr.s != nil {
 		if cc, ok := o.mgr.s.CorraldClient(o.key.ownerID, o.key.hostID, "agent.locate"); ok && cc != nil {
+			o.mu.Lock()
+			wantTimes := o.lastTimesLocateAt.IsZero() || now.Sub(o.lastTimesLocateAt) >= 60*time.Second
+			o.mu.Unlock()
 			lctx, lcancel := context.WithTimeout(ctx, observerScanTimeout)
-			raw, lerr := cc.Locate(lctx, proto.AgentLocateParams{Mode: "tmux_all", TmuxSocket: h.TmuxSocket})
+			raw, lerr := cc.Locate(lctx, proto.AgentLocateParams{Mode: "tmux_all", Times: wantTimes, TmuxSocket: h.TmuxSocket})
 			lcancel()
 			if lerr == nil && len(raw) > 0 {
 				parsed := parseConvoLocate(string(raw))
 				if parsed.hasTmuxPanes {
-					located = parsed
+					if !wantTimes {
+						needTimes := false
+						o.mu.Lock()
+						for _, p := range parsed.procs {
+							if p.log == "" || !strings.HasSuffix(p.log, ".jsonl") || p.wroteTold {
+								continue
+							}
+							memo, ok := o.logTSMemo[p.log]
+							if !ok || memo.rawMtime != p.rawMtime {
+								needTimes = true
+								break
+							}
+						}
+						o.mu.Unlock()
+						if needTimes {
+							lctx2, lcancel2 := context.WithTimeout(ctx, observerScanTimeout)
+							raw2, lerr2 := cc.Locate(lctx2, proto.AgentLocateParams{Mode: "tmux_all", Times: true, TmuxSocket: h.TmuxSocket})
+							lcancel2()
+							if lerr2 == nil && len(raw2) > 0 {
+								if parsed2 := parseConvoLocate(string(raw2)); parsed2.hasTmuxPanes {
+									parsed = parsed2
+									wantTimes = true
+								}
+							}
+						}
+					}
+
 					o.mu.Lock()
+					if wantTimes {
+						o.lastTimesLocateAt = now
+						nextMemo := make(map[string]cachedObsLogTS)
+						for _, p := range parsed.procs {
+							if p.log == "" || !strings.HasSuffix(p.log, ".jsonl") {
+								continue
+							}
+							if p.wroteTold && p.wrote > 0 {
+								nextMemo[p.log] = cachedObsLogTS{rawMtime: p.rawMtime, logTS: p.wrote, wroteTold: true}
+							} else {
+								nextMemo[p.log] = cachedObsLogTS{rawMtime: p.rawMtime, logTS: p.wrote, wroteTold: false}
+							}
+						}
+						o.logTSMemo = nextMemo
+					} else {
+						liveJSONL := make(map[string]struct{})
+						for i := range parsed.procs {
+							p := &parsed.procs[i]
+							if p.log == "" || !strings.HasSuffix(p.log, ".jsonl") {
+								continue
+							}
+							liveJSONL[p.log] = struct{}{}
+							if p.wroteTold && p.wrote > 0 {
+								if o.logTSMemo == nil {
+									o.logTSMemo = map[string]cachedObsLogTS{}
+								}
+								o.logTSMemo[p.log] = cachedObsLogTS{rawMtime: p.rawMtime, logTS: p.wrote, wroteTold: true}
+							} else if memo, ok := o.logTSMemo[p.log]; ok && memo.rawMtime == p.rawMtime && memo.wroteTold && memo.logTS > 0 {
+								p.wrote = memo.logTS
+								p.wroteTold = true
+							}
+						}
+						for k := range o.logTSMemo {
+							if _, keep := liveJSONL[k]; !keep {
+								delete(o.logTSMemo, k)
+							}
+						}
+					}
 					cachedHerdr := append([]herdr.SessionInfo(nil), o.cachedHerdrList...)
 					o.mu.Unlock()
+
+					located = parsed
 					herdrList = mergeHerdrSessionsFromProcs(cachedHerdr, located.procs)
 					usedCorrald = true
 				}
@@ -2512,6 +2590,8 @@ func (o *hostObserver) clearAllObservedLocked() map[string]*term.Session {
 	o.herdrWroteMemo = map[string]map[string]rawAdjWrote{}
 	o.herdrLineage = map[string]*lineageTracker{}
 	o.tmuxTrackers = map[string]*tmuxSessionTracker{}
+	o.lastTimesLocateAt = time.Time{}
+	o.logTSMemo = map[string]cachedObsLogTS{}
 	o.mu.Unlock()
 	return removed
 }

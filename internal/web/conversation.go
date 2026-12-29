@@ -741,7 +741,7 @@ rec() { # pid start fg procstart sid log agent [via]
   # of what it holds, and is never ahead. Their fractions made nine digits
   # long, to be compared as text.)
   lw= lt=; [ -n "$6" ] && lw=$(stat -c %Y "$6" 2>/dev/null)
-  if [ "$times" = times ] && [ -n "$6" ] && [ "${6%.jsonl}" != "$6" ]; then
+  if { [ "$times" = times ] || [ "$times" = watch ]; } && [ -n "$6" ] && [ "${6%.jsonl}" != "$6" ]; then
     lt=$(tail -c 262144 "$6" 2>/dev/null | grep -aEo '"(timestamp|created_at)" *: *"20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9:.]*Z"' | cut -d'"' -f4 |
       awk -v now="$(date -u +%Y-%m-%dT%H:%M:%S).999999999" '{ t = $0; sub(/Z$/, "", t); if (t !~ /\./) t = t "."; i = index(t, "."); t = substr(t, 1, i) substr(substr(t, i + 1) "000000000", 1, 9) }
         (t "") <= (now "") && (t "") > (k "") { k = t; m = $0 } END { print m }')
@@ -1371,6 +1371,7 @@ type convoProc struct {
 	fgKnown     bool  // true when /proc scan explicitly reported fg=0 or fg=1 (P1-12)
 	started     int64 // when it started, unix milliseconds (0 when not known; within the second the host's boot time is known to)
 	wrote       int64 // when its log was last written, unix milliseconds (0: not known)
+	rawMtime    int64 // raw file mtime from logmtime, unix milliseconds (0: not known)
 	wroteTold   bool  // wrote is its last record's time (not the file's)
 	sid, log    string
 	sessionName string // (Claude Code) sessions/<pid>.json "name" (SendMessage peer name)
@@ -1764,8 +1765,11 @@ func parseConvoLocate(out string) (l convoLocated) {
 				// When its log was last written: what the agent last said
 				// or was told, for a pane the gateway never saw change.
 				// (Its last record's time, where it has one: see logts.)
-				if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 && !p.wroteTold {
-					p.wrote = n * 1000
+				if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+					p.rawMtime = n * 1000
+					if !p.wroteTold {
+						p.wrote = n * 1000
+					}
 				}
 			case "logts":
 				// The time its last record says (a JSON log's): the file's
