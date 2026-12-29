@@ -51,18 +51,48 @@ func TestExtractRestartKeptFlags(t *testing.T) {
 		"codex", "resume", "11111111-2222-4333-8444-555555555501",
 		"--full-auto",
 		"-a", "on-request",
-		"--sandbox", "workspace-write",
+		"-s", "read-only",
+		"-c", `model_reasoning_effort="high"`,
+		"-c", "approval_policy=on-request",
 		"-m", "gpt-6.3-astra",
 	}
 	gotCodex := extractRestartKeptFlags("codex", codexArgv)
 	wantCodex := []string{
 		"--full-auto",
 		"--ask-for-approval", "on-request",
-		"--sandbox", "workspace-write",
+		"--sandbox", "read-only",
+		"-c", `model_reasoning_effort="high"`,
+		"-c", "approval_policy=on-request",
 		"--model", "gpt-6.3-astra",
 	}
 	if strings.Join(gotCodex, "|") != strings.Join(wantCodex, "|") {
 		t.Fatalf("codex kept flags = %v, want %v", gotCodex, wantCodex)
+	}
+
+	// OpenCode must still strip -s / --session and -c / --continue.
+	ocArgv := []string{"opencode", "-s", "ses_123", "-c", "--model", "claude-opus-5-5"}
+	gotOC := extractRestartKeptFlags("opencode", ocArgv)
+	if strings.Join(gotOC, "|") != "--model|claude-opus-5-5" {
+		t.Fatalf("opencode kept flags = %v, want [--model claude-opus-5-5]", gotOC)
+	}
+
+	// P1-3: Strict executable-only agent detection (never misclassify file args).
+	for _, tc := range []struct {
+		name string
+		argv []string
+		want string
+	}{
+		{"vim", []string{"vim", "CLAUDE.md"}, ""},
+		{"less", []string{"less", "codex.json"}, ""},
+		{"cat", []string{"cat", "devin.log"}, ""},
+		{"node", []string{"node", "/usr/local/bin/claude", "--resume", "abc"}, "claude"},
+		{"env", []string{"env", "FOO=bar", "node", "/opt/bin/codex", "resume"}, "codex"},
+		{"claude", []string{"claude", "--model", "opus"}, "claude"},
+		{"agy", []string{"agy", "--conversation", "abc"}, "agy"},
+	} {
+		if got := inferRestartKindFromProc(tc.name, tc.argv); got != tc.want {
+			t.Errorf("inferRestartKindFromProc(%q, %v) = %q, want %q", tc.name, tc.argv, got, tc.want)
+		}
 	}
 
 	agyArgv := []string{
@@ -244,7 +274,12 @@ func TestRestartHerdrAgentInPlaceAndExitSuppression(t *testing.T) {
 
 	// Verify 409 no_agent_session when agent has no resumable session yet.
 	h.srv.restartOps.herdrProcInfo = func(_ context.Context, _ *term.Session, _, pane string) (*herdr.PaneProcessInfoResult, error) {
-		return &herdr.PaneProcessInfoResult{PaneID: pane, ShellPID: 100, ForegroundProcessGroupID: 200}, nil
+		return &herdr.PaneProcessInfoResult{
+			PaneID:                   pane,
+			ShellPID:                 100,
+			ForegroundProcessGroupID: 200,
+			ForegroundProcesses:      []herdr.ProcessEntry{{PID: 200, Name: "agy", Argv: []string{"agy"}}},
+		}, nil
 	}
 	stCheck.mu.Lock()
 	stCheck.sid = ""
@@ -442,11 +477,13 @@ func TestRestartHerdrIdentityVerificationAndDevinHookEnv(t *testing.T) {
 	if r2.Status != http.StatusConflict || r2.code() != "session_changed" {
 		t.Fatalf("herdr session mismatch: got %d %s, want 409 session_changed", r2.Status, r2.Body)
 	}
-	// P1-3c: Arbitrary non-agent foreground command (vim) -> 409 agent_changed.
+	// P1-3c: Arbitrary non-agent foreground command (`vim CLAUDE.md`) even with stale
+	// targetPane.Agent="claude" MUST return 409 agent_changed (never kill vim!).
 	h.srv.restartOps.herdrSnapshot = func(_ context.Context, _ *term.Session, _ string) (*herdr.Snapshot, error) {
 		return &herdr.Snapshot{
 			Workspaces: []herdr.Workspace{{ID: "w1", Label: "AI"}},
-			Panes:      []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Cwd: "/home/alice/AI"}},
+			Panes:      []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", Cwd: "/home/alice/AI"}},
+			Agents:     []herdr.Pane{{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", Cwd: "/home/alice/AI"}},
 		}, nil
 	}
 	h.srv.restartOps.herdrProcInfo = func(_ context.Context, _ *term.Session, _, pane string) (*herdr.PaneProcessInfoResult, error) {
@@ -454,12 +491,21 @@ func TestRestartHerdrIdentityVerificationAndDevinHookEnv(t *testing.T) {
 			PaneID:                   pane,
 			ShellPID:                 100,
 			ForegroundProcessGroupID: 300,
-			ForegroundProcesses:      []herdr.ProcessEntry{{PID: 300, Name: "vim", Argv: []string{"vim", "foo.go"}}},
+			ForegroundProcesses:      []herdr.ProcessEntry{{PID: 300, Name: "vim", Argv: []string{"vim", "CLAUDE.md"}}},
 		}, nil
 	}
 	r3 := admin.do("POST", "/api/sessions/"+sessID+"/agents/restart", map[string]any{"pane": "w1:p1", "kind": "claude", "session": liveSID})
 	if r3.Status != http.StatusConflict || r3.code() != "agent_changed" || killCalled {
-		t.Fatalf("herdr non-agent fg cmd: got %d %s killCalled=%v, want 409 agent_changed", r3.Status, r3.Body, killCalled)
+		t.Fatalf("herdr non-agent fg cmd (vim CLAUDE.md): got %d %s killCalled=%v, want 409 agent_changed", r3.Status, r3.Body, killCalled)
+	}
+
+	// P1-3e: Missing/nil procInfo fails closed with 502 herdr_unavailable.
+	h.srv.restartOps.herdrProcInfo = func(_ context.Context, _ *term.Session, _, _ string) (*herdr.PaneProcessInfoResult, error) {
+		return nil, context.DeadlineExceeded
+	}
+	rNilProc := admin.do("POST", "/api/sessions/"+sessID+"/agents/restart", map[string]any{"pane": "w1:p1", "kind": "claude", "session": liveSID})
+	if rNilProc.Status != http.StatusBadGateway || rNilProc.code() != "herdr_unavailable" {
+		t.Fatalf("herdr nil procInfo: got %d %s, want 502 herdr_unavailable", rNilProc.Status, rNilProc.Body)
 	}
 
 	// P1-3d: FG PGID changes mid-stop before killGroup -> abort 409 agent_changed without calling killGroup!
@@ -535,10 +581,40 @@ func TestRestartHerdrIdentityVerificationAndDevinHookEnv(t *testing.T) {
 	if strings.Join(order, ",") != "prep,start" {
 		t.Fatalf("devin prep/start order = %v, want [prep start]", order)
 	}
-	if !strings.Contains(sentPrep, "cd -- '/home/alice/repo'") ||
-		!strings.Contains(sentPrep, devinhook.EnvLaunchToken+"='tok-fresh-devin-99'") ||
-		!strings.Contains(sentPrep, devinhook.EnvSocketPath+"='/run/user/1000/corrald.sock'") {
-		t.Fatalf("devin prep command missing cd or devinhook exports: %q", sentPrep)
+	wantPrep := "export " + devinhook.EnvLaunchToken + "='tok-fresh-devin-99' " + devinhook.EnvSocketPath + "='/run/user/1000/corrald.sock'; cd -- '/home/alice/repo'"
+	if sentPrep != wantPrep {
+		t.Fatalf("devin prep command = %q, want %q (export MUST precede cd with '; ')", sentPrep, wantPrep)
+	}
+
+	// P1-5b: If sendInput fails for Devin hook export, fail closed with 502 and NEVER call startFn.
+	startCalled := false
+	h.srv.restartOps.herdrSendInput = func(_ context.Context, _ *term.Session, _, _, _ string, _ []string) error {
+		return context.DeadlineExceeded
+	}
+	h.srv.restartOps.herdrStartAgent = func(_ context.Context, _ *term.Session, _, _, _, _ string, _ agentStart) (bool, bool, string) {
+		startCalled = true
+		return false, false, ""
+	}
+	r5Fail := admin.do("POST", "/api/sessions/"+sessID+"/agents/restart", map[string]any{"pane": "w1:p1", "kind": "devin", "session": devinSID})
+	if r5Fail.Status != http.StatusBadGateway || startCalled {
+		t.Fatalf("devin sendInput failure: status=%d startCalled=%v, want 502 startCalled=false", r5Fail.Status, startCalled)
+	}
+
+	// P1-6: Once newLaunching is set, procPID == 0 exits MUST NOT be suppressed!
+	var sup restartSuppressor
+	sup.mark(1, 2, "srv-1", "w1:p1", 200, 10*time.Second)
+	if !sup.isSuppressed(1, 2, "srv-1", "w1:p1", 0) {
+		t.Fatal("expected procPID==0 suppressed during old-process stop phase")
+	}
+	sup.markNewLaunching(1, 2, "srv-1", "w1:p1")
+	if sup.isSuppressed(1, 2, "srv-1", "w1:p1", 0) {
+		t.Fatal("procPID==0 MUST NOT be suppressed once newLaunching is true")
+	}
+	if !sup.isSuppressed(1, 2, "srv-1", "w1:p1", 200) {
+		t.Fatal("late exit for oldPID==200 should still be suppressed after newLaunching")
+	}
+	if sup.isSuppressed(1, 2, "srv-1", "w1:p1", 350) {
+		t.Fatal("new agent crash procPID==350 MUST NOT be suppressed")
 	}
 }
 
@@ -626,6 +702,66 @@ exit 0
 	logged, _ := os.ReadFile(tmuxLog)
 	if !strings.Contains(string(logged), "respawn-pane -k") || strings.Contains(string(logged), "send-keys") {
 		t.Fatalf("wrapper pane must call respawn-pane -k and NEVER send-keys; log=%q", logged)
+	}
+
+	// 3. P1-1 & P1-3: Verify Python detect_kind rejects `vim CLAUDE.md` / `less codex.json`,
+	//    and verify real PTY tty_nr detection catches a foreground job with `</dev/null`!
+	if _, err := exec.LookPath("python3"); err == nil {
+		pySnippet := `import os, pty, signal, subprocess, sys, time
+src = sys.argv[1]
+head = "import os\n" + src[src.index("def match_agent_exec"):src.index("def read_stat_fields")]
+ns = {}
+exec(head, ns)
+dk = ns['detect_kind']
+assert dk('vim', ['vim', 'CLAUDE.md']) == '', dk('vim', ['vim', 'CLAUDE.md'])
+assert dk('less', ['less', 'codex.json']) == '', dk('less', ['less', 'codex.json'])
+assert dk('node', ['node', '/usr/local/bin/claude', '--resume', 'x']) == 'claude'
+assert dk('env', ['env', 'A=1', 'codex', 'resume', 'x']) == 'codex'
+
+# Spawn a real controlling PTY with a child process whose fd/0 is /dev/null
+# (simulating cmd </dev/null): tty_nr in /proc/<pid>/stat MUST match the PTY
+# device even though readlink(fd/0) == '/dev/null'!
+master, slave = pty.openpty()
+slave_name = os.ttyname(slave)
+slave_rdev = os.stat(slave_name).st_rdev
+def preexec():
+    os.setsid()
+    import fcntl, termios
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    devnull = os.open('/dev/null', os.O_RDONLY)
+    os.dup2(devnull, 0)
+    os.close(devnull)
+    os.dup2(slave, 1)
+    os.dup2(slave, 2)
+    os.close(master)
+    os.close(slave)
+
+p = subprocess.Popen(['/bin/sh', '-c', 'sleep 30'], preexec_fn=preexec)
+try:
+    time.sleep(0.1)
+    assert os.readlink(f'/proc/{p.pid}/fd/0') == '/dev/null'
+    st = open(f'/proc/{p.pid}/stat', 'rb').read().decode()
+    sp = st[st.rfind(')')+2:].split()
+    pgrp, tty_nr, tpgid = int(sp[2]), int(sp[4]), int(sp[5])
+    assert tty_nr == slave_rdev and tty_nr > 0, (tty_nr, slave_rdev)
+    assert tpgid == p.pid and pgrp == tpgid, (pgrp, tpgid, p.pid)
+finally:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except Exception:
+        pass
+    p.wait(timeout=3)
+    os.close(master)
+    os.close(slave)
+print('OK')
+`
+		pout, perr := exec.Command("python3", "-I", "-c", pySnippet, tmuxInspectRestartPaneScript).CombinedOutput()
+		if perr != nil || strings.TrimSpace(string(pout)) != "OK" {
+			t.Fatalf("python detect_kind + tty_nr </dev/null check failed: err=%v out=%q", perr, pout)
+		}
+	}
+	if !strings.Contains(cmd, `pane_tty_nr`) || strings.Contains(cmd, `readlink "$d/fd/0"`) {
+		t.Fatalf("tmuxRestartPaneCommand must match controlling tty via tty_nr (not fd/0)")
 	}
 }
 

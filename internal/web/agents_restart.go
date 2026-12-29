@@ -35,8 +35,9 @@ var (
 )
 
 type restartSuppressEntry struct {
-	until  time.Time
-	oldPID int64 // > 0: suppress only exits for oldPID (or procPID == 0); never swallow a new process crash
+	until        time.Time
+	oldPID       int64 // > 0: suppress only exits for oldPID; never swallow a new process crash
+	newLaunching bool  // once true, require procPID > 0 && procPID == oldPID (never suppress procPID == 0)
 }
 
 // restartSuppressor tracks short-lived intentional in-place restarts scoped
@@ -74,6 +75,19 @@ func (r *restartSuppressor) mark(ownerID, hostID int64, muxKey, paneID string, o
 	r.mu.Unlock()
 }
 
+func (r *restartSuppressor) markNewLaunching(ownerID, hostID int64, muxKey, paneID string) {
+	if r == nil || paneID == "" {
+		return
+	}
+	key := restartSupKey(ownerID, hostID, muxKey, paneID)
+	r.mu.Lock()
+	if e, ok := r.entries[key]; ok {
+		e.newLaunching = true
+		r.entries[key] = e
+	}
+	r.mu.Unlock()
+}
+
 func (r *restartSuppressor) tighten(ownerID, hostID int64, muxKey, paneID string, maxRemaining time.Duration) {
 	if r == nil || paneID == "" {
 		return
@@ -85,8 +99,11 @@ func (r *restartSuppressor) tighten(ownerID, hostID int64, muxKey, paneID string
 	if e, ok := r.entries[key]; ok {
 		if maxRemaining <= 0 || !now.Before(e.until) {
 			delete(r.entries, key)
-		} else if e.until.After(capAt) {
-			e.until = capAt
+		} else {
+			e.newLaunching = true
+			if e.until.After(capAt) {
+				e.until = capAt
+			}
 			r.entries[key] = e
 		}
 	}
@@ -112,6 +129,9 @@ func (r *restartSuppressor) isSuppressed(ownerID, hostID int64, muxKey, paneID s
 		delete(r.entries, key)
 		return false
 	}
+	if e.newLaunching {
+		return e.oldPID > 0 && procPID > 0 && procPID == e.oldPID
+	}
 	if e.oldPID > 0 && procPID > 0 && procPID != e.oldPID {
 		return false
 	}
@@ -132,6 +152,13 @@ func (s *Server) markIntentionalRestart(ownerID, hostID int64, muxKey, paneID st
 		return
 	}
 	s.restartSup.mark(ownerID, hostID, muxKey, paneID, oldPID, ttl)
+}
+
+func (s *Server) markRestartNewLaunching(ownerID, hostID int64, muxKey, paneID string) {
+	if s == nil {
+		return
+	}
+	s.restartSup.markNewLaunching(ownerID, hostID, muxKey, paneID)
 }
 
 func (s *Server) tightenIntentionalRestart(ownerID, hostID int64, muxKey, paneID string, maxRemaining time.Duration) {
@@ -210,14 +237,88 @@ func normalizeRestartAgentKind(raw string) (string, bool) {
 	}
 }
 
+var restartCodexConfigValRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+=[A-Za-z0-9_.:/@"-]{1,96}$`)
+
+// matchAgentExecName strictly matches an executable basename (never arbitrary
+// file arguments like "CLAUDE.md" or "codex.json") to a restartable agent kind.
+func matchAgentExecName(name string) string {
+	base := strings.ToLower(strings.TrimLeft(path.Base(strings.TrimSpace(name)), "-"))
+	switch {
+	case base == "":
+		return ""
+	case base == "claude" || base == "claude-code":
+		return "claude"
+	case base == "codex" || (strings.HasPrefix(base, "codex-") && !strings.Contains(base, ".")):
+		return "codex"
+	case base == "agy" || base == "antigravity" || base == "antigravity-cli":
+		return "agy"
+	case base == "opencode" || (strings.HasPrefix(base, "opencode-") && !strings.Contains(base, ".")):
+		return "opencode"
+	case base == "devin" || base == "devin-cli":
+		return "devin"
+	default:
+		return ""
+	}
+}
+
+func isRestartInterpreterExec(base string) bool {
+	switch base {
+	case "node", "nodejs", "bun", "deno", "python", "python3":
+		return true
+	}
+	return false
+}
+
+// inferRestartKindFromProc identifies the agent kind strictly from the
+// executable name (comm / argv[0], or the launched script arg ONLY when
+// argv[0] is an interpreter/env wrapper). File arguments to non-agent programs
+// (e.g. `vim CLAUDE.md`, `less codex.json`) always return "".
 func inferRestartKindFromProc(name string, argv []string) string {
-	if k, ok := normalizeRestartAgentKind(name); ok {
+	if k := matchAgentExecName(name); k != "" {
 		return k
 	}
-	for i := 0; i < len(argv) && i < 3; i++ {
-		base := strings.ToLower(path.Base(strings.TrimSpace(argv[i])))
-		if k, ok := normalizeRestartAgentKind(base); ok {
+	if len(argv) == 0 {
+		return ""
+	}
+	base0 := strings.ToLower(strings.TrimLeft(path.Base(strings.TrimSpace(argv[0])), "-"))
+	if k := matchAgentExecName(base0); k != "" {
+		return k
+	}
+	idx := 1
+	if base0 == "env" {
+		for idx < len(argv) {
+			a := argv[idx]
+			if a == "--" {
+				idx++
+				break
+			}
+			if strings.HasPrefix(a, "-") || strings.Contains(a, "=") {
+				idx++
+				continue
+			}
+			break
+		}
+		if idx >= len(argv) {
+			return ""
+		}
+		base0 = strings.ToLower(strings.TrimLeft(path.Base(strings.TrimSpace(argv[idx])), "-"))
+		if k := matchAgentExecName(base0); k != "" {
 			return k
+		}
+		idx++
+	}
+	if isRestartInterpreterExec(base0) {
+		for idx < len(argv) {
+			a := argv[idx]
+			if a == "--" {
+				idx++
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				idx++
+				continue
+			}
+			return matchAgentExecName(a)
 		}
 	}
 	return ""
@@ -300,14 +401,19 @@ func extractRestartSessionFromArgv(kind string, argv []string) string {
 }
 
 // extractRestartKeptFlags extracts safe runtime flags from the foreground
-// agent's argv while stripping one-shot prompts, previous inline --settings
-// hook tokens, and old resume/session/fork/continue flags.
+// agent's argv using per-kind flag tables, while stripping one-shot prompts,
+// previous inline --settings hook tokens, and old resume/session/fork/continue
+// flags. Preserves Codex `-s`/`--sandbox` and repeatable `-c`/`--config` pairs.
 func extractRestartKeptFlags(kind string, argv []string) []string {
 	if len(argv) < 2 {
 		return nil
 	}
 	boolFlags := map[string]bool{}
-	valFlags := map[string]string{} // raw flag -> canonical flag
+	valFlags := map[string]string{}    // raw flag -> canonical flag (deduped)
+	repeatFlags := map[string]string{} // raw flag -> canonical flag (repeatable, e.g. codex -c)
+	skipBool := map[string]bool{}      // per-kind stripped boolean flags
+	skipWithVal := map[string]bool{}   // per-kind stripped value flags
+
 	switch kind {
 	case "claude":
 		boolFlags["--dangerously-skip-permissions"] = true
@@ -316,14 +422,28 @@ func extractRestartKeptFlags(kind string, argv []string) []string {
 		valFlags["--model"] = "--model"
 		valFlags["-m"] = "--model"
 		valFlags["--effort"] = "--effort"
+		skipBool["-c"] = true
+		skipBool["--continue"] = true
+		skipBool["--fork-session"] = true
+		skipWithVal["-r"] = true
+		skipWithVal["--resume"] = true
+		skipWithVal["--session-id"] = true
+		skipWithVal["--settings"] = true
+		skipWithVal["-p"] = true
+		skipWithVal["--print"] = true
 	case "codex":
 		boolFlags["--dangerously-bypass-approvals-and-sandbox"] = true
 		boolFlags["--full-auto"] = true
+		valFlags["-s"] = "--sandbox"
 		valFlags["--sandbox"] = "--sandbox"
 		valFlags["-a"] = "--ask-for-approval"
 		valFlags["--ask-for-approval"] = "--ask-for-approval"
 		valFlags["--model"] = "--model"
 		valFlags["-m"] = "--model"
+		repeatFlags["-c"] = "-c"
+		repeatFlags["--config"] = "-c"
+		skipWithVal["-p"] = true
+		skipWithVal["--prompt"] = true
 	case "agy":
 		boolFlags["--sandbox"] = true
 		boolFlags["--yolo"] = true
@@ -331,24 +451,39 @@ func extractRestartKeptFlags(kind string, argv []string) []string {
 		valFlags["-m"] = "--model"
 		valFlags["--effort"] = "--effort"
 		valFlags["--mode"] = "--mode"
-	case "opencode", "devin":
+		skipWithVal["--conversation"] = true
+		skipWithVal["-i"] = true
+		skipWithVal["--prompt-interactive"] = true
+		skipWithVal["-p"] = true
+		skipWithVal["--print"] = true
+		skipWithVal["--prompt"] = true
+	case "opencode":
 		valFlags["--model"] = "--model"
 		valFlags["-m"] = "--model"
-	}
-	skipWithVal := map[string]bool{
-		"-i": true, "--prompt-interactive": true,
-		"-p": true, "--print": true, "--prompt": true,
-		"--settings": true,
-		"--resume":   true, "-r": true,
-		"--conversation": true,
-		"-s":             true, "--session": true, "--session-id": true,
+		skipBool["-c"] = true
+		skipBool["--continue"] = true
+		skipWithVal["-s"] = true
+		skipWithVal["--session"] = true
+		skipWithVal["-p"] = true
+		skipWithVal["--prompt"] = true
+	case "devin":
+		valFlags["--model"] = "--model"
+		valFlags["-m"] = "--model"
+		skipWithVal["-r"] = true
+		skipWithVal["--resume"] = true
+		skipWithVal["-p"] = true
+		skipWithVal["--prompt"] = true
 	}
 
 	var kept []string
 	seenBool := map[string]bool{}
 	seenVal := map[string]bool{}
+	seenRepeat := map[string]bool{}
 	safeVal := func(v string) bool {
 		return v != "" && !strings.HasPrefix(v, "-") && restartSafeFlagValRE.MatchString(v)
+	}
+	safeConfigVal := func(v string) bool {
+		return v != "" && restartCodexConfigValRE.MatchString(v)
 	}
 	for i := 1; i < len(argv); i++ {
 		a := argv[i]
@@ -359,7 +494,7 @@ func extractRestartKeptFlags(kind string, argv []string) []string {
 			i++ // skip its value
 			continue
 		}
-		if a == "--fork-session" || a == "-c" || a == "--continue" {
+		if skipBool[a] {
 			continue
 		}
 		if boolFlags[a] {
@@ -369,9 +504,20 @@ func extractRestartKeptFlags(kind string, argv []string) []string {
 			}
 			continue
 		}
+		if canon, ok := repeatFlags[a]; ok {
+			if i+1 < len(argv) {
+				v := argv[i+1]
+				if safeConfigVal(v) && !seenRepeat[canon+"\x00"+v] {
+					seenRepeat[canon+"\x00"+v] = true
+					kept = append(kept, canon, v)
+				}
+				i++
+			}
+			continue
+		}
 		if canon, ok := valFlags[a]; ok {
-			if i+1 < len(argv) && safeVal(argv[i+1]) {
-				if !seenVal[canon] {
+			if i+1 < len(argv) {
+				if safeVal(argv[i+1]) && !seenVal[canon] {
 					seenVal[canon] = true
 					kept = append(kept, canon, argv[i+1])
 				}
@@ -381,6 +527,16 @@ func extractRestartKeptFlags(kind string, argv []string) []string {
 		}
 		if eq := strings.IndexByte(a, '='); eq > 0 {
 			flag, val := a[:eq], a[eq+1:]
+			if skipWithVal[flag] {
+				continue
+			}
+			if canon, ok := repeatFlags[flag]; ok && safeConfigVal(val) {
+				if !seenRepeat[canon+"\x00"+val] {
+					seenRepeat[canon+"\x00"+val] = true
+					kept = append(kept, canon, val)
+				}
+				continue
+			}
 			if canon, ok := valFlags[flag]; ok && safeVal(val) {
 				if !seenVal[canon] {
 					seenVal[canon] = true
@@ -606,7 +762,11 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 		return
 	}
 
-	procInfo, _ := getProc(ctx)
+	procInfo, procErr := getProc(ctx)
+	if procErr != nil || procInfo == nil {
+		writeError(w, http.StatusBadGateway, "herdr_unavailable", "could not inspect pane foreground process")
+		return
+	}
 	isFgAlive := func(pi *herdr.PaneProcessInfoResult) bool {
 		if pi == nil {
 			return false
@@ -622,61 +782,60 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 	var fgArgv []string
 	var fgCwd string
 	var procKind string
-	if procInfo != nil {
-		if procInfo.ShellPID > 1 && procInfo.ForegroundProcessGroupID > 1 && procInfo.ForegroundProcessGroupID != procInfo.ShellPID {
-			initialFgPGID = procInfo.ForegroundProcessGroupID
-			initialAgentPID = int64(procInfo.ForegroundProcessGroupID)
+	if procInfo.ShellPID > 1 && procInfo.ForegroundProcessGroupID > 1 && procInfo.ForegroundProcessGroupID != procInfo.ShellPID {
+		initialFgPGID = procInfo.ForegroundProcessGroupID
+		initialAgentPID = int64(procInfo.ForegroundProcessGroupID)
+	}
+	for _, fp := range procInfo.ForegroundProcesses {
+		if len(fp.Argv) > 0 && len(fgArgv) == 0 {
+			fgArgv = fp.Argv
 		}
-		for _, fp := range procInfo.ForegroundProcesses {
-			if len(fp.Argv) > 0 && len(fgArgv) == 0 {
-				fgArgv = fp.Argv
-			}
-			if fp.Cwd != "" && fgCwd == "" {
-				fgCwd = fp.Cwd
-			}
-			if fp.PID > 0 && initialAgentPID == 0 {
-				initialAgentPID = int64(fp.PID)
-			}
-			if procKind == "" {
-				if k := inferRestartKindFromProc(fp.Name, fp.Argv); k != "" {
-					procKind = k
-					if fp.PID > 0 {
-						initialAgentPID = int64(fp.PID)
-					}
+		if fp.Cwd != "" && fgCwd == "" {
+			fgCwd = fp.Cwd
+		}
+		if fp.PID > 0 && initialAgentPID == 0 {
+			initialAgentPID = int64(fp.PID)
+		}
+		if procKind == "" {
+			if k := inferRestartKindFromProc(fp.Name, fp.Argv); k != "" {
+				procKind = k
+				if fp.PID > 0 {
+					initialAgentPID = int64(fp.PID)
 				}
 			}
 		}
 	}
 
-	// Verify live agent identity before stopping anything (prevents killing a
-	// different agent/session or arbitrary shell command started while the user's
-	// confirm dialog was open).
-	liveKind, liveKindOK := normalizeRestartAgentKind(targetPane.Agent)
-	if !liveKindOK && procKind != "" {
-		liveKind, liveKindOK = procKind, true
-	}
+	// Verify live agent identity strictly from live foreground processes before
+	// stopping anything (never trusting stale Herdr snapshot metadata alone when
+	// a non-agent command like `vim CLAUDE.md` is running in the foreground).
+	snapKind, snapKindOK := normalizeRestartAgentKind(targetPane.Agent)
 	var kind string
 	if fgAlive {
-		if !liveKindOK {
-			if targetPane.Agent != "" {
+		if procKind == "" {
+			if targetPane.Agent != "" && !snapKindOK {
 				writeError(w, http.StatusUnprocessableEntity, "unsupported_agent", "in-place restart is not supported for this agent")
 			} else {
 				writeError(w, http.StatusConflict, "agent_changed", "another foreground command is running in this pane")
 			}
 			return
 		}
-		if reqKind != "" && liveKind != reqKind {
+		if snapKindOK && snapKind != procKind {
 			writeError(w, http.StatusConflict, "agent_changed", "another agent is now running in this pane")
 			return
 		}
-		kind = liveKind
+		if reqKind != "" && procKind != reqKind {
+			writeError(w, http.StatusConflict, "agent_changed", "another agent is now running in this pane")
+			return
+		}
+		kind = procKind
 	} else {
-		if liveKindOK {
-			if reqKind != "" && liveKind != reqKind {
+		if snapKindOK {
+			if reqKind != "" && snapKind != reqKind {
 				writeError(w, http.StatusConflict, "agent_changed", "another agent is now running in this pane")
 				return
 			}
-			kind = liveKind
+			kind = snapKind
 		} else if reqKind != "" {
 			kind = reqKind
 		} else {
@@ -881,11 +1040,25 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 	}
 
 	if prepLine := herdrRestartPrepLine(targetCwd, shellCwd, kind, how); prepLine != "" {
-		if err := sendInput(ctx, prepLine, []string{"enter"}); err == nil {
+		if err := sendInput(ctx, prepLine, []string{"enter"}); err != nil {
+			if kind == "devin" && how.permHookLaunch != "" {
+				if markedStop {
+					s.tightenIntentionalRestart(sess.OwnerID, sess.HostID, srvKey, pane, restartDrainSuppressTTL)
+				}
+				s.permHooks.removeLaunch(how.permHookLaunch)
+				writeError(w, http.StatusBadGateway, "herdr_unavailable", "failed to prepare pane environment for restart")
+				return
+			}
+		} else {
 			_ = sleepWithCtx(ctx, 200*time.Millisecond)
 		}
 	}
 
+	// Mark newLaunching BEFORE starting the new agent so an immediate crash of
+	// the newly launched process (including procPID == 0) is never suppressed.
+	if markedStop {
+		s.markRestartNewLaunching(sess.OwnerID, sess.HostID, srvKey, pane)
+	}
 	startName := agentName(targetPane.Label, kind)
 	failed, busy, why := startFn(ctx, startName, kind, how)
 	if markedStop {
@@ -933,17 +1106,21 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 	})
 }
 
+// herdrRestartPrepLine builds the shell preparation command sent before
+// `herdr agent start`. Devin hook exports ALWAYS precede `cd` (separated by
+// "; ") so a missing previous working directory never prevents exporting the
+// freshly minted launch token and socket.
 func herdrRestartPrepLine(targetCwd, shellCwd, kind string, how agentStart) string {
 	var prepParts []string
-	if targetCwd != "" && shellCwd != "" && targetCwd != shellCwd {
-		prepParts = append(prepParts, "cd -- "+sshx.QuoteShell(targetCwd))
-	}
 	if kind == "devin" && how.permHookLaunch != "" && how.permHookSocket != "" {
 		prepParts = append(prepParts,
 			"export "+devinhook.EnvLaunchToken+"="+sshx.QuoteShell(how.permHookLaunch)+
 				" "+devinhook.EnvSocketPath+"="+sshx.QuoteShell(how.permHookSocket))
 	}
-	return strings.Join(prepParts, " && ")
+	if targetCwd != "" && shellCwd != "" && targetCwd != shellCwd {
+		prepParts = append(prepParts, "cd -- "+sshx.QuoteShell(targetCwd))
+	}
+	return strings.Join(prepParts, "; ")
 }
 
 func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r *http.Request, sess *term.Session, pane, reqKind, reqSession string) {
@@ -990,29 +1167,27 @@ func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r 
 		inspected = parseTmuxRestartPaneInspect(ires.Out)
 	}
 
-	if inspected != nil && !inspected.Found {
+	if inspected == nil {
+		writeError(w, http.StatusBadGateway, "tmux_unavailable", "could not inspect tmux pane process")
+		return
+	}
+	if !inspected.Found {
 		writeError(w, http.StatusNotFound, "pane_not_found", "pane not found in tmux session")
 		return
 	}
 
-	// Determine live agent kind and verify against reqKind when a foreground
-	// non-shell process is active.
-	liveKind := ""
-	liveKindOK := false
-	if inspected != nil && inspected.AgentKind != "" {
-		liveKind, liveKindOK = normalizeRestartAgentKind(inspected.AgentKind)
-	}
-	if !liveKindOK && inspected != nil && len(inspected.Argv) > 0 {
+	// Determine live agent kind strictly from live process detection when a
+	// foreground non-shell process is active (never falling back to stale
+	// tmuxWatch summary when an arbitrary command like `vim CLAUDE.md` is live).
+	liveKind, liveKindOK := normalizeRestartAgentKind(inspected.AgentKind)
+	if !liveKindOK && len(inspected.Argv) > 0 {
 		if k := inferRestartKindFromProc("", inspected.Argv); k != "" {
 			liveKind, liveKindOK = k, true
 		}
 	}
-	if !liveKindOK && hasPane {
-		liveKind, liveKindOK = normalizeRestartAgentKind(paneAg.Agent)
-	}
 
 	var kind string
-	if inspected != nil && inspected.FgNonShell {
+	if inspected.FgNonShell {
 		if !liveKindOK {
 			writeError(w, http.StatusConflict, "agent_changed", "another foreground command is running in this pane")
 			return
@@ -1023,6 +1198,9 @@ func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r 
 		}
 		kind = liveKind
 	} else {
+		if !liveKindOK && hasPane {
+			liveKind, liveKindOK = normalizeRestartAgentKind(paneAg.Agent)
+		}
 		if liveKindOK {
 			if reqKind != "" && liveKind != reqKind {
 				writeError(w, http.StatusConflict, "agent_changed", "another agent is now running in this pane")
@@ -1330,7 +1508,7 @@ func tmuxInspectRestartPaneCommand(sock, tmuxSID, tmuxName, pane string) string 
 	} else if tmuxName != "" && validTmuxSessionName(tmuxName) {
 		target = tmuxName
 	}
-	return `command -v python3 >/dev/null 2>&1 || exit 0
+	return `command -v python3 >/dev/null 2>&1 || exit 127
 exec python3 -I -c ` + q(tmuxInspectRestartPaneScript) + ` ` + q(sock) + ` ` + q(target) + ` ` + q(pane)
 }
 
@@ -1401,26 +1579,86 @@ def is_interactive_shell_proc(comm, argv):
             return False
     return True
 
-def detect_kind(comm, argv):
-    cands = [comm.lower()]
-    for a in argv[:3]:
-        cands.append(os.path.basename(a).lower())
-    for c in cands:
-        if 'claude' in c:
-            return 'claude'
-        if 'codex' in c:
-            return 'codex'
-        if c == 'agy' or 'antigravity' in c:
-            return 'agy'
-        if 'opencode' in c:
-            return 'opencode'
-        if c.startswith('devin'):
-            return 'devin'
+def match_agent_exec(name):
+    base = os.path.basename((name or '').strip()).lstrip('-').lower()
+    if not base:
+        return ''
+    if base in ('claude', 'claude-code'):
+        return 'claude'
+    if base == 'codex' or (base.startswith('codex-') and '.' not in base):
+        return 'codex'
+    if base in ('agy', 'antigravity', 'antigravity-cli'):
+        return 'agy'
+    if base == 'opencode' or (base.startswith('opencode-') and '.' not in base):
+        return 'opencode'
+    if base in ('devin', 'devin-cli'):
+        return 'devin'
     return ''
+
+def detect_kind(comm, argv):
+    k = match_agent_exec(comm)
+    if k:
+        return k
+    if not argv:
+        return ''
+    base0 = os.path.basename((argv[0] or '').strip()).lstrip('-').lower()
+    k = match_agent_exec(base0)
+    if k:
+        return k
+    idx = 1
+    if base0 == 'env':
+        while idx < len(argv):
+            a = argv[idx]
+            if a == '--':
+                idx += 1
+                break
+            if a.startswith('-') or '=' in a:
+                idx += 1
+                continue
+            break
+        if idx >= len(argv):
+            return ''
+        base0 = os.path.basename((argv[idx] or '').strip()).lstrip('-').lower()
+        k = match_agent_exec(base0)
+        if k:
+            return k
+        idx += 1
+    if base0 in ('node', 'nodejs', 'bun', 'deno', 'python', 'python3'):
+        while idx < len(argv):
+            a = argv[idx]
+            if a == '--' or a.startswith('-'):
+                idx += 1
+                continue
+            return match_agent_exec(a)
+    return ''
+
+def read_stat_fields(pid):
+    try:
+        st = open(f'/proc/{pid}/stat', 'rb').read().decode('utf-8', 'replace')
+        rp = st.rfind(')')
+        if rp < 0:
+            return None
+        sp = st[rp+2:].split()
+        if len(sp) < 6:
+            return None
+        return int(sp[2]), int(sp[4]), int(sp[5])  # pgrp, tty_nr, tpgid
+    except Exception:
+        return None
 
 pane_comm = read_comm(pane_pid) or pane_cmd
 pane_argv = read_argv(pane_pid)
 is_inter_shell = (not pane_dead) and is_interactive_shell_proc(pane_comm, pane_argv)
+
+pane_tty_rdev = 0
+if pane_tty:
+    try:
+        pane_tty_rdev = os.stat(pane_tty).st_rdev
+    except Exception:
+        pane_tty_rdev = 0
+if pane_tty_rdev <= 0 and pane_pid > 0:
+    sf = read_stat_fields(pane_pid)
+    if sf and sf[1] > 0:
+        pane_tty_rdev = sf[1]
 
 fg_pgid = 0
 fg_non_shell = False
@@ -1429,7 +1667,7 @@ agent_kind = ''
 agent_argv = []
 agent_cwd = ''
 
-if not pane_dead and pane_tty:
+if not pane_dead and (pane_tty_rdev > 0 or pane_tty):
     for name in os.listdir('/proc'):
         if not name.isdigit():
             continue
@@ -1438,15 +1676,24 @@ if not pane_dead and pane_tty:
         try:
             if os.stat(pdir).st_uid != uid:
                 continue
-            if os.readlink(pdir + '/fd/0') != pane_tty:
+            sf = read_stat_fields(pid)
+            if not sf:
                 continue
-            st = open(pdir + '/stat', 'rb').read().decode('utf-8', 'replace')
-            rp = st.rfind(')')
-            if rp < 0:
-                continue
-            sp = st[rp+2:].split()
-            pgrp = int(sp[2])
-            tpgid = int(sp[5])
+            pgrp, tty_nr, tpgid = sf
+            if pane_tty_rdev > 0:
+                if tty_nr != pane_tty_rdev:
+                    continue
+            else:
+                matched_fd = False
+                for fdn in ('0', '1', '2'):
+                    try:
+                        if os.readlink(pdir + '/fd/' + fdn) == pane_tty:
+                            matched_fd = True
+                            break
+                    except Exception:
+                        pass
+                if not matched_fd:
+                    continue
         except Exception:
             continue
         if tpgid <= 1 or pgrp != tpgid:
@@ -1611,15 +1858,23 @@ case "${pane_comm#-}" in
     ;;
 esac
 
+pane_tty_nr=0
+if [ -r "/proc/$pane_pid/stat" ]; then
+  _pst=$(tr '\n' ' ' <"/proc/$pane_pid/stat" 2>/dev/null || true)
+  _prest=${_pst##*) }
+  pane_tty_nr=$(printf '%s' "$_prest" | cut -d' ' -f5)
+fi
+
 find_fg_pgid() {
   for d in /proc/[0-9]*; do
     [ -O "$d" ] || continue
-    tty_link=$(readlink "$d/fd/0" 2>/dev/null || true)
-    [ "$tty_link" = "$pane_tty" ] || continue
     st=$(tr '\n' ' ' <"$d/stat" 2>/dev/null || true)
+    [ -n "$st" ] || continue
     rest=${st##*) }
     pg=$(printf '%s' "$rest" | cut -d' ' -f3)
+    tnr=$(printf '%s' "$rest" | cut -d' ' -f5)
     tp=$(printf '%s' "$rest" | cut -d' ' -f6)
+    [ "$tnr" = "$pane_tty_nr" ] || continue
     case "$tp" in ''|*[!0-9]*) continue;; esac
     if [ "$tp" -gt 1 ] && [ "$pg" = "$tp" ] && [ "$tp" -ne "$pane_pid" ]; then
       printf '%s\n' "$tp"
@@ -1630,6 +1885,11 @@ find_fg_pgid() {
 }
 
 if [ "$pane_dead" != "1" ] && [ "$is_shell" = "1" ]; then
+  case "$pane_tty_nr" in ''|*[!0-9]*) pane_tty_nr=0;; esac
+  if [ "$pane_tty_nr" -le 0 ]; then
+    echo quit_timeout
+    exit 6
+  fi
   fg_pgid=$(find_fg_pgid || true)
   if [ -n "$exp_fg_pgid" ] && [ -n "$fg_pgid" ] && [ "$fg_pgid" != "$exp_fg_pgid" ]; then
     echo agent_changed

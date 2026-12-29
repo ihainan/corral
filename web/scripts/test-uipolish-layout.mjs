@@ -3044,6 +3044,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           localStorage.setItem('corral.convo.sideFold', legacyFold);
         })()`)
         await navigateLiveApp('/agents', { warmup: false })
+        await waitFor(`Boolean(document.querySelector('.convo-side'))`, 'mux live R3-3: side mounted')
         await evalJson(`window.dispatchEvent(new Event('corral-open-picker'))`)
         await waitFor(`Boolean(document.querySelector('.convo-list-group[data-group="sess:1|herdr|"]'))`, 'mux live R3-3: session groups rendered')
         const foldMigrated = await evalJson(`(() => {
