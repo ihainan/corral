@@ -1,6 +1,6 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
 import { memo, useCallback, useContext, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, RotateCw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink } from 'lucide-react'
+import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, Check, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, RotateCw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink } from 'lucide-react'
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
 import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
@@ -69,7 +69,7 @@ import type { PushApprovalReceipt } from '../terminal/pushEventsLogic'
 import { choiceText } from '../terminal/askText'
 import { ApprovalStatusIcon, ApprovalStatusRow, outcomeTextFor, StructuredPermissionStack, useActivePermissionOutcome } from '../terminal/structuredPermCard'
 import { activeHeldPermissionRequests, isFallbackOutcome, isSubagentPermissionRequest, latestConvoEntryMs, mergeSubagentPermRequests, sameStructuredSessionCtx, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
-import { SessionOpDialog, type SessionOp } from '../terminal/sessionOps'
+import type { SessionOp } from '../terminal/sessionOps'
 import { askNewAgent, hasPendingNewAgentAsk, NEW_AGENT, NewAgentDialog, NewAgentDraftPane, takeNewAgentAsk, type NewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
 import type { CodexRewind, LinkPane, RenameTarget, RewindTarget } from '../terminal/agentOps'
 import { isRewindIdle } from '../terminal/rewindIdle'
@@ -103,8 +103,28 @@ const ForkDialog = lazyRetry(() => import('../terminal/agentOps').then((m) => ({
 const LinkParentDialog = lazyRetry(() => import('../terminal/agentOps').then((m) => ({ default: m.LinkParentDialog })))
 const RenameDialog = lazyRetry(() => import('../terminal/agentOps').then((m) => ({ default: m.RenameDialog })))
 const RewindDialog = lazyRetry(() => import('../terminal/agentOps').then((m) => ({ default: m.RewindDialog })))
-import { isLogPic, logPic, lookAt, PictureDialog, useDownload } from '../terminal/picture'
-import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
+const PictureDialog = lazyRetry(() => import('../terminal/picture').then((m) => ({ default: m.PictureDialog })))
+const TextPreview = lazyRetry(() => import('../terminal/textPreview').then((m) => ({ default: m.TextPreview })))
+const SessionOpDialog = lazyRetry(() => import('../terminal/sessionOps').then((m) => ({ default: m.SessionOpDialog })))
+import { isLogPic, logPic, lookAt, useDownload } from '../terminal/pictureMeta'
+import { IMAGE_EXT, isDockImagePath } from '../terminal/filePreviewMeta'
+import { CORRAL_FILE_DRAG_MIME, decodeCorralFileDrag, hasCorralFileDrag } from '../terminal/fileDragPayload'
+import { popReopenableTab, pushClosedTabs, type ClosedTabEntry } from '../terminal/closedTabsStack'
+import { isConfirmedLineageSource } from '../terminal/waitingSubagents'
+import {
+  createWorkerSplitAutoCloseState,
+  getWorkerSplitBannerView,
+  getWorkerSplitEntry,
+  isActiveWorkerStatus,
+  keepWorkerSplitOpen,
+  registerWorkerSplit,
+  removeWorkerSplitEntry,
+  shouldCommitWorkerSplitClose,
+  syncWorkerSplitStatus,
+  type WorkerSplitAutoCloseState,
+  type WorkerSplitWorkspaceSnapshot,
+} from '../terminal/workerSplitAutoClose'
+import { WorkerAutoCloseBanner } from '../terminal/WorkerAutoCloseBanner'
 import { attach, ATTACH_LABEL, attachHostImages, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
 import { answerable, asking, callOut, fetchConversationBind, keptConvoState, keptEndedCmds, keptEntries, keptScreen, noteOptimisticConvoTitle, onForgetConversations, useConversation, useKeptConvoVersion, type ConvoBind, type ConvoEntry, type ConvoPermissionRequest } from '../terminal/conversation'
 import { extractChildReceiptSummary } from '../terminal/childReceipts'
@@ -226,7 +246,7 @@ import { PhoneTabBar } from '../app'
 import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
 import { isCorraldUnknownResult } from '../corraldLogic'
-import { AgentTabBar, isTabsKey, newGroupId, newTabId, OPEN_PICKER, readWorkspace, takePickInTabRequest, writeFront, writeWindowView, writeWorkspace, type AgentTab, type PickHow, type TabView } from './agentTabs'
+import { AgentTabBar, isTabsKey, newGroupId, newTabId, OPEN_PICKER, readWorkspace, setClosedTabsCount, takePickInTabRequest, writeFront, writeWindowView, writeWorkspace, type AgentTab, type PickHow, type TabView } from './agentTabs'
 import {
   AGENT_CLOSED_EVENT,
   activateTabInWorkspace,
@@ -1540,6 +1560,38 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   // Close one or more tabs (their agents go on): closing the last tab of a
   // split group collapses back to single-pane mode automatically.
+  const [closedTabs, setClosedTabs] = useState<ClosedTabEntry<AgentTab>[]>([])
+  const closedTabsRef = useRef<ClosedTabEntry<AgentTab>[]>([])
+  closedTabsRef.current = closedTabs
+  useEffect(() => {
+    setClosedTabsCount(closedTabs.length)
+  }, [closedTabs.length])
+  useEffect(
+    () =>
+      onAuthChange(() => {
+        setClosedTabs([])
+        setClosedTabsCount(0)
+        setWorkerSplitState(createWorkerSplitAutoCloseState())
+        setWorkerBlockedTabs({})
+      }),
+    [],
+  )
+  const [workerSplitState, setWorkerSplitState] = useState<WorkerSplitAutoCloseState>(() => createWorkerSplitAutoCloseState())
+  const workerSplitStateRef = useRef(workerSplitState)
+  workerSplitStateRef.current = workerSplitState
+  const [workerBlockedTabs, setWorkerBlockedTabs] = useState<Record<string, boolean>>({})
+  const workerBlockedTabsRef = useRef(workerBlockedTabs)
+  workerBlockedTabsRef.current = workerBlockedTabs
+  const handleWorkerInputBlockChange = useCallback((tabId: string, blocked: boolean) => {
+    setWorkerBlockedTabs((prev) => {
+      if (Boolean(prev[tabId]) === blocked) return prev
+      const next = { ...prev }
+      if (blocked) next[tabId] = true
+      else delete next[tabId]
+      return next
+    })
+  }, [])
+  const [workerNowMs, setWorkerNowMs] = useState(() => Date.now())
   const [dictationLeaveAction, setDictationLeaveAction] = useState<(() => void) | null>(null)
   const guardDictationUnmount = (proceed: () => void) => {
     if (hasActiveUnsavedDictation()) {
@@ -1551,6 +1603,27 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const closeTabsNow = (ids: ReadonlySet<string>) => {
     const ws = workspaceRef.current
     const closedKeys = new Set(flattenWorkspaceTabs(ws).filter((x) => ids.has(x.id)).map((x) => x.key))
+    const closedList: ClosedTabEntry<AgentTab>[] = []
+    const nowMs = Date.now()
+    for (const g of ws.groups) {
+      g.tabs.forEach((tab, index) => {
+        if (ids.has(tab.id) && !isDraftTabKey(tab.key)) {
+          closedList.push({ tab, groupId: g.id, index, wasPinned: !tab.preview, closedAt: nowMs })
+        }
+      })
+    }
+    if (closedList.length > 0) {
+      setClosedTabs((prev) => pushClosedTabs(prev, closedList))
+    }
+    setWorkerSplitState((prev) => {
+      let next = prev
+      for (const g of ws.groups) {
+        for (const tab of g.tabs) {
+          if (ids.has(tab.id)) next = removeWorkerSplitEntry(next, tab.id, tab.key)
+        }
+      }
+      return next
+    })
     for (const k of closedKeys) {
       if (isDraftTabKey(k)) draftMapRef.current.delete(k)
     }
@@ -1575,6 +1648,49 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if ((prevFront?.id ?? null) !== (nextFront?.id ?? null)) {
       syncPickToTab(nextFront)
     }
+  }
+  const reopenClosedTab = () => {
+    if (stack) return
+    const ws = workspaceRef.current
+    const openKeys = new Set(flattenWorkspaceTabs(ws).map((x) => x.key))
+    const validKeys = new Set(entriesRef.current.map((e) => e.key))
+    const pop = popReopenableTab(closedTabsRef.current, openKeys, {
+      validSessionKeys: validKeys.size > 0 ? validKeys : undefined,
+      groups: ws.groups.map((g) => ({
+        id: g.id,
+        tabs: g.tabs.map((x) => ({ key: x.key, pinned: !x.preview, preview: x.preview })),
+      })),
+      activeGroupId: ws.focusedGroupId,
+      isPinnedTab: (x) => !x.preview,
+    })
+    setClosedTabs(pop.nextStack)
+    if (!pop.entry) {
+      toast(t('tabs.reopenClosedEmpty'))
+      return
+    }
+    const liveEntry = entriesRef.current.find((e) => e.key === pop.entry!.tab.key)
+    const restoredTab: AgentTab = {
+      ...pop.entry.tab,
+      id: newTabId(),
+      s: liveEntry?.s.id ?? pop.entry.tab.s,
+      pane: liveEntry?.pane ?? pop.entry.tab.pane,
+      preview: pop.entry.wasPinned ? undefined : true,
+    }
+    const targetGroupId = pop.targetGroupId ?? ws.focusedGroupId
+    const nextGroups = ws.groups.map((g) => {
+      if (g.id !== targetGroupId) return g
+      const nextTabs = [...g.tabs]
+      if (restoredTab.preview) {
+        const existingPreviewIdx = nextTabs.findIndex((x) => x.preview)
+        if (existingPreviewIdx >= 0) nextTabs[existingPreviewIdx] = { ...nextTabs[existingPreviewIdx], preview: undefined }
+      }
+      const idx = Math.max(0, Math.min(pop.insertIndex, nextTabs.length))
+      nextTabs.splice(idx, 0, restoredTab)
+      return { ...g, tabs: nextTabs, front: restoredTab.id }
+    })
+    const nextWs = { ...ws, groups: nextGroups, focusedGroupId: targetGroupId }
+    putWorkspace(nextWs)
+    syncPickToTab(restoredTab)
   }
   const closeTabs = (ids: ReadonlySet<string>) => {
     const ws = workspaceRef.current
@@ -1678,6 +1794,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const targetTab =
         (a.tabId ? findTabInWorkspace(ws, a.tabId)?.tab : null) ?? getFocusedTab(ws)
       if (targetTab && canSplit) splitTab(targetTab, 'row')
+      return
+    }
+    if (a.type === 'reopen-closed-tab') {
+      reopenClosedTab()
       return
     }
     if (a.type !== 'close-tab' && a.type !== 'close-other-tabs' && a.type !== 'pin-tab' && a.type !== 'unpin-tab') {
@@ -1895,18 +2015,61 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const newTab = (groupId?: string, _anchor?: HTMLElement | null) => {
     openDraftTab(groupId)
   }
-  const openSplit = (e: Entry, dir?: SplitDirection): void => {
+  const armWorkerSplit = (
+    childEntry: Entry,
+    tabId: string,
+    nextState: AgentWorkspaceState<AgentTab>,
+    opts?: { armedOnOpenWhileRunning?: boolean; parentKey?: string },
+  ) => {
+    if (nextState.groups.length !== 2) return
+    const primaryGroup = nextState.groups[0]
+    const secondaryGroup = nextState.groups[1]
+    if (!secondaryGroup.tabs.some((x) => x.id === tabId)) return
+    const primaryFront = primaryGroup.tabs.find((x) => x.id === primaryGroup.front)
+    const parentKey = opts?.parentKey ?? primaryFront?.key ?? ''
+    if (!parentKey || parentKey === childEntry.key) return
+    const childStatus =
+      liveStatusesRef.current[childEntry.key]?.agentStatus ??
+      childEntry.row?.status ??
+      (opts?.armedOnOpenWhileRunning ? 'working' : 'idle')
+    const childParentKey =
+      childEntry.row && !childEntry.row.lost && childEntry.row.a.parent_pane
+        ? agentKey(childEntry.s, childEntry.row.a.parent_pane)
+        : undefined
+    const isConfirmedChild =
+      Boolean(opts?.armedOnOpenWhileRunning) ||
+      (childParentKey === parentKey && isConfirmedLineageSource(childEntry.row?.a.lineage_source))
+    const autoCloseEligible =
+      isConfirmedChild && (isActiveWorkerStatus(childStatus) || Boolean(opts?.armedOnOpenWhileRunning))
+    const lost = Boolean(
+      childEntry.row?.lost || childEntry.row?.reconnecting || childEntry.s.state === 'reconnecting',
+    )
+    setWorkerSplitState((prev) =>
+      registerWorkerSplit(prev, {
+        identity: { tabId, groupId: secondaryGroup.id, childKey: childEntry.key, parentKey },
+        autoCloseEligible,
+        status: childStatus,
+        armedOnOpenWhileRunning: opts?.armedOnOpenWhileRunning,
+        isBlockedOnInput: Boolean(workerBlockedTabsRef.current[tabId]) || lost,
+        nowMs: Date.now(),
+      }),
+    )
+  }
+  const openSplit = (e: Entry, dir?: SplitDirection, opts?: { armedOnOpenWhileRunning?: boolean; parentKey?: string }): void => {
     if (!canSplit) return choose(e, 'tab')
     const ws = workspaceRef.current
     const res = openAgentInSplit(ws, { key: e.key, s: e.s.id, pane: e.pane }, dir ?? ws.direction, newTabId, newGroupId)
     if (res.changed) putWorkspace(res.state)
     const tab = findTabInWorkspace(res.state, res.tabId)?.tab ?? null
-    if (tab) syncPickToTab(tab)
+    if (tab) {
+      syncPickToTab(tab)
+      armWorkerSplit(e, tab.id, res.state, opts)
+    }
   }
   const openParentChildSplit = (parent: Entry, child: Entry) => {
     if (!canSplit) return choose(child, 'tab')
     choose(parent, 'pin')
-    openSplit(child)
+    openSplit(child, undefined, { parentKey: parent.key })
   }
   const swapSplit = () => {
     const res = swapGroupsInWorkspace(workspaceRef.current)
@@ -2347,7 +2510,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           continue
         }
         if (asSplit) {
-          openSplit(e)
+          openSplit(e, undefined, { armedOnOpenWhileRunning: true, parentKey: item.parentKey })
         } else if (cur?.key !== e.key || (focusedKey !== e.key && e.key !== item.key)) {
           choose(e, 'tab')
         }
@@ -2614,6 +2777,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // its turn (a phone's list: none is in front). Each once a status: not
   // again while it stays so. Not a view of it: nothing is marked seen.
   const [liveStatuses, setLiveStatuses] = useState<Record<string, ActivePaneLiveStatus>>({})
+  const liveStatusesRef = useRef(liveStatuses)
+  liveStatusesRef.current = liveStatuses
   const prefetched = useRef(new Set<string>())
   const curKey = cur?.key
   const listing = stack && screen === 'list'
@@ -3023,13 +3188,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       else if (e.ctrlKey && e.shiftKey && !e.metaKey && (e.key === 'PageUp' || e.key === 'PageDown')) act = () => at >= 0 && moveTab(g.id, l[at].id, at + (e.key === 'PageUp' ? -1 : 1))
       else if (isMac && e.metaKey && !e.ctrlKey) {
         const digit = /^Digit([1-9])$/.exec(e.code)
-        if (isT && !e.shiftKey) act = () => newTab(g.id)
+        if (isT && e.shiftKey) act = () => reopenClosedTab()
+        else if (isT && !e.shiftKey) act = () => newTab(g.id)
         else if (digit && !e.shiftKey) {
           const n = Number(digit[1])
           const to = n === 9 ? l[l.length - 1] : l[n - 1]
           act = () => to && to.id !== g.front && goTab(to, g.id)
         } else if (bracket && e.shiftKey) act = step(bracket)
-      } else if (!isMac && e.ctrlKey && e.shiftKey && !e.metaKey && isT) act = () => newTab(g.id)
+      } else if (!isMac && e.ctrlKey && e.shiftKey && !e.metaKey && isT) act = () => reopenClosedTab()
       if (!act) return
       e.preventDefault()
       e.stopPropagation()
@@ -3039,10 +3205,18 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return () => window.removeEventListener('keydown', onKey, true)
   })
   // Browser-safe workspace shortcuts (work in both browser tabs and standalone PWA):
-  // ⌥[ / ⌥] (Alt+[ / Alt+]) step tabs in the focused group; ⌥\ (Alt+\) toggles split view.
+  // ⌥[ / ⌥] (Alt+[ / Alt+]) step tabs in the focused group; ⌥\ (Alt+\) toggles split view;
+  // Cmd/Ctrl+Shift+T reopens the most recently closed tab (leaves Alt+T thinking toggle intact).
   const wsHotkeysRef = useRef<(e: KeyboardEvent) => void>(() => {})
   wsHotkeysRef.current = (e) => {
     if (!activeRef.current || !bar || stack || modalShown()) return
+    const isShiftT = !e.altKey && e.shiftKey && (e.code === 'KeyT' || e.key.toLowerCase() === 't')
+    if (isShiftT && ((isMac && e.metaKey && !e.ctrlKey) || (!isMac && e.ctrlKey && !e.metaKey))) {
+      e.preventDefault()
+      e.stopPropagation()
+      if (!e.repeat) reopenClosedTab()
+      return
+    }
     const el = e.target instanceof Element ? e.target : null
     const inNonComposerField =
       isMac &&
@@ -4466,6 +4640,95 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (drawn.current.size > DRAWN_MAX) bumpUploadEvict()
     }
   }, [])
+  // Sync secondary split worker auto-close state machine with live status & input blockers.
+  useEffect(() => {
+    if (!isSplitVisible || visibleGroups.length !== 2) return
+    const primaryGroup = visibleGroups[0]
+    const secondaryGroup = visibleGroups[1]
+    const primaryFront = primaryGroup.tabs.find((x) => x.id === primaryGroup.front)
+    const secondaryFront = secondaryGroup.tabs.find((x) => x.id === secondaryGroup.front)
+    if (!primaryFront || !secondaryFront) return
+    const secEntry = entries.find((e) => e.key === secondaryFront.key)
+    const liveSt = liveStatuses[secondaryFront.key]?.agentStatus ?? secEntry?.row?.status ?? 'idle'
+    const lost = Boolean(secEntry?.row?.lost || secEntry?.row?.reconnecting || secEntry?.s.state === 'reconnecting')
+    const blockedInput = Boolean(workerBlockedTabs[secondaryFront.id]) || lost
+    setWorkerSplitState((prev) =>
+      syncWorkerSplitStatus(prev, {
+        identity: {
+          tabId: secondaryFront.id,
+          groupId: secondaryGroup.id,
+          childKey: secondaryFront.key,
+          parentKey: primaryFront.key,
+        },
+        status: liveSt,
+        isBlockedOnInput: blockedInput,
+        nowMs: Date.now(),
+      }),
+    )
+  }, [isSplitVisible, visibleGroups, entries, liveStatuses, workerBlockedTabs])
+
+  // Lightweight 1s timer running ONLY while an active secondary split countdown
+  // is armed and the page is visible. Re-validates workspace state via
+  // shouldCommitWorkerSplitClose before committing frontend tab close (never /end).
+  const activeSecondaryCountdown = (() => {
+    if (!active || !isSplitVisible || visibleGroups.length !== 2) return null
+    const g1 = visibleGroups[1]
+    const secFront = g1.tabs.find((x) => x.id === g1.front)
+    if (!secFront) return null
+    const entry = getWorkerSplitEntry(workerSplitState, secFront.id, secFront.key)
+    if (!entry || !entry.autoCloseEligible || !entry.observedActive || entry.keptOpen || entry.deadlineMs === null) {
+      return null
+    }
+    const secEntry = entries.find((e) => e.key === secFront.key)
+    const lost = Boolean(secEntry?.row?.lost || secEntry?.row?.reconnecting || secEntry?.s.state === 'reconnecting')
+    if (workerBlockedTabs[secFront.id] || lost) return null
+    return entry
+  })()
+  const activeCountdownKey = activeSecondaryCountdown
+    ? `${activeSecondaryCountdown.identity.tabId}\0${activeSecondaryCountdown.identity.childKey}\0${activeSecondaryCountdown.deadlineMs}`
+    : ''
+  const closeTabsRef = useRef(closeTabs)
+  closeTabsRef.current = closeTabs
+  useEffect(() => {
+    if (!activeCountdownKey) return
+    const checkTick = () => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      const now = Date.now()
+      setWorkerNowMs(now)
+      const ws = workspaceRef.current
+      const vis = getVisibleGroups(ws, canSplit)
+      if (vis.length !== 2) return
+      const secFront = vis[1].tabs.find((x) => x.id === vis[1].front)
+      if (!secFront) return
+      const entry = getWorkerSplitEntry(workerSplitStateRef.current, secFront.id, secFront.key)
+      if (!entry || entry.deadlineMs === null || now < entry.deadlineMs) return
+      const secEntry = entriesRef.current.find((e) => e.key === secFront.key)
+      const lost = Boolean(secEntry?.row?.lost || secEntry?.row?.reconnecting || secEntry?.s.state === 'reconnecting')
+      const snapshot: WorkerSplitWorkspaceSnapshot = {
+        visibleGroups: vis.map((vg) => ({
+          id: vg.id,
+          frontTabId: vg.front,
+          tabs: vg.tabs.map((t) => ({ id: t.id, key: t.key })),
+        })),
+        primaryGroupId: vis[0].id,
+        isBlockedOnInput: Boolean(workerBlockedTabsRef.current[secFront.id]) || lost,
+      }
+      if (shouldCommitWorkerSplitClose(entry, snapshot, now)) {
+        setWorkerSplitState((prev) => removeWorkerSplitEntry(prev, entry.identity.tabId, entry.identity.childKey))
+        closeTabsRef.current(new Set([entry.identity.tabId]))
+      }
+    }
+    checkTick()
+    const timer = window.setInterval(checkTick, 1000)
+    const onVis = () => {
+      if (!document.hidden) checkTick()
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVis)
+    }
+  }, [activeCountdownKey, canSplit])
   const renderGroupContent = (g: AgentTabGroup<AgentTab>, gEntry: Entry | undefined, gFrontTab: AgentTab | undefined, viewSlotId?: string): ReactNode => {
     const isFocused = g.id === focusedGroup.id
     const ownsSidebar = g.id === sidebarOwnerGroupId
@@ -4933,11 +5196,36 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const siblingFrontTab = siblingGroup?.tabs.find((x) => x.id === siblingGroup.front)
     const chatTabId = !stack && gFrontTab && gEntry ? (g.tabs.find((x) => x.key === gEntry.key)?.id ?? gFrontTab.id) : gFrontTab?.id
     const chatProtectId = viewSlotId ?? chatTabId
+    const isSecondaryWorkerGroup = isSplitVisible && visibleGroups.length === 2 && visibleGroups[1]?.id === g.id
+    const secondaryWorkerEntry =
+      isSecondaryWorkerGroup && chatTabId ? getWorkerSplitEntry(workerSplitState, chatTabId, gEntry.key) : null
+    const secondaryLost = Boolean(gEntry.row?.lost || gEntry.row?.reconnecting || gEntry.s.state === 'reconnecting')
+    const secondaryBlockedInput = Boolean((chatTabId && workerBlockedTabs[chatTabId]) || secondaryLost)
+    const workerBannerView = secondaryWorkerEntry
+      ? getWorkerSplitBannerView(secondaryWorkerEntry, workerNowMs, secondaryBlockedInput)
+      : null
+    const workerAutoCloseBanner =
+      workerBannerView && secondaryWorkerEntry ? (
+        <WorkerAutoCloseBanner
+          mode={workerBannerView.mode}
+          remainingMs={workerBannerView.remainingMs}
+          onKeepOpen={() => setWorkerSplitState((prev) => keepWorkerSplitOpen(prev, secondaryWorkerEntry.identity))}
+          onCloseNow={() => {
+            setWorkerSplitState((prev) =>
+              removeWorkerSplitEntry(prev, secondaryWorkerEntry.identity.tabId, secondaryWorkerEntry.identity.childKey),
+            )
+            closeTabs(new Set([secondaryWorkerEntry.identity.tabId]))
+          }}
+        />
+      ) : undefined
     return (
       <AgentChat
         key={ident.view + ' ' + gEntry.s.id}
         cur={gEntry}
         tabId={chatProtectId}
+        workerTabId={chatTabId}
+        onWorkerInputBlockChange={handleWorkerInputBlockChange}
+        workerAutoCloseBanner={workerAutoCloseBanner}
         onUploadingChange={handleTabUploadingChange}
         entries={entries}
         all={sessions ?? []}
@@ -4949,7 +5237,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         onOpenTab={stack ? undefined : (e) => choose(e, 'tab')}
         previewTabKey={stack ? null : previewTabKey}
         onPinTab={stack ? undefined : pinTabByKey}
-        onInteract={() => pinTabByKey(k)}
+        onInteract={() => {
+          pinTabByKey(k)
+          if (secondaryWorkerEntry && !secondaryWorkerEntry.keptOpen) {
+            setWorkerSplitState((prev) => keepWorkerSplitOpen(prev, secondaryWorkerEntry.identity))
+          }
+        }}
         active={active}
         keysActive={active && isFocused}
         isSecondary={!ownsSidebar}
@@ -5237,6 +5530,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onPin={(tab) => pinTab(tab.id)}
           onClose={(tab) => closeTabs(new Set([tab.id]))}
           onCloseMany={(list) => closeTabs(new Set(list.map((x) => x.id)))}
+          onReopenClosed={reopenClosedTab}
+          canReopenClosed={closedTabs.length > 0}
           onMove={(id, to) => moveTab(g.id, id, to)}
           onSplitRight={(tab) => splitTab(tab, 'row')}
           onSplitDown={(tab) => splitTab(tab, 'col')}
@@ -5682,7 +5977,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       )}
       {wbOn && <Rail active="agents" shown={active} />}
       {wbOn && (
-        <StatusBar>
+        <StatusBar
+          right={
+            !stack && cur && !(sidebarView === 'inbox' && wbStatusSummary.isGlobalReady) ? (
+              <GlobalQuotaOverviewChip compact />
+            ) : undefined
+          }
+        >
           {sidebarView === 'inbox' && wbStatusSummary.isGlobalReady ? (
             <>
               <StatusItem className="wb-status-session is-inbox-ready" mark={failed ? 'trouble' : 'on'} title={t('inbox.statusReady')}>
@@ -6219,12 +6520,15 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, liveAgentsRef, starting, query, onQuery }: {
+function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, liveAgentsRef, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
   cur: Entry
   tabId?: string
+  workerTabId?: string
+  onWorkerInputBlockChange?: (tabId: string, blocked: boolean) => void
+  workerAutoCloseBanner?: ReactNode
   onUploadingChange?: (tabId: string, uploading: boolean) => void
   entries: Entry[]
   all: SessionInfo[]
@@ -6375,16 +6679,25 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         (e) => n === actN.current && toast(rel ? (e instanceof Error ? e.message : String(e)) : t('convo.path.noHome'), true),
       )
     }
-    // (Looked at: a picture as one, anything else as text — the host says if it is. One at a time.)
-    const look = (q: string, end = false, group?: string[], at?: LineSpan) => (IMAGE_EXT.test(q) ? (setReading(null), setViewSet(group && group.length > 1 ? group : null), setViewing(q)) : dock.current && !end ? dock.current.file(q, at) : (setViewing(null), setReadingEnd(end), setReadingAt(at), setReading(q)))
+    // (Looked at: when a right dock exists and not tailing/log-image, route all file previews —
+    // including raster images & SVGs — into the non-blocking right dock; fall back to modal on mobile/narrow.)
+    const look = (q: string, end = false, group?: string[], at?: LineSpan) =>
+      !isLogPic(q) && dock.current && !end
+        ? dock.current.file(q, at, group && group.length > 1 ? { group } : undefined)
+        : IMAGE_EXT.test(q)
+          ? (setReading(null), setViewSet(group && group.length > 1 ? group : null), setViewing(q))
+          : (setViewing(null), setReadingEnd(end), setReadingAt(at), setReading(q))
     // (A picture of the log alone: no file to make whole, a picture whatever its name.)
-    const showPic = (q: string, group?: string[]) => (setReading(null), setViewSet(group && group.length > 1 ? group : null), setViewing(q))
+    const showPic = (q: string, group?: string[]) =>
+      !isLogPic(q) && dock.current
+        ? dock.current.file(q, undefined, group && group.length > 1 ? { group } : undefined)
+        : (setReading(null), setViewSet(group && group.length > 1 ? group : null), setViewing(q))
     return {
       logPic: (from) => logPic(cur.pane ?? '', from),
       reveal: (p) => whole(p, (q) => (dock.current ? dock.current.files(q, false) : (setFilesIn(false), setFilesAt(q)))),
       open: (p) => whole(p, (q) => (dock.current ? dock.current.files(q, true) : (setFilesIn(true), setFilesAt(q)))),
       download: (p) => (isLogPic(p) ? download(sid, p) : whole(p, (q) => download(sid, q))),
-      view: (p, group, at) => (isLogPic(p) ? showPic(p, group) : whole(p, (q) => (IMAGE_EXT.test(q) ? showPic(q, group) : look(q, false, group, at)))),
+      view: (p, group, at) => (isLogPic(p) ? showPic(p, group) : whole(p, (q) => (isDockImagePath(q) ? showPic(q, group) : look(q, false, group, at)))),
       tail: (p) => whole(p, (q) => look(q, true)),
       thumb: (p, signal) => lookAt(sid, p, { signal }),
     }
@@ -7913,6 +8226,17 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const composerRef = useRef<ComposerController | null>(null)
   const [hasActiveUpload, setHasActiveUpload] = useState(false)
   const [hasHistoryOnlyDraft, setHasHistoryOnlyDraft] = useState(false)
+  const [dictationActive, setDictationActive] = useState(false)
+  const workerBlockedNow =
+    hasNonEmptyDraft ||
+    hasActiveUpload ||
+    dictationActive ||
+    Boolean(cur.row?.lost || cur.row?.reconnecting || cur.s.state === 'reconnecting')
+  useEffect(() => {
+    if (!workerTabId || !onWorkerInputBlockChange) return
+    onWorkerInputBlockChange(workerTabId, workerBlockedNow)
+    return () => onWorkerInputBlockChange(workerTabId, false)
+  }, [workerTabId, onWorkerInputBlockChange, workerBlockedNow])
   const alive = useRef(true)
   const kept = useWhenGone()
   useEffect(() => {
@@ -10687,7 +11011,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const stableCopied = useCallback(() => toastRef.current(t('common.copied')), [])
 
   // (Files dropped on the conversation go up as picked ones do; disabled for read-only agents.)
-  const dropping = (e: React.DragEvent) => !pi && e.dataTransfer.types.includes('Files')
+  const dropping = (e: React.DragEvent) =>
+    !pi && !hasCorralFileDrag(e.dataTransfer) && e.dataTransfer.types.includes('Files')
   const showStarting = shouldShowStartingCanvas({
     starting: !!starting,
     hasRow: !!row,
@@ -10812,6 +11137,11 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     !hasVisibleDraft &&
     !hasActiveUpload &&
     !askNode
+  const paneGitBranch =
+    convo.meta?.branch ||
+    row?.a.worktree?.branch ||
+    (row?.a.cwd ? getCachedWorktreeForDir(cur.s.host_id, row.a.cwd)?.branch : undefined) ||
+    undefined
   const composer = pi ? (
     <div className="composer is-readonly">
       <div className="composer-readonly" role="note">
@@ -10826,6 +11156,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       controllerRef={composerRef}
       sid={sid}
       hostId={cur.s.host_id}
+      hostName={cur.s.host_name}
+      gitBranch={paneGitBranch}
       curKey={cur.key}
       curPane={cur.pane}
       boundPane={convo.bind?.pane}
@@ -10924,6 +11256,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       onSubmitAgyTrust={submitAgyTrust}
       onHostHistoryOpenChange={setHostHistory}
       onOpenAttachment={(a) => (a.image ? (setViewSet(null), setViewing(a.path)) : setFilesAt(a.path))}
+      onInsertFilePath={(p) => insertPathNow.current(p)}
+      onDictationActiveChange={setDictationActive}
       onUploadingChange={onUploadingChange}
       onHasActiveUploadChange={setHasActiveUpload}
       onHasHistoryOnlyDraftChange={setHasHistoryOnlyDraft}
@@ -11039,6 +11373,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       onLook={liveFor(convo.bind?.agent) && convo.bind ? () => setLiveOf(bindKey) : undefined}
       onCopied={stableCopied}
       composer={composer}
+      dictationActive={dictationActive}
+      workerAutoCloseBanner={workerAutoCloseBanner}
       readOnly={pi}
       onRevive={curRevivePlan && onReviveEntry ? handleReviveCur : undefined}
       reviving={curReviving}
@@ -11175,42 +11511,58 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       }}
     />
     {viewing && active && (
-      <PictureDialog
-        sid={sid}
-        path={viewing}
-        group={viewSet && viewSet.includes(viewing) ? viewSet : undefined}
-        onGo={setViewing}
-        onClose={() => setViewing(null)}
-        onReveal={() => {
+      <LazyDialogSlot
+        reset={PictureDialog.reset}
+        onError={(err) => {
+          toast(errorText(err), true)
           setViewing(null)
-          setFilesAt(viewing)
         }}
-      />
+      >
+        <PictureDialog
+          sid={sid}
+          path={viewing}
+          group={viewSet && viewSet.includes(viewing) ? viewSet : undefined}
+          onGo={setViewing}
+          onClose={() => setViewing(null)}
+          onReveal={() => {
+            setViewing(null)
+            setFilesAt(viewing)
+          }}
+        />
+      </LazyDialogSlot>
     )}
     {reading && active && (
-      <TextPreview
-        sid={sid}
-        path={reading}
-        tail={readingEnd}
-        lines={readingAt}
-        onClose={() => setReading(null)}
-        onReveal={() => {
+      <LazyDialogSlot
+        reset={TextPreview.reset}
+        onError={(err) => {
+          toast(errorText(err), true)
           setReading(null)
-          setFilesAt(reading)
         }}
-        onQuoteSelection={
-          pi
-            ? undefined
-            : (quote) => {
-                onInteract?.()
-                const d = composerRef.current ? composerRef.current.getLatestDraft() : getDraft(draftKeyNow.current)
-                const next = d.trim() ? d.replace(/\s*$/, '\n\n') + quote : quote
-                if (composerRef.current) composerRef.current.setDraftAndFocusEnd(next)
-                else keepDraft(draftKeyNow.current, next)
-                toast(t('preview.quotedToast'))
-              }
-        }
-      />
+      >
+        <TextPreview
+          sid={sid}
+          path={reading}
+          tail={readingEnd}
+          lines={readingAt}
+          onClose={() => setReading(null)}
+          onReveal={() => {
+            setReading(null)
+            setFilesAt(reading)
+          }}
+          onQuoteSelection={
+            pi
+              ? undefined
+              : (quote) => {
+                  onInteract?.()
+                  const d = composerRef.current ? composerRef.current.getLatestDraft() : getDraft(draftKeyNow.current)
+                  const next = d.trim() ? d.replace(/\s*$/, '\n\n') + quote : quote
+                  if (composerRef.current) composerRef.current.setDraftAndFocusEnd(next)
+                  else keepDraft(draftKeyNow.current, next)
+                  toast(t('preview.quotedToast'))
+                }
+          }
+        />
+      </LazyDialogSlot>
     )}
     {filesAt && active && (
       <LazyDialogSlot
@@ -11422,7 +11774,17 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       </LazyDialogSlot>
     )}
     {code.dialog}
-    {op && <SessionOpDialog op={op.op} name={convoTitle} codex={op.bind.agent === 'codex'} onSend={(text) => runOp(op.bind, text)} onClose={() => setOp(null)} onShowTerminal={openTerminal} />}
+    {op && (
+      <LazyDialogSlot
+        reset={SessionOpDialog.reset}
+        onError={(err) => {
+          toast(errorText(err), true)
+          setOp(null)
+        }}
+      >
+        <SessionOpDialog op={op.op} name={convoTitle} codex={op.bind.agent === 'codex'} onSend={(text) => runOp(op.bind, text)} onClose={() => setOp(null)} onShowTerminal={openTerminal} />
+      </LazyDialogSlot>
+    )}
     {closing?.row && (
       <Confirm
         title={closing.key === cur.key ? t('agents.closeTitle') : t('agents.closeTitleNamed', { name: rows.find((r) => r.key === closing.key)?.title ?? '' })}
@@ -11471,6 +11833,8 @@ interface ComposerBoxProps {
   controllerRef: React.RefObject<ComposerController | null>
   sid: string
   hostId: number
+  hostName?: string
+  gitBranch?: string
   curKey: string
   curPane?: string
   boundPane?: string
@@ -11553,6 +11917,8 @@ interface ComposerBoxProps {
   onSubmitAgyTrust: (action: 'trust' | 'exit') => Promise<void>
   onHostHistoryOpenChange: (open: boolean) => void
   onOpenAttachment: (a: { path: string; image: boolean }) => void
+  onInsertFilePath?: (path: string) => void
+  onDictationActiveChange?: (active: boolean) => void
   onUploadingChange?: (tabId: string, active: boolean) => void
   onHasActiveUploadChange: (hasActive: boolean) => void
   onHasHistoryOnlyDraftChange: (hasHistoryOnly: boolean) => void
@@ -11567,6 +11933,8 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     controllerRef,
     sid,
     hostId,
+    hostName,
+    gitBranch,
     curKey,
     curPane,
     boundPane,
@@ -11649,6 +12017,8 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     onSubmitAgyTrust,
     onHostHistoryOpenChange,
     onOpenAttachment,
+    onInsertFilePath,
+    onDictationActiveChange,
     onUploadingChange,
     onHasActiveUploadChange,
     onHasHistoryOnlyDraftChange,
@@ -11754,6 +12124,41 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
   })
   const dictationBusyRef = useRef(dictation.busy)
   dictationBusyRef.current = dictation.busy
+  const dictationShown =
+    dictation.state.phase !== 'idle' || !!dictation.state.inserted || !!dictation.state.hintKey
+  useEffect(() => {
+    onDictationActiveChange?.(dictationShown)
+    return () => onDictationActiveChange?.(false)
+  }, [dictationShown, onDictationActiveChange])
+  const [fileDragOver, setFileDragOver] = useState(false)
+  const [copiedCwd, setCopiedCwd] = useState(false)
+  const copiedCwdTimer = useRef<number | null>(null)
+  useEffect(() => {
+    return () => {
+      if (copiedCwdTimer.current !== null) window.clearTimeout(copiedCwdTimer.current)
+    }
+  }, [])
+  const shortCwd = useMemo(() => {
+    if (!cwd) return ''
+    const cleaned = cwd.replace(/\/+$/, '') || '/'
+    const homeMatch = /^\/(?:home|Users)\/[^/]+(\/.*)?$/.exec(cleaned)
+    const display = homeMatch ? '~' + (homeMatch[1] ?? '') : cleaned
+    const parts = display.split('/').filter(Boolean)
+    if (parts.length <= 3) return display
+    return (display.startsWith('~') ? '~/…/' : '…/') + parts.slice(-2).join('/')
+  }, [cwd])
+  const copyCwdNow = () => {
+    if (!cwd) return
+    void copyText(cwd).then((ok) => {
+      if (!ok) return
+      setCopiedCwd(true)
+      if (copiedCwdTimer.current !== null) window.clearTimeout(copiedCwdTimer.current)
+      copiedCwdTimer.current = window.setTimeout(() => {
+        copiedCwdTimer.current = null
+        setCopiedCwd(false)
+      }, 2000)
+    })
+  }
   const putBack = (h: string) => {
     if (dictation.busy) return onToast(t('speech.waitFinish'), true)
     showSent(h)
@@ -12292,9 +12697,50 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           }}
         />
       )}
-      <DictationBar dictation={dictation} isTouch={isTouch} />
+      <div className="composer-speech-anchor">
+        <DictationBar dictation={dictation} isTouch={isTouch} floatingDesktop={!isTouch} />
+      </div>
       <SpeechNoticeDialog dictation={dictation} />
-      <div className={'composer-box' + (composerDisabled && !askHides ? ' is-disabled' : '')}>
+      <div
+        className={
+          'composer-box' +
+          (composerDisabled && !askHides ? ' is-disabled' : '') +
+          (fileDragOver ? ' is-file-drop-target' : '')
+        }
+        onDragOver={(e) => {
+          if (composerDisabled || !hasCorralFileDrag(e.dataTransfer)) return
+          e.preventDefault()
+          e.stopPropagation()
+          e.dataTransfer.dropEffect = 'copy'
+          if (!fileDragOver) setFileDragOver(true)
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFileDragOver(false)
+        }}
+        onDrop={(e) => {
+          if (!hasCorralFileDrag(e.dataTransfer)) return
+          e.preventDefault()
+          e.stopPropagation()
+          setFileDragOver(false)
+          if (composerDisabled) return
+          const payload = decodeCorralFileDrag(e.dataTransfer.getData(CORRAL_FILE_DRAG_MIME))
+          if (!payload) return
+          if (
+            (payload.hostId !== undefined && hostId > 0 && payload.hostId !== hostId) ||
+            (payload.hostId === undefined && payload.sessionId !== sid)
+          ) {
+            onToast(t('files.dragCrossHostErr'), true)
+            return
+          }
+          const cleanCwd = (cwd ?? '').replace(/\/+$/, '')
+          const pathToInsert =
+            cleanCwd && payload.fullPath.startsWith(cleanCwd + '/')
+              ? payload.fullPath.slice(cleanCwd.length + 1)
+              : payload.fullPath
+          onInteract?.()
+          onInsertFilePath?.(pathToInsert)
+        }}
+      >
         {blocked && !askHides && (
           <div className={'composer-blocked-bar is-' + (composerBlock.tone ?? 'waiting')} role="status" aria-live="polite">
             <span className={'composer-blocked-dot' + (composerBlock.tone === 'progress' ? ' is-pulse' : '')} aria-hidden="true" />
@@ -12621,6 +13067,45 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           })()}
         </div>
       </div>
+      {(hostName || cwd || gitBranch) && (
+        <div className="composer-env-footer" data-composer-env="">
+          {hostName && (
+            <span className="composer-env-host" title={hostName}>
+              {hostName}
+            </span>
+          )}
+          {cwd && (
+            <>
+              {hostName && <span className="composer-env-sep" aria-hidden="true">·</span>}
+              <button
+                type="button"
+                className={'composer-env-cwd' + (copiedCwd ? ' is-copied' : '')}
+                title={cwd}
+                aria-label={copiedCwd ? t('convo.copiedPath') : t('convo.copyCwdTitle')}
+                onClick={copyCwdNow}
+              >
+                {copiedCwd ? (
+                  <>
+                    <Check size={11} aria-hidden="true" />
+                    <span>{t('convo.copiedPath')}</span>
+                  </>
+                ) : (
+                  <span className="composer-env-cwd-text">{shortCwd}</span>
+                )}
+              </button>
+            </>
+          )}
+          {gitBranch && (
+            <>
+              {(hostName || cwd) && <span className="composer-env-sep composer-env-sep-branch" aria-hidden="true">·</span>}
+              <span className="composer-env-branch" title={t('convo.branchLabel', { branch: gitBranch })}>
+                <GitBranch size={11} aria-hidden="true" />
+                <span className="composer-env-branch-text">{gitBranch}</span>
+              </span>
+            </>
+          )}
+        </div>
+      )}
       {showClaudeBangHint({ draft, isClaude: !notClaude }) && (
         <p className="agents-chat-why is-note is-below">{t('convo.bangHint')}</p>
       )}

@@ -114,7 +114,7 @@ const { SAFE_RASTER_IMAGE_TYPES, isSafeRasterImageType, isSafeImageBlob, toSafeI
 // 2. useObjectURL in picture.tsx: enforces raster allowlist before createObjectURL
 // ============================================================================
 {
-  const pictureFile = parseTsx('../src/terminal/picture.tsx')
+  const pictureFile = parseTsx('../src/terminal/pictureMeta.ts')
   const useObjectURLCode = transpileDecl(pictureFile, 'useObjectURL')
 
   let state = null
@@ -181,7 +181,7 @@ const { SAFE_RASTER_IMAGE_TYPES, isSafeRasterImageType, isSafeImageBlob, toSafeI
 // 3. fetchPicture in picture.tsx: refuses SVG/HTML/unknown Content-Type from server
 // ============================================================================
 {
-  const pictureFile = parseTsx('../src/terminal/picture.tsx')
+  const pictureFile = parseTsx('../src/terminal/pictureMeta.ts')
   const names = ['LOG_PIC', 'isLogPic', 'picURL', 'KEEP', 'kept', 'came', 'keyOf', 'keep', 'fetchPicture']
   const code = names.map((n) => transpileDecl(pictureFile, n)).join('\n')
 

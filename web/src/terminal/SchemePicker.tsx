@@ -1,9 +1,74 @@
 import { useState } from 'react'
 import { Check, Palette, Search } from 'lucide-react'
 import { t } from '../i18n'
-import { isDark, setPrefs, termScheme, usePrefs } from '../prefs'
-import { Dialog } from '../components/ui'
+import { getPrefs, isDark, setPrefs, termScheme, usePrefs, type Prefs } from '../prefs'
+import { Dialog, useToast, type ToastFn } from '../components/ui'
 import { allSchemes, corralDark, corralLight, type Scheme } from './themes'
+
+// Partial-field undo helper (P0-3): captures ONLY the exact keys modified by
+// `patch` (never snapshots the full Prefs object) and, when undo runs, reverts
+// ONLY keys whose live value still equals what `patch` wrote so concurrent or
+// subsequent edits to unrelated (or the same) prefs are never clobbered.
+export interface PrefsUndoHandle<T extends object = Prefs> {
+  changedKeys: (keyof T)[]
+  prevPatch: Partial<T>
+  nextPatch: Partial<T>
+  computeRevert: (currentPrefs: T) => Partial<T> | null
+}
+
+export function makePrefsUndoPatch<T extends object>(
+  prevPrefs: T,
+  patch: Partial<T>,
+): PrefsUndoHandle<T> {
+  const changedKeys: (keyof T)[] = []
+  const prevPatch: Partial<T> = {}
+  const nextPatch: Partial<T> = {}
+
+  for (const key of Object.keys(patch) as (keyof T)[]) {
+    const nextVal = patch[key]
+    if (nextVal === undefined) continue
+    const prevVal = prevPrefs[key]
+    if (Object.is(prevVal, nextVal)) continue
+    changedKeys.push(key)
+    prevPatch[key] = prevVal
+    nextPatch[key] = nextVal
+  }
+
+  return {
+    changedKeys,
+    prevPatch,
+    nextPatch,
+    computeRevert(currentPrefs: T): Partial<T> | null {
+      const revert: Partial<T> = {}
+      let count = 0
+      for (const key of changedKeys) {
+        if (Object.is(currentPrefs[key], nextPatch[key])) {
+          revert[key] = prevPatch[key]
+          count++
+        }
+      }
+      return count > 0 ? revert : null
+    },
+  }
+}
+
+export function applyPrefsPatchWithUndo(
+  patch: Partial<Prefs>,
+  toastMessage: string,
+  toast: ToastFn,
+): boolean {
+  const undo = makePrefsUndoPatch(getPrefs(), patch)
+  if (undo.changedKeys.length === 0) return false
+  setPrefs(patch)
+  toast(toastMessage, false, {
+    label: t('common.undo'),
+    run: () => {
+      const revert = undo.computeRevert(getPrefs())
+      if (revert) setPrefs(revert)
+    },
+  })
+  return true
+}
 
 // A palette in miniature: its background with a prompt in its foreground and
 // the six main ANSI colours, so schemes can be told apart at a glance.
@@ -71,6 +136,7 @@ function arrowNav(e: React.KeyboardEvent<HTMLElement>) {
 // Picking applies at once, so the terminal behind the dialog previews it.
 export function SchemeDialog({ onClose }: { onClose: () => void }) {
   const prefs = usePrefs()
+  const toast = useToast()
   const [q, setQ] = useState('')
   const needle = q.trim().toLowerCase()
   const match = (s: Scheme) => !needle || s.name.toLowerCase().includes(needle)
@@ -78,10 +144,15 @@ export function SchemeDialog({ onClose }: { onClose: () => void }) {
   // above the lists (at first the page's own now).
   const follow = prefs.termTheme === 'ui'
   const [slot, setSlot] = useState<'dark' | 'light'>(() => (isDark() ? 'dark' : 'light'))
-  const pick = (id: string) => setPrefs(follow ? (slot === 'dark' ? { termThemeDark: id } : { termThemeLight: id }) : { termTheme: id })
+  const nameOf = (id: string) => allSchemes.find((x) => x.id === id)?.name ?? id
+  const pick = (id: string) => {
+    const patch: Partial<Prefs> = follow
+      ? (slot === 'dark' ? { termThemeDark: id } : { termThemeLight: id })
+      : { termTheme: id }
+    applyPrefsPatchWithUndo(patch, t('scheme.switchedToast', { name: nameOf(id) }), toast)
+  }
   const own = follow ? (slot === 'dark' ? prefs.termThemeDark : prefs.termThemeLight) : prefs.termTheme
   const current = own === 'dark' ? corralDark.id : own === 'light' ? corralLight.id : own
-  const nameOf = (id: string) => allSchemes.find((x) => x.id === id)?.name ?? id
   const group = (dark: boolean) => allSchemes.filter((s) => s.dark === dark && match(s))
   const dark = group(true)
   const light = group(false)
@@ -115,7 +186,11 @@ export function SchemeDialog({ onClose }: { onClose: () => void }) {
               selected={follow}
               tabStop={tabStop === 'ui'}
               // (Again: back to one scheme, the one shown now.)
-              onPick={() => setPrefs({ termTheme: follow ? termScheme().id : 'ui' })}
+              onPick={() => {
+                const nextId = follow ? termScheme().id : 'ui'
+                const label = nextId === 'ui' ? t('settings.termThemeUi') : nameOf(nextId)
+                applyPrefsPatchWithUndo({ termTheme: nextId }, t('scheme.switchedToast', { name: label }), toast)
+              }}
             />
           </div>
         )}

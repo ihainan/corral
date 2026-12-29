@@ -50,8 +50,8 @@ import { Code } from './Code'
 import { ConvoSearchPanel } from './convoSearchPanel'
 import { ConvoTurnsPanel } from './convoTurnsPanel'
 import { ConvoRail, railCell, type RailTurn } from './convoRail'
-import { IMAGE_EXT, previewable, readError } from './textPreview'
-import { useObjectURL } from './picture'
+import { IMAGE_EXT, previewable } from './filePreviewMeta'
+import { readError, useObjectURL } from './pictureMeta'
 import { previewOf } from './convoTurns'
 import { itemKey } from './convoSearch'
 import { AgentIcon, AgentIconBadge, agentMark, ModelGlyph } from './agentIcons'
@@ -62,7 +62,7 @@ import { convoNoneCopy, convoNoneTitleKey, convoReadyEmptyCopy, shouldHideConvoN
 import { shouldRenderPendingStreamForConvoNone, shouldTriggerReturnFromTerminal } from './uxStaleTransitions'
 import { shouldShowConvoQueue } from './uxQueueProvisional'
 import { diagIssueKey, diagReasonKey, hostDiagnosticsHref, type ConvoDiagHint } from './hostDiagnostics'
-import { collectWaitingAlertTargets, selectWaitingConfirmedChildren } from './waitingSubagents'
+import { collectWaitingAlertTargets, selectRunningConfirmedChildren, selectWaitingConfirmedChildren } from './waitingSubagents'
 import { buildChildReceipts, summarizeParentChildStatus } from './childReceipts'
 import { WaitingSubagentsBar } from './WaitingSubagentsBar'
 import { computeCompactStripsBudget, hasVisibleTasks, shouldCompactDockStrips } from './dockStripsPolicy'
@@ -83,6 +83,13 @@ import { collectVisibleWorkSteps, resolveWorkHeaderText, toolShownStorageKey, ty
 import { resolveWorkRunningState } from './workState'
 import { approveDefaultTranslate, declineDefaultTranslate, useThoughtTranslation } from './thoughtTranslate'
 import { parseApiError, type ParsedApiError } from './apiError'
+import {
+  formatQuotaPercent,
+  readQuotaDisplayMode,
+  selectVisibleStatusProviders,
+  writeQuotaDisplayMode,
+  type QuotaDisplayMode,
+} from './quotaDisplay'
 import {
   buildSyncedQuotaEntry,
   clearLatestSyncedQuota,
@@ -807,6 +814,8 @@ export function ConversationView({
   readOnly,
   onRevive,
   reviving,
+  dictationActive,
+  workerAutoCloseBanner,
 }: {
   convo: Convo
   agent: ConvoAgent | null
@@ -888,6 +897,8 @@ export function ConversationView({
   openRunsRequest?: { seq: number; kind: 'ctx' | 'model' | 'effort' | 'mode' | 'side' } | null
   onRevive?: () => void
   reviving?: boolean
+  dictationActive?: boolean
+  workerAutoCloseBanner?: ReactNode
 }) {
   const kActive = keysActive ?? active
   const { working, waits } = resolveWorkRunningState(agent?.status, Boolean(awaitingApproval))
@@ -4111,6 +4122,7 @@ export function ConversationView({
       : []
   const canSplitNow = !!lineageBar?.canSplit && (viewW === 0 || viewW >= SPLIT_MIN_W)
   const waitingChildren = selectWaitingConfirmedChildren(lineageChildren)
+  const runningChildren = useMemo(() => selectRunningConfirmedChildren(lineageChildren), [lineageChildren])
   const parentChildSummary = summarizeParentChildStatus(effectiveStatus, lineageChildren)
   const childReceipts = useMemo(() => buildChildReceipts(lineageChildren), [lineageChildren])
   const [receiptsCollapsed, setReceiptsCollapsed] = useState(false)
@@ -4565,6 +4577,7 @@ export function ConversationView({
           )}
         </div>
       )}
+      {workerAutoCloseBanner}
       {!hideDesktopLineage && (() => {
         const parentItem = lineageParent
         const childItems = lineageChildren
@@ -4856,7 +4869,7 @@ export function ConversationView({
             queueHandoffActive,
           })
         const showWaiting = !termShown && !!(waits && !ask && convo.status === 'ready')
-        const showWaitingChildren = !termShown && waitingChildren.length > 0
+        const showWaitingChildren = !termShown && (waitingChildren.length > 0 || (runningChildren.length > 0 && !dictationActive))
         const hasScrollStrips = !termShown && (showTasks || showRunning || showQueue)
         const stripCount = termShown
           ? 0
@@ -5028,8 +5041,11 @@ export function ConversationView({
         {showWaitingChildren && (
           <WaitingSubagentsBar
             items={waitingChildren}
+            runningItems={runningChildren}
             canSplit={canSplitNow}
             onSplit={lineageBar?.onSplitChild}
+            onSplitItem={lineageBar?.onSplitChild ? (item) => lineageBar.onSplitChild!(item.key) : undefined}
+            suppressedByOverlay={dictationActive}
             open={compactStrips ? openStrip === 'subwait' : undefined}
             onOpenChange={compactStrips ? toggleStrip('subwait') : undefined}
           />
@@ -7656,6 +7672,32 @@ interface Quota {
 // session's, as its log said it: meta.quota.)
 type QuotaOf = { sid: string; session: string; agent?: 'agy'; hostId?: number } | { codex: true; said?: ConvoQuota }
 const QUOTA_EVERY = 60000
+const QUOTA_MODE_EVENT = 'corral:quota-mode'
+function useQuotaDisplayMode(): [QuotaDisplayMode, (next: QuotaDisplayMode) => void] {
+  const [mode, setMode] = useState<QuotaDisplayMode>(() =>
+    typeof readQuotaDisplayMode === 'function' ? readQuotaDisplayMode() : 'used',
+  )
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+    const sync = () => {
+      if (typeof readQuotaDisplayMode === 'function') setMode(readQuotaDisplayMode())
+    }
+    window.addEventListener(QUOTA_MODE_EVENT, sync)
+    window.addEventListener('storage', sync)
+    return () => {
+      window.removeEventListener(QUOTA_MODE_EVENT, sync)
+      window.removeEventListener('storage', sync)
+    }
+  }, [])
+  const update = (next: QuotaDisplayMode) => {
+    setMode(next)
+    if (typeof writeQuotaDisplayMode === 'function') writeQuotaDisplayMode(next)
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new Event(QUOTA_MODE_EVENT))
+    }
+  }
+  return [mode, update]
+}
 type QuotaSeen = { at: number; q: Quota | 'failed'; last?: Quota; lastAt?: number; n: number; cachedOnly?: boolean }
 const quotaSeen = new Map<string, QuotaSeen>()
 type QuotaKeyMeta = { provider: SyncQuotaProvider; hostId?: number; sid: string; session: string; agent?: 'agy' }
@@ -8160,6 +8202,7 @@ function computeQuotaPopPos(anchor: HTMLElement | null): { left: number; bottom:
 const QUOTA_BAR_EVERY = 5 * 60000
 export function QuotaChip({ of }: { of: QuotaOf }) {
   useRedraw(30000)
+  const [quotaMode, setQuotaMode] = useQuotaDisplayMode()
   const codex = 'codex' in of
   const key = codex ? '' : of.sid + ' ' + of.session + (of.agent ? ' ' + of.agent : '')
   const hostId = codex ? undefined : of.hostId
@@ -8343,19 +8386,25 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     const fcText = isExpired ? null : formatForecastSummary(fc, now, lang)
     const pct = Math.round(used)
     const remainingPct = isExpired ? 100 : Math.max(0, Math.min(100, 100 - pct))
+    const fmt =
+      typeof formatQuotaPercent === 'function'
+        ? formatQuotaPercent(isExpired ? 0 : used, quotaMode, { limited: !isExpired && used >= 100 })
+        : { text: `${quotaMode === 'remaining' ? remainingPct : pct}%`, usedRounded: pct, shownPct: quotaMode === 'remaining' ? remainingPct : pct, tone: baseTone || 'normal' }
     const usedText = isExpired
       ? t(kind === 'five_hour' ? 'wb.quotaResetFiveHour' : 'wb.quotaResetWeekly')
       : t(kind === 'five_hour' ? 'wb.quotaUsedFiveHour' : 'wb.quotaUsedWeekly', { n: pct })
     const remainingText = t(kind === 'five_hour' ? 'wb.quotaRemainingFiveHour' : 'wb.quotaRemainingWeekly', { n: remainingPct })
+    const displayText = quotaMode === 'remaining' ? remainingText : usedText
+    const altText = quotaMode === 'remaining' ? usedText : remainingText
     const resetText = !isExpired && end > now ? t('wb.quotaResetsIn', { d: untilShort(end - now) }) : ''
-    return { name, kind, used, pct, remainingPct, isExpired, end, tone, fcText, usedText, remainingText, resetText, groupName }
+    return { name, kind, used, pct, remainingPct, fmt, isExpired, end, tone, fcText, usedText, remainingText, displayText, altText, resetText, groupName }
   })
   const primaryWin = winViews[0]
   const agentProgram = codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'antigravity' : 'claude'
   const agentName = agentProgram === 'codex' ? 'Codex' : agentProgram === 'antigravity' ? 'Antigravity' : 'Claude'
   const ariaSummary = [
     agentName,
-    primaryWin.remainingText,
+    primaryWin.displayText,
     ...winViews.map(({ usedText, resetText }) => (resetText ? `${usedText} · ${resetText}` : usedText)),
   ].join(' · ')
   const title = [
@@ -8389,7 +8438,7 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     <span className="wb-quota-wrap" ref={wrapRef}>
       <StatusItem title={title} ariaLabel={ariaSummary} onClick={() => setPopOpen((v) => !v)}>
         <span className={'wb-quota' + (failed ? ' is-stale' : '') + (primaryWin.tone ? ' is-' + primaryWin.tone : '')}>
-          <span className="wb-quota-win-quiet">{primaryWin.remainingText}</span>
+          <span className="wb-quota-win-quiet">{primaryWin.displayText}</span>
         </span>
       </StatusItem>
       {popOpen &&
@@ -8406,6 +8455,7 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
             <div className="wb-quota-pop-head">
               <span className="wb-quota-pop-title">{quotaTitleText(agentName, shown?.plan)}</span>
               <div className="wb-quota-pop-acts">
+                <QuotaModeToggle mode={quotaMode} onChange={setQuotaMode} />
                 {!codex && (
                   <button type="button" className="link-btn" disabled={refreshing} onClick={refreshNow}>
                     {refreshing ? t('common.loading') : t('preview.reload')}
@@ -8424,17 +8474,17 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
               </div>
             </div>
             <div className="wb-quota-pop-rows">
-              {winViews.map(({ name, pct, remainingText, usedText, resetText, tone, fcText, groupName }) => (
+              {winViews.map(({ name, pct, displayText, altText, resetText, tone, fcText, groupName }) => (
                 <div key={name} className={'wb-quota-pop-row' + (tone ? ' is-' + tone : '')}>
                   <div className="wb-quota-pop-row-top">
                     <span className="wb-quota-pop-name">{groupName ? `${t(name)} (${groupName})` : t(name)}</span>
-                    <span className="wb-quota-pop-pct">{remainingText}</span>
+                    <span className="wb-quota-pop-pct">{displayText}</span>
                   </div>
                   <div className="wb-quota-pop-track" aria-hidden="true">
                     <div className="wb-quota-pop-fill" style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} />
                   </div>
                   <div className="wb-quota-pop-meta">
-                    <span>{usedText}</span>
+                    <span>{altText}</span>
                     {resetText && <span>{resetText}</span>}
                   </div>
                   {fcText && <div className="wb-quota-pop-fc">{fcText}</div>}
@@ -8631,17 +8681,73 @@ function pickSubItemWindows(item: SubscriptionItem, nowSec: number): GlobalWinSu
   return out
 }
 
-export function GlobalQuotaOverviewChip() {
+function QuotaModeToggle({ mode, onChange }: { mode: QuotaDisplayMode; onChange: (next: QuotaDisplayMode) => void }) {
+  return (
+    <div
+      className="wb-quota-mode-seg"
+      role="group"
+      aria-label={t('quota.modeToggleLabel')}
+      onMouseDown={(e) => e.preventDefault()}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      <button
+        type="button"
+        className={'wb-quota-mode-btn' + (mode === 'used' ? ' is-active' : '')}
+        aria-pressed={mode === 'used'}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={(e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          onChange('used')
+        }}
+      >
+        {t('quota.modeUsed')}
+      </button>
+      <button
+        type="button"
+        className={'wb-quota-mode-btn' + (mode === 'remaining' ? ' is-active' : '')}
+        aria-pressed={mode === 'remaining'}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={(e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          onChange('remaining')
+        }}
+      >
+        {t('quota.modeRemaining')}
+      </button>
+    </div>
+  )
+}
+
+export function GlobalQuotaOverviewChip({ compact = false }: { compact?: boolean } = {}) {
   useRedraw(60000)
+  const [quotaMode, setQuotaMode] = useQuotaDisplayMode()
   const ver = useSyncExternalStore(subscribeGlobalSubs, getGlobalSubsVersion, getGlobalSubsVersion)
   const [popOpen, setPopOpen] = useState(false)
   const [popPos, setPopPos] = useState<{ left: number; bottom: number } | null>(null)
+  const [winW, setWinW] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1440))
   const wrapRef = useRef<HTMLSpanElement>(null)
   const popRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     ensureGlobalSubsFetched()
+    if (typeof document === 'undefined' || typeof window === 'undefined') return
+    const onVis = () => {
+      if (!document.hidden) ensureGlobalSubsFetched()
+    }
+    const onResize = () => setWinW(window.innerWidth)
+    document.addEventListener('visibilitychange', onVis)
+    window.addEventListener('resize', onResize)
+    return () => {
+      document.removeEventListener('visibilitychange', onVis)
+      window.removeEventListener('resize', onResize)
+    }
   }, [])
+
+  useEffect(() => {
+    if (popOpen) ensureGlobalSubsFetched()
+  }, [popOpen])
 
   useLayoutEffect(() => {
     if (!popOpen) {
@@ -8731,6 +8837,12 @@ export function GlobalQuotaOverviewChip() {
 
   if (platforms.length === 0) return null
 
+  const maxSlots = compact ? (winW < 1120 ? 2 : 3) : winW < 1040 ? 3 : platforms.length
+  const providerSelection = selectVisibleStatusProviders(
+    platforms.map((p) => ({ ...p, usedPct: p.primary.used, limited: p.primary.used >= 100 })),
+    maxSlots,
+  )
+
   const overallTone: '' | 'warn' | 'danger' = platforms.some((p) => p.tone === 'danger')
     ? 'danger'
     : platforms.some((p) => p.tone === 'warn')
@@ -8739,17 +8851,20 @@ export function GlobalQuotaOverviewChip() {
 
   const ariaSummary = platforms
     .map((p) => {
-      const tail = p.primary.resetText ? `${p.primary.usedText} · ${p.primary.resetText}` : p.primary.usedText
-      return `${p.label} · ${p.primary.remainingText} (${tail})`
+      const fmt = formatQuotaPercent(p.primary.used, quotaMode, { limited: p.primary.used >= 100 })
+      const modeText = quotaMode === 'remaining' ? p.primary.remainingText : p.primary.usedText
+      const tail = p.primary.resetText ? `${modeText} · ${p.primary.resetText}` : modeText
+      return `${p.label} ${fmt.text} (${tail})`
     })
     .join(' · ')
 
   const title = [
     t('wb.quotaOverviewTitle'),
     ...platforms.map((p) => {
-      const parts = p.windows.map((w) =>
-        w.resetText ? `${t(w.nameKey)} ${w.usedText} · ${w.resetText}` : `${t(w.nameKey)} ${w.usedText}`,
-      )
+      const parts = p.windows.map((w) => {
+        const primaryStr = quotaMode === 'remaining' ? w.remainingText : w.usedText
+        return w.resetText ? `${t(w.nameKey)} ${primaryStr} · ${w.resetText}` : `${t(w.nameKey)} ${primaryStr}`
+      })
       return `${p.label}${t('wb.quotaSep')}${parts.join(' / ')}`
     }),
   ].join('\n')
@@ -8757,16 +8872,28 @@ export function GlobalQuotaOverviewChip() {
   return (
     <span className="wb-quota-wrap" ref={wrapRef}>
       <StatusItem title={title} ariaLabel={ariaSummary} onClick={() => setPopOpen((v) => !v)}>
-        <span className={'wb-quota wb-quota-overview' + (overallTone ? ' is-' + overallTone : '')}>
-          {platforms.map((p, idx) => (
-            <Fragment key={p.provider}>
-              {idx > 0 && <span className="wb-quota-win-sep" aria-hidden="true">·</span>}
-              <span className={'wb-quota-ov-item' + (p.tone ? ' is-' + p.tone : '')}>
-                <span className="wb-quota-ov-name">{p.label}</span>
-                <span className="wb-quota-ov-pct">{t('wb.quotaOverviewRemaining', { n: p.primary.remainingPct })}</span>
-              </span>
-            </Fragment>
-          ))}
+        <span className={'wb-quota wb-quota-overview' + (compact ? ' is-compact' : '') + (overallTone ? ' is-' + overallTone : '')}>
+          {providerSelection.visible.map((p, idx) => {
+            const fmt = formatQuotaPercent(p.primary.used, quotaMode, { limited: p.primary.used >= 100 })
+            const shortLabel = compact && p.provider === 'agy' ? 'AGY' : p.label
+            return (
+              <Fragment key={p.provider}>
+                {idx > 0 && <span className="wb-quota-win-sep" aria-hidden="true">·</span>}
+                <span className={'wb-quota-ov-item' + (p.tone ? ' is-' + p.tone : '')}>
+                  <span className="wb-quota-ov-name">{shortLabel}</span>
+                  <span className="wb-quota-ov-pct">{fmt.text}</span>
+                </span>
+              </Fragment>
+            )
+          })}
+          {providerSelection.overflowCount > 0 && (
+            <span
+              className="wb-quota-ov-more"
+              aria-label={t('quota.moreProvidersLabel', { n: providerSelection.overflowCount })}
+            >
+              {t('quota.moreProviders', { n: providerSelection.overflowCount })}
+            </span>
+          )}
         </span>
       </StatusItem>
       {popOpen &&
@@ -8783,6 +8910,7 @@ export function GlobalQuotaOverviewChip() {
             <div className="wb-quota-pop-head">
               <span className="wb-quota-pop-title">{t('wb.quotaOverviewTitle')}</span>
               <div className="wb-quota-pop-acts">
+                <QuotaModeToggle mode={quotaMode} onChange={setQuotaMode} />
                 <button
                   type="button"
                   className="link-btn"
@@ -8800,23 +8928,27 @@ export function GlobalQuotaOverviewChip() {
                 <div key={p.provider} className="wb-quota-pop-group">
                   <div className="wb-quota-pop-group-title">{quotaTitleText(p.label, p.plan)}</div>
                   <div className="wb-quota-pop-rows">
-                    {p.windows.map((w) => (
-                      <div key={w.kind} className={'wb-quota-pop-row' + (w.tone ? ' is-' + w.tone : '')}>
-                        <div className="wb-quota-pop-row-top">
-                          <span className="wb-quota-pop-name">
-                            {w.groupName ? `${t(w.nameKey)} (${w.groupName})` : t(w.nameKey)}
-                          </span>
-                          <span className="wb-quota-pop-pct">{w.remainingText}</span>
+                    {p.windows.map((w) => {
+                      const primaryText = quotaMode === 'remaining' ? w.remainingText : w.usedText
+                      const secondaryText = quotaMode === 'remaining' ? w.usedText : w.remainingText
+                      return (
+                        <div key={w.kind} className={'wb-quota-pop-row' + (w.tone ? ' is-' + w.tone : '')}>
+                          <div className="wb-quota-pop-row-top">
+                            <span className="wb-quota-pop-name">
+                              {w.groupName ? `${t(w.nameKey)} (${w.groupName})` : t(w.nameKey)}
+                            </span>
+                            <span className="wb-quota-pop-pct">{primaryText}</span>
+                          </div>
+                          <div className="wb-quota-pop-track" aria-hidden="true">
+                            <div className="wb-quota-pop-fill" style={{ width: `${Math.max(0, Math.min(100, w.pct))}%` }} />
+                          </div>
+                          <div className="wb-quota-pop-meta">
+                            <span>{secondaryText}</span>
+                            {w.resetText && <span>{w.resetText}</span>}
+                          </div>
                         </div>
-                        <div className="wb-quota-pop-track" aria-hidden="true">
-                          <div className="wb-quota-pop-fill" style={{ width: `${Math.max(0, Math.min(100, w.pct))}%` }} />
-                        </div>
-                        <div className="wb-quota-pop-meta">
-                          <span>{w.usedText}</span>
-                          {w.resetText && <span>{w.resetText}</span>}
-                        </div>
-                      </div>
-                    ))}
+                      )
+                    })}
                   </div>
                 </div>
               ))}
@@ -13832,102 +13964,125 @@ function ApiErrorCard({ err, onCopy }: { err: ParsedApiError; onCopy: (s: string
   )
 }
 
+function splitFilePathParts(path: string): { name: string; dir: string } {
+  const sp = shortPath(path)
+  const slash = sp.lastIndexOf('/')
+  if (slash < 0) return { name: sp, dir: '' }
+  return { name: sp.slice(slash + 1), dir: sp.slice(0, slash + 1) }
+}
+
+const TURN_EDITS_INIT_LIMIT = 5
+
 function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: string; onShow: (key: string, path?: string) => void }) {
   const [open, setOpen] = useState(false)
-  const [openFiles, setOpenFiles] = useState<Record<string, boolean>>({})
+  const [showAllFiles, setShowAllFiles] = useState(false)
   const { totalFiles, allDeletedUncounted, uncountedNote } = describeEditsBadge(edits, t)
-  const toggleFile = (path: string) => setOpenFiles((prev) => ({ ...prev, [path]: !prev[path] }))
+
+  // Single-file turn (with no truncated overflow): sleek 1-line direct-jump strip
+  // opening Right Dock Changes focused straight on that file.
+  if (edits.files.length === 1 && !(edits.more ?? 0)) {
+    const f = edits.files[0]
+    const { name, dir } = splitFilePathParts(f.path)
+    const omitCounts = !!f.uncounted && f.add === 0 && f.del === 0
+    return (
+      <div className="convo-edits-wrap is-single" data-turn-edits={turnKey}>
+        <button
+          type="button"
+          className="convo-edits-pill is-single-direct"
+          onClick={() => onShow(turnKey, f.deleted ? undefined : f.path)}
+          title={f.path}
+        >
+          <FilePen size={13} className="convo-edits-ic" aria-hidden="true" />
+          <span className="convo-edits-fname">{name}</span>
+          {dir && <span className="convo-edits-dir">{dir}</span>}
+          {f.deleted && <span className="convo-del-tag">{t('convo.deletedFile')}</span>}
+          {!omitCounts && <LineCounts add={f.add} del={f.del} />}
+          <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
+        </button>
+      </div>
+    )
+  }
+
+  const visibleFiles = showAllFiles ? edits.files : edits.files.slice(0, TURN_EDITS_INIT_LIMIT)
+  const hiddenLocalCount = Math.max(0, edits.files.length - visibleFiles.length)
   const showLines = edits.add > 0 || edits.del > 0
+
   return (
     <div className={'convo-edits-wrap' + (open ? ' is-open' : '')} data-turn-edits={turnKey}>
-      <button
-        type="button"
-        className="convo-edits-pill"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        {allDeletedUncounted ? (
-          <span className="convo-del-tag">{t('convo.deletedFile')}</span>
-        ) : (
-          <LineCounts add={edits.add} del={edits.del} />
-        )}
-        {(showLines || allDeletedUncounted) && <span className="convo-edits-dot" aria-hidden="true">·</span>}
-        <span className="convo-edits-count">
-          {t(totalFiles === 1 ? 'convo.changesBadge1' : 'convo.changesBadge', { n: totalFiles })}
-        </span>
-        {uncountedNote && (
-          <>
-            <span className="convo-edits-dot" aria-hidden="true">·</span>
-            <span className="convo-edits-uncounted">{uncountedNote}</span>
-          </>
-        )}
-        <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
-      </button>
+      <div className="convo-edits-pill is-multi">
+        <button
+          type="button"
+          className="convo-edits-jump"
+          onClick={() => onShow(turnKey)}
+          title={t('turnEdits.openDiff')}
+        >
+          <FilePen size={13} className="convo-edits-ic" aria-hidden="true" />
+          <span className="convo-edits-count">
+            {t(totalFiles === 1 ? 'turnEdits.summaryOne' : 'turnEdits.summary', { n: totalFiles })}
+          </span>
+          {allDeletedUncounted ? (
+            <span className="convo-del-tag">{t('convo.deletedFile')}</span>
+          ) : (
+            showLines && <LineCounts add={edits.add} del={edits.del} />
+          )}
+          {uncountedNote && <span className="convo-edits-uncounted">· {uncountedNote}</span>}
+        </button>
+        <span className="convo-edits-sep" aria-hidden="true" />
+        <button
+          type="button"
+          className="convo-edits-open-btn"
+          onClick={() => onShow(turnKey)}
+        >
+          {t('turnEdits.openDiff')}
+        </button>
+        <button
+          type="button"
+          className="convo-edits-toggle"
+          aria-expanded={open}
+          aria-label={t(open ? 'turnEdits.collapse' : 'turnEdits.expand')}
+          title={t(open ? 'turnEdits.collapse' : 'turnEdits.expand')}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <ChevronDown size={14} className="convo-chev" aria-hidden="true" />
+        </button>
+      </div>
       {open && (
         <div className="convo-changes convo-edits-drawer">
-          <div className="convo-changes-head">
-            <span>
-              {t(totalFiles === 1 ? 'convo.changes1' : 'convo.changes', { n: totalFiles })}{' '}
-              {allDeletedUncounted ? (
-                <span className="convo-del-tag">{t('convo.deletedFile')}</span>
-              ) : (
-                <LineCounts add={edits.add} del={edits.del} />
-              )}
-              {uncountedNote && <span className="convo-edits-uncounted"> · {uncountedNote}</span>}
-            </span>
-            <button type="button" className="btn btn-ghost convo-changes-see" onClick={() => onShow(turnKey)}>
-              {t('convo.changesOpenPanel')}
-            </button>
-          </div>
-          {edits.files.map((f) => {
-            const fileOpen = !!openFiles[f.path]
-            const deletedNoLines = !!f.deleted && !!f.uncounted && f.add === 0 && f.del === 0
+          {visibleFiles.map((f) => {
+            const { name, dir } = splitFilePathParts(f.path)
+            const omitCounts = !!f.uncounted && f.add === 0 && f.del === 0
+            if (f.deleted) {
+              return (
+                <div key={f.path} className="convo-changes-file is-deleted" title={f.path}>
+                  <span className="convo-edits-fname">{name}</span>
+                  {dir && <span className="convo-edits-dir">{dir}</span>}
+                  <span className="convo-edits-spacer" />
+                  <span className="convo-del-tag">{t('convo.deletedFile')}</span>
+                  {!omitCounts && <LineCounts add={f.add} del={f.del} />}
+                </div>
+              )
+            }
             return (
-              <div key={f.path} className={'convo-changes-file-wrap' + (fileOpen ? ' is-open' : '')}>
-                <button
-                  type="button"
-                  className="convo-changes-file"
-                  aria-expanded={fileOpen}
-                  onClick={() => toggleFile(f.path)}
-                  title={f.path}
-                >
-                  <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
-                  <span className="convo-changes-path">{shortPath(f.path)}</span>
-                  {deletedNoLines ? (
-                    <span className="convo-del-tag">{t('convo.deletedFile')}</span>
-                  ) : (
-                    <>
-                      {f.deleted && <span className="convo-del-tag">{t('convo.deletedFile')}</span>}
-                      <LineCounts add={f.add} del={f.del} />
-                    </>
-                  )}
-                </button>
-                {fileOpen && (
-                  <div className="convo-inline-diff" data-inline-diff={f.path}>
-                    {f.tools.map((tl, idx) => {
-                      const h = tl.patch ?? created(tl)
-                      return (
-                        <div key={tl.id ? `${tl.id}-${idx}` : idx} className={'convo-panel-edit' + (madeFile(tl) ? ' is-new' : '')}>
-                          {f.tools.length > 1 && <div className="convo-hunk-gap">{t('convo.editN', { n: idx + 1 })}</div>}
-                          {tl.same ? (
-                            <div className="convo-hunk-gap">{t('convo.noChange')}</div>
-                          ) : h?.length ? (
-                            <Hunks hunks={h} cut={tl.patch_cut} />
-                          ) : isDeleteWithoutLines(tl) ? (
-                            <div className="convo-hunk-gap">{t('convo.deletedNoLines')}</div>
-                          ) : tl.patch_cut ? (
-                            <div className="convo-hunk-gap">{t('convo.patchCut')}</div>
-                          ) : (
-                            <Diff old={tl.old ?? ''} new={tl.new ?? ''} />
-                          )}
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
+              <button
+                key={f.path}
+                type="button"
+                className="convo-changes-file is-direct"
+                onClick={() => onShow(turnKey, f.path)}
+                title={f.path}
+              >
+                <span className="convo-edits-fname">{name}</span>
+                {dir && <span className="convo-edits-dir">{dir}</span>}
+                <span className="convo-edits-spacer" />
+                {!omitCounts && <LineCounts add={f.add} del={f.del} />}
+                <ChevronRight size={13} className="convo-chev" aria-hidden="true" />
+              </button>
             )
           })}
+          {hiddenLocalCount > 0 && (
+            <button type="button" className="convo-changes-file convo-changes-more" onClick={() => setShowAllFiles(true)}>
+              {t('convo.moreFiles', { n: hiddenLocalCount })}
+            </button>
+          )}
           {(edits.more ?? 0) > 0 && (
             <button type="button" className="convo-changes-file convo-changes-more" onClick={() => onShow(turnKey)}>
               {t('convo.moreFiles', { n: edits.more ?? 0 })}

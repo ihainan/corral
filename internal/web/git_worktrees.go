@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/ihainan/corral/internal/sshx"
 )
 
@@ -432,29 +434,24 @@ func normalizeWorktreeCacheDir(dir string) string {
 	return dir
 }
 
-// GET /api/sessions/{id}/git/worktrees?dir=<dir>
-// Permissions match GET /api/sessions/{id}/files (runningSession).
-func (s *Server) apiGitWorktrees(w http.ResponseWriter, r *http.Request) {
-	sess, ok := s.runningSession(w, r)
-	if !ok {
-		return
-	}
+func parseGitWorktreesDir(r *http.Request) (string, bool) {
 	rawDir := strings.TrimSpace(r.URL.Query().Get("dir"))
-	dir := "~"
-	if rawDir != "" {
-		var dirOK bool
-		dir, dirOK = agentDir(rawDir)
-		if !dirOK {
-			writeError(w, http.StatusBadRequest, "bad_folder", "a folder's full path (or one under ~/) is required")
-			return
-		}
+	if rawDir == "" {
+		return "~", true
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), gitWorktreesWaitTime)
-	defer cancel()
-	w.Header().Set("Cache-Control", "no-store")
-	key := fmt.Sprintf("wt\x00%d\x00%d\x00%s", sess.OwnerID, sess.HostID, normalizeWorktreeCacheDir(dir))
-	v, err := s.gitCalls.do(ctx, key, gitWorktreesTTL, func(ctx context.Context) ([]byte, error) {
-		res, err := sshx.Exec(ctx, sess.Client(), gitWorktreesCommand(dir), gitWorktreesOutMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	return agentDir(rawDir)
+}
+
+func (s *Server) listGitWorktrees(ctx context.Context, cacheKey, dir string, getClient func(context.Context) (*ssh.Client, func(), error)) ([]byte, error) {
+	return s.gitCalls.do(ctx, cacheKey, gitWorktreesTTL, func(ctx context.Context) ([]byte, error) {
+		client, release, err := getClient(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if release != nil {
+			defer release()
+		}
+		res, err := sshx.Exec(ctx, client, gitWorktreesCommand(dir), gitWorktreesOutMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		if err != nil {
 			return nil, err
 		}
@@ -465,6 +462,9 @@ func (s *Server) apiGitWorktrees(w http.ResponseWriter, r *http.Request) {
 		parsed.Dir = dir
 		return json.Marshal(parsed)
 	})
+}
+
+func writeGitWorktreesResult(w http.ResponseWriter, r *http.Request, dir string, v []byte, err error) {
 	switch {
 	case errors.Is(err, errGitTimeout):
 		writeJSON(w, http.StatusOK, gitWorktreesResponse{Reason: "timeout", Dir: dir})
@@ -475,4 +475,60 @@ func (s *Server) apiGitWorktrees(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSONBytes(w, r, http.StatusOK, v)
 	}
+}
+
+// GET /api/sessions/{id}/git/worktrees?dir=<dir>
+// Permissions match GET /api/sessions/{id}/files (runningSession).
+func (s *Server) apiGitWorktrees(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.runningSession(w, r)
+	if !ok {
+		return
+	}
+	dir, ok := parseGitWorktreesDir(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "bad_folder", "a folder's full path (or one under ~/) is required")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), gitWorktreesWaitTime)
+	defer cancel()
+	w.Header().Set("Cache-Control", "no-store")
+	key := fmt.Sprintf("wt\x00%d\x00%d\x00%s", sess.OwnerID, sess.HostID, normalizeWorktreeCacheDir(dir))
+	v, err := s.listGitWorktrees(ctx, key, dir, func(context.Context) (*ssh.Client, func(), error) {
+		return sess.Client(), nil, nil
+	})
+	writeGitWorktreesResult(w, r, dir, v, err)
+}
+
+// GET /api/hosts/{id}/git/worktrees?dir=<dir>
+// Lists git worktrees on a host even when no terminal session is open, using
+// the shared host SSH connection pool (hostSSHConn) and the same reviewed
+// git worktree command as apiGitWorktrees.
+func (s *Server) apiHostGitWorktrees(w http.ResponseWriter, r *http.Request) {
+	h, ok := s.ownedHost(w, r)
+	if !ok {
+		return
+	}
+	dir, ok := parseGitWorktreesDir(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "bad_folder", "a folder's full path (or one under ~/) is required")
+		return
+	}
+	ctx, fc, cleanup, ok := s.acquireHostConnForRequest(w, r, h)
+	if !ok {
+		return
+	}
+	defer cleanup()
+	_ = fc
+	wctx, cancel := context.WithTimeout(ctx, gitWorktreesWaitTime)
+	defer cancel()
+	w.Header().Set("Cache-Control", "no-store")
+	key := fmt.Sprintf("hwt\x00%d\x00%d\x00%d\x00%s", h.OwnerID, h.ID, h.ConnVersion, normalizeWorktreeCacheDir(dir))
+	v, err := s.listGitWorktrees(wctx, key, dir, func(gctx context.Context) (*ssh.Client, func(), error) {
+		fc2, err := s.hostSSHConn(gctx, h.OwnerID, h.ID, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		return fc2.client, func() { s.fwd.release(fc2) }, nil
+	})
+	writeGitWorktreesResult(w, r, dir, v, err)
 }

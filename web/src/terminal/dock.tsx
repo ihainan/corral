@@ -2,15 +2,19 @@
 // demand with 3 core workbench tabs (Changes 3-scope diff [turn|work|base],
 // Files with directory pinning, and Side-by-Side Terminal) plus Info overview.
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
-import { ChevronRight, Eye, FolderOpen, GitCompareArrows, Info, Maximize2, Minimize2, Pin, PinOff, RotateCw, SquareTerminal, X } from 'lucide-react'
+import { ChevronRight, Eye, FolderOpen, GitCompareArrows, Info, Maximize2, Minimize2, RotateCw, SquareTerminal, X } from 'lucide-react'
 import { api } from '../api'
 import { t } from '../i18n'
 import { isDark, refreshChromeColor, usePrefs } from '../prefs'
 import { useToast } from '../components/ui'
+import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
 import { ChangesBody, useChanges, type ChangesActs, type ChangesAgainst, type ChangesReviewSend } from './changesView'
-import { FilesBrowser } from './FilesDialog'
+import { DockImagePreview } from './DockImagePreview'
+import { FilesBrowser, type GitFileStatus } from './FilesDialog'
+import { isRasterImagePath, isSvgPath } from './filePreviewMeta'
 import { Hunks } from './hunks'
 import { PanelWindow } from './PanelWindow'
+import { isLogPic } from './pictureMeta'
 import { TextPreview } from './textPreview'
 import { CardBody, type CardActs, type CardData } from './sessionCard'
 import type { LineSpan } from './paths'
@@ -23,6 +27,8 @@ import {
   type TurnDiffToolEdit,
 } from './threeScopeDiffPolicy'
 
+const LazyPictureDialog = lazyRetry(() => import('./picture').then((m) => ({ default: m.PictureDialog })))
+
 export { DOCK_W, dockKept, keepDock, shouldConfirmDockClose, type DockTab, type ThreeScopeAgainst }
 
 const TAB_WORD = {
@@ -33,10 +39,13 @@ const TAB_WORD = {
 } as const
 
 // What the page asks of the Files tab (AgentsChat's file acts, where there is
-// a dock): a text file looked at (at its lines), a folder opened, a file shown
-// in its folder. n: each its own, taken once.
-export type FilesAsk = { kind: 'file' | 'open' | 'reveal'; path: string; lines?: LineSpan; n: number }
-export type DockSink = { file: (path: string, lines?: LineSpan) => void; files: (path: string, dir: boolean) => void }
+// a dock): a text/image file looked at (at its lines or image group), a folder
+// opened, a file shown in its folder. n: each its own, taken once.
+export type FilesAsk = { kind: 'file' | 'open' | 'reveal'; path: string; lines?: LineSpan; group?: string[]; n: number }
+export type DockSink = {
+  file: (path: string, lines?: LineSpan, opts?: { group?: string[] }) => void
+  files: (path: string, dir: boolean) => void
+}
 
 export interface DockTerminalSpec {
   can: boolean
@@ -54,7 +63,8 @@ export interface DockTerminalSpec {
 const scopeKept = new Map<string, ThreeScopeAgainst>()
 const tapTaken = new Map<string, number>()
 // The Files tab's, per conversation: the folder it was in, pinned folder, the file it showed.
-const filesKept = new Map<string, { dir?: string; file?: { path: string; size?: number; lines?: LineSpan } }>()
+type DockFileEntry = { path: string; size?: number; lines?: LineSpan; group?: string[]; asSource?: boolean }
+const filesKept = new Map<string, { dir?: string; file?: DockFileEntry }>()
 const filesPinned = new Map<string, string>()
 const askTaken = new Map<string, number>()
 
@@ -581,8 +591,24 @@ function DockChanges({
   )
 }
 
+function normalizeGitStatus(raw: string | undefined): GitFileStatus | null {
+  const ch = (raw ?? '').trim().toUpperCase().slice(0, 1)
+  if (ch === 'M' || ch === 'A' || ch === 'D' || ch === 'R' || ch === 'U' || ch === '?') return ch
+  if (ch === 'C') return 'A'
+  if (ch === 'T') return 'M'
+  return null
+}
+
+function joinGitRoot(root: string, rel: string): string {
+  const r = root.replace(/\/+$/, '')
+  const p = rel.replace(/^\/+/, '')
+  return r ? `${r}/${p}` : `/${p}`
+}
+
 // The Files tab: supports pinning the current browsed directory across refreshes
 // and tab switches, or unpinning to follow the agent's live working directory.
+// Opens raster images and SVGs directly in DockImagePreview (non-blocking) with
+// on-demand PictureDialog fullscreen lightbox.
 function DockFiles({
   of,
   mem,
@@ -608,6 +634,9 @@ function DockFiles({
   const kept = filesKept.get(mem) ?? {}
   const [pinnedDir, setPinnedDir] = useState<string | undefined>(() => readPinnedDir(mem))
   const [curDir, setCurDir] = useState<string | undefined>(() => pinnedDir ?? kept.dir)
+  const [gitTick, setGitTick] = useState(0)
+  const [gitStatusByPath, setGitStatusByPath] = useState<ReadonlyMap<string, GitFileStatus> | undefined>(undefined)
+  const [lightbox, setLightbox] = useState<{ path: string; size?: number; group?: string[] } | null>(null)
   const fresh = !!ask && askTaken.get(of) !== ask.n
   const [view, setView] = useState(() => {
     if (fresh) askTaken.set(of, ask!.n)
@@ -634,6 +663,38 @@ function DockFiles({
     )
     return () => ctl.abort()
   }, [cwd, sid, pane])
+
+  useEffect(() => {
+    if (!active || !sid) return
+    const ctl = new AbortController()
+    const qs = new URLSearchParams({ pane, against: 'work' }).toString()
+    api<{ repo?: boolean; root?: string; files?: { path: string; status?: string }[]; untracked?: string[] }>(
+      'GET',
+      `/api/sessions/${sid}/git/changes?${qs}`,
+      undefined,
+      { signal: ctl.signal, timeoutMs: 15000 },
+    ).then(
+      (res) => {
+        if (ctl.signal.aborted) return
+        if (!res?.repo || !res.root) {
+          setGitStatusByPath(undefined)
+          return
+        }
+        const map = new Map<string, GitFileStatus>()
+        for (const f of res.files ?? []) {
+          const st = normalizeGitStatus(f.status)
+          if (st && f.path) map.set(joinGitRoot(res.root, f.path), st)
+        }
+        for (const u of res.untracked ?? []) {
+          if (u) map.set(joinGitRoot(res.root, u), '?')
+        }
+        setGitStatusByPath(map.size > 0 ? map : undefined)
+      },
+      () => {},
+    )
+    return () => ctl.abort()
+  }, [active, sid, pane, gitTick])
+
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const unknown = useMemo(() => cwd === null && !view.start && !view.reveal && !filesKept.get(mem)?.dir && !pinnedDir, [cwd])
   if (cwd === undefined) return <p className="convo-tray-note">{t('common.loading')}</p>
@@ -655,31 +716,33 @@ function DockFiles({
       setPinnedDir(activeDir)
     }
   }
+  const showDockImage = Boolean(
+    view.file &&
+      (isRasterImagePath(view.file.path) ||
+        isLogPic(view.file.path) ||
+        (isSvgPath(view.file.path) && !view.file.lines && !view.file.asSource)),
+  )
   return (
     <>
       <div className="convo-tray-files" hidden={!!view.file} ref={root}>
-        <div className="convo-tray-bar convo-tray-files-bar">
-          <span className="convo-tray-sub" title={pinnedDir || activeDir || undefined}>
-            {pinnedDir ? t('dock.pinnedDirLabel', { dir: pinnedDir }) : activeDir || t('dock.followCwd')}
-          </span>
-          <button
-            type="button"
-            className={'link-btn convo-tray-pin-btn' + (isPinnedHere ? ' is-pinned' : '')}
-            aria-pressed={isPinnedHere}
-            disabled={!activeDir && !pinnedDir}
-            onClick={togglePinDir}
-            title={t(isPinnedHere ? 'dock.unpinDir' : 'dock.pinDir')}
-          >
-            {isPinnedHere ? <PinOff size={13} strokeWidth={1.75} aria-hidden="true" /> : <Pin size={13} strokeWidth={1.75} aria-hidden="true" />}
-            <span>{t(isPinnedHere ? 'dock.unpinDir' : 'dock.pinDir')}</span>
-          </button>
-        </div>
         {unknown && <p className="convo-tray-hint">{t('dock.noCwd')}</p>}
         <FilesBrowser
           sessionId={sid}
           start={view.start ?? pinnedDir ?? cwd}
           reveal={view.reveal}
           insertTarget="composer"
+          gitStatusByPath={gitStatusByPath}
+          pinControl={{
+            pinned: isPinnedHere,
+            disabled: !activeDir && !pinnedDir,
+            title: isPinnedHere
+              ? t('dock.unpinDir')
+              : pinnedDir
+                ? t('dock.pinnedDirLabel', { dir: pinnedDir })
+                : t('dock.pinDir'),
+            onToggle: togglePinDir,
+          }}
+          onRefresh={() => setGitTick((n) => n + 1)}
           pane={pane || null}
           go={view.n}
           active={active}
@@ -689,12 +752,38 @@ function DockFiles({
           }}
           onInsert={onInsert}
           onFile={(p, size) => setView((v) => ({ ...v, file: { path: p, size } }))}
+          onImage={(p, size, group) => setView((v) => ({ ...v, file: { path: p, size, group } }))}
           onUploadingChange={onUploadingChange}
         />
       </div>
-      {view.file && (
+      {view.file && showDockImage && (
+        <DockImagePreview
+          key={view.file.path}
+          sid={sid}
+          path={view.file.path}
+          size={view.file.size}
+          group={view.file.group}
+          onGo={(nextPath) =>
+            setView((v) => (v.file ? { ...v, file: { ...v.file, path: nextPath, size: undefined } } : v))
+          }
+          onClose={back}
+          onReveal={
+            isLogPic(view.file.path)
+              ? undefined
+              : () => setView((v) => ({ start: null, reveal: v.file!.path, file: undefined, n: v.n + 1, asked: v.asked }))
+          }
+          onInsert={onInsert}
+          onFullscreen={(opts) => setLightbox(opts)}
+          onViewSource={
+            isSvgPath(view.file.path)
+              ? () => setView((v) => (v.file ? { ...v, file: { ...v.file, asSource: true } } : v))
+              : undefined
+          }
+        />
+      )}
+      {view.file && !showDockImage && (
         <TextPreview
-          key={view.file.path + ':' + (view.file.lines?.from ?? '')}
+          key={view.file.path + ':' + (view.file.lines?.from ?? '') + ':' + (view.file.asSource ? 'src' : '')}
           sid={sid}
           path={view.file.path}
           size={view.file.size}
@@ -706,12 +795,33 @@ function DockFiles({
           onQuoteSelection={onQuoteSelection}
         />
       )}
+      {lightbox && (
+        <LazyDialogSlot reset={LazyPictureDialog.reset} onError={() => setLightbox(null)}>
+          <LazyPictureDialog
+            sid={sid}
+            path={lightbox.path}
+            size={lightbox.size}
+            group={lightbox.group}
+            onGo={(nextPath) => setLightbox((cur) => (cur ? { ...cur, path: nextPath, size: undefined } : cur))}
+            onReveal={
+              isLogPic(lightbox.path)
+                ? undefined
+                : () => {
+                    const p = lightbox.path
+                    setLightbox(null)
+                    setView((v) => ({ start: null, reveal: p, file: undefined, n: v.n + 1, asked: v.asked }))
+                  }
+            }
+            onClose={() => setLightbox(null)}
+          />
+        </LazyDialogSlot>
+      )}
     </>
   )
 }
 
-function fromAsk(a: FilesAsk, kept: { dir?: string }): { start: string | null; reveal?: string; file?: { path: string; size?: number; lines?: LineSpan }; n: number; asked: number } {
-  if (a.kind === 'file') return { start: kept.dir ?? null, reveal: undefined, file: { path: a.path, lines: a.lines }, n: 0, asked: 0 }
+function fromAsk(a: FilesAsk, kept: { dir?: string }): { start: string | null; reveal?: string; file?: DockFileEntry; n: number; asked: number } {
+  if (a.kind === 'file') return { start: kept.dir ?? null, reveal: undefined, file: { path: a.path, lines: a.lines, group: a.group }, n: 0, asked: 0 }
   if (a.kind === 'open') return { start: a.path, reveal: undefined, file: undefined, n: 0, asked: 0 }
   return { start: null, reveal: a.path, file: undefined, n: 0, asked: 0 }
 }

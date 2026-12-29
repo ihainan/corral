@@ -32,8 +32,14 @@ import { MuxBadge, SessionOptionRow } from './muxIcons'
 import { sessionOptionLabel, sessionOptionParts } from './sessionName'
 import { hostMuxAvailability, resolveHostNewMuxOptions } from './openPickerLogic'
 import { isDuplicateMuxName, newSessionNameErrorKey, tmuxNormalizedPreview } from './sessionRenamePolicy'
-import { RemoteDirPickerDialog } from './RemoteDirPickerDialog'
-import { WorktreePickerDialog } from './WorktreePickerDialog'
+import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
+
+const RemoteDirPickerDialog = lazyRetry(() =>
+  import('./RemoteDirPickerDialog').then((m) => ({ default: m.RemoteDirPickerDialog })),
+)
+const WorktreePickerDialog = lazyRetry(() =>
+  import('./WorktreePickerDialog').then((m) => ({ default: m.WorktreePickerDialog })),
+)
 import {
   fetchHostWorktrees,
   getCachedWorktreeForDir,
@@ -932,6 +938,10 @@ export function NewAgentDialog({
     () => sess ?? (activeHostId > 0 ? herdrs.find((s) => s.host_id === activeHostId) : undefined),
     [sess, activeHostId, herdrs],
   )
+  // Allow remote directory & worktree browsing on both warm hosts (active session)
+  // and 0-session cold hosts (using /api/hosts/{id}/files & /git/worktrees when
+  // the host is not legacy interactive-ask-only).
+  const canBrowseRemote = Boolean(hostHelperSess || (activeHostId > 0 && currentHost?.auth !== 'ask'))
   // (Kept with the host it was asked for: for one render after a host switch it is
   // still the other host's answer, and must not decide what this host offers.)
   const [launchInfoRec, setLaunchInfoRec] = useState<{ hostId: number; data: AgentLaunchInfoResponse } | null>(null)
@@ -1237,7 +1247,7 @@ export function NewAgentDialog({
       setWtPopLoadingKey('')
       return
     }
-    if (!hostHelperSess || activeHostId <= 0 || !isValidAgentDir(checkDir)) {
+    if (!canBrowseRemote || activeHostId <= 0 || !isValidAgentDir(checkDir)) {
       setWtPopRec(null)
       setWtPopLoadingKey('')
       setWtPopErrRec(null)
@@ -1247,7 +1257,7 @@ export function NewAgentDialog({
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
     setWtPopLoadingKey(reqKey)
     setWtPopErrRec(null)
-    void fetchHostWorktrees(hostHelperSess.id, activeHostId, checkDir, ctl ? { signal: ctl.signal } : undefined)
+    void fetchHostWorktrees(hostHelperSess?.id, activeHostId, checkDir, ctl ? { signal: ctl.signal } : undefined)
       .then((res) => {
         if (!mountedRef.current || wtPopReqSeqRef.current !== seq) return
         setWtPopRec({ key: reqKey, data: res })
@@ -1266,7 +1276,7 @@ export function NewAgentDialog({
     return () => {
       ctl?.abort()
     }
-  }, [wtMenuOpen, hostHelperSess, activeHostId, dir, wtTargetKey])
+  }, [wtMenuOpen, canBrowseRemote, hostHelperSess, activeHostId, dir, wtTargetKey])
   useEffect(() => {
     if (!wtMenuOpen) return
     const onKey = (e: globalThis.KeyboardEvent) => {
@@ -3962,7 +3972,7 @@ export function NewAgentDialog({
             ref={wtPickerBtn}
             type="button"
             className="new-agent-label-link"
-            disabled={!hostHelperSess || busy}
+            disabled={!canBrowseRemote || busy}
             aria-label={t('worktree.picker.title')}
             title={t('worktree.picker.title')}
             onClick={() => {
@@ -4024,7 +4034,7 @@ export function NewAgentDialog({
               )}
             />
           )}
-          {isDraftComposer && (canWorktree || !!hostHelperSess) && (
+          {isDraftComposer && (canWorktree || canBrowseRemote) && (
             <button
               ref={wtTriggerRef}
               id="new-agent-worktree-trigger"
@@ -4051,7 +4061,7 @@ export function NewAgentDialog({
             className="new-agent-dir-browse"
             aria-label={t('newAgent.dirBrowse')}
             title={t('newAgent.dirBrowse')}
-            disabled={!hostHelperSess || busy}
+            disabled={!canBrowseRemote || busy}
             onClick={() => {
               cancelPendingStart()
               setDirPickerOpen(true)
@@ -4217,7 +4227,7 @@ export function NewAgentDialog({
                 id="new-agent-wt-manage-btn"
                 type="button"
                 className="new-agent-wt-manage"
-                disabled={!hostHelperSess || busy}
+                disabled={!canBrowseRemote || busy}
                 onClick={() => {
                   cancelPendingStart()
                   setWtMenuOpen(false)
@@ -6853,33 +6863,50 @@ export function NewAgentDialog({
           {formNode}
         </Dialog>
       )}
-      {dirPickerOpen && hostHelperSess && (
-        <RemoteDirPickerDialog
-          sessionId={hostHelperSess.id}
-          initialPath={dir}
-          onSelect={(pickedDir) => {
-            setWtMenuOpen(false)
-            pickDir(pickedDir)
+      {dirPickerOpen && canBrowseRemote && (
+        <LazyDialogSlot
+          reset={RemoteDirPickerDialog.reset}
+          onError={() => {
+            setDirPickerOpen(false)
+            toast(t('app.partFailed'), true)
           }}
-          onClose={() => setDirPickerOpen(false)}
-          returnFocus={() => browseDirBtn.current}
-        />
+        >
+          <RemoteDirPickerDialog
+            sessionId={hostHelperSess?.id}
+            hostId={hostHelperSess?.host_id ?? (activeHostId > 0 ? activeHostId : undefined)}
+            initialPath={dir}
+            onSelect={(pickedDir) => {
+              setWtMenuOpen(false)
+              pickDir(pickedDir)
+            }}
+            onClose={() => setDirPickerOpen(false)}
+            returnFocus={() => browseDirBtn.current}
+          />
+        </LazyDialogSlot>
       )}
-      {wtPickerOpen && hostHelperSess && (
-        <WorktreePickerDialog
-          sessionId={hostHelperSess.id}
-          hostId={hostHelperSess.host_id}
-          initialDir={dir}
-          runningAgents={hostRunningAgents}
-          onSelect={(pickedDir) => {
-            setWtMenuOpen(false)
-            setWorktree(false)
-            setWorktreeBranch('')
-            pickDir(pickedDir)
+      {wtPickerOpen && canBrowseRemote && (hostHelperSess?.host_id ?? activeHostId) > 0 && (
+        <LazyDialogSlot
+          reset={WorktreePickerDialog.reset}
+          onError={() => {
+            setWtPickerOpen(false)
+            toast(t('app.partFailed'), true)
           }}
-          onClose={() => setWtPickerOpen(false)}
-          returnFocus={() => wtPickerBtn.current ?? wtTriggerRef.current}
-        />
+        >
+          <WorktreePickerDialog
+            sessionId={hostHelperSess?.id}
+            hostId={hostHelperSess?.host_id ?? activeHostId}
+            initialDir={dir}
+            runningAgents={hostRunningAgents}
+            onSelect={(pickedDir) => {
+              setWtMenuOpen(false)
+              setWorktree(false)
+              setWorktreeBranch('')
+              pickDir(pickedDir)
+            }}
+            onClose={() => setWtPickerOpen(false)}
+            returnFocus={() => wtPickerBtn.current ?? wtTriggerRef.current}
+          />
+        </LazyDialogSlot>
       )}
       {discardConfirmNode}
     </>

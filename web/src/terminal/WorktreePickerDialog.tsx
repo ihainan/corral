@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent }
 import { GitFork, RotateCw, TriangleAlert } from 'lucide-react'
 import { ApiError, errorText } from '../api'
 import { Dialog } from '../components/ui'
-import { t, type I18nKey } from '../i18n'
+import { getLang, hasKey, t, type I18nKey } from '../i18n'
 import { fetchHostWorktrees } from './worktreeCache'
 import {
   classifyWorktreeFailure,
@@ -17,7 +17,7 @@ import {
 } from './worktreeLogic'
 
 export interface WorktreePickerDialogProps {
-  sessionId: string
+  sessionId?: string
   hostId: number
   initialDir: string
   runningAgents: readonly RunningAgentRef[]
@@ -25,6 +25,11 @@ export interface WorktreePickerDialogProps {
   onClose: () => void
   returnFocus?: () => HTMLElement | null
   loadWorktrees?: (dir: string, opts?: { force?: boolean; signal?: AbortSignal }) => Promise<GitWorktreesResponse>
+}
+
+function trOr(key: string, zhFallback: string, enFallback: string): string {
+  if (hasKey(key)) return t(key as I18nKey)
+  return getLang().startsWith('zh') ? zhFallback : enFallback
 }
 
 interface PickerErrorState {
@@ -60,6 +65,29 @@ function rowTitle(row: WorktreeRowView): string {
 }
 
 function formatFailure(kind: WorktreeErrorKind, rawErr?: unknown): PickerErrorState {
+  const code = rawErr instanceof ApiError ? rawErr.code : undefined
+  if (code === 'interactive_auth_required' || code === 'auth_interactive_required') {
+    return {
+      kind: 'failed',
+      message: trOr(
+        'dirPicker.errInteractiveAuth',
+        '此主机需要交互式认证，请先在终端连接一次后再浏览。',
+        'Interactive authentication is required; connect to this host in a terminal first.',
+      ),
+      retryable: false,
+    }
+  }
+  if (code === 'host_key_untrusted' || code === 'host_key_unverified') {
+    return {
+      kind: 'failed',
+      message: trOr(
+        'dirPicker.errHostKeyUntrusted',
+        '此主机指纹尚未信任，请先在终端连接一次确认指纹。',
+        'Host key is not trusted yet; connect once in a terminal to verify its fingerprint.',
+      ),
+      retryable: false,
+    }
+  }
   const keyMap: Record<Exclude<WorktreeErrorKind, 'failed'>, I18nKey> = {
     nodir: 'worktree.err.nodir',
     nogit: 'worktree.err.nogit',

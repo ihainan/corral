@@ -25,6 +25,7 @@ import (
 
 	"github.com/ihainan/corral/internal/config"
 	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/store"
 )
 
 // 0. Every API route declares an access level, and the public surface is exactly what we expect.
@@ -90,6 +91,9 @@ func TestRouteTableIsExplicit(t *testing.T) {
 		"POST /api/sessions/{id}/conversation/skip-update": false,
 		"GET /api/sessions/{id}/git/worktrees":             false,
 		"POST /api/sessions/{id}/agents/restart":           false,
+		"GET /api/hosts/{id}/files":                        false,
+		"POST /api/hosts/{id}/files/mkdir":                 false,
+		"GET /api/hosts/{id}/git/worktrees":                false,
 	}
 	for _, r := range h.srv.Routes() {
 		if _, ok := signedIn[r.Method+" "+r.Pattern]; ok {
@@ -151,6 +155,9 @@ func TestCrossUserAccessIsNotFound(t *testing.T) {
 		{"GET", hostPath + "/install-herdr", nil},
 		{"POST", hostPath + "/install-herdr", nil},
 		{"GET", hostPath + "/corrald", nil},
+		{"GET", hostPath + "/files", nil},
+		{"POST", hostPath + "/files/mkdir", map[string]any{"dir": "/tmp", "name": "x"}},
+		{"GET", hostPath + "/git/worktrees?dir=/tmp", nil},
 		{"POST", hostPath + "/corrald/hint/shown", nil},
 		{"POST", hostPath + "/corrald/hint/dismiss", nil},
 		{"POST", hostPath + "/corrald/install", nil},
@@ -248,6 +255,29 @@ func TestTargetsOutsideAllowedNetworksAreRefused(t *testing.T) {
 		if r.Status != http.StatusForbidden || r.code() != "target_forbidden" {
 			t.Errorf("connect to %s: status %d %s, want 403 target_forbidden", addr, r.Status, r.Body)
 		}
+		if addr == "127.0.0.1" {
+			adminID := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+			if err := h.store.PinHostKey(context.Background(), adminID, id, &store.HostKey{
+				KeyType:     srv.HostKey.Type(),
+				KeyData:     srv.HostKey.Marshal(),
+				Fingerprint: "SHA256:netguard-test",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				method, path string
+				body         any
+			}{
+				{"GET", fmt.Sprintf("/api/hosts/%d/files", id), nil},
+				{"POST", fmt.Sprintf("/api/hosts/%d/files/mkdir", id), map[string]any{"dir": "/tmp", "name": "x"}},
+				{"GET", fmt.Sprintf("/api/hosts/%d/git/worktrees?dir=/tmp", id), nil},
+			} {
+				hr := admin.do(tc.method, tc.path, tc.body)
+				if hr.Status != http.StatusForbidden || hr.code() != "target_forbidden" {
+					t.Errorf("host endpoint %s %s to %s: status %d %s, want 403 target_forbidden", tc.method, tc.path, addr, hr.Status, hr.Body)
+				}
+			}
+		}
 	}
 
 	// An install that allows everything still never reaches denied ranges, in any spelling.
@@ -314,7 +344,8 @@ func TestDisablingUserEndsAllAccess(t *testing.T) {
 	srv := h.sshServer(t.TempDir())
 	r := a.do("POST", "/api/hosts", map[string]any{"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port, "username": "alice", "auth": "password", "password": "alice-pass"})
 	mustStatus(t, r, 201, "create host")
-	r = a.do("POST", "/api/sessions", map[string]any{"host_id": int64(r.json()["id"].(float64))})
+	hostID := int64(r.json()["id"].(float64))
+	r = a.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
 	mustStatus(t, r, 201, "open session")
 	sessID := r.json()["id"].(string)
 
@@ -352,6 +383,9 @@ func TestDisablingUserEndsAllAccess(t *testing.T) {
 		t.Fatal("terminal socket stayed open after the user was disabled")
 	}
 	mustStatus(t, a.do("GET", "/api/me", nil), http.StatusUnauthorized, "disabled user's cookie")
+	mustStatus(t, a.do("GET", fmt.Sprintf("/api/hosts/%d/files", hostID), nil), http.StatusUnauthorized, "disabled user's host files")
+	mustStatus(t, a.do("POST", fmt.Sprintf("/api/hosts/%d/files/mkdir", hostID), map[string]any{"dir": "/tmp", "name": "x"}), http.StatusUnauthorized, "disabled user's host mkdir")
+	mustStatus(t, a.do("GET", fmt.Sprintf("/api/hosts/%d/git/worktrees?dir=/tmp", hostID), nil), http.StatusUnauthorized, "disabled user's host worktrees")
 	for _, s := range h.terms.List(aliceID) {
 		if s.State == "running" {
 			t.Fatal("disabled user still has a running session")
@@ -427,7 +461,7 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 		"web/picker.go: out, err := sshx.Output(ctx, c, tmuxListCommandForSocket(sock), 512<<10)":                                                                                                                                                                                                true, // fixed script, validated tmux socket (-L name or -S /abs/path) shell-quoted
 		"web/complete.go: res, err := sshx.Exec(ctx, sess.Client(), completeCommand(cwd), completeOutMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                      true, // fixed script, the folder quoted as its only argument
 		"web/git_info.go: res, err := sshx.Exec(ctx, sess.Client(), gitCommand(pr, cwd, root, branch), gitOutMax, sshx.ExecOptions{Interactive: pr, AwaitSlot: await})":                                                                                                                          true, // fixed scripts (git state; gh pr view), read only; the pane's own folder, and for the PR a checked path and branch name, quoted as arguments
-		"web/git_worktrees.go: res, err := sshx.Exec(ctx, sess.Client(), gitWorktreesCommand(dir), gitWorktreesOutMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                         true, // fixed read-only git worktree list script; validated absolute or ~/ dir quoted as $1
+		"web/git_worktrees.go: res, err := sshx.Exec(ctx, client, gitWorktreesCommand(dir), gitWorktreesOutMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                true, // fixed read-only git worktree list script shared by session- and host-scoped worktree endpoints; validated absolute or ~/ dir quoted as $1
 		"web/agent_worktree.go: res, err = sshx.Exec(ctx, client, agentWorktreeBatchCommand(batch), agentWorktreeOutMax, sshx.ExecOptions{Interactive: false, AwaitSlot: 0})":                                                                                                                    true, // fixed read-only batch git rev-parse worktree probe; validated absolute or ~/ dirs (max 32) quoted as positional args "$@"; output capped at 64 KiB; non-interactive background priority
 		"web/git_changes.go: res, err := sshx.Exec(ctx, sess.Client(), gitChangesCommand(cwd, against, file, from, nonce), gitChangesOut, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                      true, // fixed read-only git diff/ls-files script, output cut on the host; the pane's own folder, "work" or "base" (checked), a path and a renamed one's old path each checked by cleanRepoPath (relative, no "..", no control), quoted, after "--", literal pathspecs; a hex nonce of the gateway's
 		"web/host_check.go: out, err := sshx.Exec(ectx, res.Client, installKeyCommand(nonce), 64<<10, sshx.ExecOptions{Stdin: strings.NewReader(line + \"\\n\"), Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                true, // install-key: the fixed installKeyScript (no quote nor backslash in it: the same under any login shell) run by sh on a connection signed in with the password typed once (never stored or logged), after the form was validated as save validates it and the host key decided as a connection decides it; its one argument a hex nonce of the gateway's, quoted; the key line, from the user's own credential re-marshalled by ssh.MarshalAuthorizedKey with its comment cut to [A-Za-z0-9@._:+=-], only on stdin; it makes ~/.ssh (700) and authorized_keys (600) where missing, appends only a key not there, refuses links and what is not a file; output cut at 64 KiB, read only for its nonce's line; rate-limited per user and audited (host.install_key) without the password

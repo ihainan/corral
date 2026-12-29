@@ -35,6 +35,7 @@ import {
   PinOff,
   Plus,
   RefreshCw,
+  RotateCcw,
   RotateCw,
   ScrollText,
   Search,
@@ -68,7 +69,8 @@ import { AgentIcon } from './terminal/agentIcons'
 import { askNewAgent } from './terminal/newAgent'
 import { buildTerminalNewAgentAsk, NEW_AGENT_KEY } from './terminal/newAgentPolicy'
 import { openSettingsModal } from './pages/settingsModal'
-import { OPEN_PICKER, readFront, readTabs, readWorkspace } from './pages/agentTabs'
+import { getClosedTabsCount, OPEN_PICKER, readFront, readTabs, readWorkspace } from './pages/agentTabs'
+import { applyPrefsPatchWithUndo } from './terminal/SchemePicker'
 import { flattenWorkspaceTabs } from './terminal/agentTabPolicy'
 import { toggleConvoSidebar } from './terminal/Conversation'
 import { getPrefs, setPrefs, usePrefs } from './prefs'
@@ -1017,6 +1019,19 @@ function Palette({
         run: () => openNewAgent(),
       })
 
+      if (isAgentsPage && wide700 && getClosedTabsCount() > 0) {
+        pushCmd({
+          key: 'c reopen-closed-tab',
+          icon: <RotateCcw size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('tabs.reopenClosed'),
+          sub: catTab,
+          shortcut: mac ? '⌘⇧T' : 'Ctrl+Shift+T',
+          keywords: 'reopen closed tab undo restore 恢复 重新打开 关闭 标签',
+          contextBoost: 1,
+          run: () => dispatchPaletteAction({ type: 'reopen-closed-tab' }),
+        })
+      }
+
       if (isAgentsPage) {
         pushCmd({
           key: 'c quick-switch',
@@ -1137,7 +1152,7 @@ function Palette({
         badge: prefs.theme === 'light' ? 'current' : undefined,
         keywords: 'theme light appearance 主题 浅色 外观',
         contextBoost: 2,
-        run: () => setPrefs({ theme: 'light' }),
+        run: () => applyPrefsPatchWithUndo({ theme: 'light' }, t('theme.switchedToast', { name: t('settings.themeLight') }), toast),
       })
       pushCmd({
         key: 'c theme-dark',
@@ -1147,7 +1162,7 @@ function Palette({
         badge: prefs.theme === 'dark' ? 'current' : undefined,
         keywords: 'theme dark appearance 主题 深色 暗色 外观',
         contextBoost: 2,
-        run: () => setPrefs({ theme: 'dark' }),
+        run: () => applyPrefsPatchWithUndo({ theme: 'dark' }, t('theme.switchedToast', { name: t('settings.themeDark') }), toast),
       })
       pushCmd({
         key: 'c theme-system',
@@ -1157,7 +1172,7 @@ function Palette({
         badge: prefs.theme === 'system' ? 'current' : undefined,
         keywords: 'theme system auto appearance 主题 跟随系统 自动 外观',
         contextBoost: 2,
-        run: () => setPrefs({ theme: 'system' }),
+        run: () => applyPrefsPatchWithUndo({ theme: 'system' }, t('theme.switchedToast', { name: t('settings.themeSystem') }), toast),
       })
       pushCmd({
         key: 'c lang',

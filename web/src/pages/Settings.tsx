@@ -137,7 +137,7 @@ import {
   type WebhookDraftMap,
   type WebhookFormState,
 } from './webhookSettingsLogic'
-import { CurrentScheme, SchemeDialog, useCurrentSchemeName } from '../terminal/SchemePicker'
+import { applyPrefsPatchWithUndo, CurrentScheme, SchemeDialog, useCurrentSchemeName } from '../terminal/SchemePicker'
 import { TwoStepSetting } from './TwoStep'
 import { ssoErrorText } from './Auth'
 import { CustomKeysSection } from './CustomKeys'
@@ -2664,7 +2664,10 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                   labelledBy={themeId}
                   value={prefs.theme}
                   options={[['system', t('settings.themeSystem')], ['light', t('settings.themeLight')], ['dark', t('settings.themeDark')]]}
-                  onChange={(v) => setPrefs({ theme: v })}
+                  onChange={(v) => {
+                    const name = t(v === 'light' ? 'settings.themeLight' : v === 'dark' ? 'settings.themeDark' : 'settings.themeSystem')
+                    applyPrefsPatchWithUndo({ theme: v }, t('theme.switchedToast', { name }), toast)
+                  }}
                 />
               </Setting>
               <Setting label={t('settings.language')} hint={t('settings.themeHint')} icon={<Languages {...ROW_ICON} />} id={langId} itemId="language">

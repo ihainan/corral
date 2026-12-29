@@ -13,6 +13,7 @@ import { FileTypeIcon } from './fileIcons'
 import { formatSize } from './fileSize'
 import { formatCodeSelectionQuote, resolvePreviewSelectionQuote, type PreviewSelectionQuote } from './textQuote'
 import type { LineSpan } from './paths'
+export { isDockImagePath, isHtmlPath, isRasterImagePath, isSvgPath } from './filePreviewMeta'
 
 // A text file of the host looked at in the page (GET …/files/text: its
 // words as JSON, up to a megabyte — a longer one's beginning, said so, with

@@ -6724,6 +6724,57 @@ const zh = {
   'auth.tagline': '面向多智能体并行开发的远程工作台',
   'admin.audit.hostObserver': '主机状态巡检',
   'wb.filterLabel': '筛选',
+  // Composer context footer & per-turn changed files
+  'convo.copiedPath': '已复制路径',
+  'convo.copyCwdTitle': '复制当前工作目录路径',
+  'convo.branchLabel': '当前分支：{branch}',
+  'turnEdits.summary': '本轮修改了 {n} 个文件',
+  'turnEdits.summaryOne': '本轮修改了 1 个文件',
+  'turnEdits.openDiff': '查看改动',
+  'turnEdits.expand': '展开本轮改动文件列表',
+  'turnEdits.collapse': '收起本轮改动文件列表',
+  // Floating running subagents pill
+  'subwait.runningCount': '{n} 运行中',
+  'subwait.runningBadge': '+ {n} 运行中',
+  'subwait.runningRegion': '运行中的子智能体',
+  'subwait.runningToggle': '展开或收起运行中的子智能体列表',
+  'subwait.openSplit': '分屏查看',
+  'subwait.statusWorking': '运行中',
+  // Worker split auto-close banner
+  'workerSplit.region': '子智能体分屏自动收起提示',
+  'workerSplit.runningHint': '子智能体 · 完成后 2 分钟自动收起分屏',
+  'workerSplit.countdownHint': '子智能体已完成 · {time} 后自动收起分屏',
+  'workerSplit.keepOpen': '保持打开',
+  'workerSplit.closeNow': '立即收起',
+  // Quota display mode & multi-provider status bar
+  'quota.modeUsed': '已用',
+  'quota.modeRemaining': '剩余',
+  'quota.modeToggleLabel': '切换额度显示方式（已用或剩余）',
+  'quota.maxAccountNote': '多账户时展示当前占比最高的窗口',
+  'quota.moreProviders': '+{n}',
+  'quota.moreProvidersLabel': '还有 {n} 个订阅额度',
+  'quota.usedPct': '已用 {n}%',
+  'quota.remainingPct': '剩 {n}%',
+  // Scheme / Theme switched undo toasts
+  'scheme.switchedToast': '已切换终端配色为「{name}」',
+  'theme.switchedToast': '已切换界面主题为「{name}」',
+  // Closed tab reopen
+  'tabs.reopenClosed': '重新打开已关闭的标签页',
+  'tabs.reopenClosedEmpty': '没有可重新打开的标签页',
+  // Floating desktop dictation capsule
+  'speech.listening': '正在聆听',
+  // File Explorer, Dir Picker & Dock Image Preview
+  'files.untitledFolder': '新建文件夹',
+  'files.collapseAll': '全部折叠',
+  'files.filterOrPathPlaceholder': '筛选文件名，或输入 / 开头路径跳转…',
+  'files.goPath': '前往路径',
+  'files.dragCrossHostErr': '不能跨主机拖拽移动文件或文件夹。',
+  'files.hostAuthRequired': '这台主机需要先完成登录认证后才能浏览文件。',
+  'files.hostKeyUntrusted': '这台主机的主机指纹尚未确认，请先连接主机并核对指纹。',
+  'preview.fit': '适应窗口',
+  'preview.actualSize': '原始大小（100%）',
+  'preview.fullscreen': '全屏查看',
+  'preview.backToFiles': '返回文件列表',
 }
 
 type Key = keyof typeof zh
@@ -13451,6 +13502,57 @@ const en: Record<Key, string> = {
   'auth.tagline': 'Remote workbench for parallel coding agents',
   'admin.audit.hostObserver': 'Host observer check',
   'wb.filterLabel': 'Filter',
+  // Composer context footer & per-turn changed files
+  'convo.copiedPath': 'Path copied',
+  'convo.copyCwdTitle': 'Copy working directory path',
+  'convo.branchLabel': 'Current branch: {branch}',
+  'turnEdits.summary': '{n} files changed this turn',
+  'turnEdits.summaryOne': '1 file changed this turn',
+  'turnEdits.openDiff': 'View diff',
+  'turnEdits.expand': 'Expand files changed this turn',
+  'turnEdits.collapse': 'Collapse files changed this turn',
+  // Floating running subagents pill
+  'subwait.runningCount': '{n} running',
+  'subwait.runningBadge': '+ {n} running',
+  'subwait.runningRegion': 'Running subagents',
+  'subwait.runningToggle': 'Expand or collapse running subagents',
+  'subwait.openSplit': 'Open in split',
+  'subwait.statusWorking': 'Working',
+  // Worker split auto-close banner
+  'workerSplit.region': 'Subagent split auto-close banner',
+  'workerSplit.runningHint': 'Subagent · Auto-closes split 2 min after completion',
+  'workerSplit.countdownHint': 'Subagent finished · Closing split in {time}',
+  'workerSplit.keepOpen': 'Keep open',
+  'workerSplit.closeNow': 'Close split now',
+  // Quota display mode & multi-provider status bar
+  'quota.modeUsed': 'Used',
+  'quota.modeRemaining': 'Remaining',
+  'quota.modeToggleLabel': 'Toggle quota display mode (used or remaining)',
+  'quota.maxAccountNote': 'When multiple accounts exist, shows the highest-usage window',
+  'quota.moreProviders': '+{n}',
+  'quota.moreProvidersLabel': '{n} more quota providers',
+  'quota.usedPct': '{n}% used',
+  'quota.remainingPct': '{n}% left',
+  // Scheme / Theme switched undo toasts
+  'scheme.switchedToast': 'Terminal scheme switched to "{name}"',
+  'theme.switchedToast': 'Interface theme switched to "{name}"',
+  // Closed tab reopen
+  'tabs.reopenClosed': 'Reopen closed tab',
+  'tabs.reopenClosedEmpty': 'No recently closed tabs to reopen',
+  // Floating desktop dictation capsule
+  'speech.listening': 'Listening',
+  // File Explorer, Dir Picker & Dock Image Preview
+  'files.untitledFolder': 'Untitled folder',
+  'files.collapseAll': 'Collapse all',
+  'files.filterOrPathPlaceholder': 'Filter files or enter /path to jump...',
+  'files.goPath': 'Go to path',
+  'files.dragCrossHostErr': 'Cannot drag and move files across different hosts.',
+  'files.hostAuthRequired': 'Sign in to this host before browsing files.',
+  'files.hostKeyUntrusted': 'Host key is not trusted yet. Connect once to verify its fingerprint.',
+  'preview.fit': 'Fit to view',
+  'preview.actualSize': 'Actual size (100%)',
+  'preview.fullscreen': 'Fullscreen',
+  'preview.backToFiles': 'Back to files',
 }
 
 const tables: Record<Lang, Partial<Record<Key, string>>> = { 'zh-CN': zh, en }

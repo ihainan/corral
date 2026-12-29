@@ -248,9 +248,10 @@ export function peekCachedWorktrees(hostId: number, dir: string): GitWorktreesRe
 
 // fetchHostWorktrees returns a fresh cached worktree list for (hostId, dir) if
 // available, coalesces concurrent callers, and queries GET
-// /api/sessions/{id}/git/worktrees?dir=... only on cache miss (or force refresh).
+// /api/sessions/{id}/git/worktrees?dir=... (or /api/hosts/{hostId}/git/worktrees?dir=...
+// when no active session exists yet) only on cache miss (or force refresh).
 export async function fetchHostWorktrees(
-  sessionId: string,
+  sessionId: string | undefined,
   hostId: number,
   dir: string,
   opts?: { force?: boolean; signal?: AbortSignal },
@@ -263,9 +264,12 @@ export async function fetchHostWorktrees(
     const inflight = listInFlight.get(k)
     if (inflight) return inflight
   }
+  const url = sessionId
+    ? `/api/sessions/${sessionId}/git/worktrees?dir=${encodeURIComponent(norm)}`
+    : `/api/hosts/${hostId}/git/worktrees?dir=${encodeURIComponent(norm)}`
   const p = api<GitWorktreesResponse>(
     'GET',
-    `/api/sessions/${sessionId}/git/worktrees?dir=${encodeURIComponent(norm)}`,
+    url,
     undefined,
     { timeoutMs: 20_000, signal: opts?.signal },
   ).then((res) => {

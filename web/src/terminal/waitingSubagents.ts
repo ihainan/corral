@@ -20,15 +20,26 @@ export interface WaitingChildCandidate {
   lost?: boolean
   lineageSource?: string
   waitKind?: string
+  role?: string
+  detail?: string
   alertTargets?: string[]
   onPick: () => void
 }
+
+export type WaitingSubagentItem = WaitingChildCandidate
 
 // selectWaitingConfirmedChildren returns only live child panes whose parent-child
 // relationship is confirmed by Corral's herdr lineage tracker and whose live
 // status is currently 'blocked' (waiting for the user).
 export function selectWaitingConfirmedChildren<T extends WaitingChildCandidate>(children: readonly T[]): T[] {
   return children.filter((c) => !c.lost && c.status === 'blocked' && isConfirmedLineageSource(c.lineageSource))
+}
+
+// selectRunningConfirmedChildren applies the exact same confirmed parent-child
+// lineage filter as selectWaitingConfirmedChildren, selecting live child panes
+// whose status is currently 'working'.
+export function selectRunningConfirmedChildren<T extends WaitingChildCandidate>(children: readonly T[]): T[] {
+  return children.filter((c) => !c.lost && c.status === 'working' && isConfirmedLineageSource(c.lineageSource))
 }
 
 // collectWaitingAlertTargets gathers all (sessionId\0paneId) alert target keys

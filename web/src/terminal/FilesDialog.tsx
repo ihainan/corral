@@ -1,25 +1,57 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { useEffectOnChange, useWhenGone } from '../shown'
-import { ArrowUp, Check, ChevronRight, Clock, Copy, Download, Eye, FileQuestion, Folder, FolderPlus, House, Image as ImageIcon, LocateFixed, MoreHorizontal, Pencil, PencilLine, RotateCw, Search, SquareTerminal, Trash2, Upload, X } from 'lucide-react'
+import { ArrowUp, Check, ChevronRight, ChevronsDownUp, Clock, Copy, Download, Eye, EyeOff, FileQuestion, Folder, FolderOpen, FolderPlus, House, Image as ImageIcon, LocateFixed, MoreHorizontal, Pencil, PencilLine, Pin, PinOff, RotateCw, Search, SquareTerminal, Trash2, Upload, X } from 'lucide-react'
 import { FileTypeIcon } from './fileIcons'
 import { api, ApiError, errorText, postFile, type FileEntry, type FileListing } from '../api'
 import { registerReloadBlocker } from '../leaveGuard'
-import { getLang, t } from '../i18n'
+import { getLang, hasKey, t } from '../i18n'
 import { Confirm, Dialog, Field, LoadError, Menu, MenuLayer, copyText, isCoarse, useToast, type MenuItem } from '../components/ui'
 import { local } from '../storage'
-import { PictureDialog, useDownload } from './picture'
-import { IMAGE_EXT, previewable, TextPreview } from './textPreview'
+import { PictureDialog } from './picture'
+import { useDownload } from './pictureMeta'
+import { IMAGE_EXT, suggestUntitledFolderName } from './filePreviewMeta'
+import { hasCorralFileDrag, writeCorralFileDrag } from './fileDragPayload'
+import { previewable, TextPreview } from './textPreview'
 import { formatSize } from './fileSize'
 
 export { formatSize }
 
 export type InsertTarget = 'terminal' | 'composer'
+export type GitFileStatus = 'M' | 'A' | 'D' | 'R' | '?' | 'U'
+
+export interface InlineMkdirDraft {
+  parentDir: string
+  name: string
+  busy: boolean
+  error: string
+  opSeq: number
+}
+
+export interface DockPinControl {
+  pinned: boolean
+  disabled: boolean
+  title: string
+  onToggle: () => void
+}
+
+function trOr(key: string, zhFallback: string, enFallback: string, params?: Record<string, string | number>): string {
+  if (hasKey(key)) return t(key as Parameters<typeof t>[0], params as never)
+  let out = getLang().startsWith('zh') ? zhFallback : enFallback
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      out = out.replaceAll(`{${k}}`, String(v))
+    }
+  }
+  return out
+}
 
 type Props = {
   sessionId: string
+  hostId?: number
   start: string | null // where the panel was last time on this page
   reveal?: string // a file to show: its folder opened, it marked (over start)
   insertTarget?: InsertTarget // where onInsert places the path (terminal vs message composer)
+  gitStatusByPath?: ReadonlyMap<string, GitFileStatus>
   onPath: (p: string) => void
   onInsert: (path: string) => void // puts a path into the terminal (or the composer)
   onQuoteSelection?: (formattedQuote: string) => void
@@ -42,6 +74,12 @@ export type FlatRow =
       setSize: number
     }
   | {
+      kind: 'mkdir'
+      key: string
+      dir: string
+      depth: number
+    }
+  | {
       kind: 'note'
       key: string
       depth: number
@@ -54,8 +92,31 @@ export type FlatRow =
 const HIDDEN_KEY = 'corral.files.hidden'
 const FILTER_DEBOUNCE_MS = 150
 const VIRTUAL_OVERSCAN = 8
-const NOTE_ROW_H_FINE = 36
-const NOTE_ROW_H_COARSE = 44
+
+export function computeFilesEntryRowHeight(coarse: boolean, fineDesktop: boolean, containerWidth: number): number {
+  if (coarse) return 56
+  if (fineDesktop) return 28
+  return containerWidth > 0 && containerWidth <= 520 ? 52 : 44
+}
+
+export function computeFilesNoteRowHeight(coarse: boolean, fineDesktop: boolean): number {
+  if (coarse) return 44
+  return fineDesktop ? 28 : 36
+}
+
+export function computeFilesMkdirRowHeight(coarse: boolean, hasError: boolean): number {
+  if (coarse) return hasError ? 68 : 48
+  return hasError ? 52 : 32
+}
+
+export function formatMkdirError(e: unknown): string {
+  if (e instanceof ApiError) {
+    if (e.code === 'bad_name' || e.code === 'bad_request') return t('files.badName')
+    if (e.code === 'file_exists') return trOr('files.mkdirExists', '同名文件或文件夹已存在', 'A file or folder with this name already exists')
+    if (e.code === 'permission_denied') return trOr('files.mkdirDenied', '没有权限在此目录创建文件夹', 'Permission denied to create folder here')
+  }
+  return errorText(e)
+}
 
 const join = (dir: string, name: string) => (dir === '/' ? '/' + name : dir + '/' + name)
 
@@ -130,6 +191,28 @@ function useCoarsePointer(): boolean {
   return coarse
 }
 
+function useFineDesktopPointer(coarse: boolean): boolean {
+  const [fine, setFine] = useState(() =>
+    !coarse &&
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: fine)').matches,
+  )
+  useEffect(() => {
+    if (coarse) {
+      setFine(false)
+      return
+    }
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(pointer: fine)')
+    const on = () => setFine(mq.matches && !coarse)
+    on()
+    mq.addEventListener('change', on)
+    return () => mq.removeEventListener('change', on)
+  }, [coarse])
+  return fine && !coarse
+}
+
 // Browse and change files on the session's host, over the terminal's own
 // SSH connection. As a dialog; or in the chat page's dock (FilesBrowser).
 export function FilesDialog(props: Props) {
@@ -137,23 +220,41 @@ export function FilesDialog(props: Props) {
 }
 
 // The same in the dock's Files tab: no dialog round it, no close of its own;
-// a text file looked at is shown in the tab (onFile), a picture as here.
+// a text file looked at is shown in the tab (onFile), a picture as here or via onImage.
 // pane: the conversation's — its folder is the "terminal's" asked for (null:
 // none known, and none asked: never the focused pane's — review, 11-15); go:
 // a new ask of the page (start or reveal), gone to here, not by a new browser
 // (an upload going stays); active: its tab and page shown (a question of an
 // upload waits for it: not over another page).
 export function FilesBrowser(
-  props: Omit<Props, 'onClose'> & { onFile: (path: string, size?: number) => void; pane: string | null; go: number; active: boolean; onUploadingChange?: (count: number) => void },
+  props: Omit<Props, 'onClose'> & {
+    onFile: (path: string, size?: number) => void
+    onImage?: (path: string, size?: number, group?: string[]) => void
+    pinControl?: DockPinControl
+    onRefresh?: () => void
+    pane: string | null
+    go: number
+    active: boolean
+    onUploadingChange?: (count: number) => void
+  },
 ) {
-  return <FilesPanel {...props} insertTarget={props.insertTarget ?? 'composer'} onClose={() => {}} docked={{ onFile: props.onFile }} />
+  return (
+    <FilesPanel
+      {...props}
+      insertTarget={props.insertTarget ?? 'composer'}
+      onClose={() => {}}
+      docked={{ onFile: props.onFile, onImage: props.onImage, pinControl: props.pinControl, onRefresh: props.onRefresh }}
+    />
+  )
 }
 
 function FilesPanel({
   sessionId,
+  hostId,
   start,
   reveal,
   insertTarget = 'terminal',
+  gitStatusByPath,
   onPath,
   onInsert,
   onQuoteSelection,
@@ -163,9 +264,21 @@ function FilesPanel({
   go = 0,
   active = true,
   onUploadingChange,
-}: Props & { docked?: { onFile: (path: string, size?: number) => void }; pane?: string | null; go?: number; active?: boolean; onUploadingChange?: (count: number) => void }) {
+}: Props & {
+  docked?: {
+    onFile: (path: string, size?: number) => void
+    onImage?: (path: string, size?: number, group?: string[]) => void
+    pinControl?: DockPinControl
+    onRefresh?: () => void
+  }
+  pane?: string | null
+  go?: number
+  active?: boolean
+  onUploadingChange?: (count: number) => void
+}) {
   const toast = useToast()
   const coarse = useCoarsePointer()
+  const fineDesktop = useFineDesktopPointer(coarse)
   const base = `/api/sessions/${sessionId}/files`
   const [path, setPath] = useState<string | null>(null)
   const [listing, setListing] = useState<FileListing | null>(null)
@@ -208,11 +321,27 @@ function FilesPanel({
   const [viewing, setViewing] = useState<{ path: string; dir: string } | null>(null) // a picture of the folder looked at
   const [reading, setReading] = useState<{ path: string; size?: number } | null>(null) // a text file of it read
   const [rowMenu, setRowMenu] = useState<RowMenuState | null>(null)
+  const [mkdirDraft, setMkdirDraft] = useState<InlineMkdirDraft | null>(null)
+  const mkdirSeqRef = useRef(0)
   // (A file looked at: a picture as one, anything else as text — the host says if it is.)
   const look = (dir: string, e: FileEntry) => {
     const full = join(dir, e.name)
-    if (IMAGE_EXT.test(full)) setViewing({ path: full, dir })
-    else if (docked) docked.onFile(full, e.size)
+    if (IMAGE_EXT.test(full)) {
+      if (docked?.onImage) {
+        const dirEntries =
+          dir === path
+            ? entries
+            : opened[dir]?.entries
+              ? shownKids(opened[dir].entries!)
+              : []
+        const group = dirEntries
+          .filter((item) => item.type === 'file' && IMAGE_EXT.test(item.name))
+          .map((item) => join(dir, item.name))
+        docked.onImage(full, e.size, group.length > 1 ? group : undefined)
+      } else {
+        setViewing({ path: full, dir })
+      }
+    } else if (docked) docked.onFile(full, e.size)
     else setReading({ path: full, size: e.size })
   }
   const [question, setQuestion] = useState<React.ReactNode>(null) // the upload queue's, apart from the dialogs above
@@ -310,6 +439,7 @@ function FilesPanel({
         setOpened({})
         openedRef.current = {}
         kidSeq.current = {}
+        setMkdirDraft(null)
         setActiveKey(null)
         parkedFocusKeyRef.current = null
         setScrollTop(0)
@@ -340,7 +470,17 @@ function FilesPanel({
       }
     }
   }
-  const reload = () => isCurrentDirReady(path, loading, error) && load(path!)
+  const reload = () => {
+    if (!isCurrentDirReady(path, loading, error)) return
+    docked?.onRefresh?.()
+    void load(path!)
+  }
+  const collapseAllFolders = () => {
+    if (Object.keys(openedRef.current).length === 0) return
+    openedRef.current = {}
+    setOpened({})
+    setMkdirDraft((cur) => (cur && cur.parentDir !== pathRef.current ? null : cur))
+  }
   const backToPrevious = () => {
     failedAt.current = null
     want.current = path
@@ -479,18 +619,22 @@ function FilesPanel({
     return count
   }, [listing])
 
-  const filterable = !!listing && (listing.entries.length > FILTER_FROM || filterInput.trim() !== '' || needle !== '')
+  const filterable = !!listing && (Boolean(docked) || listing.entries.length > FILTER_FROM || filterInput.trim() !== '' || needle !== '')
 
   const shownKids = useCallback(
     (list: FileEntry[]) => sortEntries(list.filter((e) => hidden || !e.name.startsWith('.')), byTime),
     [hidden, byTime],
   )
 
-  // Flatten root listing + any expanded tree branches into one array for virtualisation.
+  // Flatten root listing + any expanded tree branches + optional inline mkdir row
+  // into one array for virtualisation.
   const flatRows = useMemo<FlatRow[]>(() => {
     if (!path || !listing) return []
     const out: FlatRow[] = []
     const appendLevel = (dir: string, list: FileEntry[], depth: number, parentKey: string | null) => {
+      if (mkdirDraft && mkdirDraft.parentDir === dir) {
+        out.push({ kind: 'mkdir', key: `${dir}/:mkdir`, dir, depth })
+      }
       const n = list.length
       for (let i = 0; i < n; i++) {
         const e = list[i]
@@ -504,9 +648,9 @@ function FilesPanel({
           out.push({ kind: 'note', key: full + '/:error', depth: depth + 1, dir: full, noteKind: 'error', text: kid.error })
         } else if (!kid.entries) {
           out.push({ kind: 'note', key: full + '/:loading', depth: depth + 1, dir: full, noteKind: 'loading' })
-        } else if (inside.length === 0 && !hidden && kid.entries.length > 0) {
+        } else if (inside.length === 0 && !hidden && kid.entries.length > 0 && !(mkdirDraft && mkdirDraft.parentDir === full)) {
           out.push({ kind: 'note', key: full + '/:hidden', depth: depth + 1, dir: full, noteKind: 'hidden', count: kid.entries.length })
-        } else if (inside.length === 0) {
+        } else if (inside.length === 0 && !(mkdirDraft && mkdirDraft.parentDir === full)) {
           out.push({ kind: 'note', key: full + '/:empty', depth: depth + 1, dir: full, noteKind: 'empty' })
         }
         if (kid.truncated && kid.entries) {
@@ -516,7 +660,7 @@ function FilesPanel({
     }
     appendLevel(path, entries, 0, null)
     return out
-  }, [path, listing, entries, opened, shownKids, hidden])
+  }, [path, listing, entries, opened, shownKids, hidden, mkdirDraft])
 
   // Observe list container dimensions for virtual window & narrow-container row height.
   useLayoutEffect(() => {
@@ -534,16 +678,18 @@ function FilesPanel({
     return () => ro.disconnect()
   }, [listing !== null, !!error])
 
-  const entryRowH = coarse ? 56 : listSize.w > 0 && listSize.w <= 520 ? 52 : 44
-  const noteRowH = coarse ? NOTE_ROW_H_COARSE : NOTE_ROW_H_FINE
+  const entryRowH = computeFilesEntryRowHeight(coarse, fineDesktop, listSize.w)
+  const noteRowH = computeFilesNoteRowHeight(coarse, fineDesktop)
+  const mkdirRowH = computeFilesMkdirRowHeight(coarse, Boolean(mkdirDraft?.error))
   const { offsets, totalHeight } = useMemo(() => {
     const arr = new Array<number>(flatRows.length + 1)
     arr[0] = 0
     for (let i = 0; i < flatRows.length; i++) {
-      arr[i + 1] = arr[i] + (flatRows[i].kind === 'entry' ? entryRowH : noteRowH)
+      const row = flatRows[i]
+      arr[i + 1] = arr[i] + (row.kind === 'entry' ? entryRowH : row.kind === 'mkdir' ? mkdirRowH : noteRowH)
     }
     return { offsets: arr, totalHeight: arr[flatRows.length] }
-  }, [flatRows, entryRowH, noteRowH])
+  }, [flatRows, entryRowH, noteRowH, mkdirRowH])
 
   // Reset scrollTop when filter narrows list shorter than current scrollTop.
   useEffect(() => {
@@ -642,7 +788,7 @@ function FilesPanel({
         return
       }
     }
-    const overlayBusy = !!rowMenu || !!dialog || !!question || !!viewing || !!reading || editing !== null
+    const overlayBusy = !!rowMenu || !!dialog || !!question || !!viewing || !!reading || editing !== null || mkdirDraft !== null
     if (overlayBusy || error || retryingFromError) return
     const activeEl = document.activeElement
     const parked = parkedFocusKeyRef.current
@@ -685,7 +831,7 @@ function FilesPanel({
       }
       listRef.current.focus({ preventScroll: true })
     }
-  }, [startIdx, endIdx, activeKey, tabStopIdx, listingN, loading, listing, error, retryingFromError, firstEntryIdx, flatRows, rowMenu, dialog, question, viewing, reading, editing])
+  }, [startIdx, endIdx, activeKey, tabStopIdx, listingN, loading, listing, error, retryingFromError, firstEntryIdx, flatRows, rowMenu, dialog, question, viewing, reading, editing, mkdirDraft])
 
   // (A deep path: its end — where one is, and the pencil to edit it — in sight.)
   useLayoutEffect(() => {
@@ -796,14 +942,50 @@ function FilesPanel({
   const nameDialog = (title: string, initial: string, action: string, submit: (name: string) => Promise<void>) =>
     showDialog((close) => <NameDialog title={title} initial={initial} action={action} onSubmit={submit} onClose={close} />)
 
-  const mkdir = () => {
-    const dir = pathRef.current
-    if (!isCurrentDirReady(dir, loadingRef.current, errorRef.current) || dir === null) return
-    nameDialog(t('files.newFolder'), '', t('files.create'), async (name) => {
-      await api('POST', base + '/mkdir', { dir, name })
-      refresh(dir)
-    })
+  const startMkdir = (targetDir?: string) => {
+    const dir = targetDir ?? pathRef.current
+    if (!isCurrentDirReady(pathRef.current, loadingRef.current, errorRef.current) || !dir) return
+    const existingEntries =
+      dir === pathRef.current
+        ? listing?.entries ?? []
+        : openedRef.current[dir]?.entries ?? []
+    const suggested = suggestUntitledFolderName(existingEntries.map((x) => x.name))
+    if (dir !== pathRef.current && !openedRef.current[dir]) {
+      setOpened((o) => ({ ...o, [dir]: { loading: true } }))
+      openedRef.current = { ...openedRef.current, [dir]: { loading: true } }
+      void fetchKid(dir)
+    }
+    const opSeq = ++mkdirSeqRef.current
+    setMkdirDraft({ parentDir: dir, name: suggested, busy: false, error: '', opSeq })
+    if (dir === pathRef.current && listRef.current) {
+      listRef.current.scrollTop = 0
+      setScrollTop(0)
+    }
   }
+
+  const submitInlineMkdir = async () => {
+    const cur = mkdirDraft
+    if (!cur || cur.busy) return
+    const name = cur.name
+    if (!name.trim() || name === '.' || name === '..' || name.includes('/')) {
+      setMkdirDraft((d) => (d && d.opSeq === cur.opSeq ? { ...d, error: t('files.badName') } : d))
+      return
+    }
+    const { parentDir, opSeq } = cur
+    setMkdirDraft((d) => (d && d.opSeq === opSeq ? { ...d, busy: true, error: '' } : d))
+    try {
+      await api('POST', base + '/mkdir', { dir: parentDir, name })
+      if (!alive.current) return
+      setMkdirDraft((d) => (d && d.opSeq === opSeq ? null : d))
+      setActiveKey(join(parentDir, name))
+      refresh(parentDir)
+    } catch (err) {
+      if (!alive.current) return
+      setMkdirDraft((d) => (d && d.opSeq === opSeq ? { ...d, busy: false, error: formatMkdirError(err) } : d))
+    }
+  }
+
+  const mkdir = () => startMkdir(pathRef.current ?? undefined)
   // (dir: the folder it is in — the one listed, or one opened under it.)
   const rename = (dir: string, e: FileEntry) => {
     if (!isCurrentDirReady(pathRef.current, loadingRef.current, errorRef.current)) return
@@ -852,6 +1034,7 @@ function FilesPanel({
           if (await copyText(full)) toast(t('common.copied'))
         },
       },
+      { label: t('files.newFolder'), icon: <FolderPlus size={16} />, disabled: !ready, onSelect: () => startMkdir(e.type === 'dir' ? full : dir) },
       { label: t('files.rename'), icon: <Pencil size={16} />, separator: true, disabled: !ready, onSelect: () => rename(dir, e) },
       { label: t('common.delete'), icon: <Trash2 size={16} />, danger: true, disabled: !ready, onSelect: () => remove(dir, e) },
     ].filter(Boolean) as MenuItem[]
@@ -1046,6 +1229,7 @@ function FilesPanel({
   const dragHandlers = {
     onDragOver: (e: React.DragEvent) => {
       e.stopPropagation()
+      if (hasCorralFileDrag(e.dataTransfer)) return
       if (!e.dataTransfer.types.includes('Files')) return
       e.preventDefault()
       if (canUpload) {
@@ -1062,6 +1246,7 @@ function FilesPanel({
     onDrop: (e: React.DragEvent) => {
       e.stopPropagation()
       setDragOver(false)
+      if (hasCorralFileDrag(e.dataTransfer)) return
       const files = [...e.dataTransfer.files]
       if (files.length === 0) return
       e.preventDefault()
@@ -1088,6 +1273,22 @@ function FilesPanel({
   const closePanel = () => leave(onClose)
 
   const renderFlatRow = (row: FlatRow, idx: number) => {
+    if (row.kind === 'mkdir') {
+      if (!mkdirDraft) return null
+      return (
+        <InlineMkdirRow
+          key={`${row.key}:${mkdirDraft.opSeq}`}
+          draft={mkdirDraft}
+          depth={row.depth}
+          rowHeight={mkdirRowH}
+          onChange={(nextName) =>
+            setMkdirDraft((d) => (d && d.opSeq === mkdirDraft.opSeq ? { ...d, name: nextName, error: '' } : d))
+          }
+          onSubmit={() => void submitInlineMkdir()}
+          onCancel={() => setMkdirDraft(null)}
+        />
+      )
+    }
     if (row.kind === 'note') {
       let body: React.ReactNode
       if (row.noteKind === 'error') {
@@ -1123,6 +1324,17 @@ function FilesPanel({
     const isActive = idx === activeIdx
     const isTabStop = idx === tabStopIdx
     const menuOpenHere = !!rowMenu && join(rowMenu.dir, rowMenu.entry.name) === row.key
+    const gitStatus = gitStatusByPath?.get(row.key)
+    const onDragStart = !coarse
+      ? (ev: ReactDragEvent<HTMLButtonElement>) => {
+          writeCorralFileDrag(ev.dataTransfer, {
+            sessionId,
+            hostId,
+            fullPath: row.key,
+            isDir: e.type === 'dir',
+          })
+        }
+      : undefined
     return (
       <li
         key={row.key}
@@ -1142,6 +1354,10 @@ function FilesPanel({
           where={row.depth > 0 ? rel(row.dir) : undefined}
           expanded={e.type === 'dir' ? !!kid : undefined}
           coarse={coarse}
+          docked={Boolean(docked)}
+          gitStatus={gitStatus}
+          draggable={!coarse}
+          onDragStart={onDragStart}
           tabIndex={isTabStop ? 0 : -1}
           onFocus={() => {
             parkedFocusKeyRef.current = null
@@ -1166,7 +1382,7 @@ function FilesPanel({
             openRowMenu(row.dir, e, ev.currentTarget, ev.currentTarget)
           }}
         >
-          <MoreHorizontal size={18} />
+          <MoreHorizontal size={16} />
         </button>
       </li>
     )
@@ -1190,108 +1406,250 @@ function FilesPanel({
         </div>
       )}
 
-      {editing !== null ? (
-        <form className="files-path-edit" onSubmit={submitPath}>
-          <input
-            className="input"
-            value={editing}
-            autoFocus
-            spellCheck={false}
-            autoCapitalize="off"
-            autoCorrect="off"
-            aria-label={t('files.path')}
-            onChange={(e) => setEditing(e.target.value)}
-          />
-          <button className="btn btn-primary" type="submit">{t('files.go')}</button>
-          <button className="btn" type="button" onClick={() => setEditing(null)}>{t('common.cancel')}</button>
-        </form>
-      ) : (
-        <nav className="files-crumbs" aria-label={t('files.path')} ref={crumbsRef}>
-          <button className="crumb" onClick={() => void load('/')} disabled={path === null}>/</button>
-          {crumbs.map((c, i) => {
-            const p = '/' + crumbs.slice(0, i + 1).join('/')
-            const last = i === crumbs.length - 1
-            return (
-              <span key={p} className="crumb-wrap">
-                {i > 0 && <span className="crumb-sep" aria-hidden="true">/</span>}
-                <button className="crumb" aria-current={last ? 'location' : undefined} onClick={() => (last ? setEditing(p) : void load(p))} title={last ? t('files.editPath') : p}>
-                  {c}
+      {docked ? (
+        <div className="files-dock-bar">
+          {editing !== null ? (
+            <form className="files-path-edit is-docked" onSubmit={submitPath}>
+              <input
+                className="input"
+                value={editing}
+                autoFocus
+                spellCheck={false}
+                autoCapitalize="off"
+                autoCorrect="off"
+                aria-label={t('files.path')}
+                onChange={(e) => setEditing(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setEditing(null)
+                  }
+                }}
+              />
+              <button className="btn btn-primary" type="submit">{t('files.go')}</button>
+              <button className="btn" type="button" onClick={() => setEditing(null)}>{t('common.cancel')}</button>
+            </form>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="icon-btn files-dock-act"
+                onClick={() => path !== null && void load(parent(path))}
+                disabled={path === null || path === '/' || loading}
+                aria-label={t('files.up')}
+                title={t('files.up')}
+              >
+                <ArrowUp size={14} aria-hidden="true" />
+              </button>
+              <nav className="files-crumbs is-docked" aria-label={t('files.path')} ref={crumbsRef}>
+                <button type="button" className="crumb" onClick={() => void load('/')} disabled={path === null}>/</button>
+                {crumbs.map((c, i) => {
+                  const p = '/' + crumbs.slice(0, i + 1).join('/')
+                  const last = i === crumbs.length - 1
+                  return (
+                    <span key={p} className="crumb-wrap">
+                      {i > 0 && <span className="crumb-sep" aria-hidden="true">/</span>}
+                      <button
+                        type="button"
+                        className="crumb"
+                        aria-current={last ? 'location' : undefined}
+                        onClick={() => (last ? setEditing(p) : void load(p))}
+                        title={last ? t('files.editPath') : p}
+                      >
+                        {c}
+                      </button>
+                    </span>
+                  )
+                })}
+              </nav>
+              <div className="files-dock-tools">
+                {docked.pinControl && (
+                  <button
+                    type="button"
+                    className={'icon-btn files-dock-act' + (docked.pinControl.pinned ? ' is-on' : '')}
+                    aria-pressed={docked.pinControl.pinned}
+                    disabled={docked.pinControl.disabled}
+                    onClick={docked.pinControl.onToggle}
+                    aria-label={docked.pinControl.title}
+                    title={docked.pinControl.title}
+                  >
+                    {docked.pinControl.pinned ? <PinOff size={14} aria-hidden="true" /> : <Pin size={14} aria-hidden="true" />}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="icon-btn files-dock-act"
+                  onClick={mkdir}
+                  disabled={!dirReady}
+                  aria-label={t('files.newFolder')}
+                  title={t('files.newFolder')}
+                >
+                  <FolderPlus size={14} aria-hidden="true" />
                 </button>
-              </span>
-            )
-          })}
-          <button className="icon-btn crumb-edit" onClick={() => setEditing(path ?? '/')} aria-label={t('files.editPath')} title={t('files.editPath')}>
-            <Pencil size={14} />
-          </button>
-        </nav>
+                <button
+                  type="button"
+                  className="icon-btn files-dock-act"
+                  onClick={() => fileInput.current?.click()}
+                  disabled={!canUpload}
+                  aria-label={t('files.upload')}
+                  title={t('files.upload')}
+                >
+                  <Upload size={14} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn files-dock-act"
+                  onClick={collapseAllFolders}
+                  disabled={Object.keys(opened).length === 0}
+                  aria-label={trOr('files.collapseAll', '全部收起', 'Collapse all')}
+                  title={trOr('files.collapseAll', '全部收起', 'Collapse all')}
+                >
+                  <ChevronsDownUp size={14} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn files-dock-act"
+                  onClick={reload}
+                  disabled={!dirReady}
+                  aria-label={t('files.refresh')}
+                  title={t('files.refresh')}
+                >
+                  <RotateCw size={14} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className={'icon-btn files-dock-act' + (hidden ? ' is-on' : '')}
+                  aria-pressed={hidden}
+                  onClick={toggleHidden}
+                  aria-label={t('files.showHidden')}
+                  title={t('files.showHidden')}
+                >
+                  {hidden ? <Eye size={14} aria-hidden="true" /> : <EyeOff size={14} aria-hidden="true" />}
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      ) : (
+        <>
+          {editing !== null ? (
+            <form className="files-path-edit" onSubmit={submitPath}>
+              <input
+                className="input"
+                value={editing}
+                autoFocus
+                spellCheck={false}
+                autoCapitalize="off"
+                autoCorrect="off"
+                aria-label={t('files.path')}
+                onChange={(e) => setEditing(e.target.value)}
+              />
+              <button className="btn btn-primary" type="submit">{t('files.go')}</button>
+              <button className="btn" type="button" onClick={() => setEditing(null)}>{t('common.cancel')}</button>
+            </form>
+          ) : (
+            <nav className="files-crumbs" aria-label={t('files.path')} ref={crumbsRef}>
+              <button className="crumb" onClick={() => void load('/')} disabled={path === null}>/</button>
+              {crumbs.map((c, i) => {
+                const p = '/' + crumbs.slice(0, i + 1).join('/')
+                const last = i === crumbs.length - 1
+                return (
+                  <span key={p} className="crumb-wrap">
+                    {i > 0 && <span className="crumb-sep" aria-hidden="true">/</span>}
+                    <button className="crumb" aria-current={last ? 'location' : undefined} onClick={() => (last ? setEditing(p) : void load(p))} title={last ? t('files.editPath') : p}>
+                      {c}
+                    </button>
+                  </span>
+                )
+              })}
+              <button className="icon-btn crumb-edit" onClick={() => setEditing(path ?? '/')} aria-label={t('files.editPath')} title={t('files.editPath')}>
+                <Pencil size={14} />
+              </button>
+            </nav>
+          )}
+
+          <div className="files-tools">
+            <button className="icon-btn" onClick={() => path !== null && void load(parent(path))} disabled={path === null || path === '/' || loading} aria-label={t('files.up')} title={t('files.up')}>
+              <ArrowUp size={18} />
+            </button>
+            <button className="icon-btn" onClick={() => void load('')} aria-label={t('files.home')} title={t('files.home')}>
+              <House size={18} />
+            </button>
+            {/* (A phone's width: the less used ones go in the "⋯" menu, with words — ux1101 T35.) */}
+            <button
+              className="icon-btn files-tool-extra"
+              onClick={async () => {
+                await goTerminalFolder(false)
+              }}
+              aria-label={t('files.cwd')}
+              title={t('files.cwd')}
+            >
+              <LocateFixed size={18} />
+            </button>
+            <button className="icon-btn files-tool-extra" onClick={reload} disabled={!dirReady} aria-label={t('files.refresh')} title={t('files.refresh')}>
+              <RotateCw size={18} />
+            </button>
+            <div className="spacer" />
+            {/* (One icon, on or off by its pressed state: ux1101 T36.) */}
+            <button className="icon-btn files-tool-extra" aria-pressed={hidden} onClick={toggleHidden} aria-label={t('files.showHidden')} title={t('files.showHidden')}>
+              {hidden ? <Eye size={18} /> : <EyeOff size={18} />}
+            </button>
+            <button className="icon-btn files-tool-extra" onClick={mkdir} disabled={!dirReady} aria-label={t('files.newFolder')} title={t('files.newFolder')}>
+              <FolderPlus size={18} />
+            </button>
+            <Menu
+              label={t('common.more')}
+              items={() => [
+                { label: t('files.cwd'), icon: <LocateFixed size={16} />, onSelect: () => void goTerminalFolder(false) },
+                { label: t('files.refresh'), icon: <RotateCw size={16} />, disabled: !dirReady, onSelect: reload },
+                { label: t('files.showHidden'), icon: hidden ? <Check size={16} /> : <span className="menu-icon-space" />, checked: hidden, onSelect: toggleHidden },
+                { label: t('files.newFolder'), icon: <FolderPlus size={16} />, disabled: !dirReady, onSelect: mkdir },
+              ]}
+              button={(open, toggle) => (
+                <button className="icon-btn files-tools-more" aria-expanded={open} aria-haspopup="menu" onClick={toggle} aria-label={t('common.more')} title={t('common.more')}>
+                  <MoreHorizontal size={18} />
+                </button>
+              )}
+            />
+            <button className="btn files-upload" onClick={() => fileInput.current?.click()} disabled={!canUpload}>
+              <Upload size={16} />
+              <span className="files-upload-label">{t('files.upload')}</span>
+            </button>
+          </div>
+        </>
       )}
 
-      <div className="files-tools">
-        <button className="icon-btn" onClick={() => path !== null && void load(parent(path))} disabled={path === null || path === '/' || loading} aria-label={t('files.up')} title={t('files.up')}>
-          <ArrowUp size={18} />
-        </button>
-        <button className="icon-btn" onClick={() => void load('')} aria-label={t('files.home')} title={t('files.home')}>
-          <House size={18} />
-        </button>
-        {/* (A phone's width: the less used ones go in the "⋯" menu, with words — ux1101 T35.) */}
-        <button
-          className="icon-btn files-tool-extra"
-          onClick={async () => {
-            await goTerminalFolder(false)
-          }}
-          aria-label={t('files.cwd')}
-          title={t('files.cwd')}
-        >
-          <LocateFixed size={18} />
-        </button>
-        <button className="icon-btn files-tool-extra" onClick={reload} disabled={!dirReady} aria-label={t('files.refresh')} title={t('files.refresh')}>
-          <RotateCw size={18} />
-        </button>
-        <div className="spacer" />
-        {/* (One icon, on or off by its pressed state: ux1101 T36.) */}
-        <button className="icon-btn files-tool-extra" aria-pressed={hidden} onClick={toggleHidden} aria-label={t('files.showHidden')} title={t('files.showHidden')}>
-          <Eye size={18} />
-        </button>
-        <button className="icon-btn files-tool-extra" onClick={mkdir} disabled={!dirReady} aria-label={t('files.newFolder')} title={t('files.newFolder')}>
-          <FolderPlus size={18} />
-        </button>
-        <Menu
-          label={t('common.more')}
-          items={() => [
-            { label: t('files.cwd'), icon: <LocateFixed size={16} />, onSelect: () => void goTerminalFolder(false) },
-            { label: t('files.refresh'), icon: <RotateCw size={16} />, disabled: !dirReady, onSelect: reload },
-            { label: t('files.showHidden'), icon: hidden ? <Check size={16} /> : <span className="menu-icon-space" />, checked: hidden, onSelect: toggleHidden },
-            { label: t('files.newFolder'), icon: <FolderPlus size={16} />, disabled: !dirReady, onSelect: mkdir },
-          ]}
-          button={(open, toggle) => (
-            <button className="icon-btn files-tools-more" aria-expanded={open} aria-haspopup="menu" onClick={toggle} aria-label={t('common.more')} title={t('common.more')}>
-              <MoreHorizontal size={18} />
-            </button>
-          )}
-        />
-        <button className="btn files-upload" onClick={() => fileInput.current?.click()} disabled={!canUpload}>
-          <Upload size={16} />
-          <span className="files-upload-label">{t('files.upload')}</span>
-        </button>
-      </div>
-
       {filterable && !error && !(retryingFromError && loading) && (
-        <div className="files-filter">
+        <div className={'files-filter' + (docked ? ' is-docked' : '')}>
           <label className="files-filter-box">
-            <Search size={15} aria-hidden="true" />
+            <Search size={docked ? 13 : 15} aria-hidden="true" />
             <input type="search" value={filterInput} onChange={(e) => setFilterInput(e.target.value)} placeholder={t('files.filter')} aria-label={t('files.filter')} />
+            {docked && filterInput && (
+              <button
+                type="button"
+                className="files-filter-clear"
+                onClick={clearFilter}
+                aria-label={t('common.clearSearch')}
+                title={t('common.clearSearch')}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            )}
           </label>
           <button
             type="button"
-            className="btn btn-ghost files-order"
+            className={'btn btn-ghost files-order' + (docked ? ' is-docked' : '')}
             aria-pressed={byTime}
             onClick={() => {
               setByTime(!byTime)
               local.set(ORDER_KEY, byTime ? '0' : '1')
             }}
+            aria-label={t('files.byTime')}
             title={t('files.byTime')}
           >
-            <Clock size={15} /> {t('files.byTimeShort')}
+            <Clock size={docked ? 13 : 15} aria-hidden="true" />
+            {!docked && <> {t('files.byTimeShort')}</>}
           </button>
         </div>
       )}
@@ -1388,7 +1746,7 @@ function FilesPanel({
               {flatRows.slice(startIdx, endIdx).map((row, i) => renderFlatRow(row, startIdx + i))}
               {bottomPad > 0 && <li aria-hidden="true" role="presentation" className="files-vspacer" style={{ height: bottomPad }} />}
             </ul>
-            {entries.length === 0 && (
+            {entries.length === 0 && !(mkdirDraft && mkdirDraft.parentDir === path) && (
               <p className="hint files-note">
                 {needle ? (
                   <>
@@ -1457,6 +1815,111 @@ function DockFrame({ children }: { title: string; onClose: () => void; wide?: bo
   return <div className="files-dialog files-docked">{children}</div>
 }
 
+function gitStatusClass(st: GitFileStatus): string {
+  switch (st) {
+    case 'M':
+      return 'is-M'
+    case 'A':
+      return 'is-A'
+    case '?':
+      return 'is-Q'
+    case 'D':
+      return 'is-D'
+    case 'U':
+      return 'is-U'
+    case 'R':
+      return 'is-R'
+  }
+}
+
+function InlineMkdirRow({
+  draft,
+  depth,
+  rowHeight,
+  onChange,
+  onSubmit,
+  onCancel,
+}: {
+  draft: InlineMkdirDraft
+  depth: number
+  rowHeight: number
+  onChange: (name: string) => void
+  onSubmit: () => void
+  onCancel: () => void
+}) {
+  const inputRef = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    const el = inputRef.current
+    if (!el) return
+    el.focus()
+    el.select()
+  }, [draft.opSeq])
+
+  return (
+    <li
+      role="presentation"
+      className={'files-row files-mkdir-row' + (draft.error ? ' has-error' : '')}
+      style={{ '--depth': depth, height: rowHeight } as CSSProperties}
+    >
+      <div className="files-mkdir-main">
+        <span className="files-twisty-slot" aria-hidden="true" />
+        <span className="files-icon dir" aria-hidden="true">
+          <FolderPlus size={15} strokeWidth={1.85} />
+        </span>
+        <input
+          ref={inputRef}
+          type="text"
+          className="files-mkdir-input"
+          value={draft.name}
+          disabled={draft.busy}
+          spellCheck={false}
+          autoCapitalize="off"
+          autoCorrect="off"
+          aria-label={t('files.newFolder')}
+          aria-invalid={Boolean(draft.error) || undefined}
+          onChange={(e) => onChange(e.target.value)}
+          onKeyDown={(e) => {
+            e.stopPropagation()
+            if (e.nativeEvent.isComposing) return
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              onSubmit()
+            } else if (e.key === 'Escape') {
+              e.preventDefault()
+              onCancel()
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="icon-btn files-mkdir-act"
+          disabled={draft.busy || !draft.name.trim()}
+          aria-label={t('files.create')}
+          title={t('files.create')}
+          onClick={onSubmit}
+        >
+          <Check size={14} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="icon-btn files-mkdir-act"
+          disabled={draft.busy}
+          aria-label={t('common.cancel')}
+          title={t('common.cancel')}
+          onClick={onCancel}
+        >
+          <X size={14} aria-hidden="true" />
+        </button>
+      </div>
+      {draft.error && (
+        <div className="files-mkdir-err" role="alert">
+          {draft.error}
+        </div>
+      )}
+    </li>
+  )
+}
+
 // A folder expands in place on desktop (double-click enters), and enters
 // directly on touch (with a separate 44px twisty button to expand inline).
 // A previewable file opens on click; any other file opens its action menu.
@@ -1465,6 +1928,10 @@ function EntryRowControls({
   where,
   expanded,
   coarse,
+  docked,
+  gitStatus,
+  draggable,
+  onDragStart,
   tabIndex,
   onFocus,
   onToggleExpand,
@@ -1477,6 +1944,10 @@ function EntryRowControls({
   where?: string
   expanded?: boolean
   coarse: boolean
+  docked: boolean
+  gitStatus?: GitFileStatus
+  draggable?: boolean
+  onDragStart?: (ev: ReactDragEvent<HTMLButtonElement>) => void
   tabIndex: number
   onFocus: () => void
   onToggleExpand: () => void
@@ -1485,8 +1956,19 @@ function EntryRowControls({
   onMenu: (anchorEl: HTMLElement, triggerEl: HTMLElement) => void
   menuOpen: boolean
 }) {
-  // (Of its kind, by its name, as VS Code draws it; one of no known kind — a link to nothing — as before.)
-  const icon = e.type === 'dir' || e.type === 'file' ? <FileTypeIcon name={e.name} dir={e.type === 'dir'} /> : <FileQuestion size={18} />
+  // Folders use semantic ochre/amber Lucide icons; files keep Corral's Material icons.
+  const icon =
+    e.type === 'dir' ? (
+      expanded ? (
+        <FolderOpen size={15} strokeWidth={1.85} />
+      ) : (
+        <Folder size={15} strokeWidth={1.85} />
+      )
+    ) : e.type === 'file' ? (
+      <FileTypeIcon name={e.name} size={15} />
+    ) : (
+      <FileQuestion size={16} />
+    )
   const body = (
     <>
       <span className="files-lead" aria-hidden="true">
@@ -1497,10 +1979,17 @@ function EntryRowControls({
         {where && <span className="sr-only">{t('files.inFolder', { dir: where })}</span>}
         {e.link && <span className="files-link" aria-label={t('files.link')} title={t('files.link')}>↗</span>}
       </span>
-      <span className="files-meta">
-        {e.type === 'file' && <span className="tnum">{formatSize(e.size)}</span>}
-        <span className="tnum">{formatTime(e.mtime)}</span>
-      </span>
+      {gitStatus && (
+        <span className={'files-git-st ' + gitStatusClass(gitStatus)} aria-label={`git ${gitStatus}`}>
+          {gitStatus}
+        </span>
+      )}
+      {!docked && (
+        <span className="files-meta">
+          {e.type === 'file' && <span className="tnum">{formatSize(e.size)}</span>}
+          <span className="tnum">{formatTime(e.mtime)}</span>
+        </span>
+      )}
     </>
   )
   const twisty =
@@ -1518,7 +2007,7 @@ function EntryRowControls({
         }}
       >
         <span className={'files-twisty' + (expanded ? ' is-open' : '')} aria-hidden="true">
-          <ChevronRight size={14} />
+          <ChevronRight size={13} />
         </span>
       </button>
     ) : (
@@ -1534,6 +2023,8 @@ function EntryRowControls({
           className="files-entry"
           tabIndex={tabIndex}
           aria-expanded={expanded}
+          draggable={draggable}
+          onDragStart={onDragStart}
           onFocus={onFocus}
           onClick={() => (coarse ? onEnter() : onToggleExpand())}
           onDoubleClick={coarse ? undefined : onEnter}
@@ -1547,7 +2038,15 @@ function EntryRowControls({
     return (
       <>
         {twisty}
-        <button type="button" className="files-entry" tabIndex={tabIndex} onFocus={onFocus} onClick={onLook}>
+        <button
+          type="button"
+          className="files-entry"
+          tabIndex={tabIndex}
+          draggable={draggable}
+          onDragStart={onDragStart}
+          onFocus={onFocus}
+          onClick={onLook}
+        >
           {body}
         </button>
       </>
@@ -1562,6 +2061,8 @@ function EntryRowControls({
         tabIndex={tabIndex}
         aria-expanded={menuOpen}
         aria-haspopup="menu"
+        draggable={draggable}
+        onDragStart={onDragStart}
         onFocus={onFocus}
         onClick={(ev) => onMenu(ev.currentTarget, ev.currentTarget)}
       >

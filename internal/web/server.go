@@ -122,6 +122,7 @@ type Server struct {
 	recentTestCaps           recentTestCapsCache // short-lived verified capability results from POST /api/hosts/test (B19)
 	opening                  openSlots           // opens connecting or asking a host, per user
 	files                    *sftpPool           // shared SFTP channels of the file panel
+	hostSFTPs                hostSFTPLimiter     // per-host concurrency cap for host-scoped SFTP ops
 	rec                      *recState           // recordings being made, and their pruning
 	notifier                 *notify.Notifier    // nil disables push
 	doneSettleDelay          time.Duration       // quiet settle delay before sending turn-done notifications (0 uses default 5s)
@@ -630,6 +631,9 @@ func (s *Server) registerRoutes() {
 	s.handle("PUT /api/forwards/{id}", SignedIn, s.apiUpdateForward)
 	s.handle("DELETE /api/forwards/{id}", SignedIn, s.apiDeleteForward)
 	s.handle("GET /api/hosts/{id}/ports", SignedIn, s.apiHostPorts)
+	s.handle("GET /api/hosts/{id}/files", SignedIn, s.apiHostFilesList)
+	s.handle("POST /api/hosts/{id}/files/mkdir", SignedIn, s.apiHostFilesMkdir)
+	s.handle("GET /api/hosts/{id}/git/worktrees", SignedIn, s.apiHostGitWorktrees)
 	s.handle("GET /api/hosts/{id}/ask-hook", SignedIn, s.apiAskHook)
 	s.handle("POST /api/hosts/{id}/ask-hook", SignedIn, s.apiSetAskHook)
 	s.handle("GET /api/hosts/{id}/devin-hook", SignedIn, s.apiGetDevinHook)

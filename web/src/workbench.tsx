@@ -290,7 +290,7 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
 // The status bar: on its left what the page in front is at (its connection,
 // branch, permission mode — the page gives it), on its right how many agents
 // wait for the person and work, across every session.
-export function StatusBar({ children }: { children?: ReactNode }) {
+export function StatusBar({ children, right }: { children?: ReactNode; right?: ReactNode }) {
   const counts = useWaitingCount(false)
   const parts: string[] = []
   if (counts.n) parts.push(t('wb.waitingN', { n: counts.n }))
@@ -375,6 +375,7 @@ export function StatusBar({ children }: { children?: ReactNode }) {
     <footer className="wb-status" aria-label={t('wb.status')}>
       <div className="wb-status-left" ref={leftRef}>{children}</div>
       <span className="wb-status-gap" />
+      {right && <div className="wb-status-right">{right}</div>}
       {parts.length > 0 && (
         <button
           type="button"

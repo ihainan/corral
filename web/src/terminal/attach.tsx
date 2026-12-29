@@ -3,7 +3,7 @@ import { File as FileIcon, FileText, Image as ImageIcon, RotateCw, X } from 'luc
 import { t } from '../i18n'
 import { attachedIn, keepAttached, keepAttachedBatch, pastesIn, type Attached } from './drafts'
 import { Dialog, DialogHead } from '../components/ui'
-import { lookAt, useObjectURL } from './picture'
+import { lookAt, useObjectURL } from './pictureMeta'
 import { ATTACH_FILE_LABEL_RE } from './rewindFiles'
 
 // Files put up from a composer: a label in the draft (sent as the path),

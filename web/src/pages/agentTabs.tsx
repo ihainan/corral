@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
-import { ArrowLeftRight, ArrowUpDown, BookmarkCheck, ChevronDown, Columns2, ExternalLink, Link2, ListPlus, Rows2, X } from 'lucide-react'
+import { ArrowLeftRight, ArrowUpDown, BookmarkCheck, ChevronDown, Columns2, ExternalLink, Link2, ListPlus, RotateCcw, Rows2, X } from 'lucide-react'
 import { t, type I18nKey } from '../i18n'
 import { local, session, userStorageKey } from '../storage'
 import { AgentIcon } from '../terminal/agentIcons'
@@ -163,6 +163,14 @@ export const dispatchOpenPicker = (detail?: OpenPickerDetail) => {
   }
 }
 
+// Track the count of recently closed tabs in the active AgentsChat workspace so
+// Command Palette can expose or hide the "Reopen closed tab" command accurately.
+let closedTabsCount = 0
+export const getClosedTabsCount = (): number => closedTabsCount
+export const setClosedTabsCount = (n: number): void => {
+  closedTabsCount = Math.max(0, Math.trunc(n))
+}
+
 // How a pick from a list opens: in the preview tab (none said), a new pinned tab, pinned in place, or beside it.
 export type PickHow = 'tab' | 'split' | 'pin'
 // From a click: ⌘ or Ctrl a new tab, ⌥ or Alt beside it (as Claude Code's desktop app and Slack).
@@ -205,6 +213,8 @@ export function AgentTabBar(p: {
   onPin: (tab: AgentTab) => void
   onClose: (tab: AgentTab) => void
   onCloseMany: (list: AgentTab[]) => void
+  onReopenClosed?: () => void
+  canReopenClosed?: boolean
   onMove: (id: string, to: number) => void
   onSplitRight?: (tab: AgentTab) => void
   onSplitDown?: (tab: AgentTab) => void
@@ -344,6 +354,16 @@ export function AgentTabBar(p: {
       { label: t('agentTabs.close'), icon: <X size={16} />, separator: true, onSelect: () => p.onClose(v.tab) },
       { label: t('agentTabs.closeOthers', { n: others.length }), icon: <span className="menu-icon-space" />, disabled: !others.length, onSelect: () => p.onCloseMany(others) },
       { label: t('agentTabs.closeRight', { n: right.length }), icon: <span className="menu-icon-space" />, disabled: !right.length, onSelect: () => p.onCloseMany(right) },
+      ...(p.onReopenClosed
+        ? [
+            {
+              label: t('tabs.reopenClosed'),
+              icon: <RotateCcw size={16} />,
+              disabled: !p.canReopenClosed,
+              onSelect: () => p.onReopenClosed?.(),
+            },
+          ]
+        : []),
       ...separatedExtra,
     ]
   }

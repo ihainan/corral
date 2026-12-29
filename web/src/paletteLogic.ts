@@ -534,6 +534,7 @@ export function sortPaletteCommands<T extends PaletteCommandSortable>(
 export type PaletteAction =
   | { type: 'close-tab'; tabId?: string; targetKey?: string }
   | { type: 'close-other-tabs'; tabId?: string; targetKey?: string }
+  | { type: 'reopen-closed-tab' }
   | { type: 'pin-tab'; tabId?: string; targetKey?: string }
   | { type: 'unpin-tab'; tabId?: string; targetKey?: string }
   | { type: 'step-tab'; dir: -1 | 1 }
