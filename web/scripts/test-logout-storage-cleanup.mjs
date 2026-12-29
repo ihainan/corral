@@ -260,14 +260,36 @@ assert.equal(ss.getItem('corral.u.101.agentWinId'), null, 'R1 P1-2: unauthentica
 assert.equal(ss.getItem('corral.u.101.agentWindow'), null, 'R1 P1-2: unauthenticated clearUserStorage(null) purges sibling draft tabs in sessionStorage')
 assert.equal(ss.getItem('corral.settingsY'), '300', 'device-level session pref preserved')
 
+// 3c. R2 P1-2: Window B sitting on /login (curUid === null) receives AUTH_EVENT after Window A
+//     signed in as User 42: clearTabUserSessionStorage() purges ONLY Window B's tab-local
+//     sessionStorage while leaving User 42's shared localStorage (prefs.last, agentWindows) intact!
+ls.setItem('corral.prefs.last', '42')
+ls.setItem('corral.u.42.agentWindows', JSON.stringify({ v: 1, order: [{ id: 'w-42', lastFocusedAt: 1, updatedAt: 1 }] }))
+ss.setItem('corral.u.101.agentWindow', JSON.stringify({ v: 1, user: 101, winId: 'w-stale' }))
+ss.setItem('corral.drafts', JSON.stringify({ uid: 101, drafts: {} }))
+ss.setItem('corral.settingsY', '310')
+storageMod.clearTabUserSessionStorage()
+assert.equal(ss.getItem('corral.u.101.agentWindow'), null, 'R2 P1-2: clearTabUserSessionStorage purges stale user sessionStorage')
+assert.equal(ss.getItem('corral.drafts'), null, 'R2 P1-2: clearTabUserSessionStorage purges tab drafts')
+assert.equal(ss.getItem('corral.settingsY'), '310', 'R2 P1-2: device-level session pref preserved')
+assert.equal(ls.getItem('corral.prefs.last'), '42', 'R2 P1-2: shared localStorage prefs.last MUST NOT be touched')
+assert.ok(ls.getItem('corral.u.42.agentWindows'), 'R2 P1-2: newly signed-in user 42 shared localStorage MUST NOT be wiped')
+ls.removeItem('corral.prefs.last')
+ls.removeItem('corral.u.42.agentWindows')
+
 // 4. Wiring checks across app.tsx, Admin.tsx, connection.ts, and sw.js.
 const appSrc = readSrc('../src/app.tsx')
 assert.ok(appSrc.includes('clearUserStorage(prevUid)'), 'app.tsx clears user storage on sign-out and 401 unauthorized')
 assert.ok(appSrc.includes('clearUserStorage(prevId)'), 'app.tsx clears previous user storage on account transition')
 assert.ok(appSrc.includes('clearUserStorage(null)'), 'app.tsx clears stale user storage when bootstrap returns no user')
 assert.ok(
-  appSrc.includes('releaseAgentWindowOwnership()') && appSrc.includes('clearUserStorage(curUid)'),
-  'R1 P1-2: app.tsx AUTH_EVENT cross-window sign-out releases ownership and purges sibling sessionStorage before reload',
+  appSrc.includes('releaseAgentWindowOwnership()') && appSrc.includes('clearTabUserSessionStorage()'),
+  'R2 P1-2: app.tsx AUTH_EVENT handler releases ownership and purges ONLY tab-local sessionStorage before reload',
+)
+assert.equal(
+  appSrc.includes('clearUserStorage(curUid)'),
+  false,
+  'R2 P1-2: app.tsx AUTH_EVENT handler must NOT call clearUserStorage(curUid) which wipes newly signed-in user localStorage when curUid is null',
 )
 assert.ok(appSrc.includes('setStorageUser(b.user.id)'), 'app.tsx sets storage user scope on bootstrap')
 assert.ok(appSrc.includes('await storageCleared'), 'app.tsx awaits SW cache deletion before SSO logout redirect')

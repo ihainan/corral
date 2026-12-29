@@ -880,7 +880,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     syncMigratedUrl: boolean
     initialUrlPinned: boolean
     initialDraftForms: Record<string, PersistedDraftTabForm>
-    forDuplicate: boolean
   } | null>(null)
   if (!init.current) {
     const winBoot = getCurrentAgentWindow<AgentTab>(user)
@@ -892,7 +891,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const urlPick = readPick(null, exitedAgentsOn)
     const initialUrlPinned = suppressLastPick && !!urlPick
     const initialDraftForms = saved?.draftTabs ?? winBoot?.draftTabs ?? {}
-    const forDuplicate = winBoot?.bootMode === 'duplicate'
     let initialPick: Pick | null = null
     let pendingMigratedUrl: Pick | null = null
     let syncMigratedUrl = false
@@ -932,7 +930,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       syncMigratedUrl,
       initialUrlPinned,
       initialDraftForms,
-      forDuplicate,
     }
   }
   const [workspace, setWorkspace] = useState<AgentWorkspaceState<AgentTab>>(init.current.workspace)
@@ -964,10 +961,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   const draftMapRef = useRef(
     new Map<string, { snap: DraftTabSnapshot; ask?: NewAgentAsk; originSessionId?: string; originDir?: string }>(
-      Object.entries(init.current.initialDraftForms).map(([k, form]) => [
-        k,
-        { snap: draftFormToSnapshot(form, { forDuplicate: init.current!.forDuplicate }) },
-      ]),
+      Object.entries(init.current.initialDraftForms).map(([k, form]) => [k, { snap: draftFormToSnapshot(form) }]),
     ),
   )
   const collectDraftTabForms = (ws: AgentWorkspaceState<AgentTab>): Record<string, PersistedDraftTabForm> => {

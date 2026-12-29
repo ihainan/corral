@@ -49,6 +49,7 @@ export interface PersistedDraftTabForm {
   newSessionName?: string
   userPickedSession?: boolean
   discoveredShellTarget?: PendingDiscoveredShellSnapshot | null
+  inSessionTargetIds?: string[]
   cwd?: string
   dir?: string
   program?: DraftAgentKind
@@ -217,6 +218,10 @@ export function sanitizeDraftTabForm(raw: unknown, opts?: { forDuplicate?: boole
   if (typeof s.userPickedSession === 'boolean') out.userPickedSession = s.userPickedSession
   const shellTarget = sanitizeShellTarget(s.discoveredShellTarget)
   if (shellTarget) out.discoveredShellTarget = shellTarget
+  if (Array.isArray(s.inSessionTargetIds)) {
+    const ids = s.inSessionTargetIds.filter((x): x is string => typeof x === 'string' && x.length > 0)
+    if (ids.length) out.inSessionTargetIds = ids
+  }
   const cwd = pickStr(s.cwd, s.dir)
   if (cwd) out.cwd = cwd
   const prog = pickStr(s.program, s.kind)
@@ -276,6 +281,7 @@ export function draftFormToSnapshot(form: PersistedDraftTabForm, opts?: { forDup
     newSessionName: s.newSessionName,
     userPickedSession: s.userPickedSession,
     discoveredShellTarget: s.discoveredShellTarget ?? null,
+    inSessionTargetIds: s.inSessionTargetIds,
     dir: s.cwd,
     kind: s.program,
     modelChoice: s.model,

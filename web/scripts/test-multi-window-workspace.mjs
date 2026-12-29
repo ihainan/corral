@@ -285,6 +285,7 @@ const makeWs = (tabs, focusedGroupId = 'g1') => ({
       sessionId: 'sess-3',
       newSessionName: 'work-new',
       userPickedSession: true,
+      inSessionTargetIds: ['sess-tmux-1'],
       program: 'agy',
       model: 'opus',
       customModel: 'custom-opus',
@@ -340,6 +341,13 @@ const makeWs = (tabs, focusedGroupId = 'g1') => ({
   assert.equal(reloadedSnap.tabMode, 'resume')
   assert.equal(reloadedSnap.newSessionName, 'work-new')
   assert.equal(reloadedSnap.userPickedSession, true)
+  assert.deepEqual(reloadedSnap.inSessionTargetIds, ['sess-tmux-1'], 'R2 P1-3: F5 reload must preserve inSessionTargetIds')
+  // Round-trip via snapshotToDraftForm -> draftFormToSnapshot also preserves inSessionTargetIds.
+  assert.deepEqual(
+    winMod.draftFormToSnapshot(winMod.snapshotToDraftForm(reloadedSnap)).inSessionTargetIds,
+    ['sess-tmux-1'],
+    'R2 P1-3: snapshotToDraftForm preserves inSessionTargetIds',
+  )
   assert.equal(reloadedSnap.customModel, 'custom-opus')
   assert.equal(reloadedSnap.label, 'My Draft')
   assert.equal(reloadedSnap.historyHostScope, 'all')
@@ -447,6 +455,30 @@ const makeWs = (tabs, focusedGroupId = 'g1') => ({
   assert.equal(clonedDraft.pendingReqKey, undefined, 'Duplicate Tab must NEVER copy pendingReqKey')
   assert.equal(clonedDraft.pendingReqSig, undefined, 'Duplicate Tab must NEVER copy pendingReqSig')
   assert.equal(clonedDraft.launchRecovery, null, 'Duplicate Tab must NEVER copy launchRecovery')
+
+  // R2 P1-1: After Duplicate Tab boots (stripping inherited intent), a BRAND-NEW launch
+  // started inside the duplicated window must survive remount (readCurrentWindowWorkspace -> draftFormToSnapshot)!
+  winMod.writeCurrentWindowDraftTabs(UID, dup.workspace, {
+    'draft:d2': {
+      ...dup.draftTabs['draft:d2'],
+      activeIntentId: 'new-dup-intent-2',
+      pendingReqKey: 'new-dup-req-2',
+      launchRecovery: {
+        lockResend: true,
+        canAutoRetry: false,
+        showReconcilingBanner: true,
+        bannerKey: 'newAgent.intentChecking',
+      },
+    },
+  })
+  const remountRead = winMod.readCurrentWindowWorkspace(UID)
+  assert.ok(remountRead)
+  const remountSnap = winMod.draftFormToSnapshot(remountRead.draftTabs['draft:d2'])
+  assert.equal(remountSnap.activeIntentId, 'new-dup-intent-2', 'R2 P1-1: new launch intent in duplicated window survives AgentsChat remount')
+  assert.equal(remountSnap.pendingReqKey, 'new-dup-req-2', 'R2 P1-1: new pendingReqKey in duplicated window survives AgentsChat remount')
+  assert.equal(remountSnap.launchRecovery?.lockResend, true, 'R2 P1-1: new launchRecovery in duplicated window survives AgentsChat remount')
+  const agentsChatSrcCheck = readSrc('../src/pages/AgentsChat.tsx')
+  assert.equal(agentsChatSrcCheck.includes('forDuplicate'), false, 'R2 P1-1: AgentsChat must not re-apply forDuplicate on every mount')
 
   winMod.releaseAgentWindowOwnership()
   console.log('PASS 3: Case 3 (Browser Duplicate Tab forks winId & strips in-flight launch locks)')

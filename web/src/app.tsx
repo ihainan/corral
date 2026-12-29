@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useLayoutEffect, use
 import { forgetConversations } from './terminal/conversation'
 import { appBadge, applyHostAgentsDeltaPush, applySessionStatePush, forgetSessions, knownSession, setExitedAgentsEnabled, setPageLocationTitle, setRouteLocationTitle, useWaitingCount, useWaitingTitle } from './terminal/agents'
 import { clearPlainHintMemory } from './terminal/accessHint'
-import { AUTH_EVENT, clearUserStorage, readLastStoredUserId, setStorageUser, storageUser } from './storage'
+import { AUTH_EVENT, clearTabUserSessionStorage, clearUserStorage, readLastStoredUserId, setStorageUser, storageUser } from './storage'
 import { onPushHostAgentsDelta, onPushSessionState, setPushEventsActive } from './terminal/pushEvents'
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
@@ -149,7 +149,7 @@ export function App() {
           return
         }
         releaseAgentWindowOwnership()
-        void clearUserStorage(curUid)
+        clearTabUserSessionStorage()
         draftsFor(null)
         setStorageUser(null)
         reloadPage()
