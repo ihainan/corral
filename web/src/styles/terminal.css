@@ -10792,6 +10792,8 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 }
 .wb-tree-host:hover,
 .wb-tree-dir:hover,
+.wb-tree-dormant-group:hover,
+.wb-tree-more-group:hover,
 .wb-tree-idle-group:hover,
 .wb-tree-session:hover {
   background: var(--term-row-hover);
@@ -10915,6 +10917,45 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 }
 .wb-tree.is-single-host .wb-tree-idle-group {
   padding-left: 24px;
+}
+.wb-tree-dormant-group {
+  position: relative;
+  height: 28px;
+  margin-top: 8px;
+  padding: 0 6px 0 16px;
+  gap: 4px;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-weight: 500;
+  color: var(--term-fg-3);
+  cursor: pointer;
+}
+.wb-tree.is-single-host .wb-tree-dormant-group {
+  padding: 0 6px;
+}
+.wb-tree-dormant-group.is-top-row {
+  margin-top: 0;
+}
+.wb-tree-dormant-group.is-after-host {
+  margin-top: 2px;
+}
+.wb-tree-dormant-group:hover {
+  color: var(--term-fg-2);
+}
+.wb-tree-more-group {
+  position: relative;
+  height: 28px;
+  padding-left: 32px;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--term-fg-3);
+  cursor: pointer;
+}
+.wb-tree.is-single-host .wb-tree-more-group {
+  padding-left: 24px;
+}
+.wb-tree-more-group:hover {
+  color: var(--term-fg-2);
 }
 .wb-tree-child-idle-group {
   position: relative;
@@ -11051,6 +11092,8 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   .wb-tree-row,
   .wb-tree-host,
   .wb-tree-dir,
+  .wb-tree-dormant-group,
+  .wb-tree-more-group,
   .wb-tree-idle-group { height: 40px; }
   .wb-tree-session,
   .wb-tree-child-idle-group { height: 44px; }

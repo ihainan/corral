@@ -481,10 +481,10 @@ function makeInput(overrides = {}) {
   })
 
   const baseItems = [
-    mkTreeItem('b-parent', 2, 'beta', '/repo/web', 'Web UI', 'working', { createdAt: 1000 }),
-    mkTreeItem('a-parent-2', 1, 'alpha', '/repo/api', 'Second Task', 'idle', { createdAt: 2000 }),
-    mkTreeItem('a-parent-1', 1, 'alpha', '/repo/api', 'First Task', 'working', { createdAt: 1000 }),
-    mkTreeItem('a-child-1', 1, 'alpha', '/repo/api', 'Child Approver', 'blocked', { parentKey: 'a-parent-1', createdAt: 1500 }),
+    mkTreeItem('b-parent', 2, 'beta', '/repo/web', 'Web UI', 'working', { createdAt: 1000, since: NOW - 5_000 }),
+    mkTreeItem('a-parent-2', 1, 'alpha', '/repo/api', 'Second Task', 'idle', { createdAt: 2000, since: NOW - 10_000 }),
+    mkTreeItem('a-parent-1', 1, 'alpha', '/repo/api', 'First Task', 'working', { createdAt: 1000, since: NOW - 3_000 }),
+    mkTreeItem('a-child-1', 1, 'alpha', '/repo/api', 'Child Approver', 'blocked', { parentKey: 'a-parent-1', createdAt: 1500, since: NOW - 2_000 }),
     mkTreeItem('a-old-idle', 1, 'alpha', '/repo/api', 'Ancient Idle', 'idle', { createdAt: 500, since: NOW - 2 * 3600_000 }),
   ]
 
@@ -498,16 +498,53 @@ function makeInput(overrides = {}) {
   assert.equal(idleGroupNode.collapsed, true)
   assert.equal(idleGroupNode.count, 1)
 
-  // Flip statuses drastically (working <-> blocked <-> done): row order MUST NOT JUMP!
-  const flippedItems = baseItems.map((it) => {
-    if (it.key === 'a-parent-2') return { ...it, status: 'blocked', since: NOW }
-    if (it.key === 'a-parent-1') return { ...it, status: 'done', since: NOW - 1000 }
-    if (it.key === 'b-parent') return { ...it, status: 'done', since: NOW }
+  // Flip statuses ONLY (working <-> blocked <-> done, unchanged since): row order MUST NOT JUMP!
+  const statusOnlyFlipped = baseItems.map((it) => {
+    if (it.key === 'a-parent-2') return { ...it, status: 'blocked' }
+    if (it.key === 'a-parent-1') return { ...it, status: 'done' }
+    if (it.key === 'b-parent') return { ...it, status: 'done' }
     return it
   })
-  const t2 = tree.buildHostProjectTree(flippedItems, { filter: 'all', nowMs: NOW })
+  const t2 = tree.buildHostProjectTree(statusOnlyFlipped, { filter: 'all', nowMs: NOW })
   const sessionOrder2 = t2.nodes.filter((n) => n.kind === 'session').map((n) => n.key)
-  assert.deepEqual(sessionOrder2, sessionOrder1, 'status changes must NEVER cause rows to jump in Host Project Tree')
+  assert.deepEqual(sessionOrder2, sessionOrder1, 'status-only flips without timestamp changes must NEVER jump rows')
+
+  // With Order Latch engaged, even timestamp updates + crossing 30m idle stay frozen!
+  const latch1 = tree.createHostTreeOrderLatch(baseItems, { filter: 'all', nowMs: NOW })
+  const mutatedUnderLatch = [
+    ...baseItems.map((it) => {
+      if (it.key === 'a-parent-2') return { ...it, status: 'working', since: NOW } // newer timestamp!
+      if (it.key === 'a-parent-1') return { ...it, status: 'idle', since: NOW - 40 * 60_000 } // crossed 30m idle!
+      if (it.key === 'a-child-1') return { ...it, status: 'idle', since: NOW - 40 * 60_000 }
+      return it
+    }),
+    mkTreeItem('a-new-arrived', 1, 'alpha', '/repo/api', 'Brand New', 'working', { createdAt: NOW, since: NOW }),
+  ]
+  const tLatched = tree.buildHostProjectTree(mutatedUnderLatch, {
+    filter: 'all',
+    nowMs: NOW,
+    orderLatch: latch1,
+  })
+  const latchedApiOrder = tLatched.nodes
+    .filter((n) => n.kind === 'session' && n.dirPath === '/repo/api' && !n.isChild)
+    .map((n) => n.key)
+  assert.deepEqual(
+    latchedApiOrder,
+    ['a-parent-1', 'a-parent-2', 'a-new-arrived'],
+    'orderLatch must freeze existing order across since/idle transitions and append newly arrived sessions at tail',
+  )
+
+  // Urgent promotion during latch: an idle session becoming current or blocked surfaces immediately!
+  const urgentPromoted = baseItems.map((it) =>
+    it.key === 'a-old-idle' ? { ...it, status: 'blocked', since: NOW } : it,
+  )
+  const tUrgent = tree.buildHostProjectTree(urgentPromoted, {
+    filter: 'all',
+    nowMs: NOW,
+    orderLatch: latch1,
+  })
+  const urgentKeys = tUrgent.nodes.filter((n) => n.kind === 'session' && !n.isChild).map((n) => n.key)
+  assert.equal(urgentKeys.includes('a-old-idle'), true, 'new Hard Ask must immediately surface out of idle even under orderLatch')
 
   // Folding parent 'a-parent-1' exposes explicit foldedChildAskCount === 1 so child approvals are never missed!
   const tFolded = tree.buildHostProjectTree(baseItems, {
@@ -542,7 +579,7 @@ function makeInput(overrides = {}) {
       ),
     )
   }
-  const bigTree = tree.buildHostProjectTree(manyItems, { filter: 'all', nowMs: NOW })
+  const bigTree = tree.buildHostProjectTree(manyItems, { filter: 'all', nowMs: NOW, activeDirPreviewLimit: 50 })
   assert.ok(bigTree.nodes.length > 250, `expected >250 flattened tree rows, got ${bigTree.nodes.length}`)
 
   const winSmall = tree.computeVirtualTreeWindow({
@@ -857,7 +894,7 @@ function makeInput(overrides = {}) {
     ...extra,
   })
 
-  // 10a. Linked worktrees sort immediately after their main repo (even when path precedes alphabetically)
+  // 10a. Linked worktrees sort immediately after their main repo, and by visible dirLabel A-Z in 'name' mode
   const wtItems = [
     mkTreeItem('s-other', 1, 'dev', '/work/alpha-app', 'Alpha', 'idle', { createdAt: 100 }),
     mkTreeItem('s-wt-a', 1, 'dev', '/tmp/wt-feature-a', 'WT A', 'idle', {
@@ -871,12 +908,12 @@ function makeInput(overrides = {}) {
     }),
     mkTreeItem('s-zeta', 1, 'dev', '/work/zeta-app', 'Zeta', 'idle', { createdAt: 500 }),
   ]
-  const wtTree = tree.buildHostProjectTree(wtItems, { filter: 'all', nowMs: NOW, totalHosts: 1 })
+  const wtTree = tree.buildHostProjectTree(wtItems, { filter: 'all', sortMode: 'name', nowMs: NOW, totalHosts: 1 })
   const dirNodes = wtTree.nodes.filter((n) => n.kind === 'dir')
   assert.deepEqual(
     dirNodes.map((d) => d.dirPath),
-    ['/work/alpha-app', '/work/corral', '/tmp/wt-feature-a', '/work/corral-wb', '/work/zeta-app'],
-    'linked worktrees must immediately follow their main repo in deterministic alphabetical order',
+    ['/work/alpha-app', '/work/corral', '/work/corral-wb', '/tmp/wt-feature-a', '/work/zeta-app'],
+    'in name mode, linked worktrees follow main repo ordered by visible dirLabel (corral-wb before wt-feature-a)',
   )
   const wtANode = dirNodes.find((d) => d.dirPath === '/tmp/wt-feature-a')
   assert.equal(wtANode.isLinkedWorktree, true)
@@ -966,7 +1003,7 @@ function makeInput(overrides = {}) {
     'active child before child_idle_group must have isLastChild === false',
   )
 
-  // Expanding child_idle_group reveals all 3 idle children with accurate isLastChild
+  // Expanding child_idle_group reveals all 3 idle children with accurate isLastChild (sorted newest-first)
   const expandedChildTree = tree.buildHostProjectTree(childFoldItems, {
     filter: 'all',
     nowMs: NOW,
@@ -977,8 +1014,8 @@ function makeInput(overrides = {}) {
   assert.equal(expandedChildGroup.collapsed, false)
   assert.equal(expandedChildGroup.isLastChild, false)
   const expandedVisibleChildKeys = expandedChildTree.nodes.filter((n) => n.kind === 'session' && n.isChild).map((n) => n.key)
-  assert.deepEqual(expandedVisibleChildKeys, ['c-active', 'c-idle-1', 'c-idle-2', 'c-idle-3'])
-  assert.equal(expandedChildTree.nodes.find((n) => n.kind === 'session' && n.key === 'c-idle-3').isLastChild, true)
+  assert.deepEqual(expandedVisibleChildKeys, ['c-active', 'c-idle-3', 'c-idle-2', 'c-idle-1'])
+  assert.equal(expandedChildTree.nodes.find((n) => n.kind === 'session' && n.key === 'c-idle-1').isLastChild, true)
 
   // With only 1 idle child, no child_idle_group is created
   const oneIdleChildTree = tree.buildHostProjectTree(childFoldItems.slice(0, 3), { filter: 'all', nowMs: NOW, totalHosts: 1 })
@@ -1078,6 +1115,332 @@ function makeInput(overrides = {}) {
     's1:p-other',
     'resolving last target in group must advance to next ask card',
   )
+}
+
+// ============================================================================
+// 12. Projects Tree Overhaul: visible-label A-Z sort, recent/pinned(0) sort,
+//     idle newest-first order, A2 dormant_group (no double-collapse), worktree
+//     family ownership, 8-row active preview cap with protected items, &
+//     pinned child preservation
+// ============================================================================
+{
+  const mkTreeItem = (key, overrides = {}) => ({
+    key,
+    hostId: 1,
+    hostName: 'dev',
+    cwd: '/home/ihainan/shared/Projects/AI',
+    title: key,
+    status: 'working',
+    createdAt: NOW - 100_000,
+    since: NOW - 5_000,
+    ...overrides,
+  })
+
+  // 12a. Name sort uses visible dirLabel (NOT hidden full path!):
+  // /home/ihainan/shared/Projects/AI ("AI") MUST precede /home/ihainan/Projects/ZGCAI-Benchmark ("ZGCAI-Benchmark")!
+  const visiblePathItems = [
+    mkTreeItem('s-bench', { cwd: '/home/ihainan/Projects/ZGCAI-Benchmark', title: 'Bench', since: NOW - 1_000 }),
+    mkTreeItem('s-ai', { cwd: '/home/ihainan/shared/Projects/AI', title: 'AI Task', since: NOW - 10_000 }),
+  ]
+  const nameSorted = tree.buildHostProjectTree(visiblePathItems, {
+    filter: 'all',
+    sortMode: 'name',
+    nowMs: NOW,
+    totalHosts: 1,
+  })
+  assert.deepEqual(
+    nameSorted.nodes.filter((n) => n.kind === 'dir').map((d) => d.dirLabel),
+    ['AI', 'ZGCAI-Benchmark'],
+    'name mode must sort directories by visible dirLabel, never hidden full path',
+  )
+  // In default recent mode, ZGCAI-Benchmark (1s ago) precedes AI (10s ago).
+  const recentSorted = tree.buildHostProjectTree(visiblePathItems, {
+    filter: 'all',
+    sortMode: 'recent',
+    nowMs: NOW,
+    totalHosts: 1,
+  })
+  assert.deepEqual(
+    recentSorted.nodes.filter((n) => n.kind === 'dir').map((d) => d.dirLabel),
+    ['ZGCAI-Benchmark', 'AI'],
+    'recent mode must sort directories by latest active session timestamp DESC',
+  )
+
+  // 12b. Pinned index 0 MUST sort first (never falsy!), followed by pinned 1, then recent DESC.
+  const pinnedItems = [
+    mkTreeItem('p-unpinned-new', { since: NOW - 1_000 }),
+    mkTreeItem('p-pin-1', { pinned: 1, since: NOW - 50_000 }),
+    mkTreeItem('p-pin-0', { pinned: 0, since: NOW - 90_000 }),
+    mkTreeItem('p-unpinned-old', { since: NOW - 20_000 }),
+  ]
+  const pinTree = tree.buildHostProjectTree(pinnedItems, { filter: 'all', sortMode: 'recent', nowMs: NOW, totalHosts: 1 })
+  assert.deepEqual(
+    pinTree.nodes.filter((n) => n.kind === 'session').map((n) => n.key),
+    ['p-pin-0', 'p-pin-1', 'p-unpinned-new', 'p-unpinned-old'],
+    'pinned: 0 must be treated as pinned and ordered before pinned: 1 and unpinned rows',
+  )
+
+  // 12c. Long idle / exited strictly sorted newest-to-oldest (9m -> 44m -> 1h -> 3d -> 10d) in BOTH modes!
+  const MIN = 60_000
+  const HOUR = 60 * MIN
+  const DAY = 24 * HOUR
+  const idleOrderItems = [
+    mkTreeItem('active-anchor', { status: 'working', since: NOW - 1_000 }),
+    mkTreeItem('idle-10d', { status: 'idle', exited: true, since: NOW - 10 * DAY }),
+    mkTreeItem('idle-1h', { status: 'idle', since: NOW - 1 * HOUR }),
+    mkTreeItem('idle-3d', { status: 'idle', exited: true, since: NOW - 3 * DAY }),
+    mkTreeItem('idle-44m', { status: 'idle', since: NOW - 44 * MIN }),
+    mkTreeItem('idle-9m', { status: 'idle', exited: true, since: NOW - 9 * MIN }),
+  ]
+  for (const mode of ['recent', 'name']) {
+    const tIdle = tree.buildHostProjectTree(idleOrderItems, {
+      filter: 'all',
+      sortMode: mode,
+      nowMs: NOW,
+      totalHosts: 1,
+      expandedIdleGroups: new Set(['idle:1:/home/ihainan/shared/Projects/AI']),
+    })
+    const idleKeys = tIdle.nodes
+      .filter((n) => n.kind === 'session' && n.key.startsWith('idle-'))
+      .map((n) => n.key)
+    assert.deepEqual(
+      idleKeys,
+      ['idle-9m', 'idle-44m', 'idle-1h', 'idle-3d', 'idle-10d'],
+      `idle_group must strictly sort newest-to-oldest in ${mode} mode`,
+    )
+  }
+
+  // 12d. A2 dormant_group: pure idle dirs collected into default-collapsed drawer; expanding drawer shows
+  //      single-line collapsed dirs at depth 1; expanding a dormant dir directly lists sessions with NO inner idle_group!
+  const dormantMixItems = [
+    mkTreeItem('act-1', { cwd: '/repo/active-app', status: 'working', since: NOW - 5_000 }),
+    mkTreeItem('dorm-a-1', { cwd: '/repo/old-alpha', status: 'idle', since: NOW - 2 * HOUR }),
+    mkTreeItem('dorm-a-2', { cwd: '/repo/old-alpha', status: 'idle', exited: true, since: NOW - 1 * HOUR }),
+    mkTreeItem('dorm-b-1', { cwd: '/repo/old-beta', status: 'idle', exited: true, since: NOW - 3 * DAY }),
+  ]
+  const tDormCollapsed = tree.buildHostProjectTree(dormantMixItems, { filter: 'all', nowMs: NOW, totalHosts: 1 })
+  const dg = tDormCollapsed.nodes.find((n) => n.kind === 'dormant_group')
+  assert.ok(dg, 'mixed host must render dormant_group drawer')
+  assert.equal(dg.collapsed, true, 'dormant_group defaults collapsed when active dirs exist')
+  assert.equal(dg.dirCount, 2)
+  assert.equal(dg.sessionCount, 3)
+  assert.deepEqual(
+    tDormCollapsed.nodes.filter((n) => n.kind === 'dir').map((d) => d.dirLabel),
+    ['active-app'],
+    'dormant dirs hidden while dormant_group is collapsed',
+  )
+
+  // Expand dormant_group -> dormant dirs appear at depth 1 and default single-line collapsed (isDormant === true)
+  const tDormOpen = tree.buildHostProjectTree(dormantMixItems, {
+    filter: 'all',
+    nowMs: NOW,
+    totalHosts: 1,
+    expandedDormantHosts: new Set([dg.id]),
+  })
+  const dormAlphaDir = tDormOpen.nodes.find((n) => n.kind === 'dir' && dPathMatch(n, '/repo/old-alpha'))
+  const dormBetaDir = tDormOpen.nodes.find((n) => n.kind === 'dir' && dPathMatch(n, '/repo/old-beta'))
+  assert.equal(dormAlphaDir?.depth, 1)
+  assert.equal(dormAlphaDir?.isDormant, true)
+  assert.equal(dormAlphaDir?.collapsed, true, 'dormant dirs default single-line collapsed inside dormant_group')
+  assert.equal(dormBetaDir?.collapsed, true)
+
+  // Expand /repo/old-alpha -> directly emits its idle sessions sorted newest-first with ZERO inner idle_group!
+  const tDormDirOpen = tree.buildHostProjectTree(dormantMixItems, {
+    filter: 'all',
+    nowMs: NOW,
+    totalHosts: 1,
+    expandedDormantHosts: new Set([dg.id]),
+    dirExpandOverrides: new Map([['dir:1:/repo/old-alpha:dormant', true]]),
+  })
+  assert.equal(
+    tDormDirOpen.nodes.some((n) => n.kind === 'idle_group' && n.dirPath === '/repo/old-alpha'),
+    false,
+    'dormant directory must NOT render an inner idle_group (no double collapse)',
+  )
+  assert.deepEqual(
+    tDormDirOpen.nodes.filter((n) => n.kind === 'session' && n.dirPath === '/repo/old-alpha').map((n) => n.key),
+    ['dorm-a-2', 'dorm-a-1'],
+  )
+
+  // Cold host (0 active families): dormant_group defaults EXPANDED so host never looks empty!
+  const tColdHost = tree.buildHostProjectTree(dormantMixItems.slice(1), { filter: 'all', nowMs: NOW, totalHosts: 1 })
+  const coldDg = tColdHost.nodes.find((n) => n.kind === 'dormant_group')
+  assert.ok(coldDg && coldDg.collapsed === false, 'cold host with 0 active dirs must default dormant_group expanded')
+
+  // 12e. Worktree family unified ownership + no child worktree pollution
+  const wtFamilyItems = [
+    // Dormant main repo
+    mkTreeItem('main-old', { cwd: '/repo/corral', status: 'idle', since: NOW - 4 * HOUR }),
+    // Active linked worktree -> keeps entire family in active area!
+    mkTreeItem('wt-active', {
+      cwd: '/repo/corral-wt',
+      status: 'working',
+      since: NOW - 2_000,
+      worktreeInfo: { isLinked: true, branch: 'feat/tree', mainDir: '/repo/corral' },
+    }),
+    // Child worker in a different worktree must NOT pollute its parent's plain repo dir!
+    mkTreeItem('plain-parent', { cwd: '/repo/plain', status: 'working', since: NOW - 5_000 }),
+    mkTreeItem('child-other-wt', {
+      cwd: '/repo/other-wt',
+      parentKey: 'plain-parent',
+      status: 'working',
+      since: NOW - 4_000,
+      worktreeInfo: { isLinked: true, branch: 'feat/other', mainDir: '/repo/other' },
+    }),
+  ]
+  const tWtFam = tree.buildHostProjectTree(wtFamilyItems, { filter: 'all', nowMs: NOW, totalHosts: 1 })
+  assert.equal(tWtFam.nodes.some((n) => n.kind === 'dormant_group'), false, 'active worktree keeps dormant main repo in active area')
+  const famDirs = tWtFam.nodes.filter((n) => n.kind === 'dir')
+  assert.deepEqual(
+    famDirs.map((d) => [d.dirPath, d.isDormant, d.collapsed, d.isLinkedWorktree]),
+    [
+      ['/repo/corral', true, true, false],
+      ['/repo/corral-wt', false, false, true],
+      ['/repo/plain', false, false, false],
+    ],
+    'dormant main repo stays first & single-line collapsed before active linked worktree; plain parent dir not polluted by child worktreeInfo',
+  )
+
+  // 12f. Single directory >8 active sessions soft preview cap + protected items at ranks 11 & 12
+  const twelveItems = []
+  for (let i = 1; i <= 12; i++) {
+    twelveItems.push(
+      mkTreeItem(`act-${String(i).padStart(2, '0')}`, {
+        cwd: '/repo/big-ai',
+        status: i === 12 ? 'blocked' : 'working',
+        current: i === 11,
+        since: NOW - i * 1_000, // act-01 newest .. act-12 oldest
+      }),
+    )
+  }
+  const tCap = tree.buildHostProjectTree(twelveItems, { filter: 'all', nowMs: NOW, totalHosts: 1 })
+  const visibleCapKeys = tCap.nodes.filter((n) => n.kind === 'session').map((n) => n.key)
+  assert.deepEqual(
+    visibleCapKeys,
+    ['act-01', 'act-02', 'act-03', 'act-04', 'act-05', 'act-06', 'act-11', 'act-12'],
+    '8-row cap must keep protected current(11) & Hard Ask(12) in their exact original relative order',
+  )
+  const moreNode = tCap.nodes.find((n) => n.kind === 'more_sessions')
+  assert.ok(moreNode && moreNode.expanded === false && moreNode.hiddenCount === 4)
+
+  // Expanding more_sessions reveals all 12 active sessions in exact order
+  const tCapExpanded = tree.buildHostProjectTree(twelveItems, {
+    filter: 'all',
+    nowMs: NOW,
+    totalHosts: 1,
+    expandedMoreDirs: new Set([moreNode.id]),
+  })
+  assert.equal(tCapExpanded.nodes.filter((n) => n.kind === 'session').length, 12)
+  assert.equal(tCapExpanded.nodes.find((n) => n.kind === 'more_sessions')?.expanded, true)
+
+  // Discovery mode (search query) bypasses more_sessions cap & dormant_group!
+  const tSearch = tree.buildHostProjectTree(twelveItems, { filter: 'all', query: 'act-09', nowMs: NOW, totalHosts: 1 })
+  assert.deepEqual(
+    tSearch.nodes.filter((n) => n.kind === 'session').map((n) => n.key),
+    ['act-09'],
+  )
+  assert.equal(tSearch.nodes.some((n) => n.kind === 'more_sessions'), false)
+
+  // 12g. Pinned child worker (pinned: 0) stays in activeChildren and is NOT collapsed into child_idle_group
+  const pinnedChildItems = [
+    mkTreeItem('pc-parent', { cwd: '/repo/pchild', status: 'working', since: NOW - 1_000 }),
+    mkTreeItem('pc-pin', { cwd: '/repo/pchild', parentKey: 'pc-parent', status: 'idle', pinned: 0, since: NOW - 5_000 }),
+    mkTreeItem('pc-idle-1', { cwd: '/repo/pchild', parentKey: 'pc-parent', status: 'idle', since: NOW - 2_000 }),
+    mkTreeItem('pc-idle-2', { cwd: '/repo/pchild', parentKey: 'pc-parent', status: 'idle', since: NOW - 3_000 }),
+  ]
+  const tPinChild = tree.buildHostProjectTree(pinnedChildItems, { filter: 'all', nowMs: NOW, totalHosts: 1 })
+  assert.deepEqual(
+    tPinChild.nodes.filter((n) => n.kind === 'session' && n.isChild).map((n) => n.key),
+    ['pc-pin'],
+    'pinned: 0 child worker must remain visible outside child_idle_group',
+  )
+  assert.equal(tPinChild.nodes.find((n) => n.kind === 'child_idle_group')?.count, 2)
+
+  // 12h. P2-1: compareVisibleName strict transitivity with zero-width characters across all 6 permutations
+  const zwNames = ['alpha', 'Alpha', 'alpha\u200b']
+  const perms = [
+    [zwNames[0], zwNames[1], zwNames[2]],
+    [zwNames[0], zwNames[2], zwNames[1]],
+    [zwNames[1], zwNames[0], zwNames[2]],
+    [zwNames[1], zwNames[2], zwNames[0]],
+    [zwNames[2], zwNames[0], zwNames[1]],
+    [zwNames[2], zwNames[1], zwNames[0]],
+  ]
+  const canonicalOrder = [...perms[0]].sort(tree.compareVisibleName)
+  for (const p of perms) {
+    assert.deepEqual(
+      [...p].sort(tree.compareVisibleName),
+      canonicalOrder,
+      'compareVisibleName must produce identical strict total order for all permutations including zero-width chars',
+    )
+  }
+
+  // 12i. P2-3: createHostTreeOrderLatch snapshots collapsed hosts/dirs AND freezes child active->idle transitions
+  const collapsedLatchItems = [
+    mkTreeItem('h2-s1', { hostId: 2, hostName: 'beta', cwd: '/repo/beta-app', status: 'working', since: NOW - 2_000 }),
+    mkTreeItem('h2-s2', { hostId: 2, hostName: 'beta', cwd: '/repo/beta-app', status: 'working', since: NOW - 8_000 }),
+    mkTreeItem('h2-c1', { hostId: 2, hostName: 'beta', cwd: '/repo/beta-app', parentKey: 'h2-s1', status: 'working', since: NOW - 1_000 }),
+    mkTreeItem('h2-c2', { hostId: 2, hostName: 'beta', cwd: '/repo/beta-app', parentKey: 'h2-s1', status: 'idle', since: NOW - 3_000 }),
+    mkTreeItem('h1-s1', { hostId: 1, hostName: 'alpha', cwd: '/repo/alpha-app', status: 'working', since: NOW - 5_000 }),
+  ]
+  const collapsedLatch = tree.createHostTreeOrderLatch(collapsedLatchItems, {
+    filter: 'all',
+    sortMode: 'recent',
+    nowMs: NOW,
+    totalHosts: 2,
+    collapsedHosts: new Set(['host:2']),
+    collapsedDirs: new Set(['dir:2:/repo/beta-app']),
+    collapsedParents: new Set(['h2-s1']),
+  })
+  // Now expand host:2, dir, and parent while h2-s2 gets newer timestamp AND h2-c1 turns idle!
+  const mutatedAfterExpand = collapsedLatchItems.map((it) => {
+    if (it.key === 'h2-s2') return { ...it, since: NOW } // newer than h2-s1!
+    if (it.key === 'h2-c1') return { ...it, status: 'idle', since: NOW - 1_000 } // working -> idle!
+    return it
+  })
+  const tExpandedLatched = tree.buildHostProjectTree(mutatedAfterExpand, {
+    filter: 'all',
+    sortMode: 'recent',
+    nowMs: NOW,
+    totalHosts: 2,
+    orderLatch: collapsedLatch,
+  })
+  assert.deepEqual(
+    tExpandedLatched.nodes
+      .filter((n) => n.kind === 'session' && n.dirPath === '/repo/beta-app' && !n.isChild)
+      .map((n) => n.key),
+    ['h2-s1', 'h2-s2'],
+    'expanding a host/dir that was collapsed when latch was created must preserve frozen order',
+  )
+  assert.equal(
+    tExpandedLatched.nodes.some((n) => n.kind === 'child_idle_group' && n.parentKey === 'h2-s1'),
+    false,
+    'working child turning idle under orderLatch must NOT suddenly collapse into child_idle_group',
+  )
+  assert.deepEqual(
+    tExpandedLatched.nodes
+      .filter((n) => n.kind === 'session' && n.isChild && n.parentKey === 'h2-s1')
+      .map((n) => n.key),
+    ['h2-c1', 'h2-c2'],
+  )
+
+  // 12j. Discovery mode (search matching >8 sessions, e.g. all 12) returns ALL 12 without 8-row cap
+  const tSearchAll12 = tree.buildHostProjectTree(twelveItems, {
+    filter: 'all',
+    query: 'act-',
+    nowMs: NOW,
+    totalHosts: 1,
+  })
+  assert.equal(
+    tSearchAll12.nodes.filter((n) => n.kind === 'session').length,
+    12,
+    'search matching 12 active sessions must display all 12 without 8-row preview truncation',
+  )
+  assert.equal(tSearchAll12.nodes.some((n) => n.kind === 'more_sessions'), false)
+}
+
+function dPathMatch(node, dirPath) {
+  return node.kind === 'dir' && node.dirPath === dirPath
 }
 
 console.log('m4-inbox-tree: all assertions passed')

@@ -1,5 +1,5 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
-import { lazy, memo, Suspense, useCallback, useContext, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { Component, lazy, memo, Suspense, useCallback, useContext, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentProps, type ComponentType, type LazyExoticComponent, type ReactNode } from 'react'
 import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, RotateCw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink } from 'lucide-react'
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
@@ -90,17 +90,67 @@ import { classifyConversationSendError, describeConversationRefusal, postConvers
 import { formatAgentTargetKey } from '../components/inPageAlertSuppress'
 import { canSwitchEffort, canSwitchModel, isOpenCodeModelPendingSession } from '../terminal/modelChipPolicy'
 import { saveTranslateConfig, useTranslateConfig } from '../terminal/thoughtTranslate'
-import { FilesDialog } from '../terminal/FilesDialog'
 import { useCode } from '../terminal/CodeDialog'
 
-const ColdStartHostCard = lazy(() => import('../components/ColdStartHostCard').then((m) => ({ default: m.ColdStartHostCard })))
-const BroadcastDialog = lazy(() => import('../terminal/BroadcastDialog').then((m) => ({ default: m.BroadcastDialog })))
-const PortsDialog = lazy(() => import('../terminal/PortsDialog').then((m) => ({ default: m.PortsDialog })))
-const ShareDialog = lazy(() => import('../terminal/ShareDialog').then((m) => ({ default: m.ShareDialog })))
-const ForkDialog = lazy(() => import('../terminal/agentOps').then((m) => ({ default: m.ForkDialog })))
-const LinkParentDialog = lazy(() => import('../terminal/agentOps').then((m) => ({ default: m.LinkParentDialog })))
-const RenameDialog = lazy(() => import('../terminal/agentOps').then((m) => ({ default: m.RenameDialog })))
-const RewindDialog = lazy(() => import('../terminal/agentOps').then((m) => ({ default: m.RewindDialog })))
+function lazyRetry<T extends ComponentType<any>>(load: () => Promise<{ default: T }>): ComponentType<ComponentProps<T>> {
+  let inner: LazyExoticComponent<T> | null = null
+  return function LazyRetryWrapper(props: ComponentProps<T>) {
+    if (!inner) {
+      inner = lazy(() =>
+        load().catch((err) => {
+          inner = null
+          throw err
+        }),
+      )
+    }
+    const Inner = inner
+    return <Inner {...props} />
+  }
+}
+
+class LazyChunkBoundary extends Component<
+  { onError?: (err: unknown) => void; errorFallback?: ReactNode; children: ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false }
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+  componentDidCatch(err: unknown) {
+    this.props.onError?.(err)
+  }
+  render() {
+    return this.state.failed ? (this.props.errorFallback ?? null) : this.props.children
+  }
+}
+
+function LazyDialogSlot({
+  fallback = null,
+  errorFallback = null,
+  onError,
+  children,
+}: {
+  fallback?: ReactNode
+  errorFallback?: ReactNode
+  onError?: (err: unknown) => void
+  children: ReactNode
+}) {
+  return (
+    <LazyChunkBoundary onError={onError} errorFallback={errorFallback}>
+      <Suspense fallback={fallback}>{children}</Suspense>
+    </LazyChunkBoundary>
+  )
+}
+
+const ColdStartHostCard = lazyRetry(() => import('../components/ColdStartHostCard').then((m) => ({ default: m.ColdStartHostCard })))
+const BroadcastDialog = lazyRetry(() => import('../terminal/BroadcastDialog').then((m) => ({ default: m.BroadcastDialog })))
+const FilesDialog = lazyRetry(() => import('../terminal/FilesDialog').then((m) => ({ default: m.FilesDialog })))
+const PortsDialog = lazyRetry(() => import('../terminal/PortsDialog').then((m) => ({ default: m.PortsDialog })))
+const ShareDialog = lazyRetry(() => import('../terminal/ShareDialog').then((m) => ({ default: m.ShareDialog })))
+const ForkDialog = lazyRetry(() => import('../terminal/agentOps').then((m) => ({ default: m.ForkDialog })))
+const LinkParentDialog = lazyRetry(() => import('../terminal/agentOps').then((m) => ({ default: m.LinkParentDialog })))
+const RenameDialog = lazyRetry(() => import('../terminal/agentOps').then((m) => ({ default: m.RenameDialog })))
+const RewindDialog = lazyRetry(() => import('../terminal/agentOps').then((m) => ({ default: m.RewindDialog })))
 import { isLogPic, logPic, lookAt, PictureDialog, useDownload } from '../terminal/picture'
 import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
 import { attach, ATTACH_LABEL, attachHostImages, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
@@ -4746,7 +4796,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (coldStart && (coldStart.kind === 'no_hosts' || coldStart.kind === 'needs_host_repair')) {
         return (
           <div className="agents-chat-empty is-cold-start">
-            <Suspense fallback={<p className="loading">{t('common.loading')}</p>}>
+            <LazyDialogSlot
+              fallback={<p className="loading">{t('common.loading')}</p>}
+              onError={(err) => toast(errorText(err), true)}
+            >
               <ColdStartHostCard
                 mode={coldStart.kind}
                 unreadyHosts={coldStart.kind === 'needs_host_repair' ? emptyHosts : undefined}
@@ -4757,7 +4810,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                   void readSessionsNow()
                 }}
               />
-            </Suspense>
+            </LazyDialogSlot>
           </div>
         )
       }
@@ -5447,14 +5500,19 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       {corraldHintDialog}
       {reopenConnect.dialogs}
       {broadcastOpen && sessions !== null && (
-        <Suspense fallback={null}>
+        <LazyDialogSlot
+          onError={(err) => {
+            toast(errorText(err), true)
+            setBroadcastOpen(false)
+          }}
+        >
           <BroadcastDialog
             targets={broadcastTargets}
             onPinTarget={pinBroadcastTarget}
             onSendOne={sendBroadcastOne}
             onClose={() => setBroadcastOpen(false)}
           />
-        </Suspense>
+        </LazyDialogSlot>
       )}
       {newAgent && (sessions || (typeof newAgent === 'object' && 'terminalSessionId' in newAgent && !!newAgent.terminalSessionId)) && (
         <NewAgentDialog
@@ -5565,7 +5623,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onClose={() => setDictationLeaveAction(null)}
         />
       )}
-      {fallbackRenaming && <RenameDialog target={fallbackRenaming} onClose={() => setFallbackRenaming(null)} />}
+      {fallbackRenaming && (
+        <LazyDialogSlot
+          onError={(err) => {
+            toast(errorText(err), true)
+            setFallbackRenaming(null)
+          }}
+        >
+          <RenameDialog target={fallbackRenaming} onClose={() => setFallbackRenaming(null)} />
+        </LazyDialogSlot>
+      )}
       {fallbackClosing?.row && (
         <Confirm
           title={t('agents.closeTitleNamed', { name: sidebarRows.find((r) => r.key === fallbackClosing.key)?.title ?? '' })}
@@ -11191,161 +11258,206 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       />
     )}
     {filesAt && active && (
-      <FilesDialog
-        sessionId={sid}
-        start={filesIn ? filesAt : null}
-        reveal={filesIn ? undefined : filesAt}
-        insertTarget="composer"
-        onPath={() => {}}
-        onInsert={(p) => {
+      <LazyDialogSlot
+        onError={(err) => {
+          toast(errorText(err), true)
           setFilesAt(null)
-          insertPath(p)
         }}
-        onQuoteSelection={
-          pi
-            ? undefined
-            : (quote) => {
-                onInteract?.()
-                const d = composerRef.current ? composerRef.current.getLatestDraft() : getDraft(draftKeyNow.current)
-                const next = d.trim() ? d.replace(/\s*$/, '\n\n') + quote : quote
-                if (composerRef.current) composerRef.current.setDraftAndFocusEnd(next)
-                else keepDraft(draftKeyNow.current, next)
-                toast(t('preview.quotedToast'))
-              }
-        }
-        onClose={() => setFilesAt(null)}
-      />
-    )}
-    <Suspense fallback={null}>
-    {forking && (
-      <ForkDialog
-        sessionId={forking.s.id}
-        hostId={forking.s.host_id}
-        kind={forking.kind}
-        source={forking.source}
-        at={forking.at}
-        rewind={forking.rewind}
-        rewindNow={forking.rewind ? () => (convo.bind?.session === forking.source ? codexRewindOf(forking.rewind!.at) : undefined) : undefined}
-        dir={forking.dir}
-        name={forking.name}
-        check={forking.at ? undefined : stillAtRest(forking.key)}
-        onDone={(pane, first, opened, rewound, named, rw, rewoundCleared) => {
-          const f = forking
-          setForking(null)
-          onStarted(opened ?? f.s, pane, first, undefined, {
-            kind: f.kind,
-            dir: f.dir,
-            originFocusedKey: f.key,
-            originOnPhoneList: false,
-          })
-          // (As counted when it was sent, not when the dialog opened — review fork5-3.)
-          const sent = rw ?? f.rewind
-          for (const notice of resolveCodexForkToasts({
-            kind: f.kind,
-            rewindRequested: !!sent,
-            rewindAlike: sent?.alike,
-            rewindClear: sent?.clear,
-            rewound,
-            rewoundCleared,
-            named,
-          })) {
-            toast(t(notice.key), notice.error)
+      >
+        <FilesDialog
+          sessionId={sid}
+          start={filesIn ? filesAt : null}
+          reveal={filesIn ? undefined : filesAt}
+          insertTarget="composer"
+          onPath={() => {}}
+          onInsert={(p) => {
+            setFilesAt(null)
+            insertPath(p)
+          }}
+          onQuoteSelection={
+            pi
+              ? undefined
+              : (quote) => {
+                  onInteract?.()
+                  const d = composerRef.current ? composerRef.current.getLatestDraft() : getDraft(draftKeyNow.current)
+                  const next = d.trim() ? d.replace(/\s*$/, '\n\n') + quote : quote
+                  if (composerRef.current) composerRef.current.setDraftAndFocusEnd(next)
+                  else keepDraft(draftKeyNow.current, next)
+                  toast(t('preview.quotedToast'))
+                }
           }
-        }}
-        onViewList={() => {
+          onClose={() => setFilesAt(null)}
+        />
+      </LazyDialogSlot>
+    )}
+    {forking && (
+      <LazyDialogSlot
+        onError={(err) => {
+          toast(errorText(err), true)
           setForking(null)
-          onViewList?.()
         }}
-        onClose={() => setForking(null)}
-      />
+      >
+        <ForkDialog
+          sessionId={forking.s.id}
+          hostId={forking.s.host_id}
+          kind={forking.kind}
+          source={forking.source}
+          at={forking.at}
+          rewind={forking.rewind}
+          rewindNow={forking.rewind ? () => (convo.bind?.session === forking.source ? codexRewindOf(forking.rewind!.at) : undefined) : undefined}
+          dir={forking.dir}
+          name={forking.name}
+          check={forking.at ? undefined : stillAtRest(forking.key)}
+          onDone={(pane, first, opened, rewound, named, rw, rewoundCleared) => {
+            const f = forking
+            setForking(null)
+            onStarted(opened ?? f.s, pane, first, undefined, {
+              kind: f.kind,
+              dir: f.dir,
+              originFocusedKey: f.key,
+              originOnPhoneList: false,
+            })
+            // (As counted when it was sent, not when the dialog opened — review fork5-3.)
+            const sent = rw ?? f.rewind
+            for (const notice of resolveCodexForkToasts({
+              kind: f.kind,
+              rewindRequested: !!sent,
+              rewindAlike: sent?.alike,
+              rewindClear: sent?.clear,
+              rewound,
+              rewoundCleared,
+              named,
+            })) {
+              toast(t(notice.key), notice.error)
+            }
+          }}
+          onViewList={() => {
+            setForking(null)
+            onViewList?.()
+          }}
+          onClose={() => setForking(null)}
+        />
+      </LazyDialogSlot>
     )}
     {rewinding && (
-      <RewindDialog
-        target={rewinding}
-        hasDraft={shouldWarnRewindDraft(rewinding.draftKey === draftKey ? (composerRef.current ? composerRef.current.getLatestDraft() : getDraft(rewinding.draftKey)) : getDraft(rewinding.draftKey), rewinding.text)}
-        onRefresh={() => convo.refresh()}
-        onDone={(text, warning, restoredFiles, images, missingImages, origin) => {
-          const accountAtRewind = rewinding.account
-          if (authGen() !== accountAtRewind) return
-          onInteract?.()
-          const key = origin.draftKey
-          const imgBatch = (images ?? [])
-            .map((p) => {
-              const quoted = shellPath(p)
-              return quoted ? { path: p, quoted } : null
-            })
-            .filter((x): x is { path: string; quoted: string } => x !== null)
-          const labels = attachHostImages(imgBatch, origin.hostId)
-          const restoredDraft = composeRewindDraft(text, labels)
-          const liveDraft = getDraft(key)
-          const prevDraft = stashRewindDraft(liveDraft, restoredDraft)
+      <LazyDialogSlot
+        onError={(err) => {
+          toast(errorText(err), true)
           setRewinding(null)
-          keepDraft(key, restoredDraft)
-          if (draftKeyNow.current === key) {
-            composerRef.current?.clearHistoryOverlay()
-            composerRef.current?.focusAtEnd()
-          }
-          convo.refresh()
-          const restore =
-            prevDraft !== null
-              ? {
-                  label: t('rewind.restoreDraft'),
-                  run: () => {
-                    if (authGen() !== accountAtRewind) return
-                    keepDraft(key, prevDraft)
-                    if (draftKeyNow.current === key) {
-                      composerRef.current?.clearHistoryOverlay()
-                      composerRef.current?.focusAtEnd()
-                    }
-                  },
-                }
-              : undefined
-          const missing = missingImages ?? 0
-          if (warning === 'input_not_cleared') {
-            toast(t('rewind.err.input_not_cleared'), true)
-            if (missing > 0) toast(t(missing === 1 ? 'rewind.missingImages1' : 'rewind.missingImages', { n: missing }), true)
-            if (restore) toast(t('rewind.draftReplaced'), false, restore)
-          } else if (missing > 0) {
-            if (restoredFiles && restoredFiles > 0) {
-              toast(t(restoredFiles === 1 ? 'rewind.doneCode1' : 'rewind.doneCode', { n: restoredFiles }), false, restore)
-              toast(t(missing === 1 ? 'rewind.missingImages1' : 'rewind.missingImages', { n: missing }), true)
-            } else {
-              toast(t(missing === 1 ? 'rewind.missingImages1' : 'rewind.missingImages', { n: missing }), true, restore)
-            }
-          } else if (restoredFiles && restoredFiles > 0) {
-            toast(t(restoredFiles === 1 ? 'rewind.doneCode1' : 'rewind.doneCode', { n: restoredFiles }), false, restore)
-          } else if (restore) {
-            toast(t('rewind.draftReplaced'), false, restore)
-          }
         }}
-        onClose={() => setRewinding(null)}
-      />
+      >
+        <RewindDialog
+          target={rewinding}
+          hasDraft={shouldWarnRewindDraft(rewinding.draftKey === draftKey ? (composerRef.current ? composerRef.current.getLatestDraft() : getDraft(rewinding.draftKey)) : getDraft(rewinding.draftKey), rewinding.text)}
+          onRefresh={() => convo.refresh()}
+          onDone={(text, warning, restoredFiles, images, missingImages, origin) => {
+            const accountAtRewind = rewinding.account
+            if (authGen() !== accountAtRewind) return
+            onInteract?.()
+            const key = origin.draftKey
+            const imgBatch = (images ?? [])
+              .map((p) => {
+                const quoted = shellPath(p)
+                return quoted ? { path: p, quoted } : null
+              })
+              .filter((x): x is { path: string; quoted: string } => x !== null)
+            const labels = attachHostImages(imgBatch, origin.hostId)
+            const restoredDraft = composeRewindDraft(text, labels)
+            const liveDraft = getDraft(key)
+            const prevDraft = stashRewindDraft(liveDraft, restoredDraft)
+            setRewinding(null)
+            keepDraft(key, restoredDraft)
+            if (draftKeyNow.current === key) {
+              composerRef.current?.clearHistoryOverlay()
+              composerRef.current?.focusAtEnd()
+            }
+            convo.refresh()
+            const restore =
+              prevDraft !== null
+                ? {
+                    label: t('rewind.restoreDraft'),
+                    run: () => {
+                      if (authGen() !== accountAtRewind) return
+                      keepDraft(key, prevDraft)
+                      if (draftKeyNow.current === key) {
+                        composerRef.current?.clearHistoryOverlay()
+                        composerRef.current?.focusAtEnd()
+                      }
+                    },
+                  }
+                : undefined
+            const missing = missingImages ?? 0
+            if (warning === 'input_not_cleared') {
+              toast(t('rewind.err.input_not_cleared'), true)
+              if (missing > 0) toast(t(missing === 1 ? 'rewind.missingImages1' : 'rewind.missingImages', { n: missing }), true)
+              if (restore) toast(t('rewind.draftReplaced'), false, restore)
+            } else if (missing > 0) {
+              if (restoredFiles && restoredFiles > 0) {
+                toast(t(restoredFiles === 1 ? 'rewind.doneCode1' : 'rewind.doneCode', { n: restoredFiles }), false, restore)
+                toast(t(missing === 1 ? 'rewind.missingImages1' : 'rewind.missingImages', { n: missing }), true)
+              } else {
+                toast(t(missing === 1 ? 'rewind.missingImages1' : 'rewind.missingImages', { n: missing }), true, restore)
+              }
+            } else if (restoredFiles && restoredFiles > 0) {
+              toast(t(restoredFiles === 1 ? 'rewind.doneCode1' : 'rewind.doneCode', { n: restoredFiles }), false, restore)
+            } else if (restore) {
+              toast(t('rewind.draftReplaced'), false, restore)
+            }
+          }}
+          onClose={() => setRewinding(null)}
+        />
+      </LazyDialogSlot>
     )}
-    {renaming && <RenameDialog target={renaming} onClose={() => setRenaming(null)} />}
+    {renaming && (
+      <LazyDialogSlot
+        onError={(err) => {
+          toast(errorText(err), true)
+          setRenaming(null)
+        }}
+      >
+        <RenameDialog target={renaming} onClose={() => setRenaming(null)} />
+      </LazyDialogSlot>
+    )}
     {linking &&
       ((child) =>
         child && (
-          <LinkParentDialog
-            sessionId={linking.s.id}
-            child={child}
-            parents={linkParentsOf(linking)}
-            onClose={() => setLinking(null)}
-            onLinked={(p) => {
-              toast(t('convo.lineage.linked', { name: p.title }))
-              readSessionsNow()
+          <LazyDialogSlot
+            onError={(err) => {
+              toast(errorText(err), true)
+              setLinking(null)
             }}
-          />
+          >
+            <LinkParentDialog
+              sessionId={linking.s.id}
+              child={child}
+              parents={linkParentsOf(linking)}
+              onClose={() => setLinking(null)}
+              onLinked={(p) => {
+                toast(t('convo.lineage.linked', { name: p.title }))
+                readSessionsNow()
+              }}
+            />
+          </LazyDialogSlot>
         ))(linkPaneOf(linking))}
-    </Suspense>
     {portsOpen && active && (
-      <Suspense fallback={null}>
+      <LazyDialogSlot
+        onError={(err) => {
+          toast(errorText(err), true)
+          setPortsOpen(false)
+        }}
+      >
         <PortsDialog hostId={cur.s.host_id} onClose={() => setPortsOpen(false)} />
-      </Suspense>
+      </LazyDialogSlot>
     )}
     {shareOpen && active && (
-      <Suspense fallback={null}>
+      <LazyDialogSlot
+        onError={(err) => {
+          toast(errorText(err), true)
+          setShareOpen(false)
+        }}
+      >
         <ShareDialog sessionId={sid} onClose={() => setShareOpen(false)} />
-      </Suspense>
+      </LazyDialogSlot>
     )}
     {code.dialog}
     {op && <SessionOpDialog op={op.op} name={convoTitle} codex={op.bind.agent === 'codex'} onSend={(text) => runOp(op.bind, text)} onClose={() => setOp(null)} onShowTerminal={openTerminal} />}

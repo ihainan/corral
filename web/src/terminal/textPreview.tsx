@@ -10,7 +10,7 @@ import { Markdown, type PreviewImgProps } from './markdown'
 import { resolvePreviewImageApiUrl } from './htmlSanitize'
 import { createPreviewImageToken, FileTools, fileWhere, QueuedPreviewImg, useDownload } from './picture'
 import { FileTypeIcon } from './fileIcons'
-import { formatSize } from './FilesDialog'
+import { formatSize } from './fileSize'
 import { formatCodeSelectionQuote, resolvePreviewSelectionQuote, type PreviewSelectionQuote } from './textQuote'
 import type { LineSpan } from './paths'
 

@@ -7,10 +7,13 @@ import {
   VIRTUAL_TREE_THRESHOLD,
   buildHostProjectTree,
   computeVirtualTreeWindow,
+  createHostTreeOrderLatch,
   formatTreeShortAgo,
   type HostTreeAgentInput,
   type HostTreeFilter,
   type HostTreeFlatNode,
+  type HostTreeOrderLatch,
+  type HostTreeSortMode,
 } from './hostTreePolicy'
 import { formatGitLandedBadge, type GitLandedBadge } from './inboxPolicy'
 import { askNewAgent } from './newAgent'
@@ -31,6 +34,40 @@ const TREE_HEADER_HEIGHT = 28
 const TREE_SESSION_HEIGHT = 28
 const TREE_COARSE_HEADER_HEIGHT = 40
 const TREE_COARSE_SESSION_HEIGHT = 44
+const ORDER_LATCH_RELEASE_MS = 150
+const SORT_MODE_STORAGE_KEY = 'corral.tree.sortMode'
+
+function readSavedSortMode(): HostTreeSortMode {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(SORT_MODE_STORAGE_KEY) : null
+    return raw === 'name' ? 'name' : 'recent'
+  } catch {
+    return 'recent'
+  }
+}
+
+function writeSavedSortMode(mode: HostTreeSortMode): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(SORT_MODE_STORAGE_KEY, mode)
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+// Module-level tree UI state preserved across Inbox <-> Projects tab switches.
+const persistedTreeState = {
+  filter: 'all' as HostTreeFilter,
+  collapsedHosts: new Set<string>(),
+  dirExpandOverrides: new Map<string, boolean>(),
+  collapsedParents: new Set<string>(),
+  expandedDormantHosts: new Set<string>(),
+  collapsedDormantHosts: new Set<string>(),
+  expandedMoreDirs: new Set<string>(),
+  expandedIdleGroups: new Set<string>(),
+  expandedChildIdleGroups: new Set<string>(),
+}
 
 function renderGitLabel(badge: GitLandedBadge): string {
   if (badge.kind === 'dirty') {
@@ -53,22 +90,56 @@ export const HostProjectTree = memo(function HostProjectTree({
   onUnsnoozeKey,
   showNew = false,
 }: HostProjectTreeProps) {
-  const [filter, setFilter] = useState<HostTreeFilter>('all')
-  const [collapsedHosts, setCollapsedHosts] = useState<Set<string>>(() => new Set())
-  const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set())
-  const [collapsedParents, setCollapsedParents] = useState<Set<string>>(() => new Set())
-  const [expandedIdleGroups, setExpandedIdleGroups] = useState<Set<string>>(() => new Set())
-  const [expandedChildIdleGroups, setExpandedChildIdleGroups] = useState<Set<string>>(() => new Set())
+  const [filter, setFilterState] = useState<HostTreeFilter>(() => persistedTreeState.filter)
+  const [sortMode, setSortModeState] = useState<HostTreeSortMode>(() => readSavedSortMode())
+  const [collapsedHosts, setCollapsedHosts] = useState<Set<string>>(() => new Set(persistedTreeState.collapsedHosts))
+  const [dirExpandOverrides, setDirExpandOverrides] = useState<Map<string, boolean>>(
+    () => new Map(persistedTreeState.dirExpandOverrides),
+  )
+  const [collapsedParents, setCollapsedParents] = useState<Set<string>>(() => new Set(persistedTreeState.collapsedParents))
+  const [expandedDormantHosts, setExpandedDormantHosts] = useState<Set<string>>(
+    () => new Set(persistedTreeState.expandedDormantHosts),
+  )
+  const [collapsedDormantHosts, setCollapsedDormantHosts] = useState<Set<string>>(
+    () => new Set(persistedTreeState.collapsedDormantHosts),
+  )
+  const [expandedMoreDirs, setExpandedMoreDirs] = useState<Set<string>>(
+    () => new Set(persistedTreeState.expandedMoreDirs),
+  )
+  const [expandedIdleGroups, setExpandedIdleGroups] = useState<Set<string>>(
+    () => new Set(persistedTreeState.expandedIdleGroups),
+  )
+  const [expandedChildIdleGroups, setExpandedChildIdleGroups] = useState<Set<string>>(
+    () => new Set(persistedTreeState.expandedChildIdleGroups),
+  )
   const [scrollTop, setScrollTop] = useState(0)
   const [viewportHeight, setViewportHeight] = useState(600)
   const [nowMs, setNowMs] = useState(() => Date.now())
-  const [ctxMenu, setCtxMenu] = useState<{ node: Extract<HostTreeFlatNode, { kind: 'session' }>; anchor: DOMRect; el: HTMLElement | null } | null>(null)
+  const [ctxMenu, setCtxMenu] = useState<{
+    key: string
+    anchor: DOMRect
+    el: HTMLElement | null
+  } | null>(null)
+  const [finePointerInside, setFinePointerInside] = useState(false)
+  const [openRowMenuKeys, setOpenRowMenuKeys] = useState<Set<string>>(() => new Set())
+  const [orderLatch, setOrderLatch] = useState<HostTreeOrderLatch | null>(null)
+  const releaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [coarsePointer, setCoarsePointer] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(pointer: coarse)').matches
       : false,
   )
   const scrollRef = useRef<HTMLDivElement>(null)
+
+  const setFilter = useCallback((next: HostTreeFilter) => {
+    persistedTreeState.filter = next
+    setFilterState(next)
+  }, [])
+
+  const setSortMode = useCallback((next: HostTreeSortMode) => {
+    writeSavedSortMode(next)
+    setSortModeState(next)
+  }, [])
 
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 30000)
@@ -95,20 +166,143 @@ export const HostProjectTree = memo(function HostProjectTree({
     return () => ro.disconnect()
   }, [])
 
+  const discoveryMode = query.trim().length > 0 || filter !== 'all'
+  const pinSig = useMemo(
+    () =>
+      items
+        .filter((it) => it.pinned !== undefined)
+        .map((it) => `${it.key}:${it.pinned}`)
+        .sort()
+        .join('|'),
+    [items],
+  )
+
+  const liveItemKeys = useMemo(() => new Set(items.map((it) => it.key)), [items])
+  const hasOpenRowMenu = useMemo(() => {
+    for (const k of openRowMenuKeys) {
+      if (liveItemKeys.has(k)) return true
+    }
+    return false
+  }, [openRowMenuKeys, liveItemKeys])
+  const hasLiveCtxMenu = ctxMenu !== null && liveItemKeys.has(ctxMenu.key)
+
+  const engaged = !discoveryMode && sortMode === 'recent' && (finePointerInside || hasOpenRowMenu || hasLiveCtxMenu)
+
+  const latestTreeInputsRef = useRef({
+    items,
+    filter,
+    sortMode,
+    query,
+    nowMs,
+    totalHostCount,
+    collapsedHosts,
+    dirExpandOverrides,
+    expandedDormantHosts,
+    collapsedDormantHosts,
+    expandedMoreDirs,
+    collapsedParents,
+    expandedIdleGroups,
+    expandedChildIdleGroups,
+  })
+  latestTreeInputsRef.current = {
+    items,
+    filter,
+    sortMode,
+    query,
+    nowMs,
+    totalHostCount,
+    collapsedHosts,
+    dirExpandOverrides,
+    expandedDormantHosts,
+    collapsedDormantHosts,
+    expandedMoreDirs,
+    collapsedParents,
+    expandedIdleGroups,
+    expandedChildIdleGroups,
+  }
+
+  const clearReleaseTimer = useCallback(() => {
+    if (releaseTimerRef.current !== null) {
+      clearTimeout(releaseTimerRef.current)
+      releaseTimerRef.current = null
+    }
+  }, [])
+
+  // Immediately clear and refresh latch on sort/filter/query/pin changes.
+  useEffect(() => {
+    clearReleaseTimer()
+    setOrderLatch(null)
+  }, [sortMode, filter, query, pinSig, clearReleaseTimer])
+
+  // Engage / release interactive hover & row-menu Order Latch (150ms release delay).
+  useEffect(() => {
+    if (engaged) {
+      clearReleaseTimer()
+      setOrderLatch((prev) => {
+        if (prev) return prev
+        const cur = latestTreeInputsRef.current
+        return createHostTreeOrderLatch(cur.items, {
+          filter: cur.filter,
+          sortMode: cur.sortMode,
+          query: cur.query,
+          nowMs: cur.nowMs,
+          totalHosts: cur.totalHostCount,
+          collapsedHosts: cur.collapsedHosts,
+          dirExpandOverrides: cur.dirExpandOverrides,
+          expandedDormantHosts: cur.expandedDormantHosts,
+          collapsedDormantHosts: cur.collapsedDormantHosts,
+          expandedMoreDirs: cur.expandedMoreDirs,
+          collapsedParents: cur.collapsedParents,
+          expandedIdleGroups: cur.expandedIdleGroups,
+          expandedChildIdleGroups: cur.expandedChildIdleGroups,
+        })
+      })
+      return
+    }
+    clearReleaseTimer()
+    releaseTimerRef.current = setTimeout(() => {
+      releaseTimerRef.current = null
+      setOrderLatch(null)
+    }, ORDER_LATCH_RELEASE_MS)
+  }, [engaged, sortMode, filter, query, pinSig, clearReleaseTimer])
+
+  useEffect(() => () => clearReleaseTimer(), [clearReleaseTimer])
+
   const tree = useMemo(
     () =>
       buildHostProjectTree(items, {
         filter,
+        sortMode,
         query,
         nowMs,
         totalHosts: totalHostCount,
         collapsedHosts,
-        collapsedDirs,
+        dirExpandOverrides,
+        expandedDormantHosts,
+        collapsedDormantHosts,
+        expandedMoreDirs,
         collapsedParents,
         expandedIdleGroups,
         expandedChildIdleGroups,
+        orderLatch,
       }),
-    [items, filter, query, nowMs, totalHostCount, collapsedHosts, collapsedDirs, collapsedParents, expandedIdleGroups, expandedChildIdleGroups],
+    [
+      items,
+      filter,
+      sortMode,
+      query,
+      nowMs,
+      totalHostCount,
+      collapsedHosts,
+      dirExpandOverrides,
+      expandedDormantHosts,
+      collapsedDormantHosts,
+      expandedMoreDirs,
+      collapsedParents,
+      expandedIdleGroups,
+      expandedChildIdleGroups,
+      orderLatch,
+    ],
   )
 
   const rowHeights = useMemo(() => {
@@ -118,7 +312,12 @@ export const HostProjectTree = memo(function HostProjectTree({
       if (node.kind === 'dir') {
         const prev = idx > 0 ? tree.nodes[idx - 1] : null
         if (!prev) return headerH
-        return headerH + (prev.kind === 'host' ? 2 : 6)
+        return headerH + (prev.kind === 'host' || prev.kind === 'dormant_group' ? 2 : 6)
+      }
+      if (node.kind === 'dormant_group') {
+        const prev = idx > 0 ? tree.nodes[idx - 1] : null
+        if (!prev) return headerH
+        return headerH + (prev.kind === 'host' ? 2 : 8)
       }
       if (node.kind === 'session' || node.kind === 'child_idle_group') return sessH
       return headerH
@@ -144,17 +343,108 @@ export const HostProjectTree = memo(function HostProjectTree({
     [tree.nodes, win.startIndex, win.endIndex],
   )
 
-  const toggleSet = useCallback(
-    (setter: React.Dispatch<React.SetStateAction<Set<string>>>, id: string) => {
+  const mountedSessionKeys = useMemo(() => {
+    const set = new Set<string>()
+    for (const node of visibleNodes) {
+      if (node.kind === 'session') set.add(node.key)
+    }
+    return set
+  }, [visibleNodes])
+
+  // P1-1: Prune stale openRowMenuKeys whenever a row unmounts (session deleted,
+  // pushed past the 8-row preview cap, or scrolled out of the virtual window).
+  useEffect(() => {
+    setOpenRowMenuKeys((prev) => {
+      if (prev.size === 0) return prev
+      let changed = false
+      const next = new Set<string>()
+      for (const k of prev) {
+        if (mountedSessionKeys.has(k)) next.add(k)
+        else changed = true
+      }
+      return changed ? next : prev
+    })
+  }, [mountedSessionKeys])
+
+  const togglePersistedSet = useCallback(
+    (
+      setter: React.Dispatch<React.SetStateAction<Set<string>>>,
+      cacheKey:
+        | 'collapsedHosts'
+        | 'collapsedParents'
+        | 'expandedMoreDirs'
+        | 'expandedIdleGroups'
+        | 'expandedChildIdleGroups',
+      id: string,
+    ) => {
+      if (discoveryMode && (cacheKey === 'collapsedHosts' || cacheKey === 'collapsedParents')) return
       setter((prev) => {
         const next = new Set(prev)
         if (next.has(id)) next.delete(id)
         else next.add(id)
+        persistedTreeState[cacheKey] = next
         return next
       })
     },
-    [],
+    [discoveryMode],
   )
+
+  const toggleDirNode = useCallback(
+    (node: Extract<HostTreeFlatNode, { kind: 'dir' }>) => {
+      if (discoveryMode) return
+      const stateKey = `${node.id}:${node.isDormant ? 'dormant' : 'active'}`
+      setDirExpandOverrides((prev) => {
+        const next = new Map(prev)
+        next.set(stateKey, node.collapsed)
+        persistedTreeState.dirExpandOverrides = next
+        return next
+      })
+    },
+    [discoveryMode],
+  )
+
+  const toggleDormantGroup = useCallback((node: Extract<HostTreeFlatNode, { kind: 'dormant_group' }>) => {
+    if (node.collapsed) {
+      setExpandedDormantHosts((prev) => {
+        const next = new Set(prev)
+        next.add(node.id)
+        persistedTreeState.expandedDormantHosts = next
+        return next
+      })
+      setCollapsedDormantHosts((prev) => {
+        if (!prev.has(node.id)) return prev
+        const next = new Set(prev)
+        next.delete(node.id)
+        persistedTreeState.collapsedDormantHosts = next
+        return next
+      })
+    } else {
+      setExpandedDormantHosts((prev) => {
+        if (!prev.has(node.id)) return prev
+        const next = new Set(prev)
+        next.delete(node.id)
+        persistedTreeState.expandedDormantHosts = next
+        return next
+      })
+      setCollapsedDormantHosts((prev) => {
+        const next = new Set(prev)
+        next.add(node.id)
+        persistedTreeState.collapsedDormantHosts = next
+        return next
+      })
+    }
+  }, [])
+
+  const handleRowMenuOpenChange = useCallback((key: string, open: boolean) => {
+    setOpenRowMenuKeys((prev) => {
+      if (open && prev.has(key)) return prev
+      if (!open && !prev.has(key)) return prev
+      const next = new Set(prev)
+      if (open) next.add(key)
+      else next.delete(key)
+      return next
+    })
+  }, [])
 
   const buildRowMenu = useCallback(
     (node: Extract<HostTreeFlatNode, { kind: 'session' }>): (MenuItem | null)[] => {
@@ -178,18 +468,51 @@ export const HostProjectTree = memo(function HostProjectTree({
     [menuOf, onSnoozeKey, onUnsnoozeKey],
   )
 
+  // P2-2: Resolve right-click context menu against live tree nodes & menu items;
+  // auto-close immediately if the target session disappeared or its menu became empty.
+  const liveCtxNode = useMemo(() => {
+    if (!ctxMenu) return null
+    for (const n of tree.nodes) {
+      if (n.kind === 'session' && n.key === ctxMenu.key) return n
+    }
+    return null
+  }, [ctxMenu, tree.nodes])
+
+  const liveCtxItems = useMemo(() => {
+    if (!liveCtxNode) return []
+    return buildRowMenu(liveCtxNode).filter(Boolean) as MenuItem[]
+  }, [liveCtxNode, buildRowMenu])
+
+  useEffect(() => {
+    if (ctxMenu && (!liveCtxNode || liveCtxItems.length === 0)) {
+      setCtxMenu(null)
+    }
+  }, [ctxMenu, liveCtxNode, liveCtxItems.length])
+
   const filterMenuItems = useCallback((): MenuItem[] => {
-    const entries: readonly [HostTreeFilter, string, number][] = [
+    const filterEntries: readonly [HostTreeFilter, string, number][] = [
       ['all', t('tree.filter.all'), tree.counts.all],
       ['needs', t('tree.filter.needs'), tree.counts.needs],
       ['outcomes', t('tree.filter.outcomes'), tree.counts.outcomes],
     ]
-    return entries.map(([id, label, count]) => ({
-      label: count > 0 ? `${label} (${count})` : label,
-      trail: filter === id ? <Check size={14} aria-hidden="true" /> : undefined,
-      onSelect: () => setFilter(id),
-    }))
-  }, [filter, tree.counts.all, tree.counts.needs, tree.counts.outcomes])
+    const sortEntries: readonly [HostTreeSortMode, string][] = [
+      ['recent', t('tree.sort.recent')],
+      ['name', t('tree.sort.name')],
+    ]
+    return [
+      ...filterEntries.map(([id, label, count]) => ({
+        label: count > 0 ? `${label} (${count})` : label,
+        trail: filter === id ? <Check size={14} aria-hidden="true" /> : undefined,
+        onSelect: () => setFilter(id),
+      })),
+      ...sortEntries.map(([id, label], idx) => ({
+        label,
+        separator: idx === 0,
+        trail: sortMode === id ? <Check size={14} aria-hidden="true" /> : undefined,
+        onSelect: () => setSortMode(id),
+      })),
+    ]
+  }, [filter, sortMode, setFilter, setSortMode, tree.counts.all, tree.counts.needs, tree.counts.outcomes])
 
   const activeFilterCount =
     filter === 'needs' ? tree.counts.needs : filter === 'outcomes' ? tree.counts.outcomes : 0
@@ -200,6 +523,7 @@ export const HostProjectTree = memo(function HostProjectTree({
       data-testid="host-project-tree"
       data-virtualized={win.virtualized ? '1' : '0'}
       data-single-host={tree.singleHostMode ? '1' : '0'}
+      data-sort-mode={sortMode}
     >
       <div className="wb-tree-controls">
         <div className="wb-tree-search-row">
@@ -264,6 +588,16 @@ export const HostProjectTree = memo(function HostProjectTree({
         className="wb-tree-scroll"
         ref={scrollRef}
         onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        onPointerEnter={(e) => {
+          if (e.pointerType === 'mouse' || e.pointerType === 'pen') {
+            setFinePointerInside(true)
+          }
+        }}
+        onPointerLeave={(e) => {
+          if (e.pointerType === 'mouse' || e.pointerType === 'pen') {
+            setFinePointerInside(false)
+          }
+        }}
         role="tree"
         aria-label={t('wb.view.tree')}
       >
@@ -273,6 +607,8 @@ export const HostProjectTree = memo(function HostProjectTree({
           <div style={win.virtualized ? { minHeight: win.totalHeightPx } : undefined}>
             {win.topSpacerPx > 0 && <div style={{ height: win.topSpacerPx }} aria-hidden="true" />}
             {visibleNodes.map((node, visIdx) => {
+              const globalIdx = win.startIndex + visIdx
+              const prevNode = globalIdx > 0 ? tree.nodes[globalIdx - 1] : null
               if (node.kind === 'host') {
                 return (
                   <button
@@ -281,7 +617,7 @@ export const HostProjectTree = memo(function HostProjectTree({
                     role="treeitem"
                     aria-expanded={!node.collapsed}
                     className="wb-tree-row wb-tree-host"
-                    onClick={() => toggleSet(setCollapsedHosts, node.id)}
+                    onClick={() => togglePersistedSet(setCollapsedHosts, 'collapsedHosts', node.id)}
                   >
                     <span className="wb-tree-chev" aria-hidden="true">
                       {node.collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
@@ -293,11 +629,51 @@ export const HostProjectTree = memo(function HostProjectTree({
                   </button>
                 )
               }
-              if (node.kind === 'dir') {
-                const globalIdx = win.startIndex + visIdx
-                const prevNode = globalIdx > 0 ? tree.nodes[globalIdx - 1] : null
-                const dirMarginCls =
+              if (node.kind === 'dormant_group') {
+                const marginCls =
                   globalIdx === 0 ? ' is-top-row' : prevNode?.kind === 'host' ? ' is-after-host' : ''
+                return (
+                  <button
+                    key={node.id}
+                    type="button"
+                    role="treeitem"
+                    aria-expanded={!node.collapsed}
+                    className={'wb-tree-row wb-tree-dormant-group' + marginCls}
+                    onClick={() => toggleDormantGroup(node)}
+                  >
+                    <span className="wb-tree-chev" aria-hidden="true">
+                      {node.collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                    </span>
+                    <span className="wb-tree-label">{t('tree.dormantProjects', { n: node.dirCount })}</span>
+                  </button>
+                )
+              }
+              if (node.kind === 'more_sessions') {
+                return (
+                  <button
+                    key={node.id}
+                    type="button"
+                    role="treeitem"
+                    aria-expanded={node.expanded}
+                    className="wb-tree-row wb-tree-more-group"
+                    onClick={() => togglePersistedSet(setExpandedMoreDirs, 'expandedMoreDirs', node.id)}
+                  >
+                    <span className="wb-tree-chev" aria-hidden="true">
+                      {node.expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                    </span>
+                    <span className="wb-tree-label">
+                      {t(node.expanded ? 'tree.showLessSessions' : 'tree.showMoreSessions', { n: node.hiddenCount })}
+                    </span>
+                  </button>
+                )
+              }
+              if (node.kind === 'dir') {
+                const dirMarginCls =
+                  globalIdx === 0
+                    ? ' is-top-row'
+                    : prevNode?.kind === 'host' || prevNode?.kind === 'dormant_group'
+                      ? ' is-after-host'
+                      : ''
                 const showBranchPill =
                   !!node.worktreeBranch && node.worktreeBranch !== node.dirLabel
                 const dirTooltip = node.isLinkedWorktree
@@ -314,13 +690,19 @@ export const HostProjectTree = memo(function HostProjectTree({
                     key={node.id}
                     role="treeitem"
                     aria-expanded={!node.collapsed}
-                    className={'wb-tree-row wb-tree-dir' + dirMarginCls + (node.collapsed ? ' is-collapsed' : '') + (node.isLinkedWorktree ? ' is-worktree' : '')}
+                    className={
+                      'wb-tree-row wb-tree-dir' +
+                      dirMarginCls +
+                      (node.collapsed ? ' is-collapsed' : '') +
+                      (node.isLinkedWorktree ? ' is-worktree' : '') +
+                      (node.isDormant ? ' is-dormant' : '')
+                    }
                   >
                     <button
                       type="button"
                       className="wb-tree-dir-main"
                       title={dirTooltip}
-                      onClick={() => toggleSet(setCollapsedDirs, node.id)}
+                      onClick={() => toggleDirNode(node)}
                     >
                       <span className="wb-tree-chev" aria-hidden="true">
                         {node.collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
@@ -377,7 +759,7 @@ export const HostProjectTree = memo(function HostProjectTree({
                     role="treeitem"
                     aria-expanded={!node.collapsed}
                     className="wb-tree-row wb-tree-idle-group"
-                    onClick={() => toggleSet(setExpandedIdleGroups, node.id)}
+                    onClick={() => togglePersistedSet(setExpandedIdleGroups, 'expandedIdleGroups', node.id)}
                   >
                     <span className="wb-tree-chev" aria-hidden="true">
                       {node.collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
@@ -394,7 +776,7 @@ export const HostProjectTree = memo(function HostProjectTree({
                     role="treeitem"
                     aria-expanded={!node.collapsed}
                     className={'wb-tree-row wb-tree-child-idle-group' + (node.isLastChild ? ' is-last-child' : '')}
-                    onClick={() => toggleSet(setExpandedChildIdleGroups, node.id)}
+                    onClick={() => togglePersistedSet(setExpandedChildIdleGroups, 'expandedChildIdleGroups', node.id)}
                   >
                     <span className="wb-tree-child-idle-pill">
                       <span className="wb-tree-chev" aria-hidden="true">
@@ -432,11 +814,11 @@ export const HostProjectTree = memo(function HostProjectTree({
                   aria-current={it.current ? 'true' : undefined}
                   onContextMenu={(e) => {
                     if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
-                    const items = rowMenu.filter(Boolean) as MenuItem[]
-                    if (!items.length) return
+                    const itemsList = rowMenu.filter(Boolean) as MenuItem[]
+                    if (!itemsList.length) return
                     e.preventDefault()
                     setCtxMenu({
-                      node,
+                      key: node.key,
                       anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
                       el: e.currentTarget,
                     })
@@ -461,7 +843,7 @@ export const HostProjectTree = memo(function HostProjectTree({
                       aria-label={node.childrenCollapsed ? t('tree.expand') : t('tree.collapse')}
                       onClick={(e) => {
                         e.stopPropagation()
-                        toggleSet(setCollapsedParents, node.key)
+                        togglePersistedSet(setCollapsedParents, 'collapsedParents', node.key)
                       }}
                     >
                       {node.childrenCollapsed ? <ChevronRight size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
@@ -524,6 +906,7 @@ export const HostProjectTree = memo(function HostProjectTree({
                       <Menu
                         label={t('common.more')}
                         items={() => rowMenu}
+                        onOpenChange={(open) => handleRowMenuOpenChange(node.key, open)}
                         button={(open, toggle) => (
                           <button
                             type="button"
@@ -546,15 +929,15 @@ export const HostProjectTree = memo(function HostProjectTree({
           </div>
         )}
       </div>
-      {ctxMenu && (
+      {ctxMenu && liveCtxNode && liveCtxItems.length > 0 && (
         <MenuLayer
           label={t('common.more')}
-          heading={ctxMenu.node.displayTitle}
+          heading={liveCtxNode.displayTitle}
           anchor={ctxMenu.anchor}
           at="point"
           sheet={false}
           trigger={() => ctxMenu.el}
-          items={buildRowMenu(ctxMenu.node).filter(Boolean) as MenuItem[]}
+          items={liveCtxItems}
           onClose={() => setCtxMenu(null)}
         />
       )}
