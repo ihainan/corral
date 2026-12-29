@@ -6287,11 +6287,20 @@ const WENT_SHOWN_MS = 10 * 60 * 1000
 const OP_ICONS = { compact: <FoldVertical size={16} />, rename: <Pencil size={16} />, clear: <MessageSquarePlus size={16} /> }
 // ('unseen': as a tab kept it before 11-06.)
 const SENT_STATES: readonly string[] = ['sending', 'waiting', 'stuck', 'unseen']
+const SENT_WAITING_RESTORE_MAX_MS = 10 * 60 * 1000
 function restoreSent(): Record<string, Sent[]> {
   const out: Record<string, Sent[]> = {}
+  const now = Date.now()
   for (const [k, v] of Object.entries(keptSent())) {
     const ps = (v as Partial<Sent>[])
-      .filter((p) => !!p && typeof p.id === 'number' && typeof p.text === 'string' && typeof p.bind === 'string' && typeof p.at === 'number' && Date.now() - p.at < SENT_KEPT_MS && SENT_STATES.includes(p.state as string))
+      .filter((p) => {
+        if (!p || typeof p.id !== 'number' || typeof p.text !== 'string' || typeof p.bind !== 'string' || typeof p.at !== 'number') return false
+        if (!SENT_STATES.includes(p.state as string)) return false
+        const age = now - p.at
+        if (age >= SENT_KEPT_MS) return false
+        if (!p.unknownResult && p.state !== 'stuck' && age > SENT_WAITING_RESTORE_MAX_MS) return false
+        return true
+      })
       // (A look at the screen under way when the page went is not asked again: the
       // screen of a later moment says nothing of that one.)
       .map((p) => ({ ...(p as Sent), state: p.state === 'stuck' ? ('stuck' as const) : ('waiting' as const), look: p.look && typeof p.look === 'object' && p.look.went ? p.look : undefined, looked: true, gen: -1, after: -Infinity }))

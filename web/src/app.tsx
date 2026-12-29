@@ -112,7 +112,7 @@ export function App() {
       draftsFor(nextId) // (the account's composer drafts end with it, a lapsed sign-in too; this tab keeps the user's own)
       alertsFor(nextId)
       try {
-        if (booted.current) localStorage.setItem(AUTH_EVENT, String(Date.now()))
+        if (booted.current) localStorage.setItem(AUTH_EVENT, nextId !== null ? `${Date.now()}:${nextId}` : String(Date.now()))
       } catch {
         /* ignore */
       }
@@ -138,6 +138,13 @@ export function App() {
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
       if (e.key === AUTH_EVENT) {
+        const raw = e.newValue ?? ''
+        const colon = raw.indexOf(':')
+        const authUid = colon >= 0 ? Number(raw.slice(colon + 1)) : NaN
+        const curUid = storageUser()
+        if (Number.isInteger(authUid) && authUid > 0 && curUid !== null && authUid === curUid) {
+          return
+        }
         draftsFor(null)
         setStorageUser(null)
         reloadPage()

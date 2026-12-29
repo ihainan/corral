@@ -374,6 +374,14 @@ function readRawAuthEvent(): string | null {
   }
 }
 
+function parseAuthEventUid(raw: string | null): number | null {
+  if (!raw) return null
+  const colon = raw.indexOf(':')
+  if (colon < 0) return null
+  const n = Number(raw.slice(colon + 1))
+  return Number.isInteger(n) && n > 0 ? n : null
+}
+
 function disarmForAuthChange() {
   clearTimeout(saveTimer)
   saveTimer = undefined
@@ -493,9 +501,17 @@ function save() {
     disarmForAuthChange()
     return
   }
-  if (readRawAuthEvent() !== savedAuthEvent) {
-    disarmForAuthChange()
-    return
+  const rawAuth = readRawAuthEvent()
+  if (rawAuth !== savedAuthEvent) {
+    if (owner !== null && curUid === owner && parseAuthEventUid(rawAuth) === owner) {
+      savedAuthEvent = rawAuth
+      sawStorageUser = true
+      const saved = readSaved(localStore.get(DRAFT_STORE))
+      if (saved && saved.uid === owner) mergeAttachmentsFromSaved(saved)
+    } else {
+      disarmForAuthChange()
+      return
+    }
   }
 
   // 1. Persist unsent drafts and a bounded recent-attachments ring in user-scoped
@@ -601,7 +617,20 @@ function saveSoon() {
 if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', () => saveTimer !== undefined && (clearTimeout(saveTimer), save()))
   window.addEventListener('storage', (e) => {
-    if (!e || e.key === AUTH_EVENT || e.key === null) {
+    if (!e || e.key === null) {
+      disarmForAuthChange()
+      return
+    }
+    if (e.key === AUTH_EVENT) {
+      const curUid = storageUser()
+      const rawAuth = typeof e.newValue === 'string' ? e.newValue : readRawAuthEvent()
+      if (owner !== null && !authDisarmed && curUid === owner && parseAuthEventUid(rawAuth) === owner) {
+        savedAuthEvent = rawAuth
+        sawStorageUser = true
+        const saved = readSaved(localStore.get(DRAFT_STORE))
+        if (saved && saved.uid === owner) mergeAttachmentsFromSaved(saved)
+        return
+      }
       disarmForAuthChange()
       return
     }

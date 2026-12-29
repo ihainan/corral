@@ -1,6 +1,6 @@
 import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
-import { createContext, Fragment, memo, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react'
+import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, ExternalLink, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquare, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, Wrench, X } from 'lucide-react'
 import { effortName, getI18nRev, getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
@@ -286,6 +286,7 @@ export interface ConvoPending {
   id: number
   text: string
   shown?: string // (as the box had it: a picture by its label, not its path)
+  after?: number // last conversation entry seq seen before this message was sent
   state: 'sending' | 'waiting' | 'stuck'
   opened?: boolean // (a command that has opened a panel: taken in; the log tells of it once that is shut)
   quiet?: boolean // (long since, nothing in the log: said so, quietly)
@@ -3349,12 +3350,14 @@ export function ConversationView({
   const isReconnecting = Boolean(hostReconnect)
   const isAgentExited = Boolean(agent?.exited)
   const isAgentWorkingNow = Boolean((working || agent?.status === 'working') && !isAgentExited && !isReconnecting)
+  const latestSeq = convo.entries.length > 0 ? convo.entries[convo.entries.length - 1].seq : 0
   const pendingList = pending.map((p) => {
     const went = wentOf(p)
+    const supersededByLog = p.after !== undefined && latestSeq > p.after
     const isHideableRemote = Boolean(p.queued || p.state === 'stuck')
     const canDismiss =
       p.state !== 'sending' &&
-      Boolean(went || p.state === 'stuck' || p.unknownResult || p.queued || isReconnecting || isAgentExited)
+      Boolean(went || supersededByLog || p.state === 'stuck' || p.unknownResult || p.queued || isReconnecting || isAgentExited)
     const statusKey: I18nKey = p.unknownResult
       ? 'corrald.unknownResultLabel'
       : p.opened
@@ -3417,13 +3420,7 @@ export function ConversationView({
         />
       )
     }
-    return (
-      <div key={p.id} className={'convo-user convo-pending' + (p.state === 'sending' ? ' is-sending' : '')}>
-        <div className="convo-user-text">{p.shown ?? p.text}</div>
-        {meta}
-        {note}
-      </div>
-    )
+    return <PendingUserBubble key={p.id} p={p} meta={meta} note={note} />
   })
   const stateProgram = convo.bind?.agent || agent?.program || tabProgram || selfRow?.program || undefined
   const isReadOnlyConvo = Boolean(readOnly || isPi(stateProgram))
@@ -8509,7 +8506,7 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
         popPos &&
         typeof document !== 'undefined' &&
         createPortal(
-          <Suspense fallback={null}>
+          <LazyDialogSlot reset={LazyQuotaChipPopover.reset} onError={() => setPopOpen(false)}>
             <LazyQuotaChipPopover
               popRef={popRef}
               popPos={popPos}
@@ -8531,7 +8528,7 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
               refreshNow={refreshNow}
               onClose={() => setPopOpen(false)}
             />
-          </Suspense>,
+          </LazyDialogSlot>,
           document.body,
         )}
     </span>
@@ -8934,7 +8931,7 @@ export function GlobalQuotaOverviewChip({ compact = false }: { compact?: boolean
         popPos &&
         typeof document !== 'undefined' &&
         createPortal(
-          <Suspense fallback={null}>
+          <LazyDialogSlot reset={LazyGlobalQuotaOverviewPopover.reset} onError={() => setPopOpen(false)}>
             <LazyGlobalQuotaOverviewPopover
               popRef={popRef}
               popPos={popPos}
@@ -8944,7 +8941,7 @@ export function GlobalQuotaOverviewChip({ compact = false }: { compact?: boolean
               setQuotaMode={setQuotaMode}
               onClose={() => setPopOpen(false)}
             />
-          </Suspense>,
+          </LazyDialogSlot>,
           document.body,
         )}
     </span>
@@ -13880,6 +13877,34 @@ function BangUserTurn({ e, bang, canFork, onCopy, onDraft }: { e: ConvoEntry; ba
           onClose={() => setCtx(null)}
         />
       )}
+    </div>
+  )
+}
+
+function PendingUserBubble({ p, meta, note }: { p: ConvoPending; meta: ReactNode; note: ReactNode }) {
+  const acts = useContext(FileActsOf)
+  const { picPaths, hasAnyPic } = useMemo(() => {
+    const out: string[] = []
+    let any = false
+    for (const m of p.text.matchAll(PICTURE_PATH)) {
+      any = true
+      if (m[1].startsWith('/') && !out.includes(m[1])) out.push(m[1])
+    }
+    return { picPaths: out, hasAnyPic: any }
+  }, [p.text])
+  const view = acts ? (path: string) => acts.view(path, picPaths.length ? picPaths : undefined) : null
+  const body = useMemo(
+    () => (hasAnyPic ? withPictures(p.text, view, acts?.thumb) : (p.shown ?? p.text)),
+    [hasAnyPic, p.text, p.shown, acts, picPaths],
+  )
+  return (
+    <div className={'convo-user convo-pending' + (p.state === 'sending' ? ' is-sending' : '')}>
+      {acts?.thumb && picPaths.length > 0 && (
+        <PicGrid paths={picPaths} thumb={acts.thumb} onOpen={(path) => acts.view(path, picPaths)} />
+      )}
+      <div className="convo-user-text">{body}</div>
+      {meta}
+      {note}
     </div>
   )
 }

@@ -1055,9 +1055,9 @@ assert.equal((i18nSrc.match(/'convo\.ask\.waiting':/g) ?? []).length, 2, 'convo.
     const quotaClock = () => '';
     const openSettingsModal = () => {};
     const StatusItem = () => null;
-    const Suspense = ({ children }) => children;
+    const LazyDialogSlot = ({ children }) => children;
     const AgentIcon = () => null;
-    const LazyQuotaChipPopover = () => null;
+    const LazyQuotaChipPopover = Object.assign(() => null, { reset: () => {} });
     const globalSubsCache = null;
     const t = (k) => k;
     const getLang = () => 'en';

@@ -329,6 +329,28 @@ for (const tc of cases) {
   assert.equal(askReg.found, true, 'promptRegion must recognize agy-161-real-ask-single')
   assert.doesNotMatch(askReg.lines.join('\n'), /esc to cancel|⚑ 1 needs you|alt\+\[ agents/, 'agy-161-real-ask-single must strip status bar')
   assert.equal(escActionOf(realAskSingle), 'skip', 'agy-161-real-ask-single Esc action must be skip')
+
+  // Narrow-pane truncated ActiveItemsModel "  ● Agent(...) ..." footer below an agy approval menu MUST parse cleanly.
+  const narrowTruncAgentApproval = [
+    'Requesting permission for:',
+    'Run this command?',
+    '  go test ./...',
+    '> 1. Allow once',
+    '  2. Allow always',
+    '  3. Deny',
+    '↑/↓ Navigate · enter Confirm · esc Skip',
+    '─'.repeat(56),
+    '  ● [20:38:04] 4m timer running',
+    '  ● Agent(self: DingTalk Null CorpId Normalizer) ...',
+    '  ● Agent(self: DingTalk Null …',
+    '? for shortcuts          auto · Gemini Carbon · high',
+  ].join('\n')
+  const narrowTruncOpts = choices(narrowTruncAgentApproval, 'agy')
+  assert.equal(narrowTruncOpts.length, 3, 'agy approval menu above narrow truncated Agent(...) rows must parse 3 options')
+  assert.deepEqual(
+    narrowTruncOpts.map((o) => o.label),
+    ['Allow once', 'Allow always', 'Deny'],
+  )
 }
 
 // Verify ReplyDialog sends `choice` on Enter replies, handles menu_unreadable in both structured and fallback cards, and askCard uses askRefusalText.

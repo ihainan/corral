@@ -279,4 +279,59 @@ assert.equal(squeezed('!  echo   hi '), '! echo hi')
   )
 }
 
+// 13. AGY mixed inline uploads + `.user_uploaded/uploaded_media_*` structured tray attachments:
+//     reconciles BOTH the inline-pic text send AND the immediately preceding image-only sends
+//     absorbed into AGY's tray, while keeping non-AGY mixed image sources strictly validated.
+{
+  const up1 = '/home/dev/.cache/corral/uploads/20261229-124900-3c3bae2f.png'
+  const up2 = '/home/dev/.cache/corral/uploads/20261229-124905-9f8e7d6c.png'
+  const up3 = '/home/dev/.cache/corral/uploads/20261229-124910-1a2b3c4d.png'
+  const up4 = '/home/dev/.cache/corral/uploads/20261229-124915-5e6f7a8b.png'
+  const agyTray0 = '/home/dev/.gemini/antigravity-cli/brain/conv-1/.user_uploaded/uploaded_media_0_1767012540000.png'
+  const agyTray1 = '/home/dev/.gemini/antigravity-cli/brain/conv-1/.user_uploaded/uploaded_media_1_1767012545000.png'
+
+  const waiting = [
+    { id: 301, text: up1, at: now, after: 30 },
+    { id: 302, text: up2, at: now + 500, after: 30 },
+    { id: 303, text: `${up3} ${up4} 帮我对比一下这两张截图`, at: now + 1000, after: 30 },
+  ]
+  const agySub = {
+    key: 31,
+    seq: 31,
+    ts: laterTs,
+    text: `${up3} ${up4} 帮我对比一下这两张截图\n${agyTray0}\n${agyTray1}`,
+    imagePaths: [up3, up4, agyTray0, agyTray1],
+    inlineImagePaths: [up3, up4],
+    structuredImagePaths: [agyTray0, agyTray1],
+    hasMixedImageSources: true,
+  }
+  const paired = pairSent(waiting, [agySub], new Set())
+  assert.equal(paired.length, 1, 'AGY inline + tray turn must reconcile as one merged group')
+  assert.deepEqual(
+    (paired[0].mergedGroup ?? [paired[0].p]).map((x) => x.id),
+    [301, 302, 303],
+    'AGY tray turn must reconcile both preceding image-only sends (301, 302) and the text+inline-pic send (303)',
+  )
+  const extra = matchMergedSent(waiting, paired, new Set())
+  assert.deepEqual(
+    extra.map((x) => x.p.id),
+    [301, 302, 303],
+    'matchMergedSent must preserve all 3 reconciled items from mergedGroup',
+  )
+
+  // Non-AGY mixed image sources MUST retain strict exact-path matching (unknown structured path must fail).
+  const nonAgySub = {
+    key: 32,
+    seq: 32,
+    ts: laterTs,
+    text: `${up3} ${up4} 帮我对比一下这两张截图\n/workspace/other/unrelated.png`,
+    imagePaths: [up3, up4, '/workspace/other/unrelated.png'],
+    inlineImagePaths: [up3, up4],
+    structuredImagePaths: ['/workspace/other/unrelated.png'],
+    hasMixedImageSources: true,
+  }
+  const nonAgyPaired = pairSent([waiting[2]], [nonAgySub], new Set())
+  assert.equal(nonAgyPaired.length, 0, 'non-AGY mixed image sources must still reject unmatched structured paths')
+}
+
 console.log('sentSeen: all tests passed')

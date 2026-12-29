@@ -727,6 +727,37 @@ const micBtnSrc = readFileSync(fileURLToPath(new URL('../src/speech/MicButton.ts
   for (const fn of listeners.get('pagehide') ?? []) fn()
   assert.equal(localMap.has('corral.u.101.composerDrafts'), false, 'pagehide with changed authEvent must not resurrect drafts')
 
+  // Same-UID AUTH_EVENT in a sibling tab/PWA window MUST NOT disarm or wipe drafts/attachments!
+  localMap.clear()
+  sessionMap.clear()
+  listeners.clear()
+  const tabSameUid = await import(toDataUrl(`${draftsBaseJs}\n// sameuid`))
+  storageMod.setStorageUser(101)
+  tabSameUid.draftsFor(101)
+  const picLabel = tabSameUid.keepAttached(
+    { host: 7, path: '/home/dev/.cache/corral/uploads/a.png', send: '/home/dev/.cache/corral/uploads/a.png', name: 'a.png', image: true },
+    (n) => `[Picture ${n}]`,
+  ).label
+  tabSameUid.keepDraft('conv-same', `${picLabel} hello`)
+  for (const fn of listeners.get('pagehide') ?? []) fn()
+  localMap.set('corral.authEvent', `${Date.now() + 99}:101`)
+  for (const fn of listeners.get('storage') ?? []) fn({ key: 'corral.authEvent', newValue: localMap.get('corral.authEvent') })
+  assert.equal(tabSameUid.getDraft('conv-same'), `${picLabel} hello`, 'same-UID authEvent must preserve draft')
+  assert.equal(
+    tabSameUid.expandPastes(`${picLabel} hello`, 4096),
+    '/home/dev/.cache/corral/uploads/a.png hello',
+    'same-UID authEvent must preserve attached file token expansion',
+  )
+  // Subsequent save() with updated same-UID authEvent must still persist for same UID.
+  localMap.set('corral.authEvent', `${Date.now() + 199}:101`)
+  tabSameUid.keepDraft('conv-same', `${picLabel} updated`)
+  for (const fn of listeners.get('pagehide') ?? []) fn()
+  assert.ok(localMap.get('corral.u.101.composerDrafts')?.includes('updated'), 'save() after same-UID authEvent must persist')
+  // Different-UID authEvent MUST still disarm immediately.
+  localMap.set('corral.authEvent', `${Date.now() + 299}:202`)
+  for (const fn of listeners.get('storage') ?? []) fn({ key: 'corral.authEvent', newValue: localMap.get('corral.authEvent') })
+  assert.equal(tabSameUid.getDraft('conv-same'), '', 'different-UID authEvent must disarm and clear in-memory drafts')
+
   // Switching account or signing out clears user 101 drafts from memory and storage.
   storageMod.setStorageUser(null)
   draftsTabB.draftsFor(null)

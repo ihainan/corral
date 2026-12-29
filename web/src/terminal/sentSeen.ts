@@ -12,6 +12,7 @@
 const HAS_PIC_EXT = /\.(?:png|jpe?g|gif|webp)/i
 const PIC_EXT_END = /\.(?:png|jpe?g|gif|webp)$/i
 const IMAGE_TOKEN = /\[Image #\d+\]/g
+const AGY_USER_UPLOADED_MEDIA_RE = /(?:^|\/)\.user_uploaded\/uploaded_media_\d+_[^/]+$/
 const BACKEND_TRUNCATE_MIN_BYTES = 65532 // internal/convo maxText (64 KiB) minus max 4-byte UTF-8 rune boundary
 const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null
 
@@ -196,6 +197,16 @@ function mergedLoggedPictures(logged: string, loggedImagePaths?: string[]): stri
   return out
 }
 
+function splitAgyTrayPics(pics: readonly string[]): { agyTrayPics: string[]; normalPics: string[] } {
+  const agyTrayPics: string[] = []
+  const normalPics: string[] = []
+  for (const p of pics) {
+    if (AGY_USER_UPLOADED_MEDIA_RE.test(p)) agyTrayPics.push(p)
+    else normalPics.push(p)
+  }
+  return { agyTrayPics, normalPics }
+}
+
 // The same message, however it was written down: the same words, and each
 // path it was sent with still there as a path (in the same relative order) or
 // gone for a placeholder. (A path the log has that was not sent is another
@@ -213,9 +224,16 @@ export function sameMessage(logged: string, sent: string, loggedImagePaths?: str
     return actualPics.length === sentPics.length && actualPics.every((p, i) => p === sentPics[i])
   }
   if (wordsOf(logged) !== w) return false
+  const merged = mergedLoggedPictures(logged, loggedImagePaths)
+  const { agyTrayPics, normalPics } = splitAgyTrayPics(merged)
+  if (agyTrayPics.length > 0) {
+    if (!isOrderedSubsequence(normalPics, sentPics)) return false
+    const unmatchedSentCount = sentPics.length - normalPics.length
+    return unmatchedSentCount >= 0 && unmatchedSentCount <= loggedTokens + agyTrayPics.length
+  }
   let cursor = 0
   let matched = 0
-  for (const k of mergedLoggedPictures(logged, loggedImagePaths)) {
+  for (const k of merged) {
     const at = sentPics.indexOf(k, cursor)
     if (at < 0) return false
     cursor = at + 1
@@ -277,6 +295,14 @@ function matchesMixedImageSources(
 ): boolean {
   const inlinePics = sub.inlineImagePaths ?? []
   const structuredPics = sub.structuredImagePaths ?? []
+  const { agyTrayPics, normalPics: normalStructuredPics } = splitAgyTrayPics(structuredPics)
+  if (agyTrayPics.length > 0 && normalStructuredPics.length === 0) {
+    if (!isOrderedSubsequence(inlinePics, sentPics)) return false
+    const unmatchedSentCount = sentPics.length - inlinePics.length
+    if (unmatchedSentCount < 0) return false
+    if (allowTruncated) return true
+    return unmatchedSentCount <= loggedTokens + agyTrayPics.length
+  }
   if (!isOrderedSubsequence(inlinePics, sentPics)) return false
   if (!isOrderedSubsequence(structuredPics, sentPics)) return false
   const merged = mergedLoggedPictures(sub.text, sub.imagePaths)
@@ -1320,6 +1346,46 @@ export function pairSent<P extends Waiting>(
     return { status: 'none', candidates: [] }
   }
 
+  const emitOneToOneWithAgyTrayAbsorb = (x: Submission, oneIdx: number) => {
+    claimedWaitingIdx.add(oneIdx)
+    takenSubs.add(x.key)
+    const structured = x.structuredImagePaths ?? (x.imagePaths ? splitAgyTrayPics(x.imagePaths).agyTrayPics : [])
+    const { agyTrayPics, normalPics: normalStructured } = splitAgyTrayPics(structured)
+    let absorbedIdxs: number[] = []
+    if (agyTrayPics.length > 0 && normalStructured.length === 0) {
+      const inlineCount = x.hasMixedImageSources
+        ? (x.inlineImagePaths ?? []).length
+        : splitAgyTrayPics(mergedLoggedPictures(x.text, x.imagePaths)).normalPics.length
+      const loggedTokens = x.text.match(IMAGE_TOKEN)?.length ?? 0
+      const unmatchedInMain = Math.max(0, wPics[oneIdx].length - inlineCount)
+      const trayUsedByMain = Math.max(0, unmatchedInMain - loggedTokens)
+      const excessAgyTrayCount = agyTrayPics.length - trayUsedByMain
+      if (excessAgyTrayCount > 0) {
+        let absorbedPicCount = 0
+        for (let k = oneIdx - 1; k >= 0; k--) {
+          if (claimedWaitingIdx.has(k)) break
+          if (isProtectedItem(waiting[k]) || wIsCmd[k] || wWords[k] !== '' || wPics[k].length === 0) break
+          if (!camesAfter(x, waiting[k])) break
+          if (absorbedPicCount + wPics[k].length > excessAgyTrayCount) break
+          absorbedIdxs.push(k)
+          absorbedPicCount += wPics[k].length
+        }
+        absorbedIdxs.reverse()
+        for (const k of absorbedIdxs) claimedWaitingIdx.add(k)
+      }
+    }
+    if (absorbedIdxs.length > 0) {
+      const groupIdxs = [...absorbedIdxs, oneIdx]
+      const group = groupIdxs.map((i) => waiting[i])
+      outWithIdx.push({
+        idx: groupIdxs[0],
+        match: { p: group[0], s: x, strength: 'strong', mergedGroup: group },
+      })
+    } else {
+      outWithIdx.push({ idx: oneIdx, match: { p: waiting[oneIdx], s: x, strength: 'strong' } })
+    }
+  }
+
   // Pass 1A & 1B: Strong submissions in chronological order — line-exact 1-to-1
   // first (with protected-candidate deferral when an unprotected or non-failed
   // merged interpretation exists), then atomic newline-separated merged groups.
@@ -1336,10 +1402,7 @@ export function pairSent<P extends Waiting>(
     }
 
     if (unprotectedOnes.length > 0) {
-      const oneIdx = unprotectedOnes[0]
-      claimedWaitingIdx.add(oneIdx)
-      takenSubs.add(x.key)
-      outWithIdx.push({ idx: oneIdx, match: { p: waiting[oneIdx], s: x, strength: 'strong' } })
+      emitOneToOneWithAgyTrayAbsorb(x, unprotectedOnes[0])
       continue
     }
 
@@ -1382,10 +1445,7 @@ export function pairSent<P extends Waiting>(
         // Multiple protected 1:1 candidates compete for the same single turn -> refuse.
         continue
       }
-      const oneIdx = protectedOnes[0]
-      claimedWaitingIdx.add(oneIdx)
-      takenSubs.add(x.key)
-      outWithIdx.push({ idx: oneIdx, match: { p: waiting[oneIdx], s: x, strength: 'strong' } })
+      emitOneToOneWithAgyTrayAbsorb(x, protectedOnes[0])
       continue
     }
 
@@ -1413,9 +1473,7 @@ export function pairSent<P extends Waiting>(
       }
     }
     if (fallbackIdx >= 0) {
-      claimedWaitingIdx.add(fallbackIdx)
-      takenSubs.add(x.key)
-      outWithIdx.push({ idx: fallbackIdx, match: { p: waiting[fallbackIdx], s: x, strength: 'strong' } })
+      emitOneToOneWithAgyTrayAbsorb(x, fallbackIdx)
     }
   }
 

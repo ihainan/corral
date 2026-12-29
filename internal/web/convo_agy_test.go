@@ -4283,7 +4283,7 @@ func TestAgyNarrowTruncatedActiveAgentFooterNoFalseNoInput(t *testing.T) {
 	rule := strings.Repeat("─", 56)
 	baseLines := func(agentRow string) string {
 		return strings.Join([]string{
-			"● Ran (git -C /home/ihainan/shared/Projects/AI/...)",
+			"● Ran (git -C /home/dev/projects/app/...)",
 			"● Spawned 1 subagent",
 			"○ Scheduling 1 timer (ctrl+o to expand)",
 			"",
