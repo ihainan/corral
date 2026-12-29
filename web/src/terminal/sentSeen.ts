@@ -197,6 +197,10 @@ function mergedLoggedPictures(logged: string, loggedImagePaths?: string[]): stri
   return out
 }
 
+export function hasAgyTrayStructuredPics(sub: Pick<Submission, 'structuredImagePaths'>): boolean {
+  return (sub.structuredImagePaths ?? []).some((p) => AGY_USER_UPLOADED_MEDIA_RE.test(p))
+}
+
 function splitAgyTrayPics(pics: readonly string[]): { agyTrayPics: string[]; normalPics: string[] } {
   const agyTrayPics: string[] = []
   const normalPics: string[] = []
@@ -205,6 +209,29 @@ function splitAgyTrayPics(pics: readonly string[]): { agyTrayPics: string[]; nor
     else normalPics.push(p)
   }
   return { agyTrayPics, normalPics }
+}
+
+function mergeConcreteAgyPics(inlinePics: readonly string[], normalStructured: readonly string[]): string[] {
+  const out = [...inlinePics]
+  const pool = [...inlinePics]
+  for (const p of normalStructured) {
+    const idx = pool.indexOf(p)
+    if (idx >= 0) pool.splice(idx, 1)
+    else out.push(p)
+  }
+  return out
+}
+
+function effectiveInlinePics(
+  sub: Pick<Submission, 'text' | 'inlineImagePaths' | 'structuredImagePaths'>,
+): readonly string[] {
+  if (sub.inlineImagePaths !== undefined) return sub.inlineImagePaths
+  const textPics = picturesIn(sub.text)
+  for (const p of sub.structuredImagePaths ?? []) {
+    const idx = textPics.lastIndexOf(p)
+    if (idx >= 0) textPics.splice(idx, 1)
+  }
+  return textPics
 }
 
 // The same message, however it was written down: the same words, and each
@@ -224,16 +251,9 @@ export function sameMessage(logged: string, sent: string, loggedImagePaths?: str
     return actualPics.length === sentPics.length && actualPics.every((p, i) => p === sentPics[i])
   }
   if (wordsOf(logged) !== w) return false
-  const merged = mergedLoggedPictures(logged, loggedImagePaths)
-  const { agyTrayPics, normalPics } = splitAgyTrayPics(merged)
-  if (agyTrayPics.length > 0) {
-    if (!isOrderedSubsequence(normalPics, sentPics)) return false
-    const unmatchedSentCount = sentPics.length - normalPics.length
-    return unmatchedSentCount >= 0 && unmatchedSentCount <= loggedTokens + agyTrayPics.length
-  }
   let cursor = 0
   let matched = 0
-  for (const k of merged) {
+  for (const k of mergedLoggedPictures(logged, loggedImagePaths)) {
     const at = sentPics.indexOf(k, cursor)
     if (at < 0) return false
     cursor = at + 1
@@ -295,14 +315,6 @@ function matchesMixedImageSources(
 ): boolean {
   const inlinePics = sub.inlineImagePaths ?? []
   const structuredPics = sub.structuredImagePaths ?? []
-  const { agyTrayPics, normalPics: normalStructuredPics } = splitAgyTrayPics(structuredPics)
-  if (agyTrayPics.length > 0 && normalStructuredPics.length === 0) {
-    if (!isOrderedSubsequence(inlinePics, sentPics)) return false
-    const unmatchedSentCount = sentPics.length - inlinePics.length
-    if (unmatchedSentCount < 0) return false
-    if (allowTruncated) return true
-    return unmatchedSentCount <= loggedTokens + agyTrayPics.length
-  }
   if (!isOrderedSubsequence(inlinePics, sentPics)) return false
   if (!isOrderedSubsequence(structuredPics, sentPics)) return false
   const merged = mergedLoggedPictures(sub.text, sub.imagePaths)
@@ -314,6 +326,41 @@ function matchesMixedImageSources(
   }
   if (allowTruncated) return true
   return remaining.length === loggedTokens
+}
+
+function matchesUnprotectedAgyTraySubmission(
+  sub: Pick<Submission, 'text' | 'imagePaths' | 'inlineImagePaths' | 'structuredImagePaths' | 'truncated'>,
+  sent: string,
+  requireLineMatch: boolean,
+): boolean {
+  const structuredPics = sub.structuredImagePaths
+  if (!structuredPics || structuredPics.length === 0) return false
+  const { agyTrayPics, normalPics: normalStructured } = splitAgyTrayPics(structuredPics)
+  if (agyTrayPics.length === 0) return false
+  const w = wordsOf(sent)
+  if (!w) return false
+  const loggedWords = wordsOf(sub.text)
+  let allowTruncated = false
+  if (loggedWords !== w) {
+    const isTruncated = sub.truncated === true || utf8ByteLength(sub.text) >= BACKEND_TRUNCATE_MIN_BYTES
+    if (!isTruncated || !loggedWords || !w.startsWith(loggedWords)) return false
+    allowTruncated = true
+  }
+  if (requireLineMatch && !lineWordsMatch(sub.text, sent, sub.truncated)) return false
+  const sentPics = picturesIn(sent)
+  const loggedTokens = sub.text.match(IMAGE_TOKEN)?.length ?? 0
+  const inlinePics = effectiveInlinePics(sub)
+  if (!isOrderedSubsequence(inlinePics, sentPics)) return false
+  if (!isOrderedSubsequence(normalStructured, sentPics)) return false
+  const concreteLogged = mergeConcreteAgyPics(inlinePics, normalStructured)
+  const remaining = [...sentPics]
+  for (const p of concreteLogged) {
+    const idx = remaining.indexOf(p)
+    if (idx < 0) return false
+    remaining.splice(idx, 1)
+  }
+  if (allowTruncated) return true
+  return remaining.length <= loggedTokens + agyTrayPics.length
 }
 
 export function sameSubmissionMessage(
@@ -1093,6 +1140,9 @@ export function pairSent<P extends Waiting>(
           } else {
             ok = sameLineStructureMessage(x.text, p.text, x.imagePaths, x.truncated)
           }
+          if (!ok && !isProtectedItem(p)) {
+            ok = matchesUnprotectedAgyTraySubmission(x, p.text, true)
+          }
         }
       }
     }
@@ -1117,11 +1167,10 @@ export function pairSent<P extends Waiting>(
     }
     if (isProtectedItem(p)) return false
     if (wIsCmd[pIdx]) return false
-    if (x.hasMixedImageSources) {
-      if (!sameSubmissionMessage(x, p.text)) return false
-    } else if (!sameOrTruncatedMessage(x.text, p.text, x.imagePaths, x.truncated)) {
-      return false
-    }
+    const matched = x.hasMixedImageSources
+      ? sameSubmissionMessage(x, p.text)
+      : sameOrTruncatedMessage(x.text, p.text, x.imagePaths, x.truncated)
+    if (!matched && !matchesUnprotectedAgyTraySubmission(x, p.text, false)) return false
     if (getPrecomputedSubLines(x).totalTokens > 0) {
       if (hasUnresolvedPlaceholderConflict(x, p, pIdx, waiting, wWords, wPics, claimedWaitingIdx, opts)) {
         return false
@@ -1349,29 +1398,37 @@ export function pairSent<P extends Waiting>(
   const emitOneToOneWithAgyTrayAbsorb = (x: Submission, oneIdx: number) => {
     claimedWaitingIdx.add(oneIdx)
     takenSubs.add(x.key)
-    const structured = x.structuredImagePaths ?? (x.imagePaths ? splitAgyTrayPics(x.imagePaths).agyTrayPics : [])
-    const { agyTrayPics, normalPics: normalStructured } = splitAgyTrayPics(structured)
-    let absorbedIdxs: number[] = []
-    if (agyTrayPics.length > 0 && normalStructured.length === 0) {
-      const inlineCount = x.hasMixedImageSources
-        ? (x.inlineImagePaths ?? []).length
-        : splitAgyTrayPics(mergedLoggedPictures(x.text, x.imagePaths)).normalPics.length
-      const loggedTokens = x.text.match(IMAGE_TOKEN)?.length ?? 0
-      const unmatchedInMain = Math.max(0, wPics[oneIdx].length - inlineCount)
-      const trayUsedByMain = Math.max(0, unmatchedInMain - loggedTokens)
-      const excessAgyTrayCount = agyTrayPics.length - trayUsedByMain
-      if (excessAgyTrayCount > 0) {
-        let absorbedPicCount = 0
-        for (let k = oneIdx - 1; k >= 0; k--) {
-          if (claimedWaitingIdx.has(k)) break
-          if (isProtectedItem(waiting[k]) || wIsCmd[k] || wWords[k] !== '' || wPics[k].length === 0) break
-          if (!camesAfter(x, waiting[k])) break
-          if (absorbedPicCount + wPics[k].length > excessAgyTrayCount) break
-          absorbedIdxs.push(k)
-          absorbedPicCount += wPics[k].length
+    const absorbedIdxs: number[] = []
+    if (!isProtectedItem(waiting[oneIdx]) && x.structuredImagePaths && x.structuredImagePaths.length > 0) {
+      const { agyTrayPics, normalPics: normalStructured } = splitAgyTrayPics(x.structuredImagePaths)
+      if (agyTrayPics.length > 0) {
+        const concreteLogged = mergeConcreteAgyPics(effectiveInlinePics(x), normalStructured)
+        const remMain = [...wPics[oneIdx]]
+        let matchedConcreteInMain = 0
+        for (const p of concreteLogged) {
+          const idx = remMain.indexOf(p)
+          if (idx >= 0) {
+            remMain.splice(idx, 1)
+            matchedConcreteInMain++
+          }
         }
-        absorbedIdxs.reverse()
-        for (const k of absorbedIdxs) claimedWaitingIdx.add(k)
+        const loggedTokens = x.text.match(IMAGE_TOKEN)?.length ?? 0
+        const unmatchedInMain = Math.max(0, wPics[oneIdx].length - matchedConcreteInMain)
+        const trayUsedByMain = Math.max(0, unmatchedInMain - loggedTokens)
+        const excessAgyTrayCount = agyTrayPics.length - trayUsedByMain
+        if (excessAgyTrayCount > 0) {
+          let absorbedPicCount = 0
+          for (let k = oneIdx - 1; k >= 0; k--) {
+            if (claimedWaitingIdx.has(k)) break
+            if (isProtectedItem(waiting[k]) || wIsCmd[k] || wWords[k] !== '' || wPics[k].length === 0) break
+            if (!camesAfter(x, waiting[k])) break
+            if (absorbedPicCount + wPics[k].length > excessAgyTrayCount) break
+            absorbedIdxs.push(k)
+            absorbedPicCount += wPics[k].length
+          }
+          absorbedIdxs.reverse()
+          for (const k of absorbedIdxs) claimedWaitingIdx.add(k)
+        }
       }
     }
     if (absorbedIdxs.length > 0) {

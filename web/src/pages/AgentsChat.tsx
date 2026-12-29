@@ -6298,7 +6298,8 @@ function restoreSent(): Record<string, Sent[]> {
         if (!SENT_STATES.includes(p.state as string)) return false
         const age = now - p.at
         if (age >= SENT_KEPT_MS) return false
-        if (!p.unknownResult && p.state !== 'stuck' && age > SENT_WAITING_RESTORE_MAX_MS) return false
+        const isProtectedRestore = Boolean(p.unknownResult || p.was !== undefined || p.state === 'stuck' || p.state === 'sending')
+        if (!isProtectedRestore && age > SENT_WAITING_RESTORE_MAX_MS) return false
         return true
       })
       // (A look at the screen under way when the page went is not asked again: the

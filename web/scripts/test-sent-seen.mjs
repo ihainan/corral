@@ -8,7 +8,7 @@ const src = readFileSync(srcPath, 'utf8')
 const { outputText } = ts.transpileModule(src, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 })
-const { containedInMessage, matchMergedSent, matchesUntimedQueueText, pairSent, queueRows, sameMessage, squeezed } = await import(
+const { containedInMessage, matchMergedSent, matchesUntimedQueueText, pairSent, queueRows, sameMessage, sameSubmissionMessage, squeezed } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 )
 
@@ -332,6 +332,106 @@ assert.equal(squeezed('!  echo   hi '), '! echo hi')
   }
   const nonAgyPaired = pairSent([waiting[2]], [nonAgySub], new Set())
   assert.equal(nonAgyPaired.length, 0, 'non-AGY mixed image sources must still reject unmatched structured paths')
+
+  // R2 P1-1: Protected waiting items (was / unknownResult / sending) MUST NEVER match
+  // an unverified `.user_uploaded/uploaded_media_*` tray submission, and sameMessage /
+  // sameSubmissionMessage must stay strictly concrete-path-only.
+  const agyCaptionOnly = {
+    key: 33,
+    seq: 33,
+    ts: laterTs,
+    text: `compare\n${agyTray0}`,
+    imagePaths: [agyTray0],
+    inlineImagePaths: [],
+    structuredImagePaths: [agyTray0],
+  }
+  assert.equal(sameMessage(agyCaptionOnly.text, `${up1} compare`, agyCaptionOnly.imagePaths), false)
+  assert.equal(sameSubmissionMessage(agyCaptionOnly, `${up1} compare`), false)
+  assert.equal(
+    pairSent([{ id: 304, text: `${up1} compare`, at: now, after: 30, was: 'draft' }], [agyCaptionOnly], new Set()).length,
+    0,
+    'protected item with was must NOT reconcile via AGY tray wildcard',
+  )
+  assert.equal(
+    pairSent([{ id: 305, text: `${up1} compare`, at: now, after: 30, unknownResult: true }], [agyCaptionOnly], new Set()).length,
+    0,
+    'protected item with unknownResult must NOT reconcile via AGY tray wildcard',
+  )
+  assert.equal(
+    pairSent([{ id: 306, text: `${up1} compare`, at: now, after: 30, state: 'sending' }], [agyCaptionOnly], new Set()).length,
+    0,
+    'protected in-flight sending item must NOT reconcile via AGY tray wildcard',
+  )
+
+  // R2 P1-1: Plain text mentioning `.user_uploaded/uploaded_media_*` WITHOUT structuredImagePaths
+  // must NOT trigger tray wildcard matching even for unprotected waiting items.
+  const plainTextMention = {
+    key: 34,
+    seq: 34,
+    ts: laterTs,
+    text: `compare ${agyTray0}`,
+  }
+  assert.equal(
+    pairSent([{ id: 307, text: `${up1} compare`, at: now, after: 30 }], [plainTextMention], new Set()).length,
+    0,
+    'plain text mentioning .user_uploaded/ without structuredImagePaths must NOT wildcard-match',
+  )
+
+  // Live dogfood: Unprotected `/b.png caption` + preceding image-only `/a.png` reconciles BOTH
+  // when structuredImagePaths is `[tray]` AND when structuredImagePaths is `[tray, /b.png]` (duplicated).
+  const wPair = [
+    { id: 308, text: up1, at: now, after: 30 },
+    { id: 309, text: `${up2} caption`, at: now + 500, after: 30 },
+  ]
+  const subTrayOnly = {
+    key: 35,
+    seq: 35,
+    ts: laterTs,
+    text: `${up2} caption\n${agyTray0}`,
+    imagePaths: [up2, agyTray0],
+    inlineImagePaths: [up2],
+    structuredImagePaths: [agyTray0],
+    hasMixedImageSources: true,
+  }
+  const pTrayOnly = pairSent(wPair, [subTrayOnly], new Set())
+  assert.equal(pTrayOnly.length, 1)
+  assert.deepEqual(
+    (pTrayOnly[0].mergedGroup ?? [pTrayOnly[0].p]).map((x) => x.id),
+    [308, 309],
+    'unprotected /b.png caption + preceding /a.png reconciles both with structured=[tray]',
+  )
+
+  const subTrayPlusDup = {
+    key: 36,
+    seq: 36,
+    ts: laterTs,
+    text: `${up2} caption\n${agyTray0}\n${up2}`,
+    imagePaths: [up2, agyTray0, up2],
+    inlineImagePaths: [up2],
+    structuredImagePaths: [agyTray0, up2],
+    hasMixedImageSources: true,
+  }
+  const pTrayPlusDup = pairSent(wPair, [subTrayPlusDup], new Set())
+  assert.equal(pTrayPlusDup.length, 1)
+  assert.deepEqual(
+    (pTrayPlusDup[0].mergedGroup ?? [pTrayPlusDup[0].p]).map((x) => x.id),
+    [308, 309],
+    'unprotected /b.png caption + preceding /a.png reconciles both with structured=[tray, /b.png]',
+  )
+
+  // Direct pairSent caller omitting inlineImagePaths must still enforce inline text picture paths.
+  const subMissingInlineField = {
+    key: 37,
+    seq: 37,
+    ts: laterTs,
+    text: `/other/unexpected.png caption\n${agyTray0}`,
+    structuredImagePaths: [agyTray0],
+  }
+  assert.equal(
+    pairSent([{ id: 310, text: `${up1} caption`, at: now, after: 30 }], [subMissingInlineField], new Set()).length,
+    0,
+    'direct pairSent caller omitting inlineImagePaths must NOT ignore unexpected inline image path in sub.text',
+  )
 }
 
 console.log('sentSeen: all tests passed')

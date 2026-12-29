@@ -758,6 +758,63 @@ const micBtnSrc = readFileSync(fileURLToPath(new URL('../src/speech/MicButton.ts
   for (const fn of listeners.get('storage') ?? []) fn({ key: 'corral.authEvent', newValue: localMap.get('corral.authEvent') })
   assert.equal(tabSameUid.getDraft('conv-same'), '', 'different-UID authEvent must disarm and clear in-memory drafts')
 
+  // R2 P1-3: bumpSameUserAuthGen increments authGen without firing onAuthChange, so a pre-flight
+  // late 401 (`unauthorized(oldGen)`) does NOT sign out the tab, while a post-bump 401 still fires.
+  const apiSrc = readFileSync(fileURLToPath(new URL('../src/api.ts', import.meta.url)), 'utf8')
+  const appSrc = readFileSync(fileURLToPath(new URL('../src/app.tsx', import.meta.url)), 'utf8')
+  assert.match(appSrc, /if \(Number\.isInteger\(authUid\) && authUid > 0 && curUid !== null && authUid === curUid\) \{\s*bumpSameUserAuthGen\(\)\s*return\s*\}/)
+  const apiJs = ts.transpileModule(
+    apiSrc
+      .replace(/^import .*$/gm, '')
+      .replace(/\bstorageUser\(\)/g, 'null')
+      .replace(/\bgetLang\(\)/g, "'en'"),
+    { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } },
+  ).outputText
+  const apiMod = await import(toDataUrl(`${apiJs}\n// same-uid-auth-gen`))
+  let unauthCount = 0
+  let authChangeCount = 0
+  apiMod.setUnauthorizedHandler(() => unauthCount++)
+  apiMod.onAuthChange(() => authChangeCount++)
+  const oldGen = apiMod.authGen()
+  apiMod.bumpSameUserAuthGen()
+  assert.equal(apiMod.authGen(), oldGen + 1, 'bumpSameUserAuthGen must increment authGen')
+  assert.equal(authChangeCount, 0, 'bumpSameUserAuthGen must NOT invoke onAuthChange listeners')
+  apiMod.unauthorized(oldGen)
+  assert.equal(unauthCount, 0, 'stale pre-bump 401 must NOT fire onUnauthorized')
+  apiMod.unauthorized(apiMod.authGen())
+  assert.equal(unauthCount, 1, 'post-bump 401 must still fire onUnauthorized')
+
+  // R2 P1-2: restoreSent preserves protected items (was !== undefined, state === 'sending',
+  // state === 'stuck', unknownResult) beyond 10 minutes while pruning plain waiting items > 10m.
+  const restoreBlockMatch = agentsChatSrc.match(
+    /const SENT_STATES:[\s\S]*?function restoreSent\(\):[\s\S]*?\n\}/,
+  )
+  assert.ok(restoreBlockMatch, 'expected restoreSent() definition in AgentsChat.tsx')
+  const restoreJs = ts.transpileModule(
+    `const SENT_KEPT_MS = 24 * 3600 * 1000;\nlet __kept = {};\nconst keptSent = () => __kept;\n${restoreBlockMatch[0]}\nexport { restoreSent };\nexport const setKept = (v) => { __kept = v };`,
+    { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } },
+  ).outputText
+  const restoreMod = await import(toDataUrl(`${restoreJs}\n// restore-sent`))
+  const nowMs = Date.now()
+  const oldAt = nowMs - 20 * 60 * 1000 // 20 minutes ago (> 10m prune window, < 24h)
+  const freshAt = nowMs - 2 * 60 * 1000 // 2 minutes ago
+  restoreMod.setKept({
+    k1: [
+      { id: 1, text: 'plain old waiting', bind: 'b', at: oldAt, state: 'waiting' },
+      { id: 2, text: 'fresh waiting', bind: 'b', at: freshAt, state: 'waiting' },
+      { id: 3, text: 'old with was', bind: 'b', at: oldAt, state: 'waiting', was: 'unsent draft' },
+      { id: 4, text: 'old sending', bind: 'b', at: oldAt, state: 'sending' },
+      { id: 5, text: 'old stuck', bind: 'b', at: oldAt, state: 'stuck' },
+      { id: 6, text: 'old unknown', bind: 'b', at: oldAt, state: 'waiting', unknownResult: true },
+    ],
+  })
+  const restored = restoreMod.restoreSent()
+  assert.deepEqual(
+    (restored.k1 ?? []).map((p) => p.id),
+    [2, 3, 4, 5, 6],
+    'restoreSent must prune >10m plain waiting (id=1) while keeping fresh waiting and all protected/in-flight items (2..6)',
+  )
+
   // Switching account or signing out clears user 101 drafts from memory and storage.
   storageMod.setStorageUser(null)
   draftsTabB.draftsFor(null)

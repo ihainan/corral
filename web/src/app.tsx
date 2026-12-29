@@ -8,7 +8,7 @@ import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
 import { corralChangelogUrl } from './lib/docLinks'
 import { Bot, Film, LogOut, Server, Settings, SquareTerminal } from 'lucide-react'
-import { api, ApiError, authGen, bumpAuthGen, clearEarly, errorText, hasActiveUploads, onAuthChange, setMFARequiredHandler, setUnauthorizedHandler, syncGatewayVersion, VERSION_EVENT, type Bootstrap, type Me } from './api'
+import { api, ApiError, authGen, bumpAuthGen, bumpSameUserAuthGen, clearEarly, errorText, hasActiveUploads, onAuthChange, setMFARequiredHandler, setUnauthorizedHandler, syncGatewayVersion, VERSION_EVENT, type Bootstrap, type Me } from './api'
 import { BOOT_TIMEOUT_MS, createBootRetryRunner, type BootErrorState } from './bootRetry'
 import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
 import { activeReloadBlocker, allowLeave, hasTrackedDrafts, installLeaveGuard, reloadPage } from './leaveGuard'
@@ -143,6 +143,7 @@ export function App() {
         const authUid = colon >= 0 ? Number(raw.slice(colon + 1)) : NaN
         const curUid = storageUser()
         if (Number.isInteger(authUid) && authUid > 0 && curUid !== null && authUid === curUid) {
+          bumpSameUserAuthGen()
           return
         }
         draftsFor(null)

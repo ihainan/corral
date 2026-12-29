@@ -50,6 +50,8 @@ import { Code } from './Code'
 import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
 const ConvoSearchPanel = lazyRetry(() => import('./convoSearchPanel').then((m) => ({ default: m.ConvoSearchPanel })))
 const ConvoTurnsPanel = lazyRetry(() => import('./convoTurnsPanel').then((m) => ({ default: m.ConvoTurnsPanel })))
+const LazySessionCard = lazyRetry(() => import('./sessionCard').then((m) => ({ default: m.SessionCard })))
+const LazyBgTasksList = lazyRetry(() => import('./sessionCard').then((m) => ({ default: m.BgTasksList })))
 const LazyQuotaChipPopover = lazyRetry(() => import('./quotaPopover').then((m) => ({ default: m.QuotaChipPopover })))
 const LazyGlobalQuotaOverviewPopover = lazyRetry(() => import('./quotaPopover').then((m) => ({ default: m.GlobalQuotaOverviewPopover })))
 import { ConvoRail, railCell, type RailTurn } from './convoRail'
@@ -75,7 +77,7 @@ import { categoryIcon, stepIcon, taskIcon, ThinkIcon, WorkIcon } from './stepIco
 import { shouldShowSwarmCard, SwarmCard } from './SwarmCard'
 import { deduplicateToolCalls, taskEventMeta, toolObjectIsCode, type FoldStepSummary } from './stepFormat'
 import { computeFolds } from './convoFolds'
-import { BgTasksList, SessionCard, type CardActs, type CardData } from './sessionCard'
+import type { CardActs, CardData } from './sessionCard'
 import type { Convo, ConvoAnswer, ConvoBind, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
 import { agentName } from './askText'
 import { duration, hhmm, when } from './convoTime'
@@ -4739,30 +4741,46 @@ export function ConversationView({
         )
       })()}
       {card && sessionCardData && (
-        <SessionCard
-          data={sessionCardData}
-          acts={sessionCardActs}
-          quota={sessionCardQuota}
-          anchor={card === 'pop' ? cardBtn.current : null}
-          sheet={card === 'sheet'}
-          onClose={() => setCard('')}
-        />
+        <LazyDialogSlot
+          reset={LazySessionCard.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setCard('')
+          }}
+        >
+          <LazySessionCard
+            data={sessionCardData}
+            acts={sessionCardActs}
+            quota={sessionCardQuota}
+            anchor={card === 'pop' ? cardBtn.current : null}
+            sheet={card === 'sheet'}
+            onClose={() => setCard('')}
+          />
+        </LazyDialogSlot>
       )}
       {bgSheetOpen && (
         <Dialog title={t('convo.bgListTitle')} onClose={() => setBgSheet(false)} hideTitle className="dlg scard-dialog">
           <DialogHead title={t('convo.bgListTitle')} onClose={() => setBgSheet(false)} />
           <div className="dlg-body scard" data-sec="running">
             <section className="scard-sec">
-              <BgTasksList
-                key={convo.of ?? ''}
-                live={bgSummary.live}
-                ended={bgSummary.ended}
-                overflowCount={bgOverflowCount}
-                openTaskIds={openTaskIds}
-                parentAgent={convoAgent}
-                onOpen={openBgTask}
-                close={() => setBgSheet(false)}
-              />
+              <LazyDialogSlot
+                reset={LazyBgTasksList.reset}
+                onError={(err) => {
+                  toast(errorText(err), true)
+                  setBgSheet(false)
+                }}
+              >
+                <LazyBgTasksList
+                  key={convo.of ?? ''}
+                  live={bgSummary.live}
+                  ended={bgSummary.ended}
+                  overflowCount={bgOverflowCount}
+                  openTaskIds={openTaskIds}
+                  parentAgent={convoAgent}
+                  onOpen={openBgTask}
+                  close={() => setBgSheet(false)}
+                />
+              </LazyDialogSlot>
             </section>
           </div>
         </Dialog>
@@ -13883,15 +13901,20 @@ function BangUserTurn({ e, bang, canFork, onCopy, onDraft }: { e: ConvoEntry; ba
 
 function PendingUserBubble({ p, meta, note }: { p: ConvoPending; meta: ReactNode; note: ReactNode }) {
   const acts = useContext(FileActsOf)
-  const { picPaths, hasAnyPic } = useMemo(() => {
+  const { picPaths, hasAnyPic, hasWords } = useMemo(() => {
     const out: string[] = []
     let any = false
     for (const m of p.text.matchAll(PICTURE_PATH)) {
       any = true
       if (m[1].startsWith('/') && !out.includes(m[1])) out.push(m[1])
     }
-    return { picPaths: out, hasAnyPic: any }
+    return {
+      picPaths: out,
+      hasAnyPic: any,
+      hasWords: any ? p.text.replace(PICTURE_PATH, '').trim() !== '' : true,
+    }
   }, [p.text])
+  const hasGrid = Boolean(acts?.thumb && picPaths.length > 0)
   const view = acts ? (path: string) => acts.view(path, picPaths.length ? picPaths : undefined) : null
   const body = useMemo(
     () => (hasAnyPic ? withPictures(p.text, view, acts?.thumb) : (p.shown ?? p.text)),
@@ -13899,10 +13922,8 @@ function PendingUserBubble({ p, meta, note }: { p: ConvoPending; meta: ReactNode
   )
   return (
     <div className={'convo-user convo-pending' + (p.state === 'sending' ? ' is-sending' : '')}>
-      {acts?.thumb && picPaths.length > 0 && (
-        <PicGrid paths={picPaths} thumb={acts.thumb} onOpen={(path) => acts.view(path, picPaths)} />
-      )}
-      <div className="convo-user-text">{body}</div>
+      {hasGrid && <PicGrid paths={picPaths} thumb={acts!.thumb!} onOpen={(path) => acts!.view(path, picPaths)} />}
+      {(hasWords || !hasGrid) && <div className="convo-user-text">{body}</div>}
       {meta}
       {note}
     </div>

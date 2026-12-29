@@ -733,6 +733,10 @@ export function bumpAuthGen(startup = false) {
   if (!startup) clearEarly() // (asked for as another sign-in, or none)
   else for (const e of early.values()) e.gen = authGeneration
 }
+export function bumpSameUserAuthGen() {
+  authGeneration++
+  clearEarly()
+}
 
 // What every page asks for first, asked for as the page starts (askEarly),
 // all at once, rather than each once the app is up and the one before has
