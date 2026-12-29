@@ -1128,7 +1128,7 @@ function makeInput(overrides = {}) {
     key,
     hostId: 1,
     hostName: 'dev',
-    cwd: '/home/ihainan/shared/Projects/AI',
+    cwd: '/home/dev/shared/Projects/AI',
     title: key,
     status: 'working',
     createdAt: NOW - 100_000,
@@ -1137,10 +1137,10 @@ function makeInput(overrides = {}) {
   })
 
   // 12a. Name sort uses visible dirLabel (NOT hidden full path!):
-  // /home/ihainan/shared/Projects/AI ("AI") MUST precede /home/ihainan/Projects/ZGCAI-Benchmark ("ZGCAI-Benchmark")!
+  // /home/dev/shared/Projects/AI ("AI") MUST precede /home/dev/Projects/Zeta-Benchmark ("Zeta-Benchmark")!
   const visiblePathItems = [
-    mkTreeItem('s-bench', { cwd: '/home/ihainan/Projects/ZGCAI-Benchmark', title: 'Bench', since: NOW - 1_000 }),
-    mkTreeItem('s-ai', { cwd: '/home/ihainan/shared/Projects/AI', title: 'AI Task', since: NOW - 10_000 }),
+    mkTreeItem('s-bench', { cwd: '/home/dev/Projects/Zeta-Benchmark', title: 'Bench', since: NOW - 1_000 }),
+    mkTreeItem('s-ai', { cwd: '/home/dev/shared/Projects/AI', title: 'AI Task', since: NOW - 10_000 }),
   ]
   const nameSorted = tree.buildHostProjectTree(visiblePathItems, {
     filter: 'all',
@@ -1150,10 +1150,10 @@ function makeInput(overrides = {}) {
   })
   assert.deepEqual(
     nameSorted.nodes.filter((n) => n.kind === 'dir').map((d) => d.dirLabel),
-    ['AI', 'ZGCAI-Benchmark'],
+    ['AI', 'Zeta-Benchmark'],
     'name mode must sort directories by visible dirLabel, never hidden full path',
   )
-  // In default recent mode, ZGCAI-Benchmark (1s ago) precedes AI (10s ago).
+  // In default recent mode, Zeta-Benchmark (1s ago) precedes AI (10s ago).
   const recentSorted = tree.buildHostProjectTree(visiblePathItems, {
     filter: 'all',
     sortMode: 'recent',
@@ -1162,7 +1162,7 @@ function makeInput(overrides = {}) {
   })
   assert.deepEqual(
     recentSorted.nodes.filter((n) => n.kind === 'dir').map((d) => d.dirLabel),
-    ['ZGCAI-Benchmark', 'AI'],
+    ['Zeta-Benchmark', 'AI'],
     'recent mode must sort directories by latest active session timestamp DESC',
   )
 
@@ -1198,7 +1198,7 @@ function makeInput(overrides = {}) {
       sortMode: mode,
       nowMs: NOW,
       totalHosts: 1,
-      expandedIdleGroups: new Set(['idle:1:/home/ihainan/shared/Projects/AI']),
+      expandedIdleGroups: new Set(['idle:1:/home/dev/shared/Projects/AI']),
     })
     const idleKeys = tIdle.nodes
       .filter((n) => n.kind === 'session' && n.key.startsWith('idle-'))
