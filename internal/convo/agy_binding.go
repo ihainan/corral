@@ -19,13 +19,17 @@ import (
 // AgyInstanceMatch is the resolved v2 synthetic call-ID binding result for an
 // Antigravity CLI ToolConfirmationModel or AskQuestionModel dialog.
 type AgyInstanceMatch struct {
-	Status     InstanceStatus
-	CallID     string // deterministic synthetic agy:<stepIndex>:<callIdx>:<toolName>:<hash16>
-	ToolName   string
-	Command    string
-	CWD        string
-	Asks       []Ask
-	Candidates []AgyPendingCandidate
+	Status             InstanceStatus
+	CallID             string // deterministic synthetic agy:<stepIndex>:<callIdx>:<toolName>:<hash16>
+	ToolName           string
+	Command            string
+	CWD                string
+	Description        string
+	BypassSandbox      bool
+	ToolInput          json.RawMessage
+	ToolInputTruncated bool
+	Asks               []Ask
+	Candidates         []AgyPendingCandidate
 }
 
 // AgyDialogMeta captures agy-specific dialog metadata parsed from the active
@@ -1580,18 +1584,24 @@ func isAgyWriteInDigitAction(rd DialogReadiness, keys []string) bool {
 }
 
 type agyTrackedCall struct {
-	synthID    string
-	stepIdx    int
-	callIdx    int
-	rawName    string
-	toolName   string
-	mcpServer  string
-	mcpTool    string
-	fileTarget string
-	cmd        string
-	cwd        string
-	asks       []Ask
-	complete   bool
+	synthID            string
+	stepIdx            int
+	callIdx            int
+	rawName            string
+	toolName           string
+	mcpServer          string
+	mcpTool            string
+	fileTarget         string
+	cmd                string
+	cwd                string
+	rawArgs            json.RawMessage
+	argsDigest         string
+	description        string
+	bypassSandbox      bool
+	toolInput          json.RawMessage
+	toolInputTruncated bool
+	asks               []Ask
+	complete           bool
 }
 
 func agyExtractCallTargets(tc agyToolCall, mappedName string) (mcpServer, mcpTool, fileTarget string) {
@@ -1638,7 +1648,7 @@ func AgyCallScope(sid, logPath string) string {
 	return lp
 }
 
-func agySynthesizeCallID(scope string, stepIdx, callIdx int, rawName, toolName, cmd string, asks []Ask) string {
+func agySynthesizeCallID(scope string, stepIdx, callIdx int, rawName, toolName, cmd string, asks []Ask, rawArgs json.RawMessage) string {
 	cleanTool := agySanitizeIDPartRe.ReplaceAllString(strings.TrimSpace(toolName), "_")
 	cleanTool = strings.Trim(cleanTool, "_")
 	if cleanTool == "" {
@@ -1658,6 +1668,9 @@ func agySynthesizeCallID(scope string, stepIdx, callIdx int, rawName, toolName, 
 		rawCanon = strings.ToLower(cleanTool)
 	}
 	hashInput := rawCanon + "\x00" + payload
+	if argsDigest := agyCanonicalArgsDigest(rawArgs); argsDigest != "" {
+		hashInput += "\x00" + argsDigest
+	}
 	if sc := strings.TrimSpace(scope); sc != "" {
 		hashInput = sc + "\x00" + hashInput
 	}
@@ -1667,9 +1680,53 @@ func agySynthesizeCallID(scope string, stepIdx, callIdx int, rawName, toolName, 
 }
 
 type agyTranscriptPendingState struct {
-	pending   []agyTrackedCall
-	answered  map[string]bool
-	sawMalBad bool
+	pending     []agyTrackedCall
+	answered    map[string]bool
+	turnStepIdx int
+	turnCalls   []agyTrackedCall
+	sawMalBad   bool
+}
+
+// LatestAgyPlannerStepIndex returns the latest active PLANNER_RESPONSE
+// step_index and its tool-call count from transcript_full.jsonl tail bytes.
+// Returns (0, 0) when malformed, absent, or terminated by USER_INPUT / ERROR_MESSAGE.
+func LatestAgyPlannerStepIndex(raw []byte) (stepIdx int, callCount int) {
+	lines := bytes.Split(raw, []byte("\n"))
+	sawPlanner := false
+	for i, line := range lines {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		var r agyRow
+		if json.Unmarshal(line, &r) != nil || r.Type == "" {
+			if i == 0 && !sawPlanner {
+				continue
+			}
+			if sawPlanner {
+				return 0, 0
+			}
+			continue
+		}
+		switch r.Type {
+		case "USER_INPUT":
+			if !strings.Contains(r.Content, "<USER_REQUEST>") && strings.Contains(r.Content, "<SYSTEM_MESSAGE>") {
+				continue
+			}
+			stepIdx, callCount = 0, 0
+		case "ERROR_MESSAGE":
+			stepIdx, callCount = 0, 0
+		case "PLANNER_RESPONSE":
+			sawPlanner = true
+			if r.StepIndex > 0 && len(r.ToolCalls) > 0 {
+				stepIdx = r.StepIndex
+				callCount = len(r.ToolCalls)
+			} else {
+				stepIdx, callCount = 0, 0
+			}
+		}
+	}
+	return stepIdx, callCount
 }
 
 func parseAgyTranscriptPending(raw []byte, scope string) agyTranscriptPendingState {
@@ -1691,6 +1748,8 @@ func parseAgyTranscriptPending(raw []byte, scope string) agyTranscriptPendingSta
 			}
 			if sawPlanner {
 				st.pending = nil
+				st.turnStepIdx = 0
+				st.turnCalls = nil
 				st.sawMalBad = true
 				return st
 			}
@@ -1705,11 +1764,15 @@ func parseAgyTranscriptPending(raw []byte, scope string) agyTranscriptPendingSta
 				st.answered[p.synthID] = true
 			}
 			st.pending = nil
+			st.turnStepIdx = 0
+			st.turnCalls = nil
 		case "ERROR_MESSAGE":
 			for _, p := range st.pending {
 				st.answered[p.synthID] = true
 			}
 			st.pending = nil
+			st.turnStepIdx = 0
+			st.turnCalls = nil
 		case "PLANNER_RESPONSE":
 			sawPlanner = true
 			plannerOrdinal++
@@ -1718,31 +1781,44 @@ func parseAgyTranscriptPending(raw []byte, scope string) agyTranscriptPendingSta
 				stepIdx = plannerOrdinal
 			}
 			st.pending = nil
+			st.turnStepIdx = 0
+			st.turnCalls = nil
 			if len(r.ToolCalls) > 0 {
 				st.pending = make([]agyTrackedCall, 0, len(r.ToolCalls))
 				for idx, tc := range r.ToolCalls {
 					tn, cmd, cwd, asks, complete := agyExtractPendingCall(tc)
 					mcpSrv, mcpTool, fileTarget := agyExtractCallTargets(tc, tn)
+					toolInput, toolInputTruncated, bypassSandbox, desc := agyNormalizeStructuredToolInput(tc, tn, cmd, cwd)
 					synthKey := tc.Name
 					if mcpSrv != "" || mcpTool != "" {
 						synthKey = tc.Name + "\x00" + mcpSrv + "\x00" + mcpTool
 					}
-					synthID := agySynthesizeCallID(scope, stepIdx, idx, synthKey, tn, cmd, asks)
+					synthID := agySynthesizeCallID(scope, stepIdx, idx, synthKey, tn, cmd, asks, tc.Args)
 					st.pending = append(st.pending, agyTrackedCall{
-						synthID:    synthID,
-						stepIdx:    stepIdx,
-						callIdx:    idx,
-						rawName:    tc.Name,
-						toolName:   tn,
-						mcpServer:  mcpSrv,
-						mcpTool:    mcpTool,
-						fileTarget: fileTarget,
-						cmd:        cmd,
-						cwd:        cwd,
-						asks:       asks,
-						complete:   complete,
+						synthID:            synthID,
+						stepIdx:            stepIdx,
+						callIdx:            idx,
+						rawName:            tc.Name,
+						toolName:           tn,
+						mcpServer:          mcpSrv,
+						mcpTool:            mcpTool,
+						fileTarget:         fileTarget,
+						cmd:                cmd,
+						cwd:                cwd,
+						rawArgs:            tc.Args,
+						argsDigest:         agyCanonicalArgsDigest(tc.Args),
+						description:        desc,
+						bypassSandbox:      bypassSandbox,
+						toolInput:          toolInput,
+						toolInputTruncated: toolInputTruncated,
+						asks:               asks,
+						complete:           complete,
 					})
 				}
+				if r.StepIndex > 0 {
+					st.turnStepIdx = r.StepIndex
+				}
+				st.turnCalls = append([]agyTrackedCall(nil), st.pending...)
 			}
 		case "GENERIC":
 			if len(st.pending) > 1 {
@@ -1771,6 +1847,107 @@ func parseAgyTranscriptPending(raw []byte, scope string) agyTranscriptPendingSta
 	return st
 }
 
+// applyAgyDBTurnSteps reconciles transcript pending state with authoritative
+// read-only SQLite step_type=15 / step_type=132 rows for the latest turn.
+// Returns a map from synthID -> DB status for matched calls (nil when unused).
+func applyAgyDBTurnSteps(st *agyTranscriptPendingState, dbSteps *AgyDBTurnSteps) map[string]int {
+	if st == nil || dbSteps == nil || st.sawMalBad || len(st.turnCalls) == 0 || st.turnStepIdx <= 0 || dbSteps.PlannerStepIdx != st.turnStepIdx {
+		return nil
+	}
+	if len(dbSteps.ToolExecs) == 0 {
+		return nil
+	}
+	usedExec := make([]bool, len(dbSteps.ToolExecs))
+	matched := make([]bool, len(st.turnCalls))
+	dbStatus := make(map[string]int, len(st.turnCalls))
+	matchedCount := 0
+
+	// Pass 1: native call_id match via step_type=15 f20.f7[callIdx].f1 == step_type=132 f5.f4.f1.
+	if len(dbSteps.PlannerCalls) > 0 {
+		for i, tc := range st.turnCalls {
+			if tc.callIdx < 0 || tc.callIdx >= len(dbSteps.PlannerCalls) {
+				continue
+			}
+			pcall := dbSteps.PlannerCalls[tc.callIdx]
+			if pcall.CallID == "" {
+				continue
+			}
+			if pcall.RawName != "" && pcall.RawName != tc.rawName {
+				continue
+			}
+			for j, ex := range dbSteps.ToolExecs {
+				if usedExec[j] || ex.CallID == "" {
+					continue
+				}
+				if ex.CallID == pcall.CallID {
+					usedExec[j] = true
+					matched[i] = true
+					dbStatus[tc.synthID] = ex.Status
+					matchedCount++
+					break
+				}
+			}
+		}
+	}
+
+	// Pass 2: fallback exact (rawName, canonicalArgsDigest) in ordinal order.
+	for i, tc := range st.turnCalls {
+		if matched[i] || tc.rawName == "" || tc.argsDigest == "" {
+			continue
+		}
+		for j, ex := range dbSteps.ToolExecs {
+			if usedExec[j] {
+				continue
+			}
+			if ex.RawName == tc.rawName && ex.ArgsDigest != "" && ex.ArgsDigest == tc.argsDigest {
+				usedExec[j] = true
+				matched[i] = true
+				dbStatus[tc.synthID] = ex.Status
+				matchedCount++
+				break
+			}
+		}
+	}
+
+	if matchedCount == 0 {
+		return nil
+	}
+
+	if matchedCount == len(st.turnCalls) {
+		// All tool calls in the turn matched a DB step_type=132 row: DB step
+		// status is authoritative over blind FIFO GENERIC consumption.
+		newPending := make([]agyTrackedCall, 0, len(st.turnCalls))
+		for _, tc := range st.turnCalls {
+			delete(st.answered, tc.synthID)
+			if agyDBStepIsTerminal(dbStatus[tc.synthID]) {
+				st.answered[tc.synthID] = true
+			} else {
+				newPending = append(newPending, tc)
+			}
+		}
+		st.pending = newPending
+		return dbStatus
+	}
+
+	// Partial match: positively mark any call with terminal DB status as answered
+	// and remove it from st.pending.
+	for _, tc := range st.turnCalls {
+		if status, ok := dbStatus[tc.synthID]; ok && agyDBStepIsTerminal(status) {
+			st.answered[tc.synthID] = true
+		}
+	}
+	if len(st.pending) > 0 {
+		kept := make([]agyTrackedCall, 0, len(st.pending))
+		for _, tc := range st.pending {
+			if !st.answered[tc.synthID] {
+				kept = append(kept, tc)
+			}
+		}
+		st.pending = kept
+	}
+	return dbStatus
+}
+
 func agyPendingCandidates(pending []agyTrackedCall) []AgyPendingCandidate {
 	cands := make([]AgyPendingCandidate, 0, min(len(pending), maxAgyPendingCandidates))
 	for _, tc := range pending {
@@ -1781,9 +1958,11 @@ func agyPendingCandidates(pending []agyTrackedCall) []AgyPendingCandidate {
 			continue
 		}
 		cands = append(cands, AgyPendingCandidate{
-			ToolName: tc.toolName,
-			Command:  tc.cmd,
-			CWD:      tc.cwd,
+			ToolName:      tc.toolName,
+			Command:       tc.cmd,
+			CWD:           tc.cwd,
+			Description:   tc.description,
+			BypassSandbox: tc.bypassSandbox,
 		})
 	}
 	return cands
@@ -3059,8 +3238,32 @@ func ResolveAgyCallV2(raw []byte, rawScreen string) (AgyInstanceMatch, DialogRea
 	return ResolveAgyCallV2Scoped(raw, "", rawScreen)
 }
 
+func agyMatchFromTrackedCall(cand agyTrackedCall, candidates []AgyPendingCandidate) AgyInstanceMatch {
+	return AgyInstanceMatch{
+		Status:             InstanceOK,
+		CallID:             cand.synthID,
+		ToolName:           cand.toolName,
+		Command:            cand.cmd,
+		CWD:                cand.cwd,
+		Description:        cand.description,
+		BypassSandbox:      cand.bypassSandbox,
+		ToolInput:          cand.toolInput,
+		ToolInputTruncated: cand.toolInputTruncated,
+		Asks:               cand.asks,
+		Candidates:         candidates,
+	}
+}
+
 // ResolveAgyCallV2Scoped resolves a deterministic session-scoped synthetic V2
 // call_id for a ready Antigravity CLI dialog from transcript_full.jsonl tail bytes.
+func ResolveAgyCallV2Scoped(raw []byte, scope, rawScreen string) (AgyInstanceMatch, DialogReadiness) {
+	return ResolveAgyCallV2WithDB(raw, scope, rawScreen, nil)
+}
+
+// ResolveAgyCallV2WithDB resolves a deterministic session-scoped synthetic V2
+// call_id for a ready Antigravity CLI dialog, optionally consulting read-only
+// SQLite step_type=15 / step_type=132 rows to disambiguate concurrent multi-call
+// turns and out-of-order completions.
 //
 // Fail-closed contract:
 //   - Non-ready dialog, WorkspaceTrustModel, or non-tool dialog -> InstanceNotFound.
@@ -3069,10 +3272,13 @@ func ResolveAgyCallV2(raw []byte, rawScreen string) (AgyInstanceMatch, DialogRea
 //     and non-contradicting with any visible screen preview (and for url_access /
 //     tool_call / remote_debugging, or whenever explicit paths are extracted,
 //     MUST have positive preview evidence) -> InstanceOK.
-//   - Multiple pending calls: binds ONLY when strictly 1 compatible complete
-//     candidate positively and uniquely matches the concrete screen preview;
-//     otherwise fails closed with InstanceAmbiguous and returns Candidates.
-func ResolveAgyCallV2Scoped(raw []byte, scope, rawScreen string) (AgyInstanceMatch, DialogReadiness) {
+//   - Multiple pending calls: when dbSteps identifies WAITING (status=9)
+//     compatible candidates, narrows strictly to those WAITING calls; binds ONLY
+//     when strictly 1 compatible complete candidate uniquely matches (with single
+//     WAITING candidate using strictSingle evidence, or multiple candidates
+//     requiring strict positive screen-preview uniqueness); otherwise fails
+//     closed with InstanceAmbiguous and returns Candidates.
+func ResolveAgyCallV2WithDB(raw []byte, scope, rawScreen string, dbSteps *AgyDBTurnSteps) (AgyInstanceMatch, DialogReadiness) {
 	rd := CheckDialogReady("agy", rawScreen)
 	if !rd.Ready {
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
@@ -3086,34 +3292,30 @@ func ResolveAgyCallV2Scoped(raw []byte, scope, rawScreen string) (AgyInstanceMat
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
 	}
 	st := parseAgyTranscriptPending(raw, scope)
-	if st.sawMalBad || len(st.pending) == 0 {
+	if st.sawMalBad {
+		return AgyInstanceMatch{Status: InstanceNotFound}, rd
+	}
+	dbStatus := applyAgyDBTurnSteps(&st, dbSteps)
+	if len(st.pending) == 0 {
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
 	}
 	_, permCat, _, _, _ := agyClassifySubject(agyMenuRawSubject(rd.Menu), rd.Menu.Footer, rd.Menu, rd.AgyWriteInActive)
 	if permCat == "conflict" {
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
 	}
+	strictSingle := isAgyStrictEvidenceCategory(permCat)
 	if len(st.pending) == 1 {
 		cand := st.pending[0]
 		if !cand.complete || !AgyToolCompatibleWithDialog(cand.toolName, rd) {
 			return AgyInstanceMatch{Status: InstanceNotFound}, rd
 		}
-		strictSingle := isAgyStrictEvidenceCategory(permCat)
 		if !agyCallMatchesScreenPreview(cand, rd, strictSingle) {
 			return AgyInstanceMatch{Status: InstanceNotFound}, rd
 		}
-		return AgyInstanceMatch{
-			Status:   InstanceOK,
-			CallID:   cand.synthID,
-			ToolName: cand.toolName,
-			Command:  cand.cmd,
-			CWD:      cand.cwd,
-			Asks:     cand.asks,
-		}, rd
+		return agyMatchFromTrackedCall(cand, nil), rd
 	}
 
-	// Multiple concurrent pending tool calls: filter by dialog compatibility,
-	// then require a strictly unique positive screen-preview match.
+	// Multiple concurrent pending tool calls: filter by dialog compatibility.
 	var compat []agyTrackedCall
 	for _, c := range st.pending {
 		if AgyToolCompatibleWithDialog(c.toolName, rd) {
@@ -3126,6 +3328,37 @@ func ResolveAgyCallV2Scoped(raw []byte, scope, rawScreen string) (AgyInstanceMat
 			Candidates: agyPendingCandidates(st.pending),
 		}, rd
 	}
+
+	// If DB step status shows at least one compatible candidate in WAITING (9),
+	// narrow candidates to only WAITING calls (excluding RUNNING=2 and terminal).
+	if len(dbStatus) > 0 {
+		var waiting []agyTrackedCall
+		for _, c := range compat {
+			if status, ok := dbStatus[c.synthID]; ok && status == AgyStepStatusWaiting {
+				waiting = append(waiting, c)
+			}
+		}
+		if len(waiting) == 1 {
+			cand := waiting[0]
+			if !cand.complete {
+				return AgyInstanceMatch{
+					Status:     InstanceAmbiguous,
+					Candidates: agyPendingCandidates(st.pending),
+				}, rd
+			}
+			if !agyCallMatchesScreenPreview(cand, rd, strictSingle) {
+				return AgyInstanceMatch{
+					Status:     InstanceAmbiguous,
+					Candidates: agyPendingCandidates(st.pending),
+				}, rd
+			}
+			return agyMatchFromTrackedCall(cand, agyPendingCandidates(st.pending)), rd
+		}
+		if len(waiting) > 1 {
+			compat = waiting
+		}
+	}
+
 	var strictMatches []agyTrackedCall
 	for _, c := range compat {
 		if !c.complete {
@@ -3140,16 +3373,7 @@ func ResolveAgyCallV2Scoped(raw []byte, scope, rawScreen string) (AgyInstanceMat
 		}
 	}
 	if len(strictMatches) == 1 {
-		cand := strictMatches[0]
-		return AgyInstanceMatch{
-			Status:     InstanceOK,
-			CallID:     cand.synthID,
-			ToolName:   cand.toolName,
-			Command:    cand.cmd,
-			CWD:        cand.cwd,
-			Asks:       cand.asks,
-			Candidates: agyPendingCandidates(st.pending),
-		}, rd
+		return agyMatchFromTrackedCall(strictMatches[0], agyPendingCandidates(st.pending)), rd
 	}
 	return AgyInstanceMatch{
 		Status:     InstanceAmbiguous,
@@ -3169,6 +3393,13 @@ func VerifyAgyCallPendingV2(raw []byte, wantCallID, rawScreen string) (AgyInstan
 // (computed under session scope) is still pending and resolves uniquely against
 // the live ready Antigravity CLI screen.
 func VerifyAgyCallPendingV2Scoped(raw []byte, scope, wantCallID, rawScreen string) (AgyInstanceMatch, DialogReadiness) {
+	return VerifyAgyCallPendingV2WithDB(raw, scope, wantCallID, rawScreen, nil)
+}
+
+// VerifyAgyCallPendingV2WithDB confirms before sending keys that wantCallID is
+// still pending (neither answered in transcript nor terminal in dbSteps) and
+// resolves uniquely against the live ready Antigravity CLI screen.
+func VerifyAgyCallPendingV2WithDB(raw []byte, scope, wantCallID, rawScreen string, dbSteps *AgyDBTurnSteps) (AgyInstanceMatch, DialogReadiness) {
 	rd := CheckDialogReady("agy", rawScreen)
 	if wantCallID == "" {
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
@@ -3181,13 +3412,14 @@ func VerifyAgyCallPendingV2Scoped(raw []byte, scope, wantCallID, rawScreen strin
 	if st.sawMalBad {
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
 	}
+	applyAgyDBTurnSteps(&st, dbSteps)
 	if st.answered[wantCallID] {
 		return AgyInstanceMatch{
 			Status: InstanceAnswered,
 			CallID: wantCallID,
 		}, rd
 	}
-	match, rd := ResolveAgyCallV2Scoped(raw, scope, rawScreen)
+	match, rd := ResolveAgyCallV2WithDB(raw, scope, rawScreen, dbSteps)
 	if !rd.Ready {
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
 	}

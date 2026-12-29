@@ -17,14 +17,13 @@ import { ShowTerminal } from './showTerminal'
 import { AmendBox, appendRefusalRecorded, askOn, AskPanel, askRefusalText, isRefusalRecorded, planOn, PlanPanel, ReviewPanel, screenCall, useDrive, type AskSubmitGuard } from './askCard'
 import { classifyNotWaitingScreen, isAskCooldownActive, resolveAskAnswerKey } from './askGuard'
 import { Filled, MaybeSent, NotAsShown, ownWords, permissionAmend } from './ownWords'
-import { clearKeptScreen, noteKeptScreen, type ConvoTool } from './conversation'
+import { clearKeptScreen, noteKeptScreen, type ConvoAsk, type ConvoTool } from './conversation'
 import { readSessionsNow } from './agents'
 import { isPaneOwnershipErrorCode } from './busyCode'
-import { AskHookHint, asksFromScreen } from './askHook'
 import { keepShown, steadily } from './steadyReply'
 import { normalizeInlineText } from './sendText'
 import { codexAnswerWith, MaybeAnswered, NotAsShown as CodexNotAsShown } from './codexAnswer'
-import { formatScreenSubagentHeading, isLocalResolvedStatusActive, PERM_OUTCOME_TTL_MS } from './structuredPermLogic'
+import { formatScreenSubagentHeading, formatToolApprovalView, isLocalResolvedStatusActive, PERM_OUTCOME_TTL_MS } from './structuredPermLogic'
 import { ApprovalStatusRow } from './structuredPermCard'
 import { trimPlainLines } from './ansi'
 import { foldCommandLines, formatReceiptText, receiptMatchesActivePrompt, resolveAuthoritativeCommand } from './approvalReceiptLogic'
@@ -188,6 +187,11 @@ interface Screen {
   log_command_kind?: string
   log_command?: string
   log_description?: string
+  log_cwd?: string
+  log_bypass_sandbox?: boolean
+  log_tool_input?: Record<string, unknown>
+  log_tool_input_truncated?: boolean
+  log_asks?: ConvoAsk[]
   content_mismatch?: boolean
   own_draft_corrald_outdated?: boolean
   own_draft_corrald_sem_outdated?: boolean
@@ -270,7 +274,7 @@ export interface ReplyTarget {
   agyDismissSurvey?: (body: { survey_digest: string; choice?: AgySurveyChoice; pid?: number; start?: number }) => Promise<{ ok?: boolean }>
   agyCloseDialog?: (body: { screen_digest: string; pid?: number; start?: number }) => Promise<unknown>
   skipUpdate?: (body: { update_digest: string; pid?: number; start?: number }) => Promise<{ ok?: boolean }>
-  host?: { id: number; name: string } // (the host it runs on, where known: for AskHookHint)
+  host?: { id: number; name: string } // (the host it runs on, where known)
   live?: { sid: string; allowPty?: boolean; press: () => Record<string, unknown> } // (Claude Code's / OpenCode's in the conversation: its terminal can be shown here: PanelWindow)
 }
 
@@ -736,11 +740,62 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   const confirm = useConfirm(screen, activeOpts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), undefined, () => !isDialogBusyRef.current() && submitGuard.canSubmit())
   const pre = useRef<HTMLPreElement>(null)
   const [screenOpen, setScreenOpen] = useState(false) // (a menu read off it: the screen behind a button)
+  const [agyExpandedFields, setAgyExpandedFields] = useState<Set<string>>(() => new Set())
   // The end of the screen is where the question is; where the screen is
   // all that says what is asked, its start is where that begins.
   useLayoutEffect(() => {
     if (pre.current) pre.current.scrollTop = whole ? 0 : pre.current.scrollHeight
   }, [screen, screenOpen])
+
+  const agyBound = agent.agent === 'agy' && Boolean(screen?.instance_id)
+  const agyLogAsks = agyBound && Array.isArray(screen?.log_asks) && screen.log_asks.length > 0 ? screen.log_asks : null
+  const agyAskInfo = (() => {
+    if (!agyLogAsks || !screen) return null
+    let qIdx = 0
+    const m = /Question\s+(\d+)\s*\/\s*(\d+)/i.exec(screen.text)
+    if (m) {
+      const idx = Number(m[1]) - 1
+      if (idx >= 0 && idx < agyLogAsks.length) qIdx = idx
+    }
+    return { ask: agyLogAsks[qIdx], index: qIdx, total: agyLogAsks.length }
+  })()
+  const agyHasToolPayload =
+    agyBound &&
+    !agyLogAsks &&
+    ((!!screen?.log_tool_input && typeof screen.log_tool_input === 'object' && !Array.isArray(screen.log_tool_input)) ||
+      screen?.log_tool_input_truncated === true)
+  const agyToolInput = (() => {
+    if (!agyHasToolPayload || !screen?.log_tool_input) return null
+    const raw = screen.log_tool_input
+    return screen.log_cwd && !Object.prototype.hasOwnProperty.call(raw, 'cwd') ? { ...raw, cwd: screen.log_cwd } : raw
+  })()
+  const agyToolView =
+    agyToolInput && typeof formatToolApprovalView === 'function'
+      ? formatToolApprovalView(screen?.log_tool_name || 'tool', agyToolInput, (k) => t(k))
+      : null
+  const hasAgyStructured = Boolean(agyHasToolPayload || agyAskInfo)
+  const dialogOpts = (() => {
+    if (!agyAskInfo || !agyAskInfo.ask.options?.length) return activeOpts
+    const stripOpt = (s: string) => s.replace(/^\[[ ✔✓xX]\]\s+/, '').trim()
+    const matchOpt = (optLabel: string, askOptLabel: string) => {
+      const a = stripOpt(optLabel).toLowerCase()
+      const b = askOptLabel.trim().toLowerCase()
+      if (!a || !b) return false
+      if (a === b) return true
+      const p = a.replace(/(?:\.\.\.|…)+$/, '').trim()
+      return p.length >= 2 && (a.endsWith('…') || a.endsWith('...')) && b.startsWith(p)
+    }
+    const askOpts = agyAskInfo.ask.options
+    return activeOpts.map((o, i) => {
+      const atI = askOpts[i]
+      const matched = (atI && matchOpt(o.label, atI.label) ? atI : null) ?? askOpts.find((c) => matchOpt(o.label, c.label))
+      if (!matched?.description) return o
+      if (!o.desc || o.desc.endsWith('…') || o.desc.endsWith('...') || matched.description.length > o.desc.length) {
+        return { ...o, desc: matched.description }
+      }
+      return o
+    })
+  })()
 
   const asked = screen && agent.agent === 'codex' ? codexAsk(screen.text) : null
   const askedMenu = screen && agent.agent === 'codex' ? codexMenu(screen.text) : null
@@ -1005,14 +1060,25 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
           {/* (A menu read off it: its question and choices first, the screen
               behind a button; else the screen, to answer from.) */}
           {screen?.cut && <p className="reply-changed" role="alert">{t('reply.cut')}</p>}
-          {opts.length > 0 && (q || block?.agent) && (
+          {opts.length > 0 && (agyAskInfo?.ask.question || q || block?.agent || (agyHasToolPayload && screen?.log_tool_name)) && (
             <p className="reply-q">
-              {block?.agent
-                ? formatScreenSubagentHeading(block, t)
-                : block && /^Bash command$/i.test(block.head) && /^Do you want to proceed\?$/i.test(q)
-                  ? t('convo.askRun')
-                  : questionText(q)}
+              {agyAskInfo?.ask.question
+                ? agyAskInfo.ask.question
+                : block?.agent
+                  ? formatScreenSubagentHeading(block, t)
+                  : block && /^Bash command$/i.test(block.head) && /^Do you want to proceed\?$/i.test(q)
+                    ? t('convo.askRun')
+                    : q
+                      ? questionText(q)
+                      : t('permHook.toolApproval', { tool: screen?.log_tool_name || 'tool' })}
             </p>
+          )}
+          {agyAskInfo && (agyAskInfo.ask.header || agyAskInfo.total > 1 || agyAskInfo.ask.multi) && (
+            <div className="convo-ask-agy-meta" data-agy-structured="ask">
+              {agyAskInfo.ask.header && <span className="convo-ask-agy-pill">{agyAskInfo.ask.header}</span>}
+              {agyAskInfo.total > 1 && <span className="convo-ask-of">{t('convo.askQuestionOf', { i: agyAskInfo.index + 1, n: agyAskInfo.total })}</span>}
+              {agyAskInfo.ask.multi && <span className="convo-ask-agy-pill">{t('convo.agyMultiSelectHint')}</span>}
+            </div>
           )}
           {/* (What a permission asks to be allowed, before its choices.) */}
           {securityWarning && (
@@ -1021,8 +1087,66 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
               <p className="convo-ask-security-warn-text">{securityWarning}</p>
             </div>
           )}
-          {opts.length > 0 && block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={openTerminal} />}
-          {opts.length > 0 && !block && asked && asked.kind !== 'question' && (asked.lines.length > 0 || !!asked.reason) && <Asked lines={asked.lines} reason={asked.reason} commandClipped={asked.commandClipped} onOpenTerminal={openTerminal} />}
+          {agyHasToolPayload ? (
+            <div className="convo-ask-asked convo-ask-agy-structured" data-agy-structured="tool">
+              {screen?.log_bypass_sandbox && (
+                <span className="convo-ask-bypass-badge" role="note" data-bypass-sandbox="true">
+                  {t('permHook.field.bypass_sandbox')}
+                </span>
+              )}
+              {(agyToolView?.description || screen?.log_description) && (
+                <p className="convo-ask-desc">{agyToolView?.description || screen?.log_description}</p>
+              )}
+              {agyToolView && agyToolView.fields.length > 0 && (
+                <div className="convo-ask-fields">
+                  {agyToolView.fields.map((field, idx) => {
+                    const fieldKey = `${screen?.instance_id ?? screen?.digest ?? ''}:${idx}`
+                    const expanded = agyExpandedFields.has(fieldKey)
+                    const shownText = field.collapsible && !expanded ? field.preview : field.value
+                    return (
+                      <div key={idx} className="convo-ask-field">
+                        <div className="convo-ask-field-head">
+                          <span className={'convo-ask-field-label' + (field.isRawLabel ? ' is-raw' : '')}>{field.label}</span>
+                          {field.collapsible && (
+                            <button
+                              type="button"
+                              className="link-btn convo-ask-expand-btn"
+                              aria-expanded={expanded}
+                              onClick={() =>
+                                setAgyExpandedFields((prev) => {
+                                  const next = new Set(prev)
+                                  if (next.has(fieldKey)) next.delete(fieldKey)
+                                  else next.add(fieldKey)
+                                  return next
+                                })
+                              }
+                            >
+                              {expanded ? t('permHook.collapse') : t('permHook.showFull', { n: field.totalChars })}
+                            </button>
+                          )}
+                        </div>
+                        {field.code ? (
+                          <pre className={'convo-pre convo-ask-block' + (expanded ? ' is-expanded' : '')}>{shownText}</pre>
+                        ) : (
+                          <p className="convo-ask-desc">{shownText}</p>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+              {screen?.log_tool_input_truncated && (
+                <p className="convo-ask-note" role="note" data-tool-input-truncated="true">
+                  {t('convo.agyToolInputTruncated')}
+                </p>
+              )}
+            </div>
+          ) : (
+            <>
+              {opts.length > 0 && block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={openTerminal} />}
+              {opts.length > 0 && !block && asked && asked.kind !== 'question' && (asked.lines.length > 0 || !!asked.reason) && <Asked lines={asked.lines} reason={asked.reason} commandClipped={asked.commandClipped} onOpenTerminal={openTerminal} />}
+            </>
+          )}
           {opts.length > 0 && codexPartial && (
             <div className="convo-ask-conflict" role="note">
               <p className="convo-ask-conflict-text">{t('convo.askMenuPartial')}</p>
@@ -1048,7 +1172,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
               )}
             </div>
           )}
-          {(opts.length === 0 || screenOpen || (!block && !asked && !dv && !questionOnly)) && (
+          {(opts.length === 0 || screenOpen || (!hasAgyStructured && !block && !asked && !dv && !questionOnly)) && (
             <div className="reply-screen-wrap">
               <pre className="reply-screen" ref={pre} tabIndex={0} aria-label={t('reply.screen')} aria-busy={reading} style={{ '--cols': screenColsOf(dialogLines) } as CSSProperties}>
                 {screen ? (dialogLines.length ? <ScreenText lines={dialogLines} /> : t('reply.blank')) : t('common.loading')}
@@ -1121,9 +1245,9 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
                 {own.error || error}
               </p>
             ))}
-          {activeOpts.length > 0 && (
+          {dialogOpts.length > 0 && (
             <div className="reply-choices" role="group" aria-label={t('reply.choices')}>
-              {activeOpts.map((o) => {
+              {dialogOpts.map((o) => {
                 const c = choiceText(o.label)
                 const lasts = lasting(o.label)
                 const danger = lasts === 'danger'
@@ -1222,7 +1346,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
                 {agyWriteInOpen ? t('convo.pressEscBack') : escActionLabel(escAction, 'reply.esc')}
               </button>
             )}
-            {opts.length > 0 && (block || asked || questionOnly) && (
+            {opts.length > 0 && (hasAgyStructured || block || asked || questionOnly) && (
               <button type="button" className="btn btn-ghost btn-sm reply-show" aria-expanded={screenOpen} onClick={() => setScreenOpen((v) => !v)}>
                 {t(screenOpen ? 'reply.hideScreen' : 'reply.showScreen')}
               </button>
@@ -1534,7 +1658,6 @@ export function InlineReply({
   onTyped,
   onAct,
   waitSince,
-  agentVersion,
 }: {
   target: ReplyTarget
   externalReceipt?: PushApprovalReceipt | null
@@ -1915,10 +2038,6 @@ export function InlineReply({
   const asking = onScreen ?? call
   const askAt = onScreen ? 0 : askOn(call, state)
   const lead = onScreen && screen ? askLead(screen.text) : undefined
-  // (Claude Code's question drawn from its screen, its log not having it: on
-  // the host, the hook that has it written at once may be offered — askHook.tsx.)
-  const hookHint =
-    target.host && asksFromScreen({ agent: target.agent, logAsks, screen: screen?.text, drawn: !!fromScreen || !!reviewId, version: agentVersion }) ? <AskHookHint hostId={target.host.id} hostName={target.host.name} /> : null
   const ocLiveOnly = target.agent === 'opencode' && !!target.live && !screen?.instance_id
   const ocV2BoundReady = target.agent === 'opencode' && Boolean(screen?.instance_id) && opts.length > 0
   const structured =
@@ -2234,7 +2353,35 @@ export function InlineReply({
         pending,
       })
     : { lines: null, fromLog: false }
-  const needScreen = !!screen && (ocLiveOnly || (!authCmd.lines && !block && !cx && !dv && !folds(screen)))
+  const [agyExpandedFields, setAgyExpandedFields] = useState<Set<string>>(() => new Set())
+  const agyBound = target.agent === 'agy' && Boolean(screen?.instance_id)
+  const agyLogAsks = agyBound && Array.isArray(screen?.log_asks) && screen.log_asks.length > 0 ? screen.log_asks : null
+  const agyAskInfo = (() => {
+    if (!agyLogAsks || !screen) return null
+    let qIdx = 0
+    const m = /Question\s+(\d+)\s*\/\s*(\d+)/i.exec(screen.text)
+    if (m) {
+      const idx = Number(m[1]) - 1
+      if (idx >= 0 && idx < agyLogAsks.length) qIdx = idx
+    }
+    return { ask: agyLogAsks[qIdx], index: qIdx, total: agyLogAsks.length }
+  })()
+  const agyHasToolPayload =
+    agyBound &&
+    !agyLogAsks &&
+    ((!!screen?.log_tool_input && typeof screen.log_tool_input === 'object' && !Array.isArray(screen.log_tool_input)) ||
+      screen?.log_tool_input_truncated === true)
+  const agyToolInput = (() => {
+    if (!agyHasToolPayload || !screen?.log_tool_input) return null
+    const raw = screen.log_tool_input
+    return screen.log_cwd && !Object.prototype.hasOwnProperty.call(raw, 'cwd') ? { ...raw, cwd: screen.log_cwd } : raw
+  })()
+  const agyToolView =
+    agyToolInput && typeof formatToolApprovalView === 'function'
+      ? formatToolApprovalView(screen?.log_tool_name || 'tool', agyToolInput, (k) => t(k))
+      : null
+  const hasAgyStructured = Boolean(agyHasToolPayload || agyAskInfo)
+  const needScreen = !!screen && (ocLiveOnly || (!hasAgyStructured && !authCmd.lines && !block && !cx && !dv && !folds(screen)))
   // (Not told apart, the whole screen, before the choices; else behind its button.)
   // (Only the prompt, as the terminal draws it: not the conversation above it, nor the input box and status bar.)
   const screenRegion = screen ? promptRegion(screen.text) : { lines: [], found: false }
@@ -2292,6 +2439,7 @@ export function InlineReply({
     sent === null &&
     (serverScreenNotReady ||
       (!structured &&
+        !hasAgyStructured &&
         !block &&
         !cx &&
         !dv &&
@@ -2611,7 +2759,6 @@ export function InlineReply({
   if (shownLive && target.live) {
     return (
       <div className="convo-ask-live">
-        {hookHint}
         <PanelWindow
           key={target.key}
           sid={target.live.sid}
@@ -2668,7 +2815,6 @@ export function InlineReply({
           <PlanPanel call={call} shown={state} digest={screen.digest} target={target} drive={driven.drive} busy={busy} onScreen={() => setShown(true)} alive={stillHere} onTyped={onTyped} onAct={act} />
         ) : null}
         {shown && screenBox}
-        {hookHint}
         <div className="convo-ask-more">
           <button type="button" className="btn btn-ghost btn-sm convo-ask-act" aria-expanded={shown} onClick={() => setShown(!shown)}>
             {t(shown ? 'convo.hideScreen' : 'convo.showScreen')}
@@ -2684,15 +2830,19 @@ export function InlineReply({
   const nonToolStartup = !!screen && isNonToolStartupMenu(screen.text, target.agent)
   const termOnlyReason = !!screen && opts.length === 0 ? terminalOnlyStartupReason(screen.text) : null
   const escAction = screen ? escActionOf(screen.text, target.agent) : 'reject'
-  const shownQ = block?.agent
-    ? formatScreenSubagentHeading(block, t)
-    : (block && /^Bash command$/i.test(block.head)) || (!block && authCmd.fromLog && !!authCmd.lines)
-      ? /^Do you want to proceed\?$/i.test(q) || (!block && authCmd.fromLog)
-        ? t('convo.askRun')
-        : questionText(q)
-      : !block && authCmd.filePathTitle
-        ? t('convo.askEdit')
-        : questionText(q)
+  const shownQ = agyAskInfo?.ask.question
+    ? agyAskInfo.ask.question
+    : block?.agent
+      ? formatScreenSubagentHeading(block, t)
+      : (block && /^Bash command$/i.test(block.head)) || (!block && authCmd.fromLog && !!authCmd.lines)
+        ? /^Do you want to proceed\?$/i.test(q) || (!block && authCmd.fromLog)
+          ? t('convo.askRun')
+          : questionText(q)
+        : !block && authCmd.filePathTitle
+          ? t('convo.askEdit')
+          : !q && agyHasToolPayload && screen?.log_tool_name
+            ? t('permHook.toolApproval', { tool: screen.log_tool_name })
+            : questionText(q)
   // (A question of Codex's: each choice's label and description apart.)
   // (A Codex question: its "None of the above", which takes the person's
   // own words; the words, where none, a note to the choice clicked.)
@@ -2709,12 +2859,41 @@ export function InlineReply({
   const shownOpts =
     cx?.kind === 'question'
       ? codexOptions(activeOpts.map((o) => o.label)).map((c, i) => ({ ...activeOpts[i], ...c, ...(/^None of the above$/i.test(c.label) ? { desc: t('convo.askNotes') } : {}) }))
-      : activeOpts
+      : agyAskInfo && agyAskInfo.ask.options?.length
+        ? (() => {
+            const stripOpt = (s: string) => s.replace(/^\[[ ✔✓xX]\]\s+/, '').trim()
+            const matchOpt = (optLabel: string, askOptLabel: string) => {
+              const a = stripOpt(optLabel).toLowerCase()
+              const b = askOptLabel.trim().toLowerCase()
+              if (!a || !b) return false
+              if (a === b) return true
+              const p = a.replace(/(?:\.\.\.|…)+$/, '').trim()
+              return p.length >= 2 && (a.endsWith('…') || a.endsWith('...')) && b.startsWith(p)
+            }
+            const askOpts = agyAskInfo.ask.options
+            return activeOpts.map((o, i) => {
+              const atI = askOpts[i]
+              const matched = (atI && matchOpt(o.label, atI.label) ? atI : null) ?? askOpts.find((c) => matchOpt(o.label, c.label))
+              if (!matched?.description) return o
+              if (!o.desc || o.desc.endsWith('…') || o.desc.endsWith('...') || matched.description.length > o.desc.length) {
+                return { ...o, desc: matched.description }
+              }
+              return o
+            })
+          })()
+        : activeOpts
   return (
     <div className={'convo-ask' + (fresh ? ' is-new' : '')} role="group" aria-label={waiting} ref={cardRef} aria-busy={busy} onPointerDown={arm} onFocus={arm}>
       {errorBanner}
       <div className="convo-ask-q">{shownQ || waiting}</div>
       {cx?.kind === 'question' && cx.total > 1 && <p className="convo-ask-of">{t('convo.askQuestionOf', { i: cx.index, n: cx.total })}</p>}
+      {agyAskInfo && (agyAskInfo.ask.header || agyAskInfo.total > 1 || agyAskInfo.ask.multi) && (
+        <div className="convo-ask-agy-meta" data-agy-structured="ask">
+          {agyAskInfo.ask.header && <span className="convo-ask-agy-pill">{agyAskInfo.ask.header}</span>}
+          {agyAskInfo.total > 1 && <span className="convo-ask-of">{t('convo.askQuestionOf', { i: agyAskInfo.index + 1, n: agyAskInfo.total })}</span>}
+          {agyAskInfo.ask.multi && <span className="convo-ask-agy-pill">{t('convo.agyMultiSelectHint')}</span>}
+        </div>
+      )}
       {driven.unsure && <p className="reply-changed" role="alert">{t('ask.unsure')}</p>}
       {securityWarning && (
         <div className="convo-ask-security-warn" role="note">
@@ -2723,6 +2902,63 @@ export function InlineReply({
         </div>
       )}
       {(() => {
+        if (agyHasToolPayload) {
+          return (
+            <div className="convo-ask-asked convo-ask-agy-structured" data-agy-structured="tool">
+              {screen?.log_bypass_sandbox && (
+                <span className="convo-ask-bypass-badge" role="note" data-bypass-sandbox="true">
+                  {t('permHook.field.bypass_sandbox')}
+                </span>
+              )}
+              {(agyToolView?.description || screen?.log_description) && (
+                <p className="convo-ask-desc">{agyToolView?.description || screen?.log_description}</p>
+              )}
+              {agyToolView && agyToolView.fields.length > 0 && (
+                <div className="convo-ask-fields">
+                  {agyToolView.fields.map((field, idx) => {
+                    const fieldKey = `${screen?.instance_id ?? screen?.digest ?? ''}:${idx}`
+                    const expanded = agyExpandedFields.has(fieldKey)
+                    const shownText = field.collapsible && !expanded ? field.preview : field.value
+                    return (
+                      <div key={idx} className="convo-ask-field">
+                        <div className="convo-ask-field-head">
+                          <span className={'convo-ask-field-label' + (field.isRawLabel ? ' is-raw' : '')}>{field.label}</span>
+                          {field.collapsible && (
+                            <button
+                              type="button"
+                              className="link-btn convo-ask-expand-btn"
+                              aria-expanded={expanded}
+                              onClick={() =>
+                                setAgyExpandedFields((prev) => {
+                                  const next = new Set(prev)
+                                  if (next.has(fieldKey)) next.delete(fieldKey)
+                                  else next.add(fieldKey)
+                                  return next
+                                })
+                              }
+                            >
+                              {expanded ? t('permHook.collapse') : t('permHook.showFull', { n: field.totalChars })}
+                            </button>
+                          )}
+                        </div>
+                        {field.code ? (
+                          <pre className={'convo-pre convo-ask-block' + (expanded ? ' is-expanded' : '')}>{shownText}</pre>
+                        ) : (
+                          <p className="convo-ask-desc">{shownText}</p>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+              {screen?.log_tool_input_truncated && (
+                <p className="convo-ask-note" role="note" data-tool-input-truncated="true">
+                  {t('convo.agyToolInputTruncated')}
+                </p>
+              )}
+            </div>
+          )
+        }
         if (authCmd.lines && authCmd.lines.length > 0) {
           const descList = authCmd.desc ? [authCmd.desc] : block?.desc
           return <Asked lines={authCmd.lines} desc={descList} notes={block?.notes} rawLines onOpenTerminal={showTerminal} />
@@ -2765,7 +3001,6 @@ export function InlineReply({
       )}
       {/* (Not where its choices were read, as an arrow list's rows: the screen is there for what the question is about, not as a warning — 11-15.) */}
       {!termOnlyReason && ((!agyWriteInOpen && !agyV2BoundReady && needScreen && !(opts.length > 0 && opts.every((o) => o.keys))) || !!screen?.cut) && !failed && <p className="convo-ask-unread">{t(screen?.cut ? 'reply.cut' : 'convo.askUnread')}</p>}
-      {!failed && hookHint}
       {failed ? (
         <LoadError onRetry={() => void load()} />
       ) : (

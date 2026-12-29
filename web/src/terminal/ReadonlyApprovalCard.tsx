@@ -5,6 +5,7 @@ import {
   type ReadonlyApprovalAsk,
   type ReadonlyApprovalSummary,
 } from './readonlyApprovalLogic'
+import { formatToolApprovalView } from './structuredPermLogic'
 
 export interface ReadonlyApprovalCardProps {
   agent?: string
@@ -52,6 +53,20 @@ export function ReadonlyApprovalCard({
     ? '请在下方内联终端一键选择，完成后本卡片将自动收起。'
     : 'Select an option in the terminal below; this card will collapse automatically once submitted.'
 
+  const structuredInput =
+    details.complete && !isAskQuestion && details.toolInput
+      ? details.cwd && !Object.prototype.hasOwnProperty.call(details.toolInput, 'cwd')
+        ? { ...details.toolInput, cwd: details.cwd }
+        : details.toolInput
+      : null
+  const structuredView =
+    structuredInput && typeof formatToolApprovalView === 'function'
+      ? formatToolApprovalView(details.toolName, structuredInput, (k) => t(k))
+      : null
+  const hasStructuredToolBody = Boolean(structuredView || (details.complete && details.toolInputTruncated))
+  const structuredDesc = structuredView?.description || details.description
+  const structuredHasCwd = Boolean(structuredView?.fields.some((f) => f.key === 'cwd'))
+
   const inner = (
     <>
       <div className="convo-ask-ro-head">
@@ -90,6 +105,11 @@ export function ReadonlyApprovalCard({
         </div>
       ) : details.complete ? (
         <div className="convo-ask-ro-body">
+          {details.bypassSandbox && (
+            <span className="convo-ask-bypass-badge" role="note" data-bypass-sandbox="true">
+              {t('permHook.field.bypass_sandbox')}
+            </span>
+          )}
           <dl className="convo-ask-ro-meta">
             <div className="convo-ask-ro-row">
               <dt>{t('approval.readonlyTool')}</dt>
@@ -97,7 +117,7 @@ export function ReadonlyApprovalCard({
                 <code className="convo-ask-ro-code">{details.toolName}</code>
               </dd>
             </div>
-            {details.cwd && (
+            {details.cwd && !structuredHasCwd && (
               <div className="convo-ask-ro-row">
                 <dt>{t('approval.readonlyCwd')}</dt>
                 <dd>
@@ -106,10 +126,59 @@ export function ReadonlyApprovalCard({
               </div>
             )}
           </dl>
-          <div className="convo-ask-ro-cmd-wrap">
-            <div className="convo-ask-ro-cmd-label">{t('approval.readonlyCommand')}</div>
-            <pre className="convo-pre convo-ask-block convo-ask-ro-cmd">{details.command}</pre>
-          </div>
+          {hasStructuredToolBody ? (
+            <div className="convo-ask-fields" data-readonly-structured="true">
+              {structuredDesc && <p className="convo-ask-desc">{structuredDesc}</p>}
+              {structuredView?.fields.map((field, idx) => (
+                <div key={idx} className="convo-ask-field">
+                  <div className="convo-ask-field-head">
+                    <span className={'convo-ask-field-label' + (field.isRawLabel ? ' is-raw' : '')}>{field.label}</span>
+                  </div>
+                  {field.collapsible ? (
+                    <>
+                      <div className="convo-ask-ro-preview">
+                        {field.code ? (
+                          <pre className="convo-pre convo-ask-block convo-ask-ro-cmd">{field.preview}</pre>
+                        ) : (
+                          <p className="convo-ask-desc">{field.preview}</p>
+                        )}
+                      </div>
+                      <details className="convo-ask-ro-details">
+                        <summary className="link-btn convo-ask-expand-btn convo-ask-ro-summary">
+                          <span className="convo-ask-ro-summary-closed">{t('permHook.showFull', { n: field.totalChars })}</span>
+                          <span className="convo-ask-ro-summary-open">{t('permHook.collapse')}</span>
+                        </summary>
+                        {field.code ? (
+                          <pre className="convo-pre convo-ask-block convo-ask-ro-cmd is-expanded">{field.value}</pre>
+                        ) : (
+                          <p className="convo-ask-desc">{field.value}</p>
+                        )}
+                      </details>
+                    </>
+                  ) : field.code ? (
+                    <pre className="convo-pre convo-ask-block convo-ask-ro-cmd">{field.value}</pre>
+                  ) : (
+                    <p className="convo-ask-desc">{field.value}</p>
+                  )}
+                </div>
+              ))}
+              {details.toolInputTruncated && (
+                <p className="convo-ask-note" role="note" data-tool-input-truncated="true">
+                  {t('convo.agyToolInputTruncated')}
+                </p>
+              )}
+            </div>
+          ) : (
+            <>
+              {details.description && <p className="convo-ask-desc">{details.description}</p>}
+              {details.command && (
+                <div className="convo-ask-ro-cmd-wrap">
+                  <div className="convo-ask-ro-cmd-label">{t('approval.readonlyCommand')}</div>
+                  <pre className="convo-pre convo-ask-block convo-ask-ro-cmd">{details.command}</pre>
+                </div>
+              )}
+            </>
+          )}
         </div>
       ) : hasMultiCandidates ? (
         <div className="convo-ask-ro-body convo-ask-ro-multi" role="note" data-readonly-kind="multi">
@@ -118,6 +187,20 @@ export function ReadonlyApprovalCard({
             {details.candidates.map((cand, idx) => (
               <li key={idx} className="convo-ask-ro-cand">
                 <code className="convo-ask-ro-code">{cand.toolName}</code>
+                {cand.bypassSandbox && (
+                  <>
+                    <span className="convo-ask-ro-cand-sep" aria-hidden="true"> · </span>
+                    <span className="convo-ask-bypass-badge" data-bypass-sandbox="true">
+                      {t('permHook.field.bypass_sandbox')}
+                    </span>
+                  </>
+                )}
+                {cand.description && (
+                  <>
+                    <span className="convo-ask-ro-cand-sep" aria-hidden="true"> · </span>
+                    <span className="convo-ask-ro-cand-desc">{cand.description}</span>
+                  </>
+                )}
                 {cand.command && (
                   <>
                     <span className="convo-ask-ro-cand-sep" aria-hidden="true"> · </span>

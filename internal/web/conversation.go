@@ -2990,6 +2990,16 @@ type convoState struct {
 	agyDBWalMtime  time.Time
 	agyDBWasBusy   bool
 	agyDBWasGrew   bool
+	// (An Antigravity CLI parent conversation: cached waiting subagents from conversation_summaries.db.)
+	agyWaitSubStatAt    time.Time
+	agyWaitSubQueriedAt time.Time
+	agyWaitSubChecked   bool
+	agyWaitSubSize      int64
+	agyWaitSubMtime     time.Time
+	agyWaitSubWalExist  bool
+	agyWaitSubWalSize   int64
+	agyWaitSubWalMtime  time.Time
+	agyWaitingSubs      []convoWaitingSubagent
 	// (An Antigravity CLI transcript: 64-byte content anchors detecting
 	// in-place TranscriptAppender.Rewrite when SFTP Stat().Sys() is nil and
 	// ModTime() has only second-level resolution.)
@@ -3681,6 +3691,7 @@ type convoAnswer struct {
 	// this conversation to currently-online Corral agent sessions/panes matched
 	// from the latest locate scan.
 	Peers              map[string]convo.PeerInfo `json:"peers,omitempty"`
+	WaitingSubagents   []convoWaitingSubagent    `json:"waiting_subagents,omitempty"`
 	PermissionRequest  *convoPermissionRequest   `json:"permission_request,omitempty"`
 	PermissionRequests []convoPermissionRequest  `json:"permission_requests,omitempty"`
 	PermissionOutcome  *convoPermissionOutcome   `json:"permission_outcome,omitempty"`
@@ -4303,6 +4314,24 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	}
 	if merged := mergeTmuxBgAgentList(nativeSubs, keptCLIs); len(merged) > 0 {
 		ans.BgAgentList = merged
+	}
+	if st.agent == "agy" && !st.sub {
+		hasActiveSubagents := false
+		if ag, ok := st.parser.(*convo.Agy); ok && len(ag.Subagents()) > 0 {
+			hasActiveSubagents = true
+		}
+		if !hasActiveSubagents {
+			for _, r := range ans.Running {
+				if r.Kind == "agent" {
+					hasActiveSubagents = true
+					break
+				}
+			}
+		}
+		if !hasActiveSubagents && len(ans.BgAgentList) > 0 {
+			hasActiveSubagents = true
+		}
+		ans.WaitingSubagents = s.agyWaitingSubagents(ctx, sess, st, hasActiveSubagents)
 	}
 	if ended := convo.EndedCmds(st.parser); len(ended) > 0 {
 		liveIDs := make(map[string]bool, len(ans.Running)+len(keptCLIs))
@@ -5493,6 +5522,10 @@ func (st *convoState) adopt(sid, log, agent, reason string) {
 		st.agyDBChecked, st.agyDBSize, st.agyDBMtime = false, 0, time.Time{}
 		st.agyDBWalExist, st.agyDBWalSize, st.agyDBWalMtime = false, 0, time.Time{}
 		st.agyDBWasBusy, st.agyDBWasGrew = false, false
+		st.agyWaitSubStatAt, st.agyWaitSubQueriedAt, st.agyWaitSubChecked = time.Time{}, time.Time{}, false
+		st.agyWaitSubSize, st.agyWaitSubMtime = 0, time.Time{}
+		st.agyWaitSubWalExist, st.agyWaitSubWalSize, st.agyWaitSubWalMtime = false, 0, time.Time{}
+		st.agyWaitingSubs = nil
 		st.agyIdleBox, st.agyInterruptNotice, st.agyIdleBoxStreak, st.agyIdleBoxFor, st.agyIdleBoxStep = false, false, 0, "", 0
 		st.clearAgyAnchors()
 		st.long, st.strip, st.ocCursor, st.ocCursorK, st.ocCursorID = nil, b64Strip{}, 0, 0, ""
@@ -5536,6 +5569,7 @@ func (st *convoState) resetForLogRewrite() {
 	st.olderLog, st.olderChecked, st.hops, st.olderSeen, st.chainStart = "", false, 0, nil, false
 	st.long, st.strip = nil, b64Strip{}
 	st.agyDBStatAt, st.agyDBQueriedAt, st.agyDBChecked = time.Time{}, time.Time{}, false
+	st.agyWaitSubStatAt, st.agyWaitSubQueriedAt, st.agyWaitSubChecked = time.Time{}, time.Time{}, false
 	st.agyIdleBox, st.agyInterruptNotice, st.agyIdleBoxStreak, st.agyIdleBoxFor, st.agyIdleBoxStep = false, false, 0, "", 0
 	st.clearAgyAnchors()
 	if st.bind != nil {
@@ -10875,7 +10909,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 						writeApprovalTerminalOnly(w)
 						return
 					}
-					agyChk, _ := convo.VerifyAgyCallPendingV2Scoped(rawAgy, convo.AgyCallScope(sid, logPath), wantCallID, liveStr)
+					agyChk, _ := s.verifyAgyCallPendingV2(ctx, sess, sid, logPath, wantCallID, liveStr, rawAgy)
 					switch agyChk.Status {
 					case convo.InstanceOK:
 						semInstanceID = wantCallID
@@ -11306,7 +11340,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 							if !okAgy {
 								return nil, &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
 							}
-							fAgy, _ := convo.VerifyAgyCallPendingV2Scoped(rawAgy, convo.AgyCallScope(expectedSID, expectedLogPath), expectedID, string(finalRaw))
+							fAgy, _ := s.verifyAgyCallPendingV2(vctx, sess, expectedSID, expectedLogPath, expectedID, string(finalRaw), rawAgy)
 							curAfter := s.snapshotLogFileCursor(vctx, sess, expectedLogPath, 0)
 							if sess.Client() != nil {
 								if !curBefore.captured || !curAfter.captured {

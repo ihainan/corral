@@ -28,19 +28,25 @@ const (
 )
 
 type readonlyApprovalCandidate struct {
-	ToolName string `json:"tool_name"`
-	Command  string `json:"command,omitempty"`
-	CWD      string `json:"cwd,omitempty"`
+	ToolName      string `json:"tool_name"`
+	Command       string `json:"command,omitempty"`
+	CWD           string `json:"cwd,omitempty"`
+	Description   string `json:"description,omitempty"`
+	BypassSandbox bool   `json:"bypass_sandbox,omitempty"`
 }
 
 type readonlyApprovalSummary struct {
-	Complete   bool                        `json:"complete"`
-	ToolName   string                      `json:"tool_name,omitempty"`
-	Command    string                      `json:"command,omitempty"`
-	CWD        string                      `json:"cwd,omitempty"`
-	Candidates []readonlyApprovalCandidate `json:"candidates,omitempty"`
-	Asks       []convo.Ask                 `json:"asks,omitempty"`
-	Source     string                      `json:"source"`
+	Complete           bool                        `json:"complete"`
+	ToolName           string                      `json:"tool_name,omitempty"`
+	Command            string                      `json:"command,omitempty"`
+	CWD                string                      `json:"cwd,omitempty"`
+	Description        string                      `json:"description,omitempty"`
+	BypassSandbox      bool                        `json:"bypass_sandbox,omitempty"`
+	ToolInput          json.RawMessage             `json:"tool_input,omitempty"`
+	ToolInputTruncated bool                        `json:"tool_input_truncated,omitempty"`
+	Candidates         []readonlyApprovalCandidate `json:"candidates,omitempty"`
+	Asks               []convo.Ask                 `json:"asks,omitempty"`
+	Source             string                      `json:"source"`
 }
 
 // readonlyApprovalIdentity carries live pane/process/session identity used to
@@ -479,9 +485,11 @@ func agyReadonlySummaryFromBytes(raw []byte, cwd string) readonlyApprovalSummary
 				candCWD = strings.TrimSpace(cwd)
 			}
 			cands = append(cands, readonlyApprovalCandidate{
-				ToolName: c.ToolName,
-				Command:  c.Command,
-				CWD:      candCWD,
+				ToolName:      c.ToolName,
+				Command:       c.Command,
+				CWD:           candCWD,
+				Description:   c.Description,
+				BypassSandbox: c.BypassSandbox,
 			})
 		}
 		return readonlyApprovalSummary{
@@ -494,12 +502,16 @@ func agyReadonlySummaryFromBytes(raw []byte, cwd string) readonlyApprovalSummary
 		got.CWD = strings.TrimSpace(cwd)
 	}
 	return readonlyApprovalSummary{
-		Complete: true,
-		ToolName: got.ToolName,
-		Command:  got.Command,
-		CWD:      got.CWD,
-		Asks:     got.Asks,
-		Source:   "agy_log",
+		Complete:           true,
+		ToolName:           got.ToolName,
+		Command:            got.Command,
+		CWD:                got.CWD,
+		Description:        got.Description,
+		BypassSandbox:      got.BypassSandbox,
+		ToolInput:          got.ToolInput,
+		ToolInputTruncated: got.ToolInputTruncated,
+		Asks:               got.Asks,
+		Source:             "agy_log",
 	}
 }
 

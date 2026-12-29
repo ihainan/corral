@@ -2,6 +2,8 @@ package convo
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -4282,9 +4284,11 @@ func agyParseSwarmResult(body string) (members []SwarmMember, title string) {
 // AgyPendingCandidate summarizes one pending tool call when a PLANNER_RESPONSE
 // has multiple unresolved tool calls in flight.
 type AgyPendingCandidate struct {
-	ToolName string `json:"tool_name"`
-	Command  string `json:"command,omitempty"`
-	CWD      string `json:"cwd,omitempty"`
+	ToolName      string `json:"tool_name"`
+	Command       string `json:"command,omitempty"`
+	CWD           string `json:"cwd,omitempty"`
+	Description   string `json:"description,omitempty"`
+	BypassSandbox bool   `json:"bypass_sandbox,omitempty"`
 }
 
 // AgyPendingApproval holds the single trustworthy pending tool call extracted
@@ -4294,18 +4298,157 @@ type AgyPendingCandidate struct {
 // present and untruncated. When multiple calls are pending, Complete remains
 // false and Candidates lists up to 8 pending calls in call order.
 type AgyPendingApproval struct {
-	Complete   bool
-	ToolName   string
-	Command    string
-	CWD        string
-	Candidates []AgyPendingCandidate
-	Asks       []Ask
+	Complete           bool
+	ToolName           string
+	Command            string
+	CWD                string
+	Description        string
+	BypassSandbox      bool
+	ToolInput          json.RawMessage
+	ToolInputTruncated bool
+	Candidates         []AgyPendingCandidate
+	Asks               []Ask
 }
 
 const (
-	maxAgyPendingCandidates = 8
-	maxAgyPendingCmd        = 65536
+	maxAgyPendingCandidates   = 8
+	maxAgyPendingCmd          = 65536
+	maxAgyStructuredToolInput = 65536
 )
+
+func agyArgRawString(args map[string]any, keys ...string) (string, bool) {
+	for _, k := range keys {
+		raw, ok := args[k]
+		if !ok || raw == nil {
+			continue
+		}
+		if v, ok := raw.(string); ok {
+			return agyUnquoteArg(v), true
+		}
+	}
+	return "", false
+}
+
+func agyCanonicalArgsDigest(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var v any
+	if json.Unmarshal(trimmed, &v) == nil {
+		if canon, err := json.Marshal(v); err == nil {
+			sum := sha256.Sum256(canon)
+			return hex.EncodeToString(sum[:])
+		}
+	}
+	sum := sha256.Sum256(trimmed)
+	return hex.EncodeToString(sum[:])
+}
+
+func agyNormalizeStructuredToolInput(tc agyToolCall, mappedToolName, cmd, cwd string) (toolInput json.RawMessage, truncated bool, bypassSandbox bool, description string) {
+	var args map[string]any
+	if len(tc.Args) == 0 || json.Unmarshal(tc.Args, &args) != nil || args == nil {
+		return nil, false, false, ""
+	}
+	str := func(keys ...string) string {
+		return agyArgString(args, keys...)
+	}
+	bypassSandbox = agyBoolArg(args, "BypassSandbox", "bypass_sandbox")
+	if desc := strings.TrimSpace(str("toolSummary", "ToolSummary", "Description", "description")); desc != "" {
+		description = clip(clean(desc), 512)
+	}
+
+	var marshaled []byte
+	var err error
+	switch {
+	case tc.Name == "run_command" || mappedToolName == "Bash":
+		m := map[string]any{
+			"command": firstNonEmpty(str("CommandLine", "command"), cmd),
+		}
+		if description != "" {
+			m["description"] = description
+		}
+		c := strings.TrimSpace(str("Cwd", "cwd", "WorkingDirectory", "working_directory"))
+		if c == "" {
+			c = strings.TrimSpace(cwd)
+		}
+		if c != "" {
+			m["cwd"] = c
+		}
+		if bypassSandbox {
+			m["bypass_sandbox"] = true
+		}
+		if agyBoolArg(args, "IsDaemon", "is_daemon", "run_in_background") {
+			m["run_in_background"] = true
+		}
+		marshaled, err = json.Marshal(m)
+	case tc.Name == "edit_file" || tc.Name == "replace_file_content" || tc.Name == "multi_replace_file_content":
+		filePath := firstNonEmpty(str("Path", "TargetFile", "FilePath", "AbsolutePath", "file_path", "path"), cmd)
+		editsRaw, hasEdits := agyParseJSONSlice(args, "Edits", "edits", "ReplacementChunks", "replacement_chunks")
+		if hasEdits && len(editsRaw) > 0 {
+			edits := make([]map[string]any, 0, len(editsRaw))
+			for _, item := range editsRaw {
+				em, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				oldStr, _ := agyArgRawString(em, "Target", "target", "TargetContent", "target_content", "old_string", "OldString")
+				newStr, _ := agyArgRawString(em, "Replacement", "replacement", "ReplacementContent", "replacement_content", "new_string", "NewString")
+				edits = append(edits, map[string]any{
+					"old_string": oldStr,
+					"new_string": newStr,
+				})
+			}
+			m := map[string]any{
+				"file_path": filePath,
+				"edits":     edits,
+			}
+			marshaled, err = json.Marshal(m)
+		} else {
+			m := map[string]any{
+				"file_path": filePath,
+			}
+			if oldStr, ok := agyArgRawString(args, "Target", "target", "TargetContent", "target_content", "old_string", "OldString"); ok {
+				m["old_string"] = oldStr
+			}
+			if newStr, ok := agyArgRawString(args, "Replacement", "replacement", "ReplacementContent", "replacement_content", "new_string", "NewString"); ok {
+				m["new_string"] = newStr
+			}
+			marshaled, err = json.Marshal(m)
+		}
+	case tc.Name == "write_file" || tc.Name == "write_to_file":
+		filePath := firstNonEmpty(str("Path", "TargetFile", "FilePath", "AbsolutePath", "file_path", "path"), cmd)
+		m := map[string]any{
+			"file_path": filePath,
+		}
+		if content, ok := agyArgRawString(args, "Content", "content", "CodeContent", "code_content"); ok {
+			m["content"] = content
+		}
+		if agyBoolArg(args, "Append", "append") {
+			m["edit_mode"] = "append"
+		} else if agyBoolArg(args, "Overwrite", "overwrite") {
+			m["edit_mode"] = "overwrite"
+		}
+		marshaled, err = json.Marshal(m)
+	case tc.Name == "call_mcp_tool":
+		if argObj := agyParseJSONObject(args, "Arguments", "arguments"); argObj != nil {
+			marshaled, err = json.Marshal(argObj)
+		} else {
+			marshaled = []byte("{}")
+		}
+	case tc.Name == "ask_question":
+		marshaled, err = json.Marshal(args)
+	default:
+		marshaled, err = json.Marshal(args)
+	}
+	if err != nil || len(marshaled) == 0 {
+		return nil, false, bypassSandbox, description
+	}
+	if len(marshaled) > maxAgyStructuredToolInput {
+		return nil, true, bypassSandbox, description
+	}
+	return json.RawMessage(marshaled), false, bypassSandbox, description
+}
 
 func agyExtractPendingCall(tc agyToolCall) (toolName, cmd, cwd string, asks []Ask, complete bool) {
 	var args map[string]any
@@ -4349,6 +4492,11 @@ func agyExtractPendingCall(tc agyToolCall) (toolName, cmd, cwd string, asks []As
 		name = agyTools[tc.Name]
 		if name == "" {
 			name = strings.TrimSpace(tc.Name)
+		}
+		if (tc.Name == "edit_file" || tc.Name == "replace_file_content") && name == "Edit" {
+			if editsRaw, ok := agyParseJSONSlice(args, "Edits", "edits", "ReplacementChunks", "replacement_chunks"); ok && len(editsRaw) > 0 {
+				name = "MultiEdit"
+			}
 		}
 	}
 	if name == "" {
@@ -4580,10 +4728,13 @@ func ExtractAgyPendingApproval(raw []byte) AgyPendingApproval {
 			if tn == "" {
 				continue
 			}
+			_, _, bypassSandbox, desc := agyNormalizeStructuredToolInput(tc, tn, cmd, cwd)
 			cands = append(cands, AgyPendingCandidate{
-				ToolName: tn,
-				Command:  cmd,
-				CWD:      cwd,
+				ToolName:      tn,
+				Command:       cmd,
+				CWD:           cwd,
+				Description:   desc,
+				BypassSandbox: bypassSandbox,
 			})
 		}
 		return AgyPendingApproval{
@@ -4595,11 +4746,16 @@ func ExtractAgyPendingApproval(raw []byte) AgyPendingApproval {
 	if !ok {
 		return AgyPendingApproval{}
 	}
+	toolInput, toolInputTruncated, bypassSandbox, desc := agyNormalizeStructuredToolInput(pending[0], tn, cmd, cwd)
 	return AgyPendingApproval{
-		Complete: true,
-		ToolName: tn,
-		Command:  cmd,
-		CWD:      cwd,
-		Asks:     asks,
+		Complete:           true,
+		ToolName:           tn,
+		Command:            cmd,
+		CWD:                cwd,
+		Description:        desc,
+		BypassSandbox:      bypassSandbox,
+		ToolInput:          toolInput,
+		ToolInputTruncated: toolInputTruncated,
+		Asks:               asks,
 	}
 }

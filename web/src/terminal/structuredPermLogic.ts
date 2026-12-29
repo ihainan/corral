@@ -42,6 +42,8 @@ export type PermFieldI18nKey =
   | 'permHook.field.query'
   | 'permHook.field.pattern'
   | 'permHook.field.path'
+  | 'permHook.field.cwd'
+  | 'permHook.field.bypass_sandbox'
 
 export type PermApprovalI18nKey = PermFieldI18nKey | 'permHook.yes' | 'permHook.no'
 export type PermApprovalTranslate = (key: PermApprovalI18nKey) => string
@@ -68,6 +70,8 @@ const DEFAULT_APPROVAL_TEXT: Record<PermApprovalI18nKey, string> = {
   'permHook.field.query': 'Query',
   'permHook.field.pattern': 'Pattern',
   'permHook.field.path': 'Path',
+  'permHook.field.cwd': 'Working directory',
+  'permHook.field.bypass_sandbox': 'Bypass sandbox',
 }
 
 const defaultTranslate: PermApprovalTranslate = (key) => DEFAULT_APPROVAL_TEXT[key]
@@ -509,29 +513,48 @@ function finalizeToolView(
 // long values start collapsed with an expand toggle. Unknown or deeply nested
 // inputs fall back to the full collapsible raw JSON.
 export function formatToolApprovalView(
-  req: ConvoPermissionRequest,
-  tr: PermApprovalTranslate = defaultTranslate,
+  req: Pick<ConvoPermissionRequest, 'tool_name' | 'tool_input'>,
+  tr?: PermApprovalTranslate,
+): ToolApprovalView
+export function formatToolApprovalView(
+  toolName: string,
+  toolInput: unknown,
+  tr?: PermApprovalTranslate,
+): ToolApprovalView
+export function formatToolApprovalView(
+  reqOrName: Pick<ConvoPermissionRequest, 'tool_name' | 'tool_input'> | string,
+  inputOrTr?: unknown,
+  maybeTr?: PermApprovalTranslate,
 ): ToolApprovalView {
-  const rawJson = safeJSON(req.tool_input)
-  if (!isPlainObject(req.tool_input)) {
-    return rawJsonFallback(req.tool_name, rawJson)
+  const toolName = typeof reqOrName === 'string' ? reqOrName : reqOrName.tool_name
+  const toolInput = typeof reqOrName === 'string' ? inputOrTr : reqOrName.tool_input
+  const tr: PermApprovalTranslate =
+    typeof reqOrName === 'string'
+      ? (typeof maybeTr === 'function' ? maybeTr : defaultTranslate)
+      : (typeof inputOrTr === 'function' ? (inputOrTr as PermApprovalTranslate) : defaultTranslate)
+  const rawJson = safeJSON(toolInput)
+  if (!isPlainObject(toolInput)) {
+    return rawJsonFallback(toolName, rawJson)
   }
-  const input = req.tool_input
+  const input = toolInput
   const keys = Object.keys(input)
   if (keys.length === 0) {
-    return rawJsonFallback(req.tool_name, rawJson)
+    return rawJsonFallback(toolName, rawJson)
   }
 
   const fields: ToolApprovalField[] = []
   const consumed = new Set<string>()
 
-  switch (req.tool_name) {
-    case 'Bash': {
+  switch (toolName) {
+    case 'Bash':
+    case 'run_command': {
       const description = extractSubtitle(input, consumed)
       pushOrderedFields(
         input,
         [
           { key: 'command', labelKey: 'permHook.field.command', code: true },
+          { key: 'cwd', labelKey: 'permHook.field.cwd', code: true },
+          { key: 'bypass_sandbox', labelKey: 'permHook.field.bypass_sandbox' },
           { key: 'description', labelKey: 'permHook.field.description', code: false },
           { key: 'timeout', labelKey: 'permHook.field.timeout', code: true },
           { key: 'run_in_background', labelKey: 'permHook.field.run_in_background' },
@@ -542,7 +565,7 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'Bash', description, fields, rawJson)
+      return finalizeToolView(toolName, toolName, description, fields, rawJson)
     }
 
     case 'exec': {
@@ -551,7 +574,8 @@ export function formatToolApprovalView(
         input,
         [
           { key: 'command', labelKey: 'permHook.field.command', code: true },
-          { key: 'cwd', labelKey: 'permHook.field.path', code: true },
+          { key: 'cwd', labelKey: 'permHook.field.cwd', code: true },
+          { key: 'bypass_sandbox', labelKey: 'permHook.field.bypass_sandbox' },
           { key: 'description', labelKey: 'permHook.field.description', code: false },
           { key: 'timeout', labelKey: 'permHook.field.timeout', code: true },
         ],
@@ -560,15 +584,17 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'exec', description, fields, rawJson)
+      return finalizeToolView(toolName, 'exec', description, fields, rawJson)
     }
 
-    case 'Edit': {
+    case 'Edit':
+    case 'edit_file': {
       const description = extractSubtitle(input, consumed)
       pushOrderedFields(
         input,
         [
           { key: 'file_path', labelKey: 'permHook.field.file_path', code: true },
+          { key: 'edit_mode', labelKey: 'permHook.field.edit_mode', code: true },
           { key: 'replace_all', labelKey: 'permHook.field.replace_all' },
           { key: 'old_string', labelKey: 'permHook.field.old_string', code: true },
           { key: 'new_string', labelKey: 'permHook.field.new_string', code: true },
@@ -578,15 +604,17 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'Edit', description, fields, rawJson)
+      return finalizeToolView(toolName, toolName, description, fields, rawJson)
     }
 
-    case 'Write': {
+    case 'Write':
+    case 'write_file': {
       const description = extractSubtitle(input, consumed)
       pushOrderedFields(
         input,
         [
           { key: 'file_path', labelKey: 'permHook.field.file_path', code: true },
+          { key: 'edit_mode', labelKey: 'permHook.field.edit_mode', code: true },
           { key: 'content', labelKey: 'permHook.field.content', code: true },
         ],
         fields,
@@ -594,17 +622,21 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'Write', description, fields, rawJson)
+      return finalizeToolView(toolName, toolName, description, fields, rawJson)
     }
 
-    case 'MultiEdit': {
+    case 'MultiEdit':
+    case 'multi_edit': {
       if (hasOwn(input, 'edits') && !Array.isArray(input.edits)) {
-        return rawJsonFallback(req.tool_name, rawJson)
+        return rawJsonFallback(toolName, rawJson)
       }
       const description = extractSubtitle(input, consumed)
       pushOrderedFields(
         input,
-        [{ key: 'file_path', labelKey: 'permHook.field.file_path', code: true }],
+        [
+          { key: 'file_path', labelKey: 'permHook.field.file_path', code: true },
+          { key: 'edit_mode', labelKey: 'permHook.field.edit_mode', code: true },
+        ],
         fields,
         consumed,
         tr,
@@ -641,7 +673,7 @@ export function formatToolApprovalView(
         }
       }
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'MultiEdit', description, fields, rawJson)
+      return finalizeToolView(toolName, toolName, description, fields, rawJson)
     }
 
     case 'NotebookEdit': {
@@ -664,7 +696,7 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'NotebookEdit', description, fields, rawJson)
+      return finalizeToolView(toolName, 'NotebookEdit', description, fields, rawJson)
     }
 
     case 'Read': {
@@ -682,7 +714,7 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'Read', description, fields, rawJson)
+      return finalizeToolView(toolName, 'Read', description, fields, rawJson)
     }
 
     case 'WebFetch': {
@@ -698,7 +730,7 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'WebFetch', description, fields, rawJson)
+      return finalizeToolView(toolName, 'WebFetch', description, fields, rawJson)
     }
 
     case 'WebSearch': {
@@ -715,7 +747,7 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'WebSearch', description, fields, rawJson)
+      return finalizeToolView(toolName, 'WebSearch', description, fields, rawJson)
     }
 
     case 'Glob': {
@@ -731,7 +763,7 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'Glob', description, fields, rawJson)
+      return finalizeToolView(toolName, 'Glob', description, fields, rawJson)
     }
 
     case 'Grep': {
@@ -747,16 +779,16 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'Grep', description, fields, rawJson)
+      return finalizeToolView(toolName, 'Grep', description, fields, rawJson)
     }
 
     default: {
       // Unknown tools (including huge or deeply nested inputs): show full
       // collapsible raw JSON rather than summarizing.
       if (exceedsDepth(input, MAX_STRUCTURED_DEPTH) || keys.length > 0) {
-        return rawJsonFallback(req.tool_name, rawJson)
+        return rawJsonFallback(toolName, rawJson)
       }
-      return rawJsonFallback(req.tool_name, rawJson)
+      return rawJsonFallback(toolName, rawJson)
     }
   }
 }

@@ -1320,7 +1320,7 @@ func (s *Server) replyToPaneV2(
 			writeApprovalTerminalOnly(w)
 			return
 		}
-		agyChk, _ := convo.VerifyAgyCallPendingV2Scoped(rawAgy, convo.AgyCallScope(agentSID, logPath), reqInstID, fullShown)
+		agyChk, _ := s.verifyAgyCallPendingV2(ctx, sess, agentSID, logPath, reqInstID, fullShown, rawAgy)
 		switch agyChk.Status {
 		case convo.InstanceOK:
 			toolName = agyChk.ToolName
@@ -1957,7 +1957,7 @@ func (s *Server) replyToPaneV2(
 					if !okAgy {
 						return afterFull, finalRD, 11, "missing_call_id"
 					}
-					fAgy, _ := convo.VerifyAgyCallPendingV2Scoped(rawAgy, convo.AgyCallScope(agentSID, logPath), reqInstID, afterFull)
+					fAgy, _ := s.verifyAgyCallPendingV2(pctx, sess, agentSID, logPath, reqInstID, afterFull, rawAgy)
 					switch fAgy.Status {
 					case convo.InstanceOK:
 						return afterFull, finalRD, 0, ""

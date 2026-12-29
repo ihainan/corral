@@ -50,12 +50,16 @@ const askTextSrc = readFileSync(fileURLToPath(new URL('../src/terminal/askText.t
   .replace("import askTextData from './askTextData.json'", `const askTextData = ${askTextDataJson};`)
 const askTextUrl = toDataUrl(askTextSrc)
 
+const structuredLogicSrc = readFileSync(fileURLToPath(new URL('../src/terminal/structuredPermLogic.ts', import.meta.url)), 'utf8')
+const structuredLogicUrl = toDataUrl(structuredLogicSrc)
+
 const cardSrc =
   `import React from '${reactStubUrl}'\n` +
   readFileSync(fileURLToPath(new URL('../src/terminal/ReadonlyApprovalCard.tsx', import.meta.url)), 'utf8')
     .replace(/from '\.\.\/i18n'/g, `from '${i18nUrl}'`)
     .replace(/from '\.\/askText'/g, `from '${askTextUrl}'`)
     .replace(/from '\.\/readonlyApprovalLogic'/g, `from '${logicUrl}'`)
+    .replace(/from '\.\/structuredPermLogic'/g, `from '${structuredLogicUrl}'`)
 const cardUrl = toDataUrl(cardSrc, true)
 const { ReadonlyApprovalCard } = await import(cardUrl)
 

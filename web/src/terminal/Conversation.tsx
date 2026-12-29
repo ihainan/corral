@@ -796,6 +796,7 @@ export function ConversationView({
   tabProgram,
   peerTitles,
   onOpenPeer,
+  onOpenSubagentPane,
   active = true,
   keysActive,
   splitPane,
@@ -876,6 +877,7 @@ export function ConversationView({
   tabProgram?: string // persisted program of this group's active tab (fallback icon when selfRow/summary is temporarily missing)
   peerTitles?: ReadonlyMap<string, string> // sidebar-computed titles keyed by peerTargetKey(sessionId, pane)
   onOpenPeer?: (sessionId: string, pane: string | undefined, how?: PeerPickHow, href?: string) => void // open a backend-verified live Corral peer session/pane
+  onOpenSubagentPane?: (sessionId: string, pane: string) => void // jump to a waiting subagent's own pane/tab
   active?: boolean // (its tab is the one shown: polling & live updates run)
   keysActive?: boolean // (defaults to active: per-pane keyboard shortcuts such as Ctrl+O, [, ], ?)
   splitPane?: ConvoSplitPane // (optional secondary conversation shown side by side)
@@ -4766,6 +4768,41 @@ export function ConversationView({
               {t('convo.otherWaiting.jump')}
             </span>
           </button>
+        )
+      })()}
+      {(() => {
+        const waitingSubs = convo.waitingSubagents
+        if (!waitingSubs || waitingSubs.length === 0) return null
+        const first = waitingSubs[0]
+        const headline =
+          waitingSubs.length === 1
+            ? t('convo.subagentWaitingOne')
+            : t('convo.subagentWaiting', { n: waitingSubs.length })
+        const subTitle = (first.title || first.agent_name || first.id.slice(0, 8)).trim()
+        const hasPane = Boolean(first.session_id && first.pane)
+        const actionLabel = hasPane ? t('convo.subagentWaiting.openSubagent') : t('convo.subagentWaiting.openTerminal')
+        const handleAction = () => {
+          if (hasPane && onOpenSubagentPane) {
+            onOpenSubagentPane(first.session_id!, first.pane!)
+          } else {
+            switchToTerminal()
+          }
+        }
+        return (
+          <div className="convo-subagent-waiting" role="status" data-subagent-waiting-mode={hasPane ? 'pane' : 'terminal'}>
+            <span className="convo-other-waiting-ic" aria-hidden="true">
+              <Bell size={14} strokeWidth={1.9} />
+            </span>
+            <span className="convo-other-waiting-label">{headline}</span>
+            {subTitle && (
+              <span className="convo-other-waiting-title" title={subTitle}>
+                {subTitle}
+              </span>
+            )}
+            <button type="button" className="convo-subagent-waiting-act" onClick={handleAction}>
+              {actionLabel}
+            </button>
+          </div>
         )
       })()}
       {card && sessionCardData && (

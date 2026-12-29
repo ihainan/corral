@@ -7605,6 +7605,17 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
     },
     [],
   )
+  const openSubagentPane = useCallback((sessionId: string, pane: string) => {
+    const { entries: curEntries, all: curAll, onPick: curOnPick } =
+      typeof openPeerCtxRef !== 'undefined' ? openPeerCtxRef.current : { entries, all, onPick }
+    const target = resolveAgentDeepLink(curEntries, curAll, { s: sessionId, pane }, { exitedAgentsOn: true, tmuxKey })
+    if (target) {
+      curOnPick(target)
+      return
+    }
+    const href = peerHref(sessionId, pane)
+    if (href) navigate(href)
+  }, [])
 
   // Stop and "send now": pressed by the gateway in the agent's pane, for the
   // process the conversation shows; what became of it is said for a while.
@@ -11868,6 +11879,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       tabProgram={tabProgram}
       peerTitles={peerTitles}
       onOpenPeer={openPeer}
+      onOpenSubagentPane={openSubagentPane}
       active={active}
       keysActive={kActive}
       lineageBar={lineageBar}

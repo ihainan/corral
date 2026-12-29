@@ -1292,9 +1292,12 @@ export function normalizeInlineText(s) { return s }
   const structEnd = replySrc.indexOf('const q = cx ?', structStart)
   const structBlock = replySrc.slice(structStart, structEnd)
   assert.ok(
-    structBlock.indexOf('{shown && screenBox}') < structBlock.indexOf('<div className="convo-ask-more">') &&
-      structBlock.indexOf('{hookHint}') < structBlock.indexOf('<div className="convo-ask-more">'),
-    'ReplyDialog structured card must render screenBox and hookHint before .convo-ask-more',
+    structBlock.indexOf('{shown && screenBox}') < structBlock.indexOf('<div className="convo-ask-more">'),
+    'ReplyDialog structured card must render screenBox before .convo-ask-more',
+  )
+  assert.ok(
+    !replySrc.includes('AskHookHint'),
+    'ReplyDialog must not nag with AskHookHint on manual Claude sessions',
   )
   const genericBlock = replySrc.slice(structEnd)
   assert.ok(

@@ -1117,12 +1117,31 @@ func (s *Server) waitAgyTurn1Rebind(ctx context.Context, sess *term.Session, pan
 // resolveAgyCallV2WithFlushRetry reads transcript_full.jsonl tail and binds to
 // a ready agy dialog, retrying briefly (150ms + 300ms + 550ms) ONLY when the
 // screen is already ready but PLANNER_RESPONSE has not yet flushed to disk.
+// On multi-call turns where transcript-only resolution is ambiguous/not-found
+// (or could suffer blind FIFO mis-ordering), consults read-only SQLite step
+// statuses from conversations/<sid>.db.
 func (s *Server) resolveAgyCallV2WithFlushRetry(ctx context.Context, sess *term.Session, sid, logPath, rawScreen string) (convo.AgyInstanceMatch, []byte) {
 	scope := convo.AgyCallScope(sid, logPath)
+	lastDBPlannerIdx := 0
+	var cachedDBSteps *convo.AgyDBTurnSteps
+	resolveWithOptionalDB := func(raw []byte) convo.AgyInstanceMatch {
+		match, _ := convo.ResolveAgyCallV2Scoped(raw, scope, rawScreen)
+		if plannerIdx, callCount := convo.LatestAgyPlannerStepIndex(raw); plannerIdx > 0 && callCount > 1 {
+			if plannerIdx != lastDBPlannerIdx {
+				cachedDBSteps = s.readAgyDBTurnSteps(ctx, sess, logPath, sid, plannerIdx)
+				lastDBPlannerIdx = plannerIdx
+			}
+			if cachedDBSteps != nil {
+				match, _ = convo.ResolveAgyCallV2WithDB(raw, scope, rawScreen, cachedDBSteps)
+			}
+		}
+		return match
+	}
+
 	raw, ok := s.readAgyTranscriptTailBytes(ctx, sess, logPath)
 	var match convo.AgyInstanceMatch
 	if ok {
-		match, _ = convo.ResolveAgyCallV2Scoped(raw, scope, rawScreen)
+		match = resolveWithOptionalDB(raw)
 		if match.Status != convo.InstanceNotFound {
 			return match, raw
 		}
@@ -1142,12 +1161,22 @@ func (s *Server) resolveAgyCallV2WithFlushRetry(ctx context.Context, sess *term.
 			continue
 		}
 		raw = raw2
-		match, _ = convo.ResolveAgyCallV2Scoped(raw, scope, rawScreen)
+		match = resolveWithOptionalDB(raw)
 		if match.Status != convo.InstanceNotFound {
 			return match, raw
 		}
 	}
 	return match, raw
+}
+
+func (s *Server) verifyAgyCallPendingV2(ctx context.Context, sess *term.Session, sid, logPath, wantCallID, rawScreen string, rawAgy []byte) (convo.AgyInstanceMatch, convo.DialogReadiness) {
+	scope := convo.AgyCallScope(sid, logPath)
+	if plannerIdx, callCount := convo.LatestAgyPlannerStepIndex(rawAgy); plannerIdx > 0 && callCount > 1 {
+		if dbSteps := s.readAgyDBTurnSteps(ctx, sess, logPath, sid, plannerIdx); dbSteps != nil {
+			return convo.VerifyAgyCallPendingV2WithDB(rawAgy, scope, wantCallID, rawScreen, dbSteps)
+		}
+	}
+	return convo.VerifyAgyCallPendingV2Scoped(rawAgy, scope, wantCallID, rawScreen)
 }
 
 func agyLogCommandKind(toolName string) string {
@@ -1164,6 +1193,24 @@ func agyLogCommandKind(toolName string) string {
 func setAgyLogCommandFields(resp map[string]any, match convo.AgyInstanceMatch) {
 	if match.ToolName != "" {
 		resp["log_tool_name"] = match.ToolName
+	}
+	if match.CWD != "" {
+		resp["log_cwd"] = match.CWD
+	}
+	if match.Description != "" {
+		resp["log_description"] = match.Description
+	}
+	if match.BypassSandbox {
+		resp["log_bypass_sandbox"] = true
+	}
+	if len(match.ToolInput) > 0 {
+		resp["log_tool_input"] = match.ToolInput
+	}
+	if match.ToolInputTruncated {
+		resp["log_tool_input_truncated"] = true
+	}
+	if len(match.Asks) > 0 {
+		resp["log_asks"] = match.Asks
 	}
 	if isQuestionToolName(match.ToolName) {
 		return
