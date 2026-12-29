@@ -490,17 +490,6 @@ func cleanAgyPrompt(raw string) string {
 	return strings.TrimSpace(s)
 }
 
-var trivialAgyPrompts = map[string]bool{
-	"继续": true, "请继续": true, "继续吧": true,
-	"确认": true, "确认执行": true, "同意": true,
-	"可以": true, "好的": true, "好": true, "行": true, "是的": true, "对": true, "嗯": true,
-	"谢谢": true, "没问题": true, "开始": true, "执行": true, "下一步": true, "好的继续": true,
-	"ok": true, "okay": true, "yes": true, "y": true, "no": true, "n": true,
-	"sure": true, "go": true, "go ahead": true, "continue": true, "proceed": true,
-	"confirm": true, "confirmed": true, "approved": true, "lgtm": true,
-	"thanks": true, "thank you": true, "done": true, "next": true,
-}
-
 func isTrivialAgyPrompt(s string) bool {
 	return convo.IsFollowUpPrompt(s)
 }
