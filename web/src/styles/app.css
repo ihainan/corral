@@ -1289,7 +1289,7 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
 .dialog {
   width: 100%; max-width: 420px; max-height: calc(100dvh - 32px); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain;
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow-dialog); padding: 16px 20px;
-  display: flex; flex-direction: column; gap: 12px; cursor: default; animation: pop 0.14s var(--ease);
+  display: flex; flex-direction: column; gap: 12px; cursor: default;
 }
 :where(:root[data-theme='dark'], html.term-dark .overlay) .dialog { border-color: var(--line-strong); }
 @media (prefers-color-scheme: dark) {
@@ -1343,9 +1343,9 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
   border-top-color: transparent;
   padding: 10px 20px 16px;
 }
-@media (pointer: fine) {
+@media not all and (any-pointer: coarse) {
   .dialog > .dialog-x, .dlg-close { width: 28px; height: 28px; border-radius: var(--r-sm); }
-  .dialog :where(.btn:not(.new-agent-kinds button):not(.key-file-btn):not(.scheme-btn)) { height: 28px; padding: 0 12px; border-radius: var(--r-sm); font-size: var(--fs-sub); line-height: var(--lh-sub); }
+  .dialog :where(.btn:not(.new-agent-kinds button):not(.key-file-btn):not(.scheme-btn):not(.picture-step)) { height: 28px; padding: 0 12px; border-radius: var(--r-sm); font-size: var(--fs-sub); line-height: var(--lh-sub); }
   .dialog.is-confirm .dialog-actions > .btn { min-width: 68px; }
   .dialog :where(.input:not(textarea), .select) { height: 30px; border-radius: var(--r-sm); font-size: var(--fs-sub); line-height: var(--lh-sub); }
 }

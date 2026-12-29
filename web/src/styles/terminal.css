@@ -5355,7 +5355,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; min-height: 34px;
   font-size: var(--fs-sub); line-height: var(--lh-sub);
 }
-@media (pointer: fine) {
+@media not all and (any-pointer: coarse) {
   .dir-picker-tool { min-height: 28px; padding: 0 10px; border-radius: var(--r-sm); font-size: var(--fs-note); line-height: var(--lh-note); }
 }
 .dir-picker-tool.is-on {

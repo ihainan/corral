@@ -50,6 +50,25 @@ const termCss = readRel('../src/styles/terminal.css')
     /\.dialog\s*\{[^}]*border:\s*1px solid var\(--line\);[^}]*box-shadow:\s*var\(--shadow-dialog\);/,
     '.dialog has explicit 1px solid border and var(--shadow-dialog)',
   )
+  const baseDialogMatches = [...appCss.matchAll(/(?:^|\n)\.dialog\s*\{([^}]*)\}/g)]
+  assert.ok(baseDialogMatches.length > 0, 'base .dialog rule exists')
+  for (const m of baseDialogMatches) {
+    assert.doesNotMatch(
+      m[1],
+      /animation:\s*pop\b/,
+      'base .dialog must not apply a scale animation (animation: pop)',
+    )
+  }
+  assert.match(
+    appCss,
+    /@media not all and \(any-pointer:\s*coarse\)\s*\{\s*\.dialog\s*>\s*\.dialog-x,\s*\.dlg-close\s*\{[^}]*\}\s*\.dialog :where\(\.btn:[^\n]*:not\(\.picture-step\)\)/,
+    'compact desktop dialog controls use @media not all and (any-pointer: coarse) and exclude .picture-step',
+  )
+  assert.match(
+    termCss,
+    /@media not all and \(any-pointer:\s*coarse\)\s*\{\s*\.dir-picker-tool\s*\{/,
+    'compact desktop .dir-picker-tool uses @media not all and (any-pointer: coarse)',
+  )
   assert.match(
     appCss,
     /\.dialog h2\s*\{[^}]*font-size:\s*var\(--fs-h3\);\s*line-height:\s*var\(--lh-h3\);/,
