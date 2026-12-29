@@ -25,6 +25,15 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-29",
+		Zh: []string{
+			"在持续观测模式下读取 JSONL 会话日志的最后一条记录时间，避免 Claude Code 定期刷新空闲日志文件时间戳时将历史闲置会话误标为刚活跃。",
+		},
+		En: []string{
+			"Read the last record timestamp of JSONL session logs during continuous watch scans so periodic idle file timestamp touches by Claude Code no longer mark old idle sessions as newly active.",
+		},
+	},
+	{
 		Version: "2026-12-26",
 		Zh: []string{
 			"在主机侧智能体发现中补充采集父子智能体关联环境变量（CORRAL_PARENT_PANE、CORRAL_PARENT_TERM、CORRAL_PARENT_SESSION），使后台观测也能完整识别父子智能体谱系。",

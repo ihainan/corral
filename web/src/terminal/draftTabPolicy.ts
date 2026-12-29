@@ -380,6 +380,10 @@ export interface PendingAutoSendRecord {
   attempts: number
   inFlight: boolean
   nextAttemptAt?: number
+  pinnedPid?: number
+  pinnedStart?: number
+  pinnedAgent?: string
+  requireInitialSession?: boolean
 }
 
 export const AUTO_SEND_ACTIVE_WINDOW_MS = 20_000
@@ -396,7 +400,6 @@ const AUTO_SEND_TRANSIENT_CODES = new Set([
   'host_error',
   'cannot_verify',
   'no_screen',
-  'agent_changed',
   'initial_session_rebind',
 ])
 
@@ -410,6 +413,18 @@ const AUTO_SEND_BLOCKER_CODES = new Set([
   'draft',
   'box_draft',
 ])
+
+export function matchesPinnedAutoSendBind(
+  rec: PendingAutoSendRecord,
+  bind: { pid: number; start: number; agent?: string },
+): boolean {
+  if (rec.pinnedPid === undefined) return true
+  return (
+    bind.pid === rec.pinnedPid &&
+    bind.start === rec.pinnedStart &&
+    (!rec.pinnedAgent || bind.agent === rec.pinnedAgent)
+  )
+}
 
 export function isPendingAutoSendActive(
   rec: PendingAutoSendRecord | null | undefined,

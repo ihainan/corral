@@ -51,6 +51,7 @@ import {
   isPendingAutoSendActive,
   isTransientAutoSendStartupError,
   makeDraftTabKey,
+  matchesPinnedAutoSendBind,
   shouldRetryAutoSend,
   type DraftTabSnapshot,
   type PendingAutoSendRecord,
@@ -8874,6 +8875,7 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
         expectedIdentity?: BroadcastTargetIdentity
         ignoreClearedDraftBlocker?: boolean
         silentTransientStartup?: boolean
+        requireInitialSession?: boolean
       },
     ) => Promise<ConversationSendOutcome>
   >(() => Promise.resolve({ ok: false, status: 'rejected', error: '' }))
@@ -9543,6 +9545,7 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
       expectedIdentity?: BroadcastTargetIdentity
       ignoreClearedDraftBlocker?: boolean
       silentTransientStartup?: boolean
+      requireInitialSession?: boolean
       _autoContinued?: boolean
     },
   ): Promise<ConversationSendOutcome> => {
@@ -10063,9 +10066,6 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
           }
           drop()
           if (suppressTransient) {
-            if (e instanceof ApiError && e.code === 'agent_changed') {
-              convo.refresh()
-            }
             return { ok: false, status: 'rejected', error: refusal(e, false), errorCode: errCode }
           }
           putBack() // (it never went: what was typed comes back, to be sent again)
@@ -10109,7 +10109,7 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
           return { ok: false, status: 'rejected', error: msg, errorCode: errCode }
         })
 
-    return attemptSend(b, sentBind, !!opts?._autoContinued).finally(() => {
+    return attemptSend(b, sentBind, !!opts?._autoContinued || (!!opts?.requireInitialSession && b.session !== NO_SESSION)).finally(() => {
       setSending(false)
       // (Back to the box only from it, and only if the focus went nowhere meanwhile.)
       if (focused) composerRef.current?.focusIfUnfocused()
@@ -10120,59 +10120,95 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
   const autoSendRetryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const autoSendClaimedReqRef = useRef<string | null>(null)
   const pendingAutoSendActive = isPendingAutoSendActive(pendingAutoSend)
+  const autoSendEntriesContain = (entries: readonly ConvoEntry[], text: string) =>
+    entries.some(
+      (e) =>
+        e.role === 'user' &&
+        !e.gone &&
+        sameMessage(
+          e.parts.map((p) => p.text ?? '').join(''),
+          text,
+        ),
+    )
+  const restoreAutoSendDraftIfNeeded = (text: string) => {
+    const k = draftKeyNow.current
+    const curDraft = getDraft(k)
+    if (curDraft === text) return
+    if (!curDraft.trim()) {
+      if (composerRef.current) composerRef.current.setDraft(text)
+      else keepDraft(k, text)
+    }
+  }
+  const clearAutoSendDraftIfMatched = (text: string) => {
+    if (getDraft(draftKeyNow.current) === text) {
+      if (composerRef.current) composerRef.current.setDraft('')
+      else keepDraft(draftKeyNow.current, '')
+    }
+    if (draftKeyNow.current !== baseKey && getDraft(baseKey) === text) {
+      keepDraft(baseKey, '')
+    }
+  }
   useEffect(() => () => {
     clearTimeout(autoSendRetryTimerRef.current)
   }, [])
   useEffect(() => {
     if (!pendingAutoSend || pendingAutoSend.inFlight || !onUpdatePendingAutoSend) return
-    const rem = AUTO_SEND_ACTIVE_WINDOW_MS - (Date.now() - pendingAutoSend.createdAt)
+    const rec = pendingAutoSend
+    const accountAtEffect = authGen()
+    const handleExpire = () => {
+      if (authGen() !== accountAtEffect) return
+      let expired = false
+      onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => {
+        if (c?.reqId === rec.reqId && !c.inFlight) {
+          expired = true
+          return null
+        }
+        return c ?? null
+      })
+      if (expired && !autoSendEntriesContain(liveSendCtxRef.current.entries, rec.text)) {
+        restoreAutoSendDraftIfNeeded(rec.text)
+      }
+    }
+    const rem = AUTO_SEND_ACTIVE_WINDOW_MS - (Date.now() - rec.createdAt)
     if (rem <= 0) {
-      onUpdatePendingAutoSend(cur.key, pendingAutoSend.reqId, (c) => (c?.reqId === pendingAutoSend.reqId ? null : (c ?? null)))
+      handleExpire()
       return
     }
-    const tm = setTimeout(() => {
-      onUpdatePendingAutoSend(cur.key, pendingAutoSend.reqId, (c) =>
-        c?.reqId === pendingAutoSend.reqId && !c.inFlight ? null : (c ?? null),
-      )
-    }, rem)
+    const tm = setTimeout(handleExpire, rem)
     return () => clearTimeout(tm)
   }, [pendingAutoSend, cur.key, onUpdatePendingAutoSend])
   useEffect(() => {
     if (!pendingAutoSend || pendingAutoSend.inFlight || !onUpdatePendingAutoSend) return
     if (autoSendClaimedReqRef.current === `${pendingAutoSend.reqId}:${pendingAutoSend.attempts}`) return
-    if (!isPendingAutoSendActive(pendingAutoSend)) {
-      onUpdatePendingAutoSend(cur.key, pendingAutoSend.reqId, (c) => (c?.reqId === pendingAutoSend.reqId ? null : (c ?? null)))
+    const rec = pendingAutoSend
+    if (!isPendingAutoSendActive(rec)) {
+      onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
+      if (!autoSendEntriesContain(convo.entries, rec.text)) {
+        restoreAutoSendDraftIfNeeded(rec.text)
+      }
       return
     }
-    if (pendingAutoSend.nextAttemptAt && Date.now() < pendingAutoSend.nextAttemptAt) {
-      const waitMs = Math.max(0, pendingAutoSend.nextAttemptAt - Date.now())
+    if (rec.nextAttemptAt && Date.now() < rec.nextAttemptAt) {
+      const waitMs = Math.max(0, rec.nextAttemptAt - Date.now())
       clearTimeout(autoSendRetryTimerRef.current)
       autoSendRetryTimerRef.current = setTimeout(() => {
         if (alive.current) setAutoSendRetryTick((n) => n + 1)
       }, waitMs)
       return
     }
-    if (!bound || waits || activeBlocker || panelOpen || sending) return
-    const rec = pendingAutoSend
+    const curBind = convo.bind
+    if (!bound || !curBind || blocked || waits || activeBlocker || panelOpen || sending) return
+    if (!matchesPinnedAutoSendBind(rec, curBind)) {
+      onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
+      restoreAutoSendDraftIfNeeded(rec.text)
+      return
+    }
     if (convo.entries.length > 0) {
       onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
-      const alreadyMatched = convo.entries.some(
-        (e) =>
-          e.role === 'user' &&
-          !e.gone &&
-          sameMessage(
-            e.parts.map((p) => p.text ?? '').join(''),
-            rec.text,
-          ),
-      )
-      if (alreadyMatched) {
-        if (getDraft(draftKeyNow.current) === rec.text) {
-          if (composerRef.current) composerRef.current.setDraft('')
-          else keepDraft(draftKeyNow.current, '')
-        }
-        if (draftKeyNow.current !== baseKey && getDraft(baseKey) === rec.text) {
-          keepDraft(baseKey, '')
-        }
+      if (autoSendEntriesContain(convo.entries, rec.text)) {
+        clearAutoSendDraftIfMatched(rec.text)
+      } else {
+        restoreAutoSendDraftIfNeeded(rec.text)
       }
       return
     }
@@ -10180,16 +10216,13 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
       ...rec,
       attempts: rec.attempts + 1,
       inFlight: true,
+      pinnedPid: rec.pinnedPid ?? curBind.pid,
+      pinnedStart: rec.pinnedStart ?? curBind.start,
+      pinnedAgent: rec.pinnedAgent ?? curBind.agent,
     }
     autoSendClaimedReqRef.current = `${rec.reqId}:${rec.attempts}`
     onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => (c?.reqId === rec.reqId ? claimedRec : (c ?? null)))
-    if (getDraft(draftKeyNow.current) === rec.text) {
-      if (composerRef.current) composerRef.current.setDraft('')
-      else keepDraft(draftKeyNow.current, '')
-    }
-    if (draftKeyNow.current !== baseKey && getDraft(baseKey) === rec.text) {
-      keepDraft(baseKey, '')
-    }
+    clearAutoSendDraftIfMatched(rec.text)
     const accountAtDispatch = authGen()
     const targetKey = cur.key
     void sendMessageRef.current(rec.text, {
@@ -10197,6 +10230,7 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
       putBackOnFail: true,
       queueIfBusy: false,
       silentTransientStartup: true,
+      requireInitialSession: !!claimedRec.requireInitialSession && curBind.session !== NO_SESSION,
     }).then((outcome) => {
       if (authGen() !== accountAtDispatch) {
         onUpdatePendingAutoSend(targetKey, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
@@ -10214,20 +10248,19 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
           uncertain: outcome.uncertain,
         })
       ) {
-        onUpdatePendingAutoSend(targetKey, rec.reqId, (c) =>
-          c?.reqId === rec.reqId
-            ? { ...claimedRec, inFlight: false, nextAttemptAt: Date.now() + AUTO_SEND_RETRY_DELAY_MS }
-            : (c ?? null),
-        )
+        const nextRec: PendingAutoSendRecord = {
+          ...claimedRec,
+          inFlight: false,
+          nextAttemptAt: Date.now() + AUTO_SEND_RETRY_DELAY_MS,
+          ...(outcome.errorCode === 'initial_session_rebind' ? { requireInitialSession: true } : {}),
+        }
+        onUpdatePendingAutoSend(targetKey, rec.reqId, (c) => (c?.reqId === rec.reqId ? nextRec : (c ?? null)))
+        restoreAutoSendDraftIfNeeded(rec.text)
         return
       }
       onUpdatePendingAutoSend(targetKey, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
       if (!outcome.uncertain) {
-        const k = draftKeyNow.current
-        if (!getDraft(k).trim()) {
-          if (composerRef.current) composerRef.current.setDraft(rec.text)
-          else keepDraft(k, rec.text)
-        }
+        restoreAutoSendDraftIfNeeded(rec.text)
         if (alive.current && isTransientAutoSendStartupError(outcome.errorCode) && outcome.error) {
           reportSendError(bindKeyNow.current, outcome.error)
         }
@@ -10236,6 +10269,8 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
   }, [
     pendingAutoSend,
     bound,
+    convo.bind,
+    blocked,
     waits,
     activeBlocker,
     panelOpen,

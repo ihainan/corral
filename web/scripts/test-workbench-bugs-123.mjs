@@ -55,7 +55,7 @@ function transpile(rel, replacements = {}) {
   assert.equal(draftPolicy.isPendingAutoSendActive(baseRec, 120_000), false)
   assert.equal(draftPolicy.isPendingAutoSendActive({ ...baseRec, inFlight: true }, 130_000), true)
 
-  for (const code of ['no_input', 'busy', 'ssh_channels_busy', 'host_error', 'agent_changed', 'initial_session_rebind']) {
+  for (const code of ['no_input', 'busy', 'ssh_channels_busy', 'host_error', 'cannot_verify', 'no_screen', 'initial_session_rebind']) {
     assert.equal(draftPolicy.isTransientAutoSendStartupError(code), true, `${code} must be transient`)
     assert.equal(
       draftPolicy.shouldRetryAutoSend({ rec: baseRec, errorCode: code, nowMs: 105_000 }),
@@ -63,6 +63,13 @@ function transpile(rel, replacements = {}) {
       `${code} within 12s & <4 attempts must retry`,
     )
   }
+  // P1-1: Plain agent_changed must NOT auto-retry (only same-process initial_session_rebind may retry)
+  assert.equal(draftPolicy.isTransientAutoSendStartupError('agent_changed'), false, 'plain agent_changed must NOT be transient')
+  assert.equal(
+    draftPolicy.shouldRetryAutoSend({ rec: baseRec, errorCode: 'agent_changed', nowMs: 105_000 }),
+    false,
+    'plain agent_changed must abort auto-send instead of retrying onto another process',
+  )
   for (const code of ['workspace_trust', 'agent_waiting', 'picker', 'opencode_picker_open', 'proactive_feedback', 'draft', 'box_draft']) {
     assert.equal(draftPolicy.isTransientAutoSendStartupError(code), false, `${code} must NOT be transient`)
     assert.equal(
@@ -71,6 +78,39 @@ function transpile(rel, replacements = {}) {
       `${code} blocker must abort auto-send immediately`,
     )
   }
+  // P1-1: matchesPinnedAutoSendBind allows unpinned or same {pid, start, agent} (including session ID upgrade)
+  // and rejects PID/start/agent takeover (e.g. pid 42 -> 55).
+  assert.equal(
+    draftPolicy.matchesPinnedAutoSendBind(baseRec, { pid: 42, start: 1000, agent: 'codex' }),
+    true,
+    'unpinned record must match initial bind',
+  )
+  const pinnedRec = { ...baseRec, pinnedPid: 42, pinnedStart: 1000, pinnedAgent: 'codex' }
+  assert.equal(
+    draftPolicy.matchesPinnedAutoSendBind(pinnedRec, { pid: 42, start: 1000, agent: 'codex' }),
+    true,
+    'same {pid, start, agent} must match across NO_SESSION -> real session upgrade',
+  )
+  assert.equal(
+    draftPolicy.matchesPinnedAutoSendBind(pinnedRec, { pid: 55, start: 1000, agent: 'codex' }),
+    false,
+    'PID change 42 -> 55 must be rejected',
+  )
+  assert.equal(
+    draftPolicy.matchesPinnedAutoSendBind(pinnedRec, { pid: 42, start: 2000, agent: 'codex' }),
+    false,
+    'start time change must be rejected',
+  )
+  assert.equal(
+    draftPolicy.matchesPinnedAutoSendBind(pinnedRec, { pid: 42, start: 1000, agent: 'claude' }),
+    false,
+    'agent change on same pid/start must be rejected',
+  )
+  assert.equal(
+    draftPolicy.matchesPinnedAutoSendBind({ ...baseRec, pinnedPid: 42, pinnedStart: 1000 }, { pid: 42, start: 1000, agent: 'agy' }),
+    true,
+    'omitted pinnedAgent matches when pid & start match',
+  )
   // Uncertain outcomes NEVER retry (prevent double-send)
   assert.equal(
     draftPolicy.shouldRetryAutoSend({ rec: baseRec, errorCode: 'no_input', uncertain: true, nowMs: 105_000 }),
@@ -113,7 +153,7 @@ function transpile(rel, replacements = {}) {
     false,
   )
 
-  // 1d. Wiring checks in newAgent.tsx & AgentsChat.tsx
+  // 1d. Wiring checks in newAgent.tsx & AgentsChat.tsx (including P1-1 / P1-2 / P1-3)
   const newAgentSrc = readSrc('../src/terminal/newAgent.tsx')
   const chatSrc = readSrc('../src/pages/AgentsChat.tsx')
   assert.match(newAgentSrc, /autoSendFirst/, 'newAgent.tsx must pass autoSendFirst in finishLaunch')
@@ -125,6 +165,72 @@ function transpile(rel, replacements = {}) {
   assert.match(chatSrc, /!ofThisNow\.current\(sentBind\)/, 'Turn-1 refresh must check ofThisNow.current(sentBind) across NO_SESSION rebind')
   assert.deepEqual([...draftPolicy.FIRST_MSG_REFRESH_DELAYS_MS], [650, 1500, 2800, 4500])
   assert.deepEqual([...draftPolicy.FIRST_MSG_SESSION_REFRESH_DELAYS_MS], [1200, 3000])
+
+  // P1-1 wiring: pin {pid, start, agent}, reject mismatched bind before claiming, enforce requireInitialSession on retry after initial_session_rebind
+  assert.match(
+    chatSrc,
+    /if \(!matchesPinnedAutoSendBind\(rec, curBind\)\) \{[\s\S]*?onUpdatePendingAutoSend\([\s\S]*?restoreAutoSendDraftIfNeeded\(rec\.text\)/,
+    'P1-1: mismatched pinned bind must cancel pendingAutoSend and restore draft without sending',
+  )
+  assert.match(
+    chatSrc,
+    /pinnedPid:\s*rec\.pinnedPid \?\? curBind\.pid,\s*pinnedStart:\s*rec\.pinnedStart \?\? curBind\.start,\s*pinnedAgent:\s*rec\.pinnedAgent \?\? curBind\.agent,/,
+    'P1-1: claimedRec must pin {pid, start, agent} on first dispatch',
+  )
+  assert.match(
+    chatSrc,
+    /outcome\.errorCode === 'initial_session_rebind' \? \{ requireInitialSession: true \} : \{\}/,
+    'P1-1: retry after initial_session_rebind must set requireInitialSession: true',
+  )
+  assert.match(
+    chatSrc,
+    /requireInitialSession:\s*!!claimedRec\.requireInitialSession && curBind\.session !== NO_SESSION/,
+    'P1-1: auto-send retry must pass requireInitialSession when bound to a real session ID',
+  )
+  assert.match(
+    chatSrc,
+    /attemptSend\(b, sentBind, !!opts\?\._autoContinued \|\| \(!!opts\?\.requireInitialSession && b\.session !== NO_SESSION\)\)/,
+    'P1-1: sendMessage must forward requireInitialSession to attemptSend for non-NO_SESSION binds',
+  )
+
+  // P1-2 wiring: wait for blocked (starting / session_catching_up) and convo.bind before claiming
+  assert.match(
+    chatSrc,
+    /if \(!bound \|\| !curBind \|\| blocked \|\| waits \|\| activeBlocker \|\| panelOpen \|\| sending\) return/,
+    'P1-2: auto-send effect must wait until blocked clears and convo.bind is present',
+  )
+  assert.match(
+    chatSrc,
+    /\[\s*pendingAutoSend,\s*bound,\s*convo\.bind,\s*blocked,\s*waits,\s*activeBlocker,\s*panelOpen,\s*sending,\s*convo\.entries,\s*autoSendRetryTick,\s*cur\.key,\s*baseKey,\s*onUpdatePendingAutoSend,\s*\]/,
+    'P1-2: auto-send effect dependency array must include convo.bind and blocked',
+  )
+
+  // P1-3 wiring: restore draft during retry wait, on otherEntry cancellation, on PID-change cancellation, and on expiry; clear on alreadyMatched & claim
+  assert.match(
+    chatSrc,
+    /if \(expired && !autoSendEntriesContain\(liveSendCtxRef\.current\.entries, rec\.text\)\) \{\s*restoreAutoSendDraftIfNeeded\(rec\.text\)/,
+    'P1-3: expiry timer must restore draft when entries do not already contain rec.text',
+  )
+  assert.match(
+    chatSrc,
+    /if \(!isPendingAutoSendActive\(rec\)\) \{[\s\S]*?if \(!autoSendEntriesContain\(convo\.entries, rec\.text\)\) \{\s*restoreAutoSendDraftIfNeeded\(rec\.text\)/,
+    'P1-3: inactive window guard must restore draft when entries do not already contain rec.text',
+  )
+  assert.match(
+    chatSrc,
+    /if \(autoSendEntriesContain\(convo\.entries, rec\.text\)\) \{\s*clearAutoSendDraftIfMatched\(rec\.text\)\s*\} else \{\s*restoreAutoSendDraftIfNeeded\(rec\.text\)\s*\}/,
+    'P1-3: non-empty entries must clear draft on alreadyMatched and restore draft on otherEntry cancellation',
+  )
+  assert.match(
+    chatSrc,
+    /onUpdatePendingAutoSend\(targetKey, rec\.reqId, \(c\) => \(c\?\.reqId === rec\.reqId \? nextRec : \(c \?\? null\)\)\)\s*restoreAutoSendDraftIfNeeded\(rec\.text\)/,
+    'P1-3: retry scheduling must restore backup draft into DRAFT_STORE during retry wait',
+  )
+  assert.match(
+    chatSrc,
+    /clearAutoSendDraftIfMatched\(rec\.text\)\s*const accountAtDispatch = authGen\(\)/,
+    'P1-3: claiming auto-send must clear backup draft so outcome.ok leaves draft clean',
+  )
 }
 
 // ============================================================================
