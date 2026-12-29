@@ -243,8 +243,42 @@ else:
 if not r:
     if mode == 'callcheck':
         out.write(line({'k': 'cc', 'sc': '', 'sid': sid, 'found': False}))
+    elif mode == 'zero_check':
+        out.write(line({'k': 'zc', 'found': False}))
     else:
         out.write(line({'k': 'none'}))
+    sys.exit()
+if mode == 'zero_check':
+    now_ms = int(time.time() * 1000)
+    tbl = 'session_v2' if V2 else 'session'
+    tcols = {row[1] for row in c.execute('PRAGMA table_info(' + tbl + ')')}
+    sel_c = 'time_created' if 'time_created' in tcols else '0'
+    sel_u = 'time_updated' if 'time_updated' in tcols else '0'
+    sel_p = 'parent_id' if 'parent_id' in tcols else 'null'
+    sel_rv = 'revert' if 'revert' in tcols else 'null'
+    srow = c.execute('select ' + sel_c + ', ' + sel_u + ', ' + sel_p + ', ' + sel_rv + ' from ' + tbl + ' where id = ?', (sid,)).fetchone()
+    if not srow:
+        out.write(line({'k': 'zc', 'found': False}))
+        sys.exit()
+    sc = num(srow[0])
+    su = num(srow[1])
+    is_child = bool(srow[2])
+    is_rev = False
+    if srow[3]:
+        try:
+            rv_v = json.loads(srow[3]) if isinstance(srow[3], str) else srow[3]
+            is_rev = bool(rv_v)
+        except ValueError:
+            is_rev = True
+    if V2:
+        msgs = num(c.execute("select count(*) from session_message where session_id = ? and type in ('user', 'assistant')", (sid,)).fetchone()[0])
+        ib = 0
+        if c.execute("select 1 from sqlite_master where type = 'table' and name = 'session_inbox'").fetchone() is not None:
+            ib = num(c.execute("select count(*) from session_inbox where session_id = ? and type = 'user'", (sid,)).fetchone()[0])
+    else:
+        msgs = num(c.execute('select count(*) from message where session_id = ?', (sid,)).fetchone()[0])
+        ib = 0
+    out.write(line({'k': 'zc', 'found': True, 'msgs': msgs, 'inbox': ib, 'reverted': is_rev, 'child': is_child, 'created': sc, 'updated': su, 'now': now_ms}))
     sys.exit()
 if mode == 'callcheck':
     sc = ('v25' if P2 else 'v20_24') if V2 else 'v1'
@@ -1279,6 +1313,77 @@ func (s *Server) ocCallCheck(ctx context.Context, sess *term.Session, db, sid, w
 		return convo.OpenCodeCallCheckSnapshot{}, errors.New("unexpected opencode callcheck response")
 	}
 	return raw.OpenCodeCallCheckSnapshot, nil
+}
+
+type ocZeroCheckResp struct {
+	K        string `json:"k"`
+	Found    bool   `json:"found"`
+	Msgs     int    `json:"msgs"`
+	Inbox    int    `json:"inbox"`
+	Reverted bool   `json:"reverted"`
+	Child    bool   `json:"child"`
+	Created  int64  `json:"created"`
+	Updated  int64  `json:"updated"`
+	Now      int64  `json:"now"`
+}
+
+func parseOpenCodeZeroCheck(raw []byte, procStartedMS int64) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	if idx := bytes.IndexByte(trimmed, '\n'); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	var resp ocZeroCheckResp
+	if err := json.Unmarshal(trimmed, &resp); err != nil {
+		return false
+	}
+	if resp.K != "zc" || !resp.Found || resp.Msgs != 0 || resp.Inbox != 0 || resp.Reverted || resp.Child {
+		return false
+	}
+	if procStartedMS > 0 {
+		if resp.Created <= 0 && resp.Updated <= 0 {
+			return false
+		}
+		if resp.Created > 0 && resp.Created+5000 < procStartedMS {
+			return false
+		}
+		if resp.Updated > 0 && resp.Updated+5000 < procStartedMS {
+			return false
+		}
+	}
+	return true
+}
+
+// verifyOpenCodeZeroTurnInitialSession checks OpenCode's SQLite store read-only
+// via the reviewed ocExec call site (or initialSessionLogReaderHook in tests)
+// to prove front.sid is a fresh top-level 0-message session created/updated no
+// earlier than front.started - 5000ms.
+func (s *Server) verifyOpenCodeZeroTurnInitialSession(ctx context.Context, sess *term.Session, front *convoProc) bool {
+	if front == nil || !ocSessionID.MatchString(front.sid) || strings.TrimSpace(front.log) == "" {
+		return false
+	}
+	initialSessionLogReaderMu.RLock()
+	hook := initialSessionLogReaderHook
+	initialSessionLogReaderMu.RUnlock()
+	if hook != nil {
+		raw, ok := hook(ctx, sess, "opencode", front.log)
+		if !ok {
+			return false
+		}
+		return parseOpenCodeZeroCheck(raw, front.started)
+	}
+	if sess == nil || sess.Client() == nil {
+		return false
+	}
+	tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	out, err := s.ocExec(tctx, sess, front.log, "zero_check", 4096, true, front.sid)
+	if err != nil {
+		return false
+	}
+	return parseOpenCodeZeroCheck(out, front.started)
 }
 
 func (s *Server) ocReadCtx(parentCtx context.Context, sess *term.Session, st *convoState, mode string, interactive bool, args ...string) error {

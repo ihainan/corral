@@ -469,6 +469,7 @@ export const session = {
   remove: (k) => void sess.delete(k),
 }
 export const storageUser = () => 1
+export const userStorageKey = (k, u = 1) => (u == null ? k : 'corral.u.' + u + '.' + (k.startsWith('corral.') ? k.slice(7) : k))
 `)
 const leaveGuardStubUrl = transpileToDataUrl(`
 export const registerDraftCheck = () => () => {}

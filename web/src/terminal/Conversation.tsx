@@ -4257,6 +4257,7 @@ export function ConversationView({
     </>
   ) : null
   return (
+    <ConvoActiveOf.Provider value={active !== false}>
     <OpenAllOf.Provider value={allOpen}>
     <ClaudeBangOf.Provider value={isClaude}>
     <ForkAtOf.Provider value={forkAt}>
@@ -5372,6 +5373,7 @@ export function ConversationView({
     </ForkAtOf.Provider>
     </ClaudeBangOf.Provider>
     </OpenAllOf.Provider>
+    </ConvoActiveOf.Provider>
   )
 }
 
@@ -12947,6 +12949,7 @@ const ForkAtOf = createContext<{ go: (e: ConvoEntry) => void; can: (e: ConvoEntr
 const RewindAtOf = createContext<{ idle: boolean; go: (e: ConvoEntry, text: string) => void; panel?: boolean } | undefined>(undefined)
 type ExpandLevel = 0 | 1 | 2
 const OpenAllOf = createContext<ExpandLevel>(0)
+const ConvoActiveOf = createContext<boolean>(true)
 const ClaudeBangOf = createContext<boolean>(false)
 
 // A file a step acted on: its whole path, and what can be done with it.
@@ -14243,29 +14246,30 @@ function LineCounts({ add, del }: { add: number; del: number }) {
 
 const SENT_SHOWN = 6
 
-// Tracks whether an element has entered (or come near) the viewport, so
-// auto-translation only triggers lazily for visible thinking blocks.
-function useSeen(el: HTMLElement | null): boolean {
-  const [seen, setSeen] = useState(false)
+// Tracks whether an element is currently in (or near) the viewport so thinking
+// translation/summarization only requests visible blocks in the active tab.
+function useInViewport(el: HTMLElement | null): boolean {
+  const [inView, setInView] = useState(false)
   useEffect(() => {
-    if (seen || !el) return
+    if (!el) {
+      setInView(false)
+      return
+    }
     if (typeof IntersectionObserver === 'undefined') {
-      setSeen(true)
+      setInView(true)
       return
     }
     const io = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setSeen(true)
-          io.disconnect()
-        }
+        const last = entries[entries.length - 1]
+        if (last) setInView(last.isIntersecting)
       },
-      { rootMargin: '200px 0px' },
+      { rootMargin: '240px 0px' },
     )
     io.observe(el)
     return () => io.disconnect()
-  }, [el, seen])
-  return seen
+  }, [el])
+  return inView
 }
 
 // A run of steps between what the agent wrote: one line (what it did; while
@@ -14446,7 +14450,8 @@ function Work({
   turnKey?: string
 }) {
   const [workEl, setWorkEl] = useState<HTMLDivElement | null>(null)
-  const seen = useSeen(workEl)
+  const convoActive = useContext(ConvoActiveOf)
+  const inView = useInViewport(workEl)
   const runbarShown = useContext(RunbarShown)
   const workCtx = useContext(WorkStepCtx)
   const activeStep = useMemo(
@@ -14584,7 +14589,7 @@ function Work({
   const previewThoughtText = usingHeadThought
     ? (!thoughtStreaming ? (thought.text ?? '') : '')
     : (!isSolo && !open ? (lastThought?.text ?? '') : '')
-  const previewTr = useThoughtTranslation(previewThoughtText, { active: seen && !!previewThoughtText })
+  const previewTr = useThoughtTranslation(previewThoughtText, { active: convoActive && inView && !!previewThoughtText })
   const previewLoading =
     (usingHeadThought ? !thoughtStreaming : true) &&
     !!previewThoughtText &&
@@ -15024,9 +15029,13 @@ function Thinking({ text, live, streaming }: { text: string; live?: boolean; str
   const open = manual ?? wantOpen
   const [showOrig, setShowOrig] = useState(false)
   const [el, setEl] = useState<HTMLDivElement | null>(null)
-  const seen = useSeen(el)
+  const convoActive = useContext(ConvoActiveOf)
+  const inView = useInViewport(el)
   const isStreaming = Boolean(live || streaming)
-  const tr = useThoughtTranslation(text, { active: !isStreaming && (seen || open), priority: open })
+  const tr = useThoughtTranslation(text, {
+    active: convoActive && !isStreaming && inView,
+    priority: manual === true && inView,
+  })
   if (live) return null // (said under the steps, as the step under way)
   const translated = tr.status === 'done' && !!tr.text
   const isSummary = tr.mode === 'summarize'

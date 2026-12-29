@@ -183,9 +183,9 @@ var (
 	semNewLoneTabRe          = regexp.MustCompile(`^[ \t]*Ask[ \t]+·[ \t]+\S.*$`)
 	semNewTabSplitRe         = regexp.MustCompile(`[ \t]{2,}`)
 	semTabIconTokenRe        = regexp.MustCompile(`[☐☒☑✔✓][ \t]+`)
-	semOptLineRe             = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(❯)?(?:\s*[↑↓])?\s*([1-9][0-9]?)[.)]\s+(?:\[([ ✔✓xX])\]\s+)?(\S.*?)\s*[│|]?\s*$`)
-	semSubmitLineRe          = regexp.MustCompile(`^[\s│|]*(❯)?\s*(Submit|Next)\s*[│|]?\s*$`)
-	semChatLineRe            = regexp.MustCompile(`(?i)^[\s│|]*(❯)?\s*(?:([1-9][0-9]?)[.)]\s+)?Chat about this\s*[│|]?\s*$`)
+	semOptLineRe             = regexp.MustCompile(`^[\s│┃║|]*(?:[↑↓]\s*)?(❯)?(?:\s*[↑↓])?\s*([1-9][0-9]?)[.)]\s+(?:\[([ ✔✓xX])\]\s+)?(\S.*?)(?:(?:\s*[│┃║]){1,3}|\s*\|)?\s*$`)
+	semSubmitLineRe          = regexp.MustCompile(`^[\s│┃║|]*(❯)?\s*(Submit|Next)(?:(?:\s*[│┃║]){1,3}|\s*\|)?\s*$`)
+	semChatLineRe            = regexp.MustCompile(`(?i)^[\s│┃║|]*(❯)?\s*(?:([1-9][0-9]?)[.)]\s+)?Chat about this(?:(?:\s*[│┃║]){1,3}|\s*\|)?\s*$`)
 	semOwnTypeRe             = regexp.MustCompile(`(?i)^Type something(?:\s+else)?\.?$`)
 	semVimEditHintRe         = regexp.MustCompile(`(?i)ctrl\+g\s+to\s+edit\s+in\s+Vim`)
 	semPermToolHeadRe        = regexp.MustCompile(`(?i)^(?:Bash command|Edit file|Update file|Write file|Create file|Overwrite file|Delete file|Read file|Edit notebook|WebFetch|Web fetch|WebSearch|Web search|Fetch|NotebookEdit|MultiEdit|MCP tool|Tool call|Command|File edit|Shell command|Run command)\b`)
@@ -198,7 +198,10 @@ var (
 	semPermOptYesRe          = regexp.MustCompile(`(?i)^(?:Yes\b|Allow\b|Approve\b|Proceed\b|Accept\b|Run\b|Continue\b)`)
 	semPermOptNoRe           = regexp.MustCompile(`(?i)^(?:No\b|Deny\b|Reject\b|Cancel\b|Decline\b|Block\b|Don't\b|Do not\b)`)
 	semTipLineRe             = regexp.MustCompile(`(?i)^[ \t]*(?:└[ \t]*)?Tip:[ \t]`)
-	semBoxSideRe             = regexp.MustCompile(`^[ \t]*│(.*?)│[ \t]*$`)
+	semBoxSideRe             = regexp.MustCompile(`^[ \t]*[│┃║](.*?)[│┃║][ \t]*$`)
+	semBoxLeftSideRe         = regexp.MustCompile(`^[ \t]*[│┃║](.*)$`)
+	semBoxRightSideRe        = regexp.MustCompile(`^(.*?)[│┃║][ \t]*$`)
+	semBoxDoubleLeftRe       = regexp.MustCompile(`^[ \t]*[│┃║][ \t]*[│┃║](.*)$`)
 	semScopeClauseRe         = regexp.MustCompile(`(?i)\b(?:always allow|don't ask again|do not ask again|switch to auto mode|for this session|for this project|from this project|in this directory|for this workspace|allow all edits|permanent)\b.*`)
 	semHintLineRe            = regexp.MustCompile(`(?i)^[ \t]*(?:Enter to select|Esc to cancel|Tab(?:/Arrow keys)? to navigate|Space to toggle|Use arrow keys|↑/↓|←/→|Notes:\s*press\s+n\b)`)
 )
@@ -429,10 +432,42 @@ type promptMenuBlock struct {
 }
 
 func stripBoxBorders(l string) string {
-	if m := semBoxSideRe.FindStringSubmatch(l); m != nil {
-		return m[1]
+	cur := l
+	const maxLayers = 3
+	layers := 0
+	for layers < maxLayers {
+		if m := semBoxSideRe.FindStringSubmatch(cur); m != nil {
+			cur = m[1]
+			layers++
+			continue
+		}
+		break
 	}
-	return l
+	if layers > 0 && layers < maxLayers {
+		for layers < maxLayers {
+			if m := semBoxLeftSideRe.FindStringSubmatch(cur); m != nil {
+				cur = m[1]
+				layers++
+				continue
+			}
+			if m := semBoxRightSideRe.FindStringSubmatch(cur); m != nil {
+				cur = m[1]
+				layers++
+				continue
+			}
+			break
+		}
+	} else if layers == 0 && semBoxDoubleLeftRe.MatchString(cur) {
+		for layers < maxLayers {
+			if m := semBoxLeftSideRe.FindStringSubmatch(cur); m != nil {
+				cur = m[1]
+				layers++
+				continue
+			}
+			break
+		}
+	}
+	return cur
 }
 
 var optScrollArrowStripRe = regexp.MustCompile(`[↑↓] ?`)

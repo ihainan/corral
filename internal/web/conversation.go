@@ -9183,6 +9183,21 @@ var (
 	sendScreenChangedRetryDelay = 180 * time.Millisecond
 	sendCombinedMaxRetries      = 2
 
+	// Transient no_input pre-type retry schedules on what=="send" (before any
+	// bytes/keys are sent). Overridable in tests.
+	sendNoInputRetryDelays = []time.Duration{
+		180 * time.Millisecond,
+		320 * time.Millisecond,
+		500 * time.Millisecond,
+	}
+	sendInitialNoInputRetryDelays = []time.Duration{
+		200 * time.Millisecond,
+		350 * time.Millisecond,
+		550 * time.Millisecond,
+		800 * time.Millisecond,
+		1200 * time.Millisecond,
+	}
+
 	initialSessionLogMaxBytes   = 256 << 10
 	initialSessionLogReaderMu   sync.RWMutex
 	initialSessionLogReaderHook func(ctx context.Context, sess *term.Session, agent, logPath string) ([]byte, bool)
@@ -9192,37 +9207,52 @@ const (
 	pressRetryNone          = 0
 	pressRetryCheckFailed   = 1
 	pressRetryScreenChanged = 2
+	pressRetryNoInput       = 3
+
+	agyNoLogSentinelPrefix = "agy-nolog:"
 )
 
 // convoPressWithBody: a plain message that the host could not check (exit 24,
 // nothing written) or refused before typing due to a transient screen refresh
 // (exit 10 in pre_type/pre_submit with 0 keys sent) is tried again from the
 // start, every check made anew, at most sendCombinedMaxRetries times total
-// within sendCheckFailedRetryWindow.
+// within sendCheckFailedRetryWindow. Turn-1 sends on NO_SESSION that hit a
+// transient startup no_input before any keys are sent retry up to
+// len(sendInitialNoInputRetryDelays) times so locate and screen blockers are
+// freshly re-evaluated.
 func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what string, sess *term.Session, b convoPressBody, err error) {
 	deadline := sendCheckFailedNow().Add(sendCheckFailedRetryWindow)
 	tries := sendCheckFailedMaxRetries
 	screenTries := sendScreenChangedMaxRetries
 	totalCap := sendCombinedMaxRetries
+	noInputTries := 0
 	if what != "send" || b.Queue || b.Fill || err != nil {
 		tries = 0
 		screenTries = 0
 		totalCap = 0
 	}
-	checkN, screenN := 0, 0
+	if what == "send" && !b.Fill && err == nil && (isInitialNoSession(b.Session) || b.RequireInitialSession) {
+		noInputTries = len(sendInitialNoInputRetryDelays)
+	}
+	checkN, screenN, noInputN := 0, 0, 0
 	for {
 		total := checkN + screenN
 		kind := s.convoPressAttempt(w, r, what, sess, b, err, sendAttempt{
-			repeat:     total > 0,
-			last:       checkN >= tries || total >= totalCap,
-			lastScreen: screenN >= screenTries || total >= totalCap,
-			deadline:   deadline,
+			repeat:      total > 0,
+			last:        checkN >= tries || total >= totalCap,
+			lastScreen:  screenN >= screenTries || total >= totalCap,
+			noInputN:    noInputN,
+			lastNoInput: noInputN >= noInputTries,
+			deadline:    deadline,
 		})
 		switch kind {
 		case pressRetryCheckFailed:
 			checkN++
 		case pressRetryScreenChanged:
 			screenN++
+		case pressRetryNoInput:
+			noInputN++
+			deadline = sendCheckFailedNow().Add(sendCheckFailedRetryWindow)
 		default:
 			return
 		}
@@ -9231,10 +9261,12 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 
 // sendAttempt: which try of a message this is (convoPressWithBody).
 type sendAttempt struct {
-	repeat     bool // (one was refused before this: what could not be read is no longer let pass)
-	last       bool
-	lastScreen bool
-	deadline   time.Time
+	repeat      bool // (one was refused before this: what could not be read is no longer let pass)
+	last        bool
+	lastScreen  bool
+	noInputN    int
+	lastNoInput bool
+	deadline    time.Time
 }
 
 func isInitialNoSession(sid string) bool {
@@ -9245,6 +9277,43 @@ func initialSessionLogCommand(pid int64, logPath string, maxBytes int) string {
 	if maxBytes <= 0 {
 		maxBytes = initialSessionLogMaxBytes
 	}
+	pidArg := ""
+	if pid > 0 {
+		pidArg = strconv.FormatInt(pid, 10)
+	}
+	if strings.HasPrefix(logPath, agyNoLogSentinelPrefix) {
+		sid := strings.ToLower(strings.TrimPrefix(logPath, agyNoLogSentinelPrefix))
+		if !sessionUUID.MatchString(sid) || pid <= 0 {
+			return "sh -c 'exit 3'"
+		}
+		// Antigravity CLI opens */presence/<uuid>.lock before Turn 1 while
+		// brain/<uuid>/.system_generated/logs/transcript_full.jsonl does not
+		// exist on disk yet. Verify via /proc/$pid/fd/* that this exact PID
+		// holds that lock, reject symlinks or predated files/dirs, and return
+		// any existing transcript bytes (or empty stdout when absent -> 0 turns).
+		script := `[ -n "$2" ] && [ -d "/proc/$2" ] || exit 3; ` +
+			`pm=$(stat -c %Y "/proc/$2" 2>/dev/null) || exit 3; ` +
+			`case "$pm" in ''|*[!0-9]*) exit 3 ;; esac; ` +
+			`nl=$(printf '\nx'); nl=${nl%x}; base=; lock=; ` +
+			`for fd in "/proc/$2"/fd/*; do ` +
+			`l=$(readlink "$fd" 2>/dev/null) || continue; ` +
+			`case $l in *"$nl"*) continue;; ` +
+			`*/presence/*.lock) id=${l##*/}; id=${id%.lock}; id=$(printf '%s' "$id" | tr 'A-F' 'a-f'); ` +
+			`if [ "$id" = "$1" ]; then base=${l%/presence/*}; lock=$l; break; fi ;; esac; ` +
+			`done; ` +
+			`[ -n "$base" ] || exit 3; ` +
+			`[ ! -L "$lock" ] || exit 1; ` +
+			`if [ -e "$lock" ]; then lm=$(stat -c %Y "$lock" 2>/dev/null) || exit 3; case "$lm" in ''|*[!0-9]*) exit 3 ;; esac; [ $((lm + 5)) -ge "$pm" ] || exit 3; fi; ` +
+			`[ ! -L "$base/brain" ] && [ ! -L "$base/brain/$1" ] && [ ! -L "$base/brain/$1/.system_generated" ] && [ ! -L "$base/brain/$1/.system_generated/logs" ] || exit 1; ` +
+			`if [ -d "$base/brain/$1" ]; then dm=$(stat -c %Y "$base/brain/$1" 2>/dev/null) || exit 3; case "$dm" in ''|*[!0-9]*) exit 3 ;; esac; [ $((dm + 5)) -ge "$pm" ] || exit 3; fi; ` +
+			`for f in "$base/brain/$1/.system_generated/logs/transcript_full.jsonl" "$base/brain/$1/.system_generated/logs/transcript.jsonl"; do ` +
+			`[ ! -L "$f" ] || exit 1; ` +
+			`if [ -e "$f" ]; then [ -f "$f" ] || exit 1; ` +
+			`fm=$(stat -c %Y "$f" 2>/dev/null) || exit 3; case "$fm" in ''|*[!0-9]*) exit 3 ;; esac; [ $((fm + 5)) -ge "$pm" ] || exit 3; ` +
+			`sz=$(wc -c < "$f" 2>/dev/null) || exit 1; [ "$sz" -le ` + strconv.Itoa(maxBytes) + ` ] || exit 2; cat -- "$f"; fi; ` +
+			`done`
+		return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(sid) + " " + sshx.QuoteShell(pidArg)
+	}
 	script := `[ ! -L "$1" ] && [ -f "$1" ] && [ ! -L "${1%/*}" ] || exit 1; ` +
 		`[ -n "$2" ] && [ -d "/proc/$2" ] || exit 3; ` +
 		`pm=$(stat -c %Y "/proc/$2" 2>/dev/null) || exit 3; ` +
@@ -9254,10 +9323,6 @@ func initialSessionLogCommand(pid int64, logPath string, maxBytes int) string {
 		`[ $((fm + 5)) -ge "$pm" ] || exit 3; ` +
 		`[ $((now - fm)) -le 30 ] || exit 4; ` +
 		`sz=$(wc -c < "$1" 2>/dev/null) || exit 1; [ "$sz" -le ` + strconv.Itoa(maxBytes) + ` ] || exit 2; cat -- "$1"`
-	pidArg := ""
-	if pid > 0 {
-		pidArg = strconv.FormatInt(pid, 10)
-	}
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(logPath) + " " + sshx.QuoteShell(pidArg)
 }
 
@@ -9371,6 +9436,8 @@ func initialSessionLineAllowed(agent string, line []byte) bool {
 func initialSessionLogHasZeroUserTurns(agent string, raw []byte) bool {
 	switch agent {
 	case "claude", "codex", "agy":
+	case "opencode":
+		return parseOpenCodeZeroCheck(raw, 0)
 	default:
 		return false
 	}
@@ -9410,10 +9477,11 @@ func (s *Server) isInitialSessionCreated(ctx context.Context, sess *term.Session
 }
 
 // verifyZeroTurnInitialSession checks that front is the exact same foreground
-// process (pid, start) with a real newly created non-empty log path whose
-// mtime does not predate process start and whose contents strictly satisfy
-// initialSessionLogHasZeroUserTurns. Used both when emitting
-// initial_session_created and when re-verifying require_initial_session=true.
+// process (pid, start) with a real newly created 0-turn session (file log for
+// claude/codex/agy, presence-lock check for agy before transcript creation, or
+// read-only SQLite zero_check for opencode) whose timestamp does not predate
+// process start. Used both when emitting initial_session_created and when
+// re-verifying require_initial_session=true.
 func (s *Server) verifyZeroTurnInitialSession(ctx context.Context, sess *term.Session, b convoPressBody, front *convoProc) bool {
 	if front == nil || !front.fg || front.agent == "pi" {
 		return false
@@ -9421,7 +9489,7 @@ func (s *Server) verifyZeroTurnInitialSession(ctx context.Context, sess *term.Se
 	if b.PID <= 0 || b.Start <= 0 || front.pid != b.PID || front.start != b.Start {
 		return false
 	}
-	if front.sid == "" || isInitialNoSession(front.sid) || strings.TrimSpace(front.log) == "" {
+	if front.sid == "" || isInitialNoSession(front.sid) {
 		return false
 	}
 	// Reject sessions whose recorded last write predates this process start
@@ -9429,7 +9497,18 @@ func (s *Server) verifyZeroTurnInitialSession(ctx context.Context, sess *term.Se
 	if front.started > 0 && front.wrote > 0 && front.wrote+5000 < front.started {
 		return false
 	}
-	raw, ok := s.readInitialSessionLog(ctx, sess, front.agent, front.pid, front.log)
+	if front.agent == "opencode" {
+		return s.verifyOpenCodeZeroTurnInitialSession(ctx, sess, front)
+	}
+	logPath := strings.TrimSpace(front.log)
+	if logPath == "" {
+		if front.agent == "agy" && sessionUUID.MatchString(strings.ToLower(front.sid)) {
+			logPath = agyNoLogSentinelPrefix + strings.ToLower(front.sid)
+		} else {
+			return false
+		}
+	}
+	raw, ok := s.readInitialSessionLog(ctx, sess, front.agent, front.pid, logPath)
 	if !ok {
 		return false
 	}
@@ -11414,90 +11493,128 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			reason = code
 			writeError(w, status, code, msg)
 		}
-		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		cleanOut, paneCols, _, err := s.readAgyColorScreenWithCols(sctx, sess, b.Pane, socket)
-		scancel()
-		if isPaneMovedExit(err) {
-			refuse(http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
-			return
-		}
-		if errors.Is(err, sshx.ErrBusy) {
-			ended.Done()
-			reason = "busy"
-			writeSSHChannelsBusy(w)
-			return
-		}
-		if err != nil {
-			refuse(http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
-			return
-		}
-		if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(cleanOut, paneCols); okSurvey {
-			ended.Done()
-			reason = "proactive_feedback"
-			writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
-				"survey_digest": sd,
-			})
-			return
-		}
-		info, boxed := agyBoxInspectWithCols(cleanOut, paneCols)
-		box := info.digest
-		switch err := agyIdleInputColorWithCols(string(cleanOut), paneCols); {
-		case errors.Is(err, errAgyAsks):
-			refuse(http.StatusConflict, "agent_waiting", "it asks for an answer: answer it in the terminal first")
-			return
-		case errors.Is(err, errAgySubagentView):
-			refuse(http.StatusConflict, "subagent_view", "a subagent view is open in the terminal")
-			return
-		case errors.Is(err, errAgyPicker):
-			refuse(http.StatusConflict, "picker", "an interactive panel is open in the terminal")
-			return
-		case errors.Is(err, errDraft):
-			// Support in_box submit for agy send ONLY when the box is on col-0
-			// ">", complete (no folded lines or attachments), and holds the
-			// exact full message verbatim (respecting blank lines, indent & cols).
-			if what == "send" && boxed && !info.isSurvey && info.chevron == '>' && info.complete && info.hasVisibleDraft && box != "" && agyDraftMatchesExactWithCols(info.rawDraftLines, text, info.paneCols) {
-				inBox = true
-				gate = "abox:" + box
-				press = []string{"enter"}
-				if sess.CurrentPersistence() == "tmux" {
-					press = []string{"Enter"}
+		var cleanOut []byte
+		var paneCols int
+		var info agyBoxInfo
+		var box string
+		for sample := 0; ; sample++ {
+			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+			var err error
+			cleanOut, paneCols, _, err = s.readAgyColorScreenWithCols(sctx, sess, b.Pane, socket)
+			scancel()
+			if isPaneMovedExit(err) {
+				refuse(http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+				return
+			}
+			if errors.Is(err, sshx.ErrBusy) {
+				ended.Done()
+				reason = "busy"
+				writeSSHChannelsBusy(w)
+				return
+			}
+			if err != nil {
+				refuse(http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
+				return
+			}
+			if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(cleanOut, paneCols); okSurvey {
+				ended.Done()
+				reason = "proactive_feedback"
+				writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
+					"survey_digest": sd,
+				})
+				return
+			}
+			var boxed bool
+			info, boxed = agyBoxInspectWithCols(cleanOut, paneCols)
+			box = info.digest
+			retryNoInput := false
+			switch err := agyIdleInputColorWithCols(string(cleanOut), paneCols); {
+			case errors.Is(err, errAgyAsks):
+				refuse(http.StatusConflict, "agent_waiting", "it asks for an answer: answer it in the terminal first")
+				return
+			case errors.Is(err, errAgySubagentView):
+				refuse(http.StatusConflict, "subagent_view", "a subagent view is open in the terminal")
+				return
+			case errors.Is(err, errAgyPicker):
+				refuse(http.StatusConflict, "picker", "an interactive panel is open in the terminal")
+				return
+			case errors.Is(err, errDraft):
+				// Support in_box submit for agy send ONLY when the box is on col-0
+				// ">", complete (no folded lines or attachments), and holds the
+				// exact full message verbatim (respecting blank lines, indent & cols).
+				if what == "send" && boxed && !info.isSurvey && info.chevron == '>' && info.complete && info.hasVisibleDraft && box != "" && agyDraftMatchesExactWithCols(info.rawDraftLines, text, info.paneCols) {
+					inBox = true
+					gate = "abox:" + box
+					press = []string{"enter"}
+					if sess.CurrentPersistence() == "tmux" {
+						press = []string{"Enter"}
+					}
+					break
 				}
+				ended.Done()
+				reason = "draft"
+				if boxed && !info.isSurvey && info.hasVisibleDraft && info.visibleDraft != "" && box != "" {
+					clipped := clip(info.visibleDraft, 200)
+					truncated := clipped != info.visibleDraft || !info.complete
+					complete := info.exactComplete() && !truncated
+					writeErrorExtra(w, http.StatusConflict, "draft", err.Error(), map[string]any{
+						"draft":     clipped,
+						"digest":    box,
+						"complete":  complete,
+						"truncated": truncated,
+						"chevron":   string(info.chevron),
+					})
+				} else if boxed && !info.isSurvey && box != "" {
+					writeErrorExtra(w, http.StatusConflict, "draft", err.Error(), map[string]any{
+						"digest":    box,
+						"complete":  false,
+						"truncated": true,
+						"chevron":   string(info.chevron),
+					})
+				} else {
+					writeError(w, http.StatusConflict, "draft", err.Error())
+				}
+				return
+			case errors.Is(err, errAgyModePrompt):
+				if what == "send_now" {
+					refuse(http.StatusConflict, "screen_changed", "the input box is not ready for send now")
+					return
+				}
+				if !boxed || box == "" {
+					retryNoInput = true
+				}
+			case err != nil || !boxed || box == "":
+				plain := sgr.ReplaceAllString(strings.ReplaceAll(strings.ReplaceAll(string(cleanOut), "\x00", ""), "\r", ""), "")
+				if top := agyTopLevelBlocker(plain); top != "" {
+					switch top {
+					case "workspace_trust":
+						refuse(http.StatusConflict, "agent_waiting", "it asks for an answer: answer it in the terminal first")
+					case "subagent_view", "subagent_detail", "transcript_view":
+						refuse(http.StatusConflict, "subagent_view", "a subagent view is open in the terminal")
+					default:
+						refuse(http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
+					}
+					return
+				}
+				retryNoInput = true
+			}
+			if !retryNoInput {
 				break
 			}
-			ended.Done()
-			reason = "draft"
-			if boxed && !info.isSurvey && info.hasVisibleDraft && info.visibleDraft != "" && box != "" {
-				clipped := clip(info.visibleDraft, 200)
-				truncated := clipped != info.visibleDraft || !info.complete
-				complete := info.exactComplete() && !truncated
-				writeErrorExtra(w, http.StatusConflict, "draft", err.Error(), map[string]any{
-					"draft":     clipped,
-					"digest":    box,
-					"complete":  complete,
-					"truncated": truncated,
-					"chevron":   string(info.chevron),
-				})
-			} else if boxed && !info.isSurvey && box != "" {
-				writeErrorExtra(w, http.StatusConflict, "draft", err.Error(), map[string]any{
-					"digest":    box,
-					"complete":  false,
-					"truncated": true,
-					"chevron":   string(info.chevron),
-				})
-			} else {
-				writeError(w, http.StatusConflict, "draft", err.Error())
+			if what == "send" && !b.Fill {
+				if isInitialNoSession(b.Session) || b.RequireInitialSession {
+					if !try.lastNoInput && try.noInputN < len(sendInitialNoInputRetryDelays) &&
+						sendCheckFailedSleep(ctx, sendInitialNoInputRetryDelays[try.noInputN]) {
+						ended.Done()
+						retryKind = pressRetryNoInput
+						return
+					}
+				} else if sample < len(sendNoInputRetryDelays) {
+					if sendCheckFailedSleep(ctx, sendNoInputRetryDelays[sample]) {
+						continue
+					}
+				}
 			}
-			return
-		case errors.Is(err, errAgyModePrompt):
-			if what == "send_now" {
-				refuse(http.StatusConflict, "screen_changed", "the input box is not ready for send now")
-				return
-			}
-			if !boxed || box == "" {
-				refuse(http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
-				return
-			}
-		case err != nil || !boxed || box == "":
 			refuse(http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
 			return
 		}
@@ -11592,6 +11709,20 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				writeError(w, http.StatusConflict, "draft", "its input holds words typed in the terminal")
 				return
 			}
+			if what == "send" && !b.Fill && (isInitialNoSession(b.Session) || b.RequireInitialSession) {
+				if inspectScreenBlocker("codex", norm, false).Code == "no_input" {
+					if !try.lastNoInput && try.noInputN < len(sendInitialNoInputRetryDelays) &&
+						sendCheckFailedSleep(ctx, sendInitialNoInputRetryDelays[try.noInputN]) {
+						ended.Done()
+						retryKind = pressRetryNoInput
+						return
+					}
+					ended.Done()
+					reason = "cannot_verify"
+					writeError(w, http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
+					return
+				}
+			}
 			if what == "send" && b.QueueIfBusy && !b.Queue {
 				codexQueueNow = codexScreenWorking(plain)
 			}
@@ -11620,39 +11751,62 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			reason = code
 			writeError(w, status, code, msg)
 		}
-		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		res, err := sshx.Exec(sctx, sess.Client(), convoColorScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-		scancel()
-		if isPaneMovedExit(err) {
-			refuse(http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
-			return
-		}
-		if errors.Is(err, sshx.ErrBusy) {
-			ended.Done()
-			reason = "busy"
-			writeSSHChannelsBusy(w)
-			return
-		}
-		if err != nil {
-			refuse(http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
-			return
-		}
-		rawScreen := strings.ReplaceAll(string(res.Out), "\r", "")
-		if ocAnyDialogOpen(rawScreen) {
-			refuse(http.StatusConflict, "dialog_open", errOCDialogOpen.Error())
-			return
-		}
-		plainOut := []byte(sgr.ReplaceAllString(string(res.Out), ""))
-		shown, _, _ := screenOf(plainOut)
-		box, boxed := ocBoxDigest(plainOut)
-		switch err := ocIdleInput(shown); {
-		case errors.Is(err, errOcAsks):
-			refuse(http.StatusConflict, "agent_waiting", "it asks for an answer: answer it in the terminal first")
-			return
-		case errors.Is(err, errDraft):
-			refuse(http.StatusConflict, "draft", err.Error())
-			return
-		case err != nil || !boxed:
+		var box string
+		for sample := 0; ; sample++ {
+			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+			res, err := sshx.Exec(sctx, sess.Client(), convoColorScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+			scancel()
+			if isPaneMovedExit(err) {
+				refuse(http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+				return
+			}
+			if errors.Is(err, sshx.ErrBusy) {
+				ended.Done()
+				reason = "busy"
+				writeSSHChannelsBusy(w)
+				return
+			}
+			if err != nil {
+				refuse(http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
+				return
+			}
+			rawScreen := strings.ReplaceAll(string(res.Out), "\r", "")
+			if ocAnyDialogOpen(rawScreen) {
+				refuse(http.StatusConflict, "dialog_open", errOCDialogOpen.Error())
+				return
+			}
+			plainOut := []byte(sgr.ReplaceAllString(string(res.Out), ""))
+			shown, _, _ := screenOf(plainOut)
+			var boxed bool
+			box, boxed = ocBoxDigest(plainOut)
+			retryNoInput := false
+			switch err := ocIdleInput(shown); {
+			case errors.Is(err, errOcAsks):
+				refuse(http.StatusConflict, "agent_waiting", "it asks for an answer: answer it in the terminal first")
+				return
+			case errors.Is(err, errDraft):
+				refuse(http.StatusConflict, "draft", err.Error())
+				return
+			case err != nil || !boxed:
+				retryNoInput = true
+			}
+			if !retryNoInput {
+				break
+			}
+			if !b.Fill {
+				if isInitialNoSession(b.Session) || b.RequireInitialSession {
+					if !try.lastNoInput && try.noInputN < len(sendInitialNoInputRetryDelays) &&
+						sendCheckFailedSleep(ctx, sendInitialNoInputRetryDelays[try.noInputN]) {
+						ended.Done()
+						retryKind = pressRetryNoInput
+						return
+					}
+				} else if sample < len(sendNoInputRetryDelays) {
+					if sendCheckFailedSleep(ctx, sendNoInputRetryDelays[sample]) {
+						continue
+					}
+				}
+			}
 			refuse(http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
 			return
 		}
@@ -11791,6 +11945,16 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			reason = "pane_moved"
 			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
 			return
+		}
+		if ok && what == "send" && !b.Fill && (isInitialNoSession(b.Session) || b.RequireInitialSession) {
+			if inspectScreenBlocker("claude", scr, false).Code == "no_input" {
+				if !try.lastNoInput && try.noInputN < len(sendInitialNoInputRetryDelays) &&
+					sendCheckFailedSleep(ctx, sendInitialNoInputRetryDelays[try.noInputN]) {
+					ended.Done()
+					retryKind = pressRetryNoInput
+					return
+				}
+			}
 		}
 		plain := sgr.ReplaceAllString(scr, "")
 		ls, read := boxDraftLines(scr)
@@ -12257,6 +12421,13 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 		return
 	case errors.As(err, &exitErr) && exitErr.Status >= exitOwnerSubagent && exitErr.Status <= exitOwnerLast:
+		if exitErr.Status == exitOwnerNone && what == "send" && !b.Fill && (isInitialNoSession(b.Session) || b.RequireInitialSession) &&
+			(refusalMeta == nil || refusalMeta.KeysSent == 0) &&
+			!try.lastNoInput && try.noInputN < len(sendInitialNoInputRetryDelays) &&
+			sendCheckFailedSleep(ctx, sendInitialNoInputRetryDelays[try.noInputN]) {
+			retryKind = pressRetryNoInput
+			return
+		}
 		// (Claude Code's input box not the conversation's: nothing typed, or typed and no Enter.)
 		reason, _, _ = writeOwnerRefusal(w, err)
 		return

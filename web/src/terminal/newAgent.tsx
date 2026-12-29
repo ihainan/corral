@@ -3024,11 +3024,27 @@ export function NewAgentDialog({
     if (useKind === 'devin' && (r.prompt_sent === false || r.prompt_unknown === true)) {
       toast(t(r.prompt_unknown ? 'newAgent.devinPromptUnknown' : said ? 'newAgent.devinPromptDraft' : 'newAgent.devinPromptManual'))
     }
-    const initialPromptSent = Boolean(launchFirst.trim()) && r.prompt_sent === true
+    const isNewWithPrompt = !useResume && !useFork && Boolean(launchFirst.trim())
+    const autoSendFirst =
+      useKind !== 'devin' &&
+      isNewWithPrompt &&
+      !opts?.fromDupCheck &&
+      said.trim().length > 0
+    const initialPromptSent =
+      useKind === 'devin'
+        ? Boolean(launchFirst.trim()) && r.prompt_sent === true
+        : autoSendFirst
+    const doneMeta: NewAgentStartMeta = {
+      kind: useKind,
+      label: launchLabel || undefined,
+      dir: useDir || undefined,
+      initialPromptSent,
+      autoSendFirst,
+    }
     if (r.tmux) {
       if (r.in_session) {
         submittingRef.current = false
-        onDone(targetSess, r.pane ?? '', said, parent, { kind: useKind, label: launchLabel || undefined, dir: useDir || undefined, initialPromptSent })
+        onDone(targetSess, r.pane ?? '', said, parent, doneMeta)
         return
       }
       let opened: SessionInfo
@@ -3054,11 +3070,11 @@ export function NewAgentDialog({
       }
       if (isStale()) return
       submittingRef.current = false
-      onDone(opened, '', said, parent, { kind: useKind, label: launchLabel || undefined, dir: useDir || undefined, initialPromptSent })
+      onDone(opened, '', said, parent, doneMeta)
       return
     }
     submittingRef.current = false
-    onDone(targetSess, r.pane ?? '', said, parent, { kind: useKind, label: launchLabel || undefined, dir: useDir || undefined, initialPromptSent })
+    onDone(targetSess, r.pane ?? '', said, parent, doneMeta)
   }
 
   const recheckUncertain = async (rec: UncertainNewAgentRef, fromDup = false) => {
@@ -6186,6 +6202,9 @@ export function NewAgentDialog({
                       </button>
                     </div>
                     <div className="new-agent-draft-actions dialog-actions">
+                      <span className="new-agent-send-hint" aria-hidden="true">
+                        {typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘↵' : 'Ctrl+↵'}
+                      </span>
                       <button
                         type="submit"
                         className="new-agent-launch-circle"

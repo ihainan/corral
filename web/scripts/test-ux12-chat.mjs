@@ -681,7 +681,14 @@ const micBtnSrc = readFileSync(fileURLToPath(new URL('../src/speech/MicButton.ts
   tabHist.remember('term-hist-1', rawSent)
   tabHist.keepDraft('term-hist-1', '') // cleared on send
   for (const fn of listeners.get('pagehide') ?? []) fn()
-  assert.equal(localMap.has('corral.u.101.composerDrafts'), false, 'cleared draft + history must not stay in localStorage')
+  const localAfterSendRaw = localMap.get('corral.u.101.composerDrafts') ?? ''
+  if (localAfterSendRaw) {
+    const parsedLocal = JSON.parse(localAfterSendRaw)
+    assert.deepEqual(parsedLocal.drafts ?? {}, {}, 'cleared draft must not stay in localStorage')
+    assert.deepEqual(parsedLocal.pastes ?? [], [], 'cleared paste body must not stay in localStorage')
+    assert.equal(localAfterSendRaw.includes('secret script body'), false, 'history/paste body must never stay in localStorage')
+    assert.equal(localAfterSendRaw.includes('term-hist-1'), false, 'cleared draft key must not stay in localStorage')
+  }
   assert.ok(sessionMap.has('corral.drafts'), 'history and its paste/attachment stay in sessionStorage')
   const tabHistReload = await import(toDataUrl(`${draftsBaseJs}\n// hist2`))
   tabHistReload.draftsFor(101)

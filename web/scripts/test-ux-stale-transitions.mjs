@@ -69,7 +69,7 @@ assert.match(convoSrc, /else if \(list\.length === 0 && !convo\.older && pending
 assert.match(convoSrc, /\(convo\.entries\.length > 0 \|\| pending\.length > 0\) && \(/, 'top convo-older marker must render for pending-only stream to prevent layout jump')
 assert.match(convoSrc, /:scope > \.convo-state:not\(\.has-pending\)/, 'existing pin() selector compatibility must remain intact')
 assert.match(convoSrc, /convo-state-pending/, 'ConvoEmptyState pending DOM must remain intact for compatibility')
-assert.match(agentsChatSrc, /const isFirstMessage = convo\.status !== 'ready' \|\| convo\.entries\.length === 0[\s\S]*?firstMsgRefreshTimerRef\.current = setTimeout\([\s\S]*?650\)/)
+assert.match(agentsChatSrc, /const isFirstMessage = convo\.status !== 'ready' \|\| convo\.entries\.length === 0[\s\S]*?firstMsgRefreshTimersRef\.current = FIRST_MSG_REFRESH_DELAYS_MS\.map/)
 
 // ---------------------------------------------------------------------------
 // #1.2 Eliminate starting / NO_SESSION canvas vs composer copy contradiction

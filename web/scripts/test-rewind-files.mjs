@@ -308,7 +308,7 @@ for (const pat of [/按两次 Esc/, /press Esc twice/i, /已被替换/, /has bee
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText
   const sendTextUrl = `data:text/javascript;base64,${Buffer.from(sendTextJs).toString('base64')}`
-  const storageStub = `data:text/javascript;base64,${Buffer.from('export const AUTH_EVENT = "auth"; export const storageUser = () => "1"; export const session = { get: () => null, set: () => {}, remove: () => {} }; export const local = { get: () => null, set: () => {}, remove: () => {} };').toString('base64')}`
+  const storageStub = `data:text/javascript;base64,${Buffer.from('export const AUTH_EVENT = "auth"; export const storageUser = () => 1; export const userStorageKey = (k, u) => u == null ? k : `corral.u.${u}.${k}`; export const session = { get: () => null, set: () => {}, remove: () => {} }; export const local = { get: () => null, set: () => {}, remove: () => {} };').toString('base64')}`
   const leaveGuardStub = `data:text/javascript;base64,${Buffer.from('export const registerDraftCheck = () => {};').toString('base64')}`
   const draftsSrc = readFileSync(fileURLToPath(new URL('../src/terminal/drafts.ts', import.meta.url)), 'utf8')
     .replaceAll("'../storage'", JSON.stringify(storageStub))

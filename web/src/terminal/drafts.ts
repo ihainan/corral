@@ -1,5 +1,5 @@
 import { registerDraftCheck } from '../leaveGuard'
-import { AUTH_EVENT, local as localStore, session as tabStore, storageUser } from '../storage'
+import { AUTH_EVENT, local as localStore, session as tabStore, storageUser, userStorageKey } from '../storage'
 import { expandLabelsNormalized } from './sendText'
 
 // The composer's memory: unsent drafts by conversation/session are persisted in
@@ -143,8 +143,66 @@ const tabTag = makeTabTag()
 
 export type Attached = { label: string; send: string; path: string; name: string; image: boolean; host: number; size?: number } // (size: as it went up, where known)
 const ATTACHED_MAX = 200
+const RECENT_FILES_MAX = 40
 const attached = new Map<string, Attached>()
 let attachN = 0
+let attachedDirty = false
+
+const POSSIBLE_STORED_LABEL_RE =
+  /\[(?:图片|文件|Attached (?:image|file)) #[0-9a-zA-Z_-]+[：:] ?[^\]\n]{1,60}\]|\[(?:图片|Picture|文件|File) \d+(?:-[0-9a-z]+)?\]|\[(?:粘贴|Pasted) [^\]]+\]/g
+
+function mergeAttachmentsFromSaved(src: SavedDraftsPayload) {
+  for (const p of src.pastes ?? []) {
+    if (Array.isArray(p) && typeof p[0] === 'string' && typeof p[1] === 'string' && !pastes.has(p[0])) {
+      pastes.set(p[0], p[1])
+    }
+  }
+  if (Number.isInteger(src.n)) pasteN = Math.max(pasteN, src.n as number)
+  for (const a of [...(src.recentFiles ?? []), ...(src.files ?? [])]) {
+    if (
+      a &&
+      typeof a.label === 'string' &&
+      typeof a.send === 'string' &&
+      typeof a.path === 'string' &&
+      typeof a.name === 'string' &&
+      typeof a.host === 'number' &&
+      !attached.has(a.label)
+    ) {
+      attached.set(a.label, {
+        label: a.label,
+        send: a.send,
+        path: a.path,
+        name: a.name,
+        image: !!a.image,
+        host: a.host,
+        ...(typeof a.size === 'number' ? { size: a.size } : {}),
+      })
+    }
+  }
+  if (Number.isInteger(src.fn)) attachN = Math.max(attachN, src.fn as number)
+}
+
+function hydrateMissingLabelsFromStorage(text: string): void {
+  if (owner === null || authDisarmed || !text.includes('[')) return
+  let missing = false
+  for (const m of text.matchAll(POSSIBLE_STORED_LABEL_RE)) {
+    const label = m[0]
+    if (!attached.has(label) && !pastes.has(label)) {
+      missing = true
+      break
+    }
+  }
+  if (!missing) return
+  const savedLocal = readSaved(localStore.get(DRAFT_STORE))
+  if (savedLocal && savedLocal.uid === owner) {
+    mergeAttachmentsFromSaved(savedLocal)
+  }
+  const savedTab = readSaved(tabStore.get(STORE))
+  if (savedTab && savedTab.uid === owner) {
+    mergeAttachmentsFromSaved(savedTab)
+  }
+}
+
 export function keepAttached(a: Omit<Attached, 'label'>, label: (n: string | number) => string): Attached {
   return keepAttachedBatch([{ item: a, label }])[0]
 }
@@ -168,11 +226,20 @@ export function keepAttachedBatch(
     if (attached.size <= ATTACHED_MAX) break
     if (!keep.has(old) && !inUse(old)) attached.delete(old)
   }
-  if (added.length > 0) saveSoon()
+  if (added.length > 0) {
+    attachedDirty = true
+    if (owner !== null && !authDisarmed) {
+      clearTimeout(saveTimer)
+      save()
+    } else {
+      saveSoon()
+    }
+  }
   return added
 }
 // The files a text holds, in the order it holds them (each once).
 export function attachedIn(s: string): Attached[] {
+  hydrateMissingLabelsFromStorage(s)
   const at: [number, Attached][] = []
   for (const a of attached.values()) {
     const i = s.indexOf(a.label)
@@ -188,8 +255,10 @@ export function attachedIn(s: string): Attached[] {
 // all (max, as expandPastes is given it: that says so). A long paste's text
 // is looked at as it will be sent.
 export function unsendable(s: string, host: number, label: RegExp, max: number, normalized = false): { other?: Attached; lost?: string } | null {
+  hydrateMissingLabelsFromStorage(s)
   const text = normalized ? expandLabelsNormalized(s, pastes, 2 * max + (64 << 10)) : pastesExpanded(s, max)
   if (text === null) return null
+  if (text !== s) hydrateMissingLabelsFromStorage(text)
   const other = attachedIn(text).find((a) => a.host !== host)
   if (other) return { other }
   for (const m of text.matchAll(label)) if (!attached.has(m[0])) return { lost: m[0] }
@@ -198,6 +267,7 @@ export function unsendable(s: string, host: number, label: RegExp, max: number, 
 // The long pastes a text holds, in the order it holds them (each once): a
 // card each over the box, to read it whole or take it out.
 export function pastesIn(s: string): { label: string; text: string }[] {
+  hydrateMissingLabelsFromStorage(s)
   const at: [number, { label: string; text: string }][] = []
   for (const [label, text] of pastes) {
     const i = s.indexOf(label)
@@ -221,19 +291,26 @@ export function keepPaste(text: string, label: (n: string | number) => string): 
 // (Files put up go in as what the agent reads, their paths — also ones a
 // paste holds: the pastes first, then the files, each once.)
 export function expandPastes(s: string, max: number): string | null {
+  hydrateMissingLabelsFromStorage(s)
   const t = pastesExpanded(s, max)
-  return t === null ? null : expandLabels(t, new Map([...attached].map(([l, a]) => [l, a.send])), max)
+  if (t === null) return null
+  if (t !== s) hydrateMissingLabelsFromStorage(t)
+  return expandLabels(t, new Map([...attached].map(([l, a]) => [l, a.send])), max)
 }
 // Normalized UTF-8 byte-capped variant for the chat page: normalizes chunks
 // with normalizeSendText before checking maxBytes, so inputs that shrink into
 // the 100 KiB limit after normalization (e.g. CRLF, U+2028, or stripped
 // control chars in raw drafts or previously saved pastes) are never rejected.
 export function expandPastesNormalized(s: string, maxBytes: number): string | null {
+  hydrateMissingLabelsFromStorage(s)
   const t = expandLabelsNormalized(s, pastes, 2 * maxBytes + (64 << 10))
-  return t === null ? null : expandLabelsNormalized(t, new Map([...attached].map(([l, a]) => [l, a.send])), maxBytes)
+  if (t === null) return null
+  if (t !== s) hydrateMissingLabelsFromStorage(t)
+  return expandLabelsNormalized(t, new Map([...attached].map(([l, a]) => [l, a.send])), maxBytes)
 }
 const LINE_BREAK_CHAR = /[\n\r\v\f\u0085\u2028\u2029]/
 function isolateClaudePictures(s: string): string {
+  hydrateMissingLabelsFromStorage(s)
   let t = s
   for (const a of attached.values()) {
     if (!a.image || !t.includes(a.label)) continue
@@ -308,6 +385,7 @@ function disarmForAuthChange() {
   replies.clear()
   pastes.clear()
   attached.clear()
+  attachedDirty = false
   shown.clear()
   historyBySession.clear()
   sent = {}
@@ -321,6 +399,7 @@ type SavedDraftsPayload = {
   pastes?: [string, string][]
   n?: number
   files?: Attached[]
+  recentFiles?: Attached[]
   fn?: number
   sent?: Record<string, unknown>
   history?: Record<string, unknown>
@@ -336,6 +415,7 @@ function readSaved(raw: string | null): SavedDraftsPayload | null {
 
 export function draftsFor(uid: number | null) {
   if (uid === owner && !authDisarmed) return
+  const prevOwner = owner
   clearTimeout(saveTimer)
   saveTimer = undefined
   drafts.clear()
@@ -343,6 +423,7 @@ export function draftsFor(uid: number | null) {
   replies.clear()
   pastes.clear()
   attached.clear()
+  attachedDirty = false
   shown.clear()
   historyBySession.clear()
   sent = {}
@@ -354,6 +435,13 @@ export function draftsFor(uid: number | null) {
   const savedTab = readSaved(tabStore.get(STORE))
   if (uid === null) {
     localStore.remove(DRAFT_STORE)
+    if (prevOwner !== null) {
+      try {
+        if (typeof window !== 'undefined') window.localStorage.removeItem(userStorageKey(DRAFT_STORE, prevOwner))
+      } catch {
+        /* unavailable */
+      }
+    }
     tabStore.remove(STORE)
     notifyAllDraftKeys()
     draftsChanged()
@@ -368,17 +456,9 @@ export function draftsFor(uid: number | null) {
     draftsChanged()
     return
   }
-  const restoreAttachments = (src: SavedDraftsPayload) => {
-    for (const p of src.pastes ?? []) if (Array.isArray(p) && typeof p[0] === 'string' && typeof p[1] === 'string' && !pastes.has(p[0])) pastes.set(p[0], p[1])
-    if (Number.isInteger(src.n)) pasteN = Math.max(pasteN, src.n as number)
-    for (const a of src.files ?? [])
-      if (a && typeof a.label === 'string' && typeof a.send === 'string' && typeof a.path === 'string' && typeof a.name === 'string' && typeof a.host === 'number' && !attached.has(a.label))
-        attached.set(a.label, { label: a.label, send: a.send, path: a.path, name: a.name, image: !!a.image, host: a.host })
-    if (Number.isInteger(src.fn)) attachN = Math.max(attachN, src.fn as number)
-  }
   if (localValid && savedLocal) {
     for (const [k, v] of Object.entries(savedLocal.drafts ?? {})) if (typeof v === 'string' && v) drafts.set(k, v)
-    restoreAttachments(savedLocal)
+    mergeAttachmentsFromSaved(savedLocal)
   }
   if (tabValid && savedTab) {
     // Migrate any legacy tab-only drafts not already present in localStorage.
@@ -388,7 +468,7 @@ export function draftsFor(uid: number | null) {
         touchedDrafts.add(k)
       }
     }
-    restoreAttachments(savedTab)
+    mergeAttachmentsFromSaved(savedTab)
     for (const [k, v] of Object.entries(savedTab.sent ?? {})) if (Array.isArray(v) && v.length) sent[k] = v
     for (const [k, v] of Object.entries(savedTab.history ?? {})) {
       if (!k || !Array.isArray(v)) continue
@@ -418,10 +498,12 @@ function save() {
     return
   }
 
-  // 1. Persist unsent drafts in user-scoped localStorage, applying ONLY keys
-  //    modified or cleared by this tab on top of the latest stored drafts so
-  //    concurrent edits/clears/sends in other tabs are never overwritten.
-  if (touchedDrafts.size > 0) {
+  // 1. Persist unsent drafts and a bounded recent-attachments ring in user-scoped
+  //    localStorage, applying ONLY keys modified or cleared by this tab on top of
+  //    the latest stored drafts so concurrent edits/clears/sends in other tabs are
+  //    never overwritten and recently uploaded image/file tokens never vanish across
+  //    sends, putBacks, reloads, or sibling windows.
+  if (touchedDrafts.size > 0 || attachedDirty) {
     const existingLocal = readSaved(localStore.get(DRAFT_STORE))
     const mergedDrafts: Record<string, string> = {}
     const mergedPastes = new Map<string, string>()
@@ -435,9 +517,11 @@ function save() {
       for (const p of existingLocal.pastes ?? []) {
         if (Array.isArray(p) && typeof p[0] === 'string' && typeof p[1] === 'string') mergedPastes.set(p[0], p[1])
       }
-      for (const a of existingLocal.files ?? []) {
-        if (a && typeof a.label === 'string' && typeof a.send === 'string' && typeof a.path === 'string' && typeof a.name === 'string' && typeof a.host === 'number')
+      for (const a of [...(existingLocal.recentFiles ?? []), ...(existingLocal.files ?? [])]) {
+        if (a && typeof a.label === 'string' && typeof a.send === 'string' && typeof a.path === 'string' && typeof a.name === 'string' && typeof a.host === 'number') {
+          mergedFiles.delete(a.label)
           mergedFiles.set(a.label, a)
+        }
       }
       if (Number.isInteger(existingLocal.n)) nextPasteN = Math.max(nextPasteN, existingLocal.n as number)
       if (Number.isInteger(existingLocal.fn)) nextAttachN = Math.max(nextAttachN, existingLocal.fn as number)
@@ -448,16 +532,30 @@ function save() {
       else delete mergedDrafts[k]
     }
     touchedDrafts.clear()
+    attachedDirty = false
     for (const [l, v] of pastes) mergedPastes.set(l, v)
-    for (const [l, a] of attached) mergedFiles.set(l, a)
+    for (const [l, a] of attached) {
+      mergedFiles.delete(l)
+      mergedFiles.set(l, a)
+    }
     const draftValues = Object.values(mergedDrafts)
-    if (draftValues.length === 0) {
+    const heldPastes = draftValues.length > 0 ? [...mergedPastes].filter(([l]) => textUsesLabel(draftValues, l)) : []
+    const fileSearchTexts = [...draftValues, ...heldPastes.map(([, v]) => v)]
+    const allMergedFiles = [...mergedFiles.values()]
+    const heldFiles = fileSearchTexts.length > 0 ? allMergedFiles.filter((a) => textUsesLabel(fileSearchTexts, a.label)) : []
+    const heldFileSet = new Set(heldFiles.map((a) => a.label))
+    const recentFiles = allMergedFiles.filter((a) => !heldFileSet.has(a.label)).slice(-RECENT_FILES_MAX)
+    if (draftValues.length === 0 && heldFiles.length === 0 && recentFiles.length === 0) {
       localStore.remove(DRAFT_STORE)
     } else {
-      const heldPastes = [...mergedPastes].filter(([l]) => textUsesLabel(draftValues, l))
-      const fileSearchTexts = [...draftValues, ...heldPastes.map(([, v]) => v)]
-      const heldFiles = [...mergedFiles.values()].filter((a) => textUsesLabel(fileSearchTexts, a.label))
-      const keepLocal = { uid: owner, drafts: mergedDrafts, files: heldFiles, fn: nextAttachN, n: nextPasteN }
+      const keepLocal = {
+        uid: owner,
+        drafts: mergedDrafts,
+        files: heldFiles,
+        recentFiles,
+        fn: nextAttachN,
+        n: nextPasteN,
+      }
       let localOut = JSON.stringify({ ...keepLocal, pastes: heldPastes })
       if (localOut.length > STORE_MAX) localOut = JSON.stringify({ ...keepLocal, pastes: [] })
       localStore.set(DRAFT_STORE, localOut)
@@ -503,7 +601,37 @@ function saveSoon() {
 if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', () => saveTimer !== undefined && (clearTimeout(saveTimer), save()))
   window.addEventListener('storage', (e) => {
-    if (!e || e.key === AUTH_EVENT || e.key === null) disarmForAuthChange()
+    if (!e || e.key === AUTH_EVENT || e.key === null) {
+      disarmForAuthChange()
+      return
+    }
+    if (owner === null || authDisarmed) return
+    if (e.key !== userStorageKey(DRAFT_STORE, owner) && e.key !== userStorageKey(DRAFT_STORE)) return
+    const saved = readSaved(e.newValue)
+    if (!saved || saved.uid !== owner) return
+    mergeAttachmentsFromSaved(saved)
+    const incomingDrafts = saved.drafts ?? {}
+    const changedKeys: string[] = []
+    let anyPresenceChanged = false
+    for (const [k, v] of Object.entries(incomingDrafts)) {
+      if (touchedDrafts.has(k) || typeof v !== 'string' || !v) continue
+      const prev = drafts.get(k) ?? ''
+      if (prev !== v) {
+        if (!drafts.has(k)) anyPresenceChanged = true
+        drafts.set(k, v)
+        changedKeys.push(k)
+      }
+    }
+    for (const k of [...drafts.keys()]) {
+      if (touchedDrafts.has(k)) continue
+      if (typeof incomingDrafts[k] !== 'string' || !incomingDrafts[k]) {
+        drafts.delete(k)
+        anyPresenceChanged = true
+        changedKeys.push(k)
+      }
+    }
+    for (const k of changedKeys) notifyDraftKey(k)
+    if (anyPresenceChanged) draftsChanged()
   })
 }
 export function hasAnyDraft(): boolean {

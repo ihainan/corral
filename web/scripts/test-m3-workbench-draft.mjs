@@ -89,16 +89,14 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
     assert.equal(caps.permissionDisplay, 'post_launch_only')
   }
 
-  // Devin supports --model, tool-default effort, direct_send first message
-  const devinCaps = draftPolicy.getCliDraftCapabilities('devin')
-  assert.equal(devinCaps.supportsModel, true)
-  assert.equal(devinCaps.effortDisplay, 'tool_default')
-  assert.equal(devinCaps.firstMessageDelivery, 'direct_send')
-
-  const claudeCaps = draftPolicy.getCliDraftCapabilities('claude')
-  assert.equal(claudeCaps.supportsModel, true)
-  assert.equal(claudeCaps.effortDisplay, 'selectable')
-  assert.equal(claudeCaps.firstMessageDelivery, 'composer_draft')
+  // All five startable agents use direct_send first message delivery
+  for (const kind of ['claude', 'codex', 'agy', 'opencode', 'devin']) {
+    const caps = draftPolicy.getCliDraftCapabilities(kind)
+    assert.equal(caps.supportsModel, true)
+    assert.equal(caps.firstMessageDelivery, 'direct_send', `${kind} must use direct_send firstMessageDelivery`)
+  }
+  assert.equal(draftPolicy.getCliDraftCapabilities('devin').effortDisplay, 'tool_default')
+  assert.equal(draftPolicy.getCliDraftCapabilities('claude').effortDisplay, 'selectable')
 
   // High-risk mode detection
   for (const hr of ['auto', 'yolo', 'bypassPermissions', 'full-auto', 'dangerous']) {
@@ -175,23 +173,18 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
   assert.equal(rSafe.permissionMode, 'plan')
   assert.equal(rSafe.didResetHighRisk, false)
 
-  // Honest launch button copy
+  // Honest launch button copy: all 5 agents auto-send initial prompt on new conversation
   assert.equal(
     draftPolicy.resolveLaunchButtonCopyKey({ kind: 'claude', hasFirstMessage: false, tabMode: 'new' }),
     'newAgent.start',
   )
-  assert.equal(
-    draftPolicy.resolveLaunchButtonCopyKey({ kind: 'claude', hasFirstMessage: true, tabMode: 'new' }),
-    'newAgent.startWithDraft',
-  )
-  assert.equal(
-    draftPolicy.resolveLaunchButtonCopyKey({ kind: 'codex', hasFirstMessage: true, tabMode: 'new' }),
-    'newAgent.startWithDraft',
-  )
-  assert.equal(
-    draftPolicy.resolveLaunchButtonCopyKey({ kind: 'devin', hasFirstMessage: true, tabMode: 'new' }),
-    'newAgent.startAndSend',
-  )
+  for (const kind of ['claude', 'codex', 'agy', 'opencode', 'devin']) {
+    assert.equal(
+      draftPolicy.resolveLaunchButtonCopyKey({ kind, hasFirstMessage: true, tabMode: 'new' }),
+      'newAgent.startAndSend',
+      `${kind} with first message on new tab must show newAgent.startAndSend`,
+    )
+  }
   assert.equal(
     draftPolicy.resolveLaunchButtonCopyKey({ kind: 'claude', hasFirstMessage: false, tabMode: 'resume', isRunningHistory: true }),
     'newAgent.openRunning',

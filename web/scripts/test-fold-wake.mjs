@@ -288,25 +288,26 @@ const byKey = (list, key) => {
   i18n.setLang('zh-CN')
 }
 
-// 3. Non-wake-up notes (compact, notice, model, recap) do NOT split folds or expose mid-work text
+// 3. Non-wake-up notes (compact, warning/error notice, model, recap) do NOT split folds or expose mid-work text
 {
   const entries = [
     userEntry(100, 'Refactor module.'),
     toolEntry(101, 'Read', 'a.ts'),
     textEntry(102, 'Still digging into callers before editing.'),
     eventEntry(103, { kind: 'compact', trigger: 'auto', pre: 80000, post: 12000 }),
-    eventEntry(104, { kind: 'notice', level: 'notice', text: 'Session notice' }),
-    rawNoteEntry(105, 'Set model to sonnet'),
-    toolEntry(106, 'Edit', 'a.ts'),
-    textEntry(107, 'Refactor complete.'),
-    userEntry(108, 'Next task.'),
+    eventEntry(104, { kind: 'notice', level: 'warning', text: 'Session warning' }),
+    eventEntry(105, { kind: 'notice', level: 'error', text: 'API retry error' }),
+    rawNoteEntry(106, 'Set model to sonnet'),
+    toolEntry(107, 'Edit', 'a.ts'),
+    textEntry(108, 'Refactor complete.'),
+    userEntry(109, 'Next task.'),
   ]
   const list = items(entries, false, false)
   const folds = computeFolds(list)
   const fk = folds.of.get(byKey(list, 'g101.0'))
   assert.ok(fk)
   assert.equal(folds.of.get(byKey(list, 'x102.0')), fk, 'mid-work text before non-wake notes must stay folded')
-  assert.equal(folds.of.get(byKey(list, 'g106.0')), fk, 'work after non-wake notes stays in the same fold')
+  assert.equal(folds.of.get(byKey(list, 'g107.0')), fk, 'work after non-wake notes stays in the same fold')
 }
 
 // 4. Multi-step segment before wake-up folds its own process while preserving trailing text(s),
@@ -448,15 +449,65 @@ const byKey = (list, key) => {
   assert.equal(isWakeNote(makeNote(eventEntry(7, { kind: 'said', ic: 'agent', text: '后台智能体失败' }))), true)
   assert.equal(isWakeNote(makeNote(eventEntry(8, { kind: 'said', ic: 'goal', text: '目标巡检' }))), true)
   assert.equal(isWakeNote(makeNote(eventEntry(9, { kind: 'goal', met: false, set: false, goal: '完成报告' }))), true)
+  assert.equal(isWakeNote(makeNote(eventEntry(13, { kind: 'notice', level: 'notice', text: 'Background command is still running after 120s' }))), true)
+  assert.equal(isWakeNote(makeNote(eventEntry(17, { kind: 'notice', text: 'Default-level notice wakeup' }))), true)
 
   // Non-wake notes
   assert.equal(isWakeNote(makeNote(eventEntry(10, { kind: 'goal', set: true, goal: '完成报告' }))), false)
   assert.equal(isWakeNote(makeNote(eventEntry(11, { kind: 'compact', trigger: 'auto' }))), false)
   assert.equal(isWakeNote(makeNote(eventEntry(12, { kind: 'idle_compact' }))), false)
-  assert.equal(isWakeNote(makeNote(eventEntry(13, { kind: 'notice', level: 'notice', text: 'Monitor event: fake notice' }))), false)
+  assert.equal(isWakeNote(makeNote(eventEntry(18, { kind: 'notice', level: 'warning', text: 'Unknown command: /restart' }))), false)
+  assert.equal(isWakeNote(makeNote(eventEntry(19, { kind: 'notice', level: 'warn', text: 'Rate limit retry warning' }))), false)
+  assert.equal(isWakeNote(makeNote(eventEntry(20, { kind: 'notice', level: 'error', text: 'API error notice' }))), false)
   assert.equal(isWakeNote(makeNote(eventEntry(14, { kind: 'model', model: 'sonnet' }))), false)
   assert.equal(isWakeNote(makeNote(eventEntry(15, { kind: 'said', ic: 'rename', text: '已改名' }))), false)
   assert.equal(isWakeNote(makeNote(eventEntry(16, { kind: 'recap', text: 'Away recap' }))), false)
+}
+
+// 9. AGY background-command / timer EventNotice (kind='notice', level='notice') preserves
+//    pre-wakeup LLM text while folding each segment's own tool steps cleanly.
+{
+  const agyWakeEntries = [
+    userEntry(500, 'Build and verify the release package.'),
+    toolEntry(501, 'Read', 'Makefile'),
+    textEntry(502, 'Starting background build command.'),
+    toolEntry(503, 'Bash', 'make release'),
+    textEntry(504, 'Release build started in background; waiting for completion.'),
+    eventEntry(505, { kind: 'notice', level: 'notice', text: 'Background command is still running after 120s: make release' }),
+    toolEntry(506, 'Read', 'build.log'),
+    textEntry(507, 'Checking remaining build steps.'),
+    toolEntry(508, 'Bash', 'tail -n 20 build.log'),
+    textEntry(509, 'Build is at 80% and making steady progress.'),
+    userEntry(510, 'Thanks, keep watching.'),
+  ]
+  const list = items(agyWakeEntries, false, false)
+  const folds = computeFolds(list)
+
+  // Both pre-wakeup LLM text 1 (504) and post-wakeup LLM text 2 (509) MUST stay visible!
+  assert.equal(folds.of.has(byKey(list, 'x504.0')), false, 'AGY pre-wakeup LLM text 504 must stay visible')
+  assert.equal(folds.of.has(byKey(list, 'a509.0')), false, 'AGY post-wakeup LLM text 509 must stay visible')
+
+  // Segment 1 tool steps [501, 502, 503] fold together above 504
+  const f1 = folds.of.get(byKey(list, 'g501.0'))
+  assert.ok(f1, 'AGY segment 1 tool steps must fold')
+  assert.equal(folds.of.get(byKey(list, 'x502.0')), f1)
+  assert.equal(folds.of.get(byKey(list, 'g503.0')), f1)
+
+  // Segment 2 tool steps [506, 507, 508] fold together above 509
+  const f2 = folds.of.get(byKey(list, 'g506.0'))
+  assert.ok(f2, 'AGY segment 2 tool steps must fold')
+  assert.notEqual(f1, f2, 'pre-wakeup and post-wakeup segments must have separate folds')
+  assert.equal(folds.of.get(byKey(list, 'x507.0')), f2)
+  assert.equal(folds.of.get(byKey(list, 'g508.0')), f2)
+
+  // Also verify foldLatest=true when turn 500 is the latest ended turn (no user 510 yet)
+  const endedLatest = agyWakeEntries.slice(0, -1)
+  const listLatest = items(endedLatest, false, false)
+  const foldsLatest = computeFolds(listLatest, undefined, { foldLatest: true })
+  assert.equal(foldsLatest.of.has(byKey(listLatest, 'x504.0')), false, 'foldLatest must keep AGY pre-wakeup LLM text visible')
+  assert.equal(foldsLatest.of.has(byKey(listLatest, 'a509.0')), false, 'foldLatest must keep AGY final LLM text visible')
+  assert.ok(foldsLatest.of.get(byKey(listLatest, 'g501.0')))
+  assert.ok(foldsLatest.of.get(byKey(listLatest, 'g506.0')))
 }
 
 console.log('test-fold-wake: ok')

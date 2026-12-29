@@ -1231,6 +1231,7 @@ export interface NewAgentStartMeta {
   label?: string
   dir?: string
   initialPromptSent?: boolean
+  autoSendFirst?: boolean
   originFocusedKey?: string | null
   originOnPhoneList?: boolean
 }

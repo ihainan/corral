@@ -45,7 +45,7 @@ const CLI_CAPABILITIES: Record<DraftAgentKind, CliDraftCapabilities> = {
     permissionModes: ['default'],
     permissionDisplay: 'post_launch_only',
     defaultPermissionMode: 'default',
-    firstMessageDelivery: 'composer_draft',
+    firstMessageDelivery: 'direct_send',
   },
   codex: {
     kind: 'codex',
@@ -56,7 +56,7 @@ const CLI_CAPABILITIES: Record<DraftAgentKind, CliDraftCapabilities> = {
     permissionModes: ['default'],
     permissionDisplay: 'post_launch_only',
     defaultPermissionMode: 'default',
-    firstMessageDelivery: 'composer_draft',
+    firstMessageDelivery: 'direct_send',
   },
   agy: {
     kind: 'agy',
@@ -67,7 +67,7 @@ const CLI_CAPABILITIES: Record<DraftAgentKind, CliDraftCapabilities> = {
     permissionModes: ['default', 'accept-edits', 'plan', 'auto'],
     permissionDisplay: 'selectable',
     defaultPermissionMode: 'default',
-    firstMessageDelivery: 'composer_draft',
+    firstMessageDelivery: 'direct_send',
   },
   opencode: {
     kind: 'opencode',
@@ -78,7 +78,7 @@ const CLI_CAPABILITIES: Record<DraftAgentKind, CliDraftCapabilities> = {
     permissionModes: ['default'],
     permissionDisplay: 'post_launch_only',
     defaultPermissionMode: 'default',
-    firstMessageDelivery: 'composer_draft',
+    firstMessageDelivery: 'direct_send',
   },
   devin: {
     kind: 'devin',
@@ -251,8 +251,8 @@ export type LaunchButtonCopyKey =
   | 'newAgent.history.copyStart'
 
 // Honest first-message launch button copy:
-// - Distinguishes composer-staged draft ("启动并带入草稿") from Devin gated
-//   direct delivery ("启动并发送"), and running history direct switch.
+// - All five startable agents auto-send the initial prompt ("启动并发送"),
+//   while keeping composer-staged fallback copy key available if needed.
 export function resolveLaunchButtonCopyKey(opts: {
   kind: DraftAgentKind
   hasFirstMessage: boolean
@@ -371,4 +371,69 @@ export function resolveLaunchIntentRecoveryUi(resp: LaunchIntentStatusResponse |
     showReconcilingBanner: false,
     bannerKey: null,
   }
+}
+
+export interface PendingAutoSendRecord {
+  reqId: string
+  text: string
+  createdAt: number
+  attempts: number
+  inFlight: boolean
+  nextAttemptAt?: number
+}
+
+export const AUTO_SEND_ACTIVE_WINDOW_MS = 20_000
+export const AUTO_SEND_RETRY_WINDOW_MS = 12_000
+export const AUTO_SEND_MAX_ATTEMPTS = 4
+export const AUTO_SEND_RETRY_DELAY_MS = 750
+export const FIRST_MSG_REFRESH_DELAYS_MS = [650, 1500, 2800, 4500] as const
+export const FIRST_MSG_SESSION_REFRESH_DELAYS_MS = [1200, 3000] as const
+
+const AUTO_SEND_TRANSIENT_CODES = new Set([
+  'no_input',
+  'busy',
+  'ssh_channels_busy',
+  'host_error',
+  'cannot_verify',
+  'no_screen',
+  'agent_changed',
+  'initial_session_rebind',
+])
+
+const AUTO_SEND_BLOCKER_CODES = new Set([
+  'workspace_trust',
+  'agent_waiting',
+  'picker',
+  'opencode_picker_open',
+  'dialog_open',
+  'proactive_feedback',
+  'draft',
+  'box_draft',
+])
+
+export function isPendingAutoSendActive(
+  rec: PendingAutoSendRecord | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (!rec) return false
+  return rec.inFlight || nowMs - rec.createdAt < AUTO_SEND_ACTIVE_WINDOW_MS
+}
+
+export function isTransientAutoSendStartupError(code: string | undefined): boolean {
+  if (!code) return false
+  if (AUTO_SEND_BLOCKER_CODES.has(code)) return false
+  return AUTO_SEND_TRANSIENT_CODES.has(code)
+}
+
+export function shouldRetryAutoSend(opts: {
+  rec: PendingAutoSendRecord
+  errorCode?: string
+  uncertain?: boolean
+  nowMs?: number
+}): boolean {
+  if (opts.uncertain) return false
+  const nowMs = opts.nowMs ?? Date.now()
+  if (nowMs - opts.rec.createdAt >= AUTO_SEND_RETRY_WINDOW_MS) return false
+  if (opts.rec.attempts >= AUTO_SEND_MAX_ATTEMPTS) return false
+  return isTransientAutoSendStartupError(opts.errorCode)
 }

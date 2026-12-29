@@ -49,8 +49,8 @@ var (
 	agyExpandedScrollCmdRe   = regexp.MustCompile(`(?i)\bscroll Full Command\b`)
 	agyExpandedFullCmdLineRe = regexp.MustCompile(`(?i)\bFull Command:\s*\(\d+[–-]\d+\s+of\s+\d+\s+lines\)`)
 
-	agyYourAnswerRe     = regexp.MustCompile(`(?i)^[ \t]*(?:[│|][ \t]*)?Your answer:[ \t]*$`)
-	agyAmendInputLineRe = regexp.MustCompile(`^[ \t]*(?:[│|][ \t]*)?[>❯›](?:[ \t].*)?$`)
+	agyYourAnswerRe     = regexp.MustCompile(`(?i)^[\s│┃║|]*Your answer:(?:[ \t]*[│┃║])*[ \t]*$`)
+	agyAmendInputLineRe = regexp.MustCompile(`^[\s│┃║|]*[>❯›](?:[ \t].*)?$`)
 	agyEnterSubmitRe    = regexp.MustCompile(`(?i)\benter\s+(?:to\s+)?submit\b`)
 	agyEnterConfirmRe   = regexp.MustCompile(`(?i)\benter\s+(?:to\s+)?confirm\b`)
 
@@ -78,7 +78,7 @@ var (
 	agySecAdminElevRe     = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Allow administrator elevation\?\s*$`)
 
 	// Positive AskQuestionModel headers & cues verified in agy 1.6.1.
-	agyQuestionFractionHeaderRe = regexp.MustCompile(`(?i)^[ \t]*(?:─+[ \t]+)?Question[ \t]+(\d+)\s*/\s*(\d+)(?:[ \t]*:[ \t]*(.*))?$`)
+	agyQuestionFractionHeaderRe = regexp.MustCompile(`(?i)^[ \t]*(?:─+[ \t]+)?Question[ \t]+(\d+)\s*/\s*(\d+)(?:[ \t]+─+|[ \t]*:[ \t]*(.*))?[ \t]*$`)
 	agyQuestionRuleHeaderRe     = regexp.MustCompile(`(?i)^[ \t]*(?:─+[ \t]+)?Question(?:[ \t]+─+|[ \t]*:.*)?[ \t]*$`)
 	agyAskFooterCueRe           = regexp.MustCompile(`(?i)\b(?:space\s+(?:to\s+)?toggle|submit\s+all|esc\s+(?:to\s+)?(?:skip|later)|←\s*back|→\s*next)\b`)
 
@@ -116,6 +116,99 @@ func agyLeadSpaceCount(unboxed string) int {
 	return n
 }
 
+func agyTrailSpaceCount(unboxed string) int {
+	n := 0
+	runes := []rune(unboxed)
+	for i := len(runes) - 1; i >= 0; i-- {
+		if runes[i] == ' ' {
+			n++
+		} else if runes[i] == '\t' {
+			n += 2
+		} else {
+			break
+		}
+	}
+	return n
+}
+
+func agyIsCenteredInBox(raw, unboxed string) bool {
+	if unboxed == raw {
+		return false
+	}
+	lead := agyLeadSpaceCount(unboxed)
+	trail := agyTrailSpaceCount(unboxed)
+	if lead < 2 || trail < 2 {
+		return false
+	}
+	diff := lead - trail
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= 2
+}
+
+// agyBoxPaddingAllowed reports whether a boxed line (unboxed != raw) has
+// leading spaces consistent with dialog box inner padding (up to 3 spaces) or
+// horizontal centering inside the box.
+func agyBoxPaddingAllowed(raw, unboxed string) bool {
+	lead := agyLeadSpaceCount(unboxed)
+	if lead <= 1 {
+		return true
+	}
+	if unboxed == raw {
+		return false
+	}
+	if lead <= 3 {
+		return true
+	}
+	return agyIsCenteredInBox(raw, unboxed)
+}
+
+// agyUniformBoxLeadSpaces returns the minimum leading space count across
+// non-empty boxed content lines in rawLines (0 when no boxed lines are
+// present), used to discount uniform inner box padding when checking relative
+// indentation inside a bordered dialog.
+func agyUniformBoxLeadSpaces(rawLines []string) int {
+	minLead := -1
+	for _, raw := range rawLines {
+		unboxed := stripBoxBorders(raw)
+		if unboxed == raw {
+			continue
+		}
+		if strings.TrimSpace(unboxed) == "" || IsDecorativeLine(raw) || IsBoxLine(raw) {
+			continue
+		}
+		lead := agyLeadSpaceCount(unboxed)
+		if minLead < 0 || lead < minLead {
+			minLead = lead
+		}
+	}
+	if minLead < 0 {
+		return 0
+	}
+	return minLead
+}
+
+func agyStripLeadSpaces(s string, maxSpaces int) string {
+	if maxSpaces <= 0 {
+		return s
+	}
+	rem := maxSpaces
+	i := 0
+	for i < len(s) && rem > 0 {
+		if s[i] == ' ' {
+			i++
+			rem--
+		} else if s[i] == '\t' && rem >= 2 {
+			i++
+			rem -= 2
+		} else {
+			break
+		}
+	}
+	return s[i:]
+}
+
 func agyIsHeaderReflowCandidate(raw string) (string, bool) {
 	if isMenuTurnBoundary(raw) || strings.HasPrefix(raw, "• ") || strings.HasPrefix(raw, "■ ") {
 		return "", false
@@ -127,7 +220,7 @@ func agyIsHeaderReflowCandidate(raw string) (string, bool) {
 		return "", false
 	}
 	unboxed := stripBoxBorders(raw)
-	if agyLeadSpaceCount(unboxed) > 1 {
+	if !agyBoxPaddingAllowed(raw, unboxed) {
 		return "", false
 	}
 	t := strings.TrimSpace(unboxed)
@@ -815,7 +908,6 @@ func agyDialogSubjectSlice(lines []string, top int) (int, []string) {
 	seenContent := false
 	for i := top - 1; i >= 0; i-- {
 		l := lines[i]
-		trimmed := strings.TrimSpace(l)
 		if IsBoxBotLine(l) {
 			boxDepth++
 			continue
@@ -840,13 +932,15 @@ func agyDialogSubjectSlice(lines []string, top int) (int, []string) {
 			}
 			continue
 		}
+		unboxed := stripBoxBorders(l)
+		unboxedTrim := strings.TrimSpace(unboxed)
 		// Keep AskQuestion titled rules (e.g. "── Question ──" / "── Question 1/2 ──")
 		// inside the active dialog subject.
-		if agyQuestionRuleHeaderRe.MatchString(trimmed) || agyQuestionFractionHeaderRe.MatchString(trimmed) {
+		if agyQuestionRuleHeaderRe.MatchString(unboxedTrim) || agyQuestionFractionHeaderRe.MatchString(unboxedTrim) {
 			seenContent = true
 			continue
 		}
-		if !indented && IsSolidRuleLine(l) {
+		if !indented && (IsSolidRuleLine(l) || (unboxed != l && IsSolidRuleLine(unboxed))) {
 			if seenContent {
 				if isRuleInsideHeredoc(lines, i, top, 0) {
 					continue
@@ -857,29 +951,18 @@ func agyDialogSubjectSlice(lines []string, top int) (int, []string) {
 			}
 			continue
 		}
-		if seenContent && !isAgyDiffBodyLine(l, trimmed) &&
-			(menuNumberedRowRe.MatchString(l) || menuSubmitRowRe.MatchString(l) || isAgyFooterLine(l) || IsAskKeyHintLine(trimmed) || isCompleteMenuFooter(trimmed)) {
+		if seenContent && !isAgyDiffBodyLine(l, unboxedTrim) &&
+			(menuNumberedRowRe.MatchString(l) || menuSubmitRowRe.MatchString(l) || isAgyFooterLine(l) || IsAskKeyHintLine(unboxedTrim) || isCompleteMenuFooter(unboxedTrim)) {
 			if !isRuleInsideHeredoc(lines, i, top, 0) {
 				bound = i + 1
 				break
 			}
 		}
-		if trimmed == "" || IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(trimmed) {
+		if unboxedTrim == "" || IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(unboxedTrim) {
 			continue
 		}
-		unboxed := stripBoxBorders(l)
-		clean := strings.TrimSpace(unboxed)
-		leadSpaces := 0
-		for _, r := range unboxed {
-			if r == ' ' {
-				leadSpaces++
-			} else if r == '\t' {
-				leadSpaces += 2
-			} else {
-				break
-			}
-		}
-		if permHeadIdx < 0 && leadSpaces <= 1 && !isRuleInsideHeredoc(lines, i, top, 0) {
+		clean := unboxedTrim
+		if permHeadIdx < 0 && agyBoxPaddingAllowed(l, unboxed) && !isRuleInsideHeredoc(lines, i, top, 0) {
 			if menuPromptHeaderRe.MatchString(clean) {
 				permHeadIdx = i
 				hasPreviewBelowHead = seenContent
@@ -1048,10 +1131,6 @@ func agySubjectFromLines(lines []string) string {
 	}
 	out := make([]string, 0, len(lines))
 	for _, l := range lines {
-		trimmed := strings.TrimSpace(l)
-		if trimmed == "" || IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(trimmed) {
-			continue
-		}
 		clean := stripBoxBorders(l)
 		clean = menuBlinkingMarkRe.ReplaceAllString(clean, "${1} ")
 		t := strings.TrimSpace(clean)
@@ -1062,9 +1141,13 @@ func agySubjectFromLines(lines []string) string {
 			out = append(out, t)
 			continue
 		}
+		trimmed := strings.TrimSpace(l)
+		if trimmed == "" || IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(t) {
+			continue
+		}
 		// Only strip Unicode box-drawing chrome — NEVER trim ASCII '|' so
 		// wrapped shell pipe commands (e.g. "echo ready |\n./deploy.sh") stay intact.
-		if stripped := strings.Trim(t, " \t│╭╮╰╯─━┌┐└┘├┤"); stripped != "" {
+		if stripped := strings.Trim(t, " \t│┃║╭╮╰╯─━═┌┐└┘╔╗╚╝├┤┣┫╠╣"); stripped != "" {
 			out = append(out, stripped)
 		}
 	}
@@ -1769,6 +1852,17 @@ func isAgyStatFilenameToken(p string) bool {
 
 func agySubjectPreviewLines(subject string) (cmdLines, explicitPaths, loosePaths, questionLines []string, hasCmdLabel bool) {
 	rawLines := strings.Split(subject, "\n")
+	boxPad := agyUniformBoxLeadSpaces(rawLines)
+	lineIsIndented := func(raw, unboxed string) bool {
+		rel := unboxed
+		if unboxed != raw {
+			if agyIsCenteredInBox(raw, unboxed) {
+				return false
+			}
+			rel = agyStripLeadSpaces(unboxed, boxPad)
+		}
+		return strings.HasPrefix(rel, "  ") || strings.HasPrefix(rel, "\t")
+	}
 
 	// Locate the first structural command label ("Requesting permission for:",
 	// "Full command:", or "Command:"). When present, command preview lines MUST
@@ -1785,7 +1879,7 @@ func agySubjectPreviewLines(subject string) (cmdLines, explicitPaths, loosePaths
 		if t == "" || IsDecorativeLine(raw) {
 			continue
 		}
-		isIndented := strings.HasPrefix(unboxed, "  ") || strings.HasPrefix(unboxed, "\t")
+		isIndented := lineIsIndented(raw, unboxed)
 		if !isIndented {
 			if cat, _, span, ok := MatchAgyDialogHeaderAt(rawLines, i); ok {
 				if cat == "command" {
@@ -1836,7 +1930,7 @@ func agySubjectPreviewLines(subject string) (cmdLines, explicitPaths, loosePaths
 			}
 			continue
 		}
-		isIndented := strings.HasPrefix(unboxed, "  ") || strings.HasPrefix(unboxed, "\t")
+		isIndented := lineIsIndented(raw, unboxed)
 		if isCmdDialog && cmdLabelIdx >= 0 && i > cmdLabelIdx && inCmdSection {
 			if !isIndented && (agyPermCmdHeaderRe.MatchString(t) || agyPermGenericHeaderRe.MatchString(t) ||
 				agyPermEditHeaderRe.MatchString(t) || agyPermAccessHeaderRe.MatchString(t) ||

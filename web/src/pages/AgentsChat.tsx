@@ -41,7 +41,20 @@ import { offerAlerts } from '../push'
 import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePrefs, getPrefs } from '../prefs'
 import { isAgentsWorkbenchPath, primaryNavHref } from '../routePolicy'
 import { CorralMascot } from '../components/CorralMascot'
-import { createFreshDraftState, isDraftTabKey, makeDraftTabKey, type DraftTabSnapshot } from '../terminal/draftTabPolicy'
+import {
+  AUTO_SEND_ACTIVE_WINDOW_MS,
+  AUTO_SEND_RETRY_DELAY_MS,
+  createFreshDraftState,
+  FIRST_MSG_REFRESH_DELAYS_MS,
+  FIRST_MSG_SESSION_REFRESH_DELAYS_MS,
+  isDraftTabKey,
+  isPendingAutoSendActive,
+  isTransientAutoSendStartupError,
+  makeDraftTabKey,
+  shouldRetryAutoSend,
+  type DraftTabSnapshot,
+  type PendingAutoSendRecord,
+} from '../terminal/draftTabPolicy'
 import { shouldShowMobileNewAgentFab } from '../terminal/mobileRoundTripPolicy'
 import { local } from '../storage'
 import { CLOSE_MENUS, Confirm, copyText, Dialog, Menu, useToast, type MenuItem, type ToastAction } from '../components/ui'
@@ -1092,6 +1105,59 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // keyed by per-launch request ID so concurrent launches never overwrite each other.
   const arrivingSeq = useRef(0)
   const [arriving, setArriving] = useState<Map<string, ArrivingAgentState<SessionInfo>>>(() => new Map())
+  // One-shot auto-send records for new conversations launched with an initial prompt.
+  const [pendingAutoSendByKey, setPendingAutoSendByKey] = useState<Map<string, PendingAutoSendRecord>>(() => new Map())
+  const pendingAutoSendRef = useRef<Map<string, PendingAutoSendRecord>>(new Map())
+  const setPendingAutoSend = useCallback((key: string, rec: PendingAutoSendRecord | null) => {
+    const next = new Map(pendingAutoSendRef.current)
+    if (rec) next.set(key, rec)
+    else next.delete(key)
+    pendingAutoSendRef.current = next
+    setPendingAutoSendByKey(next)
+  }, [])
+  const updatePendingAutoSend = useCallback(
+    (key: string, reqId: string, updater: (cur: PendingAutoSendRecord | undefined) => PendingAutoSendRecord | null) => {
+      const curMap = pendingAutoSendRef.current
+      let targetKey = key
+      let existing = curMap.get(targetKey)
+      if (!existing || existing.reqId !== reqId) {
+        existing = undefined
+        for (const [k, v] of curMap) {
+          if (v.reqId === reqId) {
+            targetKey = k
+            existing = v
+            break
+          }
+        }
+      }
+      const updated = updater(existing)
+      if (updated === existing) return
+      const next = new Map(curMap)
+      if (updated) next.set(targetKey, updated)
+      else next.delete(targetKey)
+      pendingAutoSendRef.current = next
+      setPendingAutoSendByKey(next)
+    },
+    [],
+  )
+  useEffect(() => {
+    return onAuthChange(() => {
+      if (pendingAutoSendRef.current.size > 0) {
+        pendingAutoSendRef.current = new Map()
+        setPendingAutoSendByKey(new Map())
+      }
+    })
+  }, [])
+  const migratePendingAutoSendKey = useCallback((oldKey: string, newKey: string) => {
+    if (!oldKey || !newKey || oldKey === newKey) return
+    const rec = pendingAutoSendRef.current.get(oldKey)
+    if (!rec) return
+    const next = new Map(pendingAutoSendRef.current)
+    next.delete(oldKey)
+    if (!next.has(newKey)) next.set(newKey, rec)
+    pendingAutoSendRef.current = next
+    setPendingAutoSendByKey(next)
+  }, [])
   // The one shown: the one picked while it is there (a session without a
   // pane, from an older address: the agent herdr has in front there, else
   // its first), else the first (one waiting for an answer comes first).
@@ -1529,6 +1595,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       adoptsTab({ s: f.s, pane: f.pane, key: f.key }, { s: cur.s.id, pane: cur.pane, key: cur.key }, !!findAgentInWorkspace(ws, cur.key))
     ) {
       migrateAgentDraftKeys(f.key, cur.key, cur.pane ?? f.pane)
+      migratePendingAutoSendKey(f.key, cur.key)
       const adopted = mapWorkspaceTabs(ws, (x) => (x.id === f.id ? { ...x, key: cur.key, s: cur.s.id, pane: cur.pane } : x))
       if (adopted.changed) putWorkspace(adopted.state)
       if (shownKey.current === f.key) shownKey.current = cur.key
@@ -1785,6 +1852,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       }
       return changed ? next : prev
     })
+    setPendingAutoSend(key, null)
     setGone((g) => new Set(g).add(key))
     readSessionsNow()
     if (stack) {
@@ -1960,6 +2028,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const nextKey = tab.pane ? agentKey(s, tab.pane) : tmuxKey(s)
       if (nextKey === tab.key) continue
       migrateAgentDraftKeys(tab.key, nextKey, tab.pane)
+      migratePendingAutoSendKey(tab.key, nextKey)
       const mig = migrateWorkspaceKey(nextWs, tab.key, nextKey)
       if (mig.changed) {
         nextWs = mig.state
@@ -2211,6 +2280,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     })
     const reqId = `${key}#${++arrivingSeq.current}`
     const startedAt = Date.now()
+    if (meta?.autoSendFirst && first.trim()) {
+      setPendingAutoSend(key, {
+        reqId,
+        text: first,
+        createdAt: startedAt,
+        attempts: 0,
+        inFlight: false,
+      })
+    }
     const nextArriving: ArrivingAgentState<SessionInfo> = {
       reqId,
       s,
@@ -2538,6 +2616,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           let wsChanged = false
           for (const srcKey of sourceKeys) {
             migrateAgentDraftKeys(srcKey, e.key, upgradePane)
+            migratePendingAutoSendKey(srcKey, e.key)
             const mig = migrateWorkspaceKey(nextWs, srcKey, e.key)
             if (mig.changed) {
               nextWs = mig.state
@@ -5419,6 +5498,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         onDismissExited={dismissExitedEntry}
         liveAgentsRef={liveAgentsRef}
         starting={[...arriving.values()].find((a) => a.key === gEntry.key)}
+        pendingAutoSend={pendingAutoSendByKey.get(gEntry.key)}
+        onUpdatePendingAutoSend={updatePendingAutoSend}
         lead={
           stack ? (
             <button type="button" className="icon-btn agents-chat-back" onClick={toList} aria-label={t('agents.backToList')} title={t('agents.backToList')}>
@@ -5443,6 +5524,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     committedDrawnOrderRef.current = []
     protectedSlotIdsRef.current.clear()
     viewIdentity.current.clear()
+    if (pendingAutoSendRef.current.size > 0) {
+      pendingAutoSendRef.current = new Map()
+    }
   }
 
   const activeBodyByGroup = new Map<string, { tabId: string | null; node: ReactNode }>()
@@ -6642,7 +6726,7 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, liveAgentsRef, starting, query, onQuery }: {
+function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
@@ -6674,6 +6758,8 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
   onDismissExited?: (e: Entry) => void | Promise<void>
   liveAgentsRef?: { current: Map<string, LiveAgentHandle> }
   starting?: ArrivingAgentState<SessionInfo>
+  pendingAutoSend?: PendingAutoSendRecord
+  onUpdatePendingAutoSend?: (key: string, reqId: string, updater: (cur: PendingAutoSendRecord | undefined) => PendingAutoSendRecord | null) => void
   query: string // the side list's search
   onQuery: (q: string) => void
   onPick: (e: Entry, how?: PickHow) => void
@@ -7361,7 +7447,10 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
   // (A Codex's first message goes before its session is known: sent to the
   // zero one, it is of the session the same process then has.)
   const zeroKey = convo.bind ? `${convo.bind.pane} ${convo.bind.pid} ${convo.bind.start} ${NO_SESSION}` : ''
+  const procBindKey = convo.bind ? `${convo.bind.pane} ${convo.bind.pid} ${convo.bind.start}` : ''
   const ofThis = (bind: string) => bind === bindKey || (!!zeroKey && bind === zeroKey)
+  const ofThisNow = useRef(ofThis)
+  ofThisNow.current = ofThis
 
   const pins = usePrefs().pinnedAgents
   const rowMenu = useRef<(e: Entry) => (MenuItem | null)[]>(() => [])
@@ -7810,16 +7899,22 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
   const bindKeyNow = useRef(bindKey)
   bindKeyNow.current = bindKey
   const agySlashProbeRef = useRef<{ cancel: () => void } | null>(null)
-  const firstMsgRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const firstMsgRefreshTimersRef = useRef<ReturnType<typeof setTimeout>[]>([])
+  const firstMsgSessionTimersRef = useRef<ReturnType<typeof setTimeout>[]>([])
   const inlineAnswerRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const pressRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   useEffect(() => () => {
     agySlashProbeRef.current?.cancel()
     agySlashProbeRef.current = null
-    clearTimeout(firstMsgRefreshTimerRef.current)
     clearTimeout(inlineAnswerRefreshTimerRef.current)
     clearTimeout(pressRefreshTimerRef.current)
   }, [bindKey, sid])
+  useEffect(() => () => {
+    for (const tm of firstMsgRefreshTimersRef.current) clearTimeout(tm)
+    firstMsgRefreshTimersRef.current = []
+    for (const tm of firstMsgSessionTimersRef.current) clearTimeout(tm)
+    firstMsgSessionTimersRef.current = []
+  }, [procBindKey, sid])
   const reportSendError = (sentBind: string, msg: string, action?: ToastAction) => {
     if (shouldToastSendError({ sameBind: bindKeyNow.current === sentBind, active: activeNow.current })) {
       toast(msg, true, action)
@@ -8778,6 +8873,7 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
         putBackOnFail?: boolean
         expectedIdentity?: BroadcastTargetIdentity
         ignoreClearedDraftBlocker?: boolean
+        silentTransientStartup?: boolean
       },
     ) => Promise<ConversationSendOutcome>
   >(() => Promise.resolve({ ok: false, status: 'rejected', error: '' }))
@@ -9446,10 +9542,12 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
       putBackOnFail?: boolean
       expectedIdentity?: BroadcastTargetIdentity
       ignoreClearedDraftBlocker?: boolean
+      silentTransientStartup?: boolean
       _autoContinued?: boolean
     },
   ): Promise<ConversationSendOutcome> => {
     const fromComposer = !!opts?.fromComposer
+    const silentTransient = !!opts?.silentTransientStartup
     const queue = opts?.queue
     const expectedIdentity = opts?.expectedIdentity
     const effBlocked = opts?.ignoreClearedDraftBlocker ? blockedIgnoreDraft : blocked
@@ -9466,19 +9564,19 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
     }
     const rawBind = convo.bind
     if (sending) {
-      return Promise.resolve({ ok: false, status: 'rejected', error: t('broadcast.reason.sending') })
+      return Promise.resolve({ ok: false, status: 'rejected', error: t('broadcast.reason.sending'), errorCode: 'sending' })
     }
     if (fromComposer ? !rawText.trim() && !composerUploadActive : !rawText.trim()) {
-      return Promise.resolve({ ok: false, status: 'rejected', error: t('convo.err.textInvalid') })
+      return Promise.resolve({ ok: false, status: 'rejected', error: t('convo.err.textInvalid'), errorCode: 'text_invalid' })
     }
     if (expectedIdentity) {
       if (!rawBind) {
-        return Promise.resolve({ ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') })
+        return Promise.resolve({ ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged'), errorCode: 'agent_changed' })
       }
       const checkedBind = pinBroadcastBind(expectedIdentity, rawBind, { terminalId: cur.row?.a.terminal_id })
       if (!checkedBind) {
         convo.refresh()
-        return Promise.resolve({ ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') })
+        return Promise.resolve({ ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged'), errorCode: 'agent_changed' })
       }
     }
     const b = expectedIdentity && rawBind
@@ -9487,7 +9585,7 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
     if (effBlocked || !b) {
       const msg = effBlocked ?? t('agents.cannotSend')
       if (fromComposer) toast(msg, true)
-      return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+      return Promise.resolve({ ok: false, status: 'rejected', error: msg, errorCode: 'blocked' })
     }
     if (fromComposer && composerUploadActive) {
       const msg = t('term.waitUpload')
@@ -9752,12 +9850,21 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
           })
           convo.refresh() // (it is in its log already: read now, not at the next tick)
           if (isFirstMessage) {
-            clearTimeout(firstMsgRefreshTimerRef.current)
-            firstMsgRefreshTimerRef.current = setTimeout(() => {
-              if (alive.current && authGen() === account && bindKeyNow.current === sentBind) {
+            for (const tm of firstMsgRefreshTimersRef.current) clearTimeout(tm)
+            firstMsgRefreshTimersRef.current = FIRST_MSG_REFRESH_DELAYS_MS.map((delayMs) =>
+              setTimeout(() => {
+                if (!alive.current || authGen() !== account || !ofThisNow.current(sentBind)) return
+                if (liveSendCtxRef.current.entries.length > 0) return
                 convo.refresh()
-              }
-            }, 650)
+              }, delayMs),
+            )
+            for (const tm of firstMsgSessionTimersRef.current) clearTimeout(tm)
+            firstMsgSessionTimersRef.current = FIRST_MSG_SESSION_REFRESH_DELAYS_MS.map((delayMs) =>
+              setTimeout(() => {
+                if (!alive.current || authGen() !== account || !ofThisNow.current(sentBind)) return
+                readSessionsNow()
+              }, delayMs),
+            )
           }
           agySlashProbeRef.current?.cancel()
           agySlashProbeRef.current = null
@@ -9906,12 +10013,16 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
               return attemptSend(rebound.bind, nextBindKey, true)
             }
             drop()
-            putBack()
             const msg = t('agents.initialSessionRetry')
-            reportSendError(sentBind, msg)
-            return { ok: false, status: 'rejected', error: msg }
+            if (!silentTransient) {
+              putBack()
+              reportSendError(sentBind, msg)
+            }
+            return { ok: false, status: 'rejected', error: msg, errorCode: 'initial_session_rebind' }
           }
-          const liveRes = e instanceof ApiError ? applyLive(e.code, b.agent, e.extra) : undefined
+          const errCode = e instanceof ApiError ? e.code : undefined
+          const suppressTransient = silentTransient && isTransientAutoSendStartupError(errCode)
+          const liveRes = !suppressTransient && e instanceof ApiError ? applyLive(e.code, b.agent, e.extra) : undefined
           const liveHint =
             liveRes?.action ??
             (e instanceof ApiError && needsTerminalActionOnSendError(e.code)
@@ -9934,13 +10045,13 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
                     : t('convo.err.typedOtherView')
             reportSendError(sentBind, msg, liveHint)
             mark({ state: isStuckSendErrorCode(e.code) ? 'stuck' : 'waiting', was })
-            return { ok: false, status: 'rejected', error: msg, uncertain: true }
+            return { ok: false, status: 'rejected', error: msg, errorCode: errCode, uncertain: true }
           }
           if (isCorraldUnknownResult(e)) {
             // Helper daemon write result unconfirmed (409 corrald_unknown_result):
             // do not auto-resend; show warning right below the message in the thread.
             mark({ state: 'waiting', unknownResult: true })
-            return { ok: false, status: 'rejected', error: t('convo.pending.unknownResult'), uncertain: true }
+            return { ok: false, status: 'rejected', error: t('convo.pending.unknownResult'), errorCode: errCode, uncertain: true }
           }
           if (e instanceof ApiError && (e.code === 'unknown' || e.code === 'network')) {
             // (It is looked for as one sent; the draft comes back until it is seen.)
@@ -9948,12 +10059,18 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
             reportSendError(sentBind, msg, liveHint)
             putBack(true)
             mark({ state: 'waiting', was })
-            return { ok: false, status: 'rejected', error: msg, uncertain: true }
+            return { ok: false, status: 'rejected', error: msg, errorCode: errCode, uncertain: true }
           }
           drop()
+          if (suppressTransient) {
+            if (e instanceof ApiError && e.code === 'agent_changed') {
+              convo.refresh()
+            }
+            return { ok: false, status: 'rejected', error: refusal(e, false), errorCode: errCode }
+          }
           putBack() // (it never went: what was typed comes back, to be sent again)
           if (liveRes?.decision === 'draft_card' || liveRes?.decision === 'survey_card' || liveRes?.decision === 'trust_card') {
-            return { ok: false, status: 'rejected', error: refusal(e, false) }
+            return { ok: false, status: 'rejected', error: refusal(e, false), errorCode: errCode }
           }
           // (A Codex read with no log, which has begun one since — its first
           // message: not typed to the one it began, which the page has not
@@ -9965,31 +10082,31 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
             convo.refresh(() => setBegunRefresh((cur) => (cur?.id === reqId ? null : cur)))
             const msg = t('agents.codexBegun')
             reportSendError(sentBind, msg)
-            return { ok: false, status: 'rejected', error: msg }
+            return { ok: false, status: 'rejected', error: msg, errorCode: errCode }
           }
           // (Words typed in its terminal input: not sent onto them — what to do, said.)
           if (e instanceof ApiError && e.code === 'draft' && (b.agent === 'codex' || b.agent === 'agy' || b.agent === 'devin')) {
             const msg = t('agents.codexDraft')
             reportSendError(sentBind, msg, liveHint)
-            return { ok: false, status: 'rejected', error: msg }
+            return { ok: false, status: 'rejected', error: msg, errorCode: errCode }
           }
           // (Another agent in the pane now: the page reads it at once — the
           // gateway looks again for it — to be seen before sending there.)
           if (e instanceof ApiError && e.code === 'agent_changed') {
             convo.refresh()
             if (expectedIdentity) {
-              return { ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') }
+              return { ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged'), errorCode: errCode }
             }
             const msg = t('agents.changedRefresh')
             reportSendError(sentBind, msg)
-            return { ok: false, status: 'rejected', error: msg }
+            return { ok: false, status: 'rejected', error: msg, errorCode: errCode }
           }
           if (e instanceof ApiError && e.code === 'agent_waiting') {
             convo.refresh()
           }
           const msg = refusal(e, false)
           reportSendError(sentBind, msg, liveHint)
-          return { ok: false, status: 'rejected', error: msg }
+          return { ok: false, status: 'rejected', error: msg, errorCode: errCode }
         })
 
     return attemptSend(b, sentBind, !!opts?._autoContinued).finally(() => {
@@ -9999,6 +10116,136 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
     })
   }
   sendMessageRef.current = sendMessage
+  const [autoSendRetryTick, setAutoSendRetryTick] = useState(0)
+  const autoSendRetryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const autoSendClaimedReqRef = useRef<string | null>(null)
+  const pendingAutoSendActive = isPendingAutoSendActive(pendingAutoSend)
+  useEffect(() => () => {
+    clearTimeout(autoSendRetryTimerRef.current)
+  }, [])
+  useEffect(() => {
+    if (!pendingAutoSend || pendingAutoSend.inFlight || !onUpdatePendingAutoSend) return
+    const rem = AUTO_SEND_ACTIVE_WINDOW_MS - (Date.now() - pendingAutoSend.createdAt)
+    if (rem <= 0) {
+      onUpdatePendingAutoSend(cur.key, pendingAutoSend.reqId, (c) => (c?.reqId === pendingAutoSend.reqId ? null : (c ?? null)))
+      return
+    }
+    const tm = setTimeout(() => {
+      onUpdatePendingAutoSend(cur.key, pendingAutoSend.reqId, (c) =>
+        c?.reqId === pendingAutoSend.reqId && !c.inFlight ? null : (c ?? null),
+      )
+    }, rem)
+    return () => clearTimeout(tm)
+  }, [pendingAutoSend, cur.key, onUpdatePendingAutoSend])
+  useEffect(() => {
+    if (!pendingAutoSend || pendingAutoSend.inFlight || !onUpdatePendingAutoSend) return
+    if (autoSendClaimedReqRef.current === `${pendingAutoSend.reqId}:${pendingAutoSend.attempts}`) return
+    if (!isPendingAutoSendActive(pendingAutoSend)) {
+      onUpdatePendingAutoSend(cur.key, pendingAutoSend.reqId, (c) => (c?.reqId === pendingAutoSend.reqId ? null : (c ?? null)))
+      return
+    }
+    if (pendingAutoSend.nextAttemptAt && Date.now() < pendingAutoSend.nextAttemptAt) {
+      const waitMs = Math.max(0, pendingAutoSend.nextAttemptAt - Date.now())
+      clearTimeout(autoSendRetryTimerRef.current)
+      autoSendRetryTimerRef.current = setTimeout(() => {
+        if (alive.current) setAutoSendRetryTick((n) => n + 1)
+      }, waitMs)
+      return
+    }
+    if (!bound || waits || activeBlocker || panelOpen || sending) return
+    const rec = pendingAutoSend
+    if (convo.entries.length > 0) {
+      onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
+      const alreadyMatched = convo.entries.some(
+        (e) =>
+          e.role === 'user' &&
+          !e.gone &&
+          sameMessage(
+            e.parts.map((p) => p.text ?? '').join(''),
+            rec.text,
+          ),
+      )
+      if (alreadyMatched) {
+        if (getDraft(draftKeyNow.current) === rec.text) {
+          if (composerRef.current) composerRef.current.setDraft('')
+          else keepDraft(draftKeyNow.current, '')
+        }
+        if (draftKeyNow.current !== baseKey && getDraft(baseKey) === rec.text) {
+          keepDraft(baseKey, '')
+        }
+      }
+      return
+    }
+    const claimedRec: PendingAutoSendRecord = {
+      ...rec,
+      attempts: rec.attempts + 1,
+      inFlight: true,
+    }
+    autoSendClaimedReqRef.current = `${rec.reqId}:${rec.attempts}`
+    onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => (c?.reqId === rec.reqId ? claimedRec : (c ?? null)))
+    if (getDraft(draftKeyNow.current) === rec.text) {
+      if (composerRef.current) composerRef.current.setDraft('')
+      else keepDraft(draftKeyNow.current, '')
+    }
+    if (draftKeyNow.current !== baseKey && getDraft(baseKey) === rec.text) {
+      keepDraft(baseKey, '')
+    }
+    const accountAtDispatch = authGen()
+    const targetKey = cur.key
+    void sendMessageRef.current(rec.text, {
+      fromComposer: false,
+      putBackOnFail: true,
+      queueIfBusy: false,
+      silentTransientStartup: true,
+    }).then((outcome) => {
+      if (authGen() !== accountAtDispatch) {
+        onUpdatePendingAutoSend(targetKey, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
+        return
+      }
+      if (outcome.ok) {
+        onUpdatePendingAutoSend(targetKey, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
+        return
+      }
+      if (
+        alive.current &&
+        shouldRetryAutoSend({
+          rec: claimedRec,
+          errorCode: outcome.errorCode,
+          uncertain: outcome.uncertain,
+        })
+      ) {
+        onUpdatePendingAutoSend(targetKey, rec.reqId, (c) =>
+          c?.reqId === rec.reqId
+            ? { ...claimedRec, inFlight: false, nextAttemptAt: Date.now() + AUTO_SEND_RETRY_DELAY_MS }
+            : (c ?? null),
+        )
+        return
+      }
+      onUpdatePendingAutoSend(targetKey, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
+      if (!outcome.uncertain) {
+        const k = draftKeyNow.current
+        if (!getDraft(k).trim()) {
+          if (composerRef.current) composerRef.current.setDraft(rec.text)
+          else keepDraft(k, rec.text)
+        }
+        if (alive.current && isTransientAutoSendStartupError(outcome.errorCode) && outcome.error) {
+          reportSendError(bindKeyNow.current, outcome.error)
+        }
+      }
+    })
+  }, [
+    pendingAutoSend,
+    bound,
+    waits,
+    activeBlocker,
+    panelOpen,
+    sending,
+    convo.entries,
+    autoSendRetryTick,
+    cur.key,
+    baseKey,
+    onUpdatePendingAutoSend,
+  ])
   const sendFromComposer = useCallback((rawText: string, queue?: true) => {
     void sendMessageRef.current(rawText, { queue, fromComposer: true })
   }, [])
@@ -11147,6 +11394,7 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
     composerBlock,
     entryCount: convo.entries.length,
     pendingCount: shownSent.length,
+    pendingAutoSendActive: pendingAutoSendActive && !waits && !activeBlocker && !panelOpen,
   })
   const askNode =
     suppressScreenCard && structuredPerms.length > 0 ? (
@@ -11291,6 +11539,7 @@ function AgentChat({ cur, tabId, workerTabId, onWorkerInputBlockChange, workerAu
       tabId={tabId}
       baseKey={baseKey}
       draftKey={draftKey}
+      suppressBackupDraft={pendingAutoSendActive ? pendingAutoSend?.text : undefined}
       bindKey={bindKey}
       userId={me?.id}
       completionAgent={row?.a.agent ?? convo.bind?.agent ?? (agy ? 'agy' : codex ? 'codex' : 'claude')}
@@ -11968,6 +12217,7 @@ interface ComposerBoxProps {
   tabId?: string
   baseKey: string
   draftKey: string
+  suppressBackupDraft?: string
   bindKey: string
   userId: number | null | undefined
   completionAgent: string
@@ -12068,6 +12318,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     tabId,
     baseKey,
     draftKey,
+    suppressBackupDraft,
     bindKey,
     userId,
     completionAgent,
@@ -12180,7 +12431,8 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
   // live solely in drafts.ts via useSyncExternalStore so hidden <Activity> resume
   // and tmux pane-binding key switches always reflect the live snapshot.
   const [historyDraft, setHistoryDraft] = useState<{ key: string; text: string } | null>(null)
-  const draft = historyDraft && historyDraft.key === draftKey ? historyDraft.text : storedDraft
+  const visibleStoredDraft = suppressBackupDraft && storedDraft === suppressBackupDraft ? '' : storedDraft
+  const draft = historyDraft && historyDraft.key === draftKey ? historyDraft.text : visibleStoredDraft
   const draftNow = useRef(draft)
   draftNow.current = draft
   const hasHistoryOnlyDraft = Boolean(!storedDraft.trim() && historyDraft && historyDraft.key === draftKey && historyDraft.text.trim())

@@ -22,7 +22,7 @@ export type PreparedSendText =
 
 export type ConversationSendOutcome =
   | { ok: true; status: 'sent' | 'queued'; inBox?: boolean }
-  | { ok: false; status: 'rejected' | 'skipped'; error: string; uncertain?: boolean }
+  | { ok: false; status: 'rejected' | 'skipped'; error: string; errorCode?: string; uncertain?: boolean }
 
 export function prepareConversationSendText(opts: {
   rawText: string

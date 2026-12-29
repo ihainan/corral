@@ -9942,6 +9942,20 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   line-height: var(--lh-micro);
   opacity: 0.85;
 }
+.new-agent-send-hint {
+  flex: none;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--term-fg-3);
+  opacity: 0.78;
+  user-select: none;
+  white-space: nowrap;
+}
+@media (pointer: coarse), (max-width: 640px) {
+  .new-agent-send-hint {
+    display: none;
+  }
+}
 @media (pointer: coarse) {
   .new-agent.is-draft-tab .new-agent-start-kbd {
     display: none;

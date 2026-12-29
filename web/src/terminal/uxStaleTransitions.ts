@@ -48,8 +48,10 @@ export function shouldShowStartingCanvas(input: {
   composerBlock: Pick<ComposerBlockState, 'disabled' | 'reasonCode'>
   entryCount: number
   pendingCount: number
+  pendingAutoSendActive?: boolean
 }): boolean {
   if (input.starting && !input.hasRow && !input.hasBind) return true
+  if (input.pendingAutoSendActive && input.entryCount === 0 && input.pendingCount === 0) return true
   if (
     input.composerBlock.disabled &&
     (input.composerBlock.reasonCode === 'starting' || input.composerBlock.reasonCode === 'session_catching_up') &&

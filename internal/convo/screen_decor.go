@@ -30,13 +30,13 @@ var (
 	decorDashedRuleRe          = regexp.MustCompile(`^[ \t]*[╌┄┈]{8,}[ \t]*$`)
 	decorTitledRuleRe          = regexp.MustCompile(`^[ \t]*(?:[─━╌┄┈▔]{2,}.*[─━╌┄┈▔]|[─━╌┄┈▔].*[─━╌┄┈▔]{2,})[ \t]*$`)
 	decorSolidTitledRe         = regexp.MustCompile(`^[ \t]*(?:[─━▔]{2,}.*[─━▔]|[─━▔].*[─━▔]{2,})[ \t]*$`)
-	decorPureBoxLineRe         = regexp.MustCompile(`^[ \t]*[│┃╭╮╰╯┌┐└┘├┤┣┫─━╌┄┈▔][ \t│┃╭╮╰╯┌┐└┘├┤┣┫─━╌┄┈▔]*$`)
-	decorFramedTitledRe        = regexp.MustCompile(`^[ \t]*[╭┌╰└├┣][─━╌┄┈▔]+.*[─━╌┄┈▔]+[╮┐╯┘┤┫][ \t]*$`)
-	decorBoxTopRe              = regexp.MustCompile(`^[ \t]*[╭┌][─━]{4,}[╮┐][ \t]*$`)
-	decorBoxTopTitledRe        = regexp.MustCompile(`^[ \t]*[╭┌][─━]+.*[─━]+[╮┐][ \t]*$`)
-	decorBoxBotRe              = regexp.MustCompile(`^[ \t]*[╰└][─━]{4,}[╯┘][ \t]*$`)
-	decorBoxBotTitledRe        = regexp.MustCompile(`^[ \t]*[╰└][─━]+.*[─━]+[╯┘][ \t]*$`)
-	decorStripBarRe            = regexp.MustCompile(`^[ \t\x{00a0}]*│[ \t\x{00a0}]?`)
+	decorPureBoxLineRe         = regexp.MustCompile(`^[ \t]*[│┃║╭╮╰╯┌┐└┘╔╗╚╝├┤┣┫╠╣─━═╌┄┈▔][ \t│┃║╭╮╰╯┌┐└┘╔╗╚╝├┤┣┫╠╣─━═╌┄┈▔]*$`)
+	decorFramedTitledRe        = regexp.MustCompile(`^[ \t]*[╭┌╔╰└╚├┣╠][─━═╌┄┈▔]+.*[─━═╌┄┈▔]+[╮┐╗╯┘╝┤┫╣][ \t]*$`)
+	decorBoxTopRe              = regexp.MustCompile(`^[ \t]*[╭┌╔][─━═]{4,}[╮┐╗][ \t]*$`)
+	decorBoxTopTitledRe        = regexp.MustCompile(`^[ \t]*[╭┌╔][─━═]+.*[─━═]+[╮┐╗][ \t]*$`)
+	decorBoxBotRe              = regexp.MustCompile(`^[ \t]*[╰└╚][─━═]{4,}[╯┘╝][ \t]*$`)
+	decorBoxBotTitledRe        = regexp.MustCompile(`^[ \t]*[╰└╚][─━═]+.*[─━═]+[╯┘╝][ \t]*$`)
+	decorStripBarRe            = regexp.MustCompile(`^[ \t\x{00a0}]*[│┃║][ \t\x{00a0}]?`)
 	decorScrollHintRe          = regexp.MustCompile(`(?i)^[↑↓][ \t\x{00a0}]+[0-9]+[ \t\x{00a0}]+more[ \t\x{00a0}]+lines?$`)
 	decorVimPlanHintRe         = regexp.MustCompile(`(?i)^ctrl\+g to edit in Vim(?: [·•] (?:[~./\\]|[A-Za-z]:\\)\S.*)?$`)
 	decorAskHintSegRe          = regexp.MustCompile(`(?i)^(?:shift\+tab to approve with this feedback|ctrl\+g to edit in Vim|Enter to (?:select|confirm|submit)|(?:[↑↓←→/]+|Tab/Arrow keys|Arrow keys)\s+to (?:navigate|switch)|Tab to (?:switch questions|amend)|Space to toggle|n to add notes|Esc (?:to )?(?:cancel|later))$`)
@@ -130,28 +130,55 @@ func IsSolidRuleLine(l string) bool {
 }
 
 // IsBoxLine reports whether l is a pure box-drawing line (│╭╮╰╯┌┐└┘├┤ etc.)
-// or a framed horizontal border with embedded title (e.g. "╰─── session ───╯").
+// or a framed horizontal border with embedded title (e.g. "╰─── session ───╯"),
+// including inner framed borders nested inside outer box-drawing side bars.
 func IsBoxLine(l string) bool {
-	return !strings.Contains(l, "❯") && !strings.Contains(l, "✂") &&
-		(decorPureBoxLineRe.MatchString(l) || decorFramedTitledRe.MatchString(l))
+	if strings.Contains(l, "❯") || strings.Contains(l, "✂") {
+		return false
+	}
+	if decorPureBoxLineRe.MatchString(l) || decorFramedTitledRe.MatchString(l) {
+		return true
+	}
+	if u := stripBoxBorders(l); u != l {
+		return decorPureBoxLineRe.MatchString(u) || decorFramedTitledRe.MatchString(u)
+	}
+	return false
 }
 
-// IsBoxTopLine reports whether l is a top frame border (╭───╮ or ┌───┐, with or without embedded title).
+// IsBoxTopLine reports whether l is a top frame border (╭───╮ or ┌───┐, with or without embedded title),
+// including inner box tops nested inside outer box-drawing side bars.
 func IsBoxTopLine(l string) bool {
-	return !strings.Contains(l, "❯") && !strings.Contains(l, "✂") &&
-		(decorBoxTopRe.MatchString(l) || decorBoxTopTitledRe.MatchString(l))
+	if strings.Contains(l, "❯") || strings.Contains(l, "✂") {
+		return false
+	}
+	if decorBoxTopRe.MatchString(l) || decorBoxTopTitledRe.MatchString(l) {
+		return true
+	}
+	if u := stripBoxBorders(l); u != l {
+		return decorBoxTopRe.MatchString(u) || decorBoxTopTitledRe.MatchString(u)
+	}
+	return false
 }
 
-// IsBoxBotLine reports whether l is a bottom frame border (╰───╯ or └───┘, with or without embedded title).
+// IsBoxBotLine reports whether l is a bottom frame border (╰───╯ or └───┘, with or without embedded title),
+// including inner box bottoms nested inside outer box-drawing side bars.
 func IsBoxBotLine(l string) bool {
-	return !strings.Contains(l, "❯") && !strings.Contains(l, "✂") &&
-		(decorBoxBotRe.MatchString(l) || decorBoxBotTitledRe.MatchString(l))
+	if strings.Contains(l, "❯") || strings.Contains(l, "✂") {
+		return false
+	}
+	if decorBoxBotRe.MatchString(l) || decorBoxBotTitledRe.MatchString(l) {
+		return true
+	}
+	if u := stripBoxBorders(l); u != l {
+		return decorBoxBotRe.MatchString(u) || decorBoxBotTitledRe.MatchString(u)
+	}
+	return false
 }
 
 // IsScrollHint reports whether l is a scroll indicator such as "↑ 1 more line"
-// or "↓ 3 more lines" (with optional leading "│" gutter).
+// or "↓ 3 more lines" (with optional leading/nested "│" box borders).
 func IsScrollHint(l string) bool {
-	return decorScrollHintRe.MatchString(StripBar(l))
+	return decorScrollHintRe.MatchString(StripBar(stripBoxBorders(l)))
 }
 
 // IsAskKeyHintLine reports whether l is composed strictly of known Claude Code
@@ -222,7 +249,7 @@ func MatchWrappedAskKeyHint(parts []string) (string, bool) {
 }
 
 func isWrappedHintPartCandidate(l string) bool {
-	t := strings.TrimSpace(l)
+	t := strings.TrimSpace(stripBoxBorders(l))
 	if t == "" || strings.Contains(l, "❯") || decorNumberedOptChkRe.MatchString(l) {
 		return false
 	}
@@ -242,7 +269,7 @@ const (
 // reject.") or a right-clipped narrow-screen prefix of it starting with the
 // complete "Esc disabled during file edits" clause.
 func IsAgyEscDisabledFooter(s string) bool {
-	t := strings.Join(strings.Fields(strings.TrimSpace(StripBar(s))), " ")
+	t := strings.Join(strings.Fields(strings.TrimSpace(StripBar(stripBoxBorders(s)))), " ")
 	if t == "" || strings.Contains(t, "❯") || strings.Contains(t, "›") {
 		return false
 	}
@@ -258,7 +285,7 @@ func isAgyEscDisabledPartCandidate(l string) bool {
 	if strings.Contains(l, "❯") || strings.Contains(l, "›") {
 		return false
 	}
-	t := strings.TrimSpace(StripBar(l))
+	t := strings.TrimSpace(StripBar(stripBoxBorders(l)))
 	if t == "" || decorNumberedOptChkRe.MatchString(l) || decorAnyMenuRowRe.MatchString(l) {
 		return false
 	}
@@ -293,7 +320,7 @@ func MatchWrappedAgyEscDisabledFooter(lines []string, end int) (start int, joine
 				valid = false
 				break
 			}
-			t := strings.TrimSpace(strings.Trim(StripBar(lines[i]), "│|"))
+			t := strings.TrimSpace(strings.Trim(StripBar(stripBoxBorders(lines[i])), "│┃║|"))
 			if t == "" {
 				valid = false
 				break
@@ -347,7 +374,7 @@ func JoinWrappedAskKeyHint(lines []string, end int) (start int, joined string, o
 	for s := lo; s <= end; s++ {
 		parts := make([]string, 0, end-s+1)
 		for i := s; i <= end; i++ {
-			parts = append(parts, strings.TrimSpace(lines[i]))
+			parts = append(parts, strings.TrimSpace(stripBoxBorders(lines[i])))
 		}
 		if matched, matchedOK := MatchWrappedAskKeyHint(parts); matchedOK {
 			return s, matched, true
@@ -681,7 +708,13 @@ func HasEarlierCursorMenu(lines []string, beforeIdx int) bool {
 // horizontal rule, titled border, box-drawing border, scroll indicator, or
 // known key hint).
 func IsDecorativeLine(l string) bool {
-	return IsBlankLine(l) || IsRuleLine(l) || IsBoxLine(l) || IsScrollHint(l) || IsAskKeyHintLine(l)
+	if IsBlankLine(l) || IsRuleLine(l) || IsBoxLine(l) || IsScrollHint(l) || IsAskKeyHintLine(l) {
+		return true
+	}
+	if u := stripBoxBorders(l); u != l {
+		return IsBlankLine(u) || IsRuleLine(u) || IsAskKeyHintLine(u)
+	}
+	return false
 }
 
 // IsDecorativeTail checks whether all lines in rest are decorative or known

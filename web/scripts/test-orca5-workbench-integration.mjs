@@ -377,8 +377,11 @@ const termCss = readSrc('../src/styles/terminal.css')
   assert.match(newAgentSrc, /const effectiveLinkedWtInfo = wtExplicitNoRepo \? null : linkedWtInfo/)
   assert.match(readSrc('../src/terminal/sessionCard.tsx'), /recordGitInfoWorktree\(hostId, resolved, sid\)/)
 
-  // P1-3: Initial prompt sent flag derived strictly from r.prompt_sent === true (never unsent composer draft).
-  assert.match(newAgentSrc, /const initialPromptSent = Boolean\(launchFirst\.trim\(\)\) && r\.prompt_sent === true/)
+  // P1-3: Initial prompt sent flag derived from r.prompt_sent === true for Devin or autoSendFirst for other agents.
+  assert.match(
+    newAgentSrc,
+    /const initialPromptSent =\s*useKind === 'devin'\s*\?\s*Boolean\(launchFirst\.trim\(\)\) && r\.prompt_sent === true\s*:\s*autoSendFirst/,
+  )
   assert.match(agentsChatSrc, /hasInitialPrompt:\s*Boolean\(meta\?\.initialPromptSent\)/)
 
   // P1-4: Runtime test of reconcileWorkerLifecycleStatus + checkTick wiring.
