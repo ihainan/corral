@@ -22,22 +22,21 @@ interface ListCacheEntry {
 
 const listCache = new Map<string, ListCacheEntry>()
 const listInFlight = new Map<string, Promise<GitWorktreesResponse>>()
-// Per-(hostId, normalizedPath) known linked-worktree metadata harvested from
-// SessionCard (`GET .../git`) and WorktreePicker (`GET .../git/worktrees`).
+// Target-namespaced ("host:<id>" vs "sess:<id>") known linked-worktree metadata
+// harvested from SessionCard (`GET .../git`) and WorktreePicker (`GET .../git/worktrees`).
 const agentStateCache = new Map<string, CachedWorktreeState>()
 const listeners = new Set<() => void>()
 let stateVersion = 0
 
-function cacheKey(hostId: number, dir: string): string {
-  return `${hostId}\x00${normalizeDirPath(dir)}`
+function targetScope(sessionId: string | undefined, hostId: number): string {
+  return sessionId ? `sess:${sessionId}` : `host:${hostId}`
 }
 
-// Namespace list/inflight worktree cache entries by actual transport target
+// Namespace list/inflight/metadata worktree cache entries by actual transport target
 // ("host:<id>" vs "sess:<id>") so an edited host's old session and new host
 // config never pollute each other's cached worktrees (P1-1).
 function listCacheKey(sessionId: string | undefined, hostId: number, dir: string): string {
-  const scope = sessionId ? `sess:${sessionId}` : `host:${hostId}`
-  return `${scope}\x00${normalizeDirPath(dir)}`
+  return `${targetScope(sessionId, hostId)}\x00${normalizeDirPath(dir)}`
 }
 
 function notifyStateChange() {
@@ -56,9 +55,14 @@ export function getWorktreeCacheVersion(): number {
   return stateVersion
 }
 
-function putAgentState(hostId: number, dir: string, state: CachedWorktreeState): boolean {
-  if (!hostId || !dir) return false
-  const k = cacheKey(hostId, dir)
+function putAgentState(
+  hostId: number,
+  dir: string,
+  state: CachedWorktreeState,
+  sessionId?: string,
+): boolean {
+  if ((!sessionId && !hostId) || !dir) return false
+  const k = listCacheKey(sessionId, hostId, dir)
   const prev = agentStateCache.get(k)
   if (
     prev &&
@@ -77,16 +81,37 @@ function putAgentState(hostId: number, dir: string, state: CachedWorktreeState):
   return true
 }
 
-export function getCachedWorktreeForDir(hostId: number, cwd: string | undefined): CachedWorktreeState | null {
-  if (!hostId || !cwd) return null
+function deleteAgentStateForDir(hostId: number, dir: string, sessionId?: string): boolean {
+  if ((!sessionId && !hostId) || !dir) return false
+  const norm = normalizeDirPath(dir)
+  if (!norm) return false
+  const prefix = `${targetScope(sessionId, hostId)}\x00`
+  let changed = false
+  for (const k of [...agentStateCache.keys()]) {
+    if (!k.startsWith(prefix)) continue
+    const root = k.slice(prefix.length)
+    if (root === norm || (root && root !== '/' && norm.startsWith(root + '/'))) {
+      agentStateCache.delete(k)
+      changed = true
+    }
+  }
+  return changed
+}
+
+export function getCachedWorktreeForDir(
+  hostId: number,
+  cwd: string | undefined,
+  sessionId?: string,
+): CachedWorktreeState | null {
+  if ((!sessionId && !hostId) || !cwd) return null
   const norm = normalizeDirPath(cwd)
   if (!norm) return null
-  const exact = agentStateCache.get(`${hostId}\x00${norm}`)
+  const prefix = `${targetScope(sessionId, hostId)}\x00`
+  const exact = agentStateCache.get(`${prefix}${norm}`)
   if (exact) return exact
-  // Check if cwd is a subdirectory of a known worktree root on this host
+  // Check if cwd is a subdirectory of a known worktree root for this target
   // using longest-prefix match so a linked worktree nested under the main repo
   // does not inherit the main repo's non-worktree entry.
-  const prefix = `${hostId}\x00`
   let bestLen = -1
   let best: CachedWorktreeState | null = null
   for (const [k, v] of agentStateCache) {
@@ -240,10 +265,15 @@ function storeWorktreeList(
             isLinked
               ? { worktree: true, path: wt.path, mainPath: data.main_path || undefined, branch: wt.branch || undefined }
               : { worktree: false, path: wt.path },
+            sessionId,
           ) || changed
       }
     }
     if (changed) notifyStateChange()
+  } else if (!data.repo) {
+    if (deleteAgentStateForDir(hostId, requestedDir, sessionId)) {
+      notifyStateChange()
+    }
   }
 }
 

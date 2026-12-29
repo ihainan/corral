@@ -1239,7 +1239,11 @@ export function NewAgentDialog({
   const modelReqSeq = useRef(0)
   const prevModelTargetRef = useRef('')
   const mountedRef = useRef(true)
-  const wtTargetKey = `${activeHostId}\0${normalizeLaunchDir(dir.trim() || '~/').replace(/\/+/g, '/').replace(/^~\/$/, '~') || '~'}`
+  const wtScope =
+    preferHostBrowseApi || !browseSessionId
+      ? `host:${browseHostId ?? activeHostId}`
+      : `sess:${browseSessionId}`
+  const wtTargetKey = `${wtScope}\0${normalizeLaunchDir(dir.trim() || '~/').replace(/\/+/g, '/').replace(/^~\/$/, '~') || '~'}`
   const activeWtPopData = wtPopRec?.key === wtTargetKey ? wtPopRec.data : null
   const activeWtPopErr = wtPopErrRec?.key === wtTargetKey ? wtPopErrRec.err : ''
   const activeWtPopLoading = wtPopLoadingKey === wtTargetKey
@@ -1249,7 +1253,7 @@ export function NewAgentDialog({
     setWtPopRec(null)
     setWtPopErrRec(null)
     setWtPopLoadingKey('')
-  }, [activeHostId, tab])
+  }, [wtScope, tab])
   useEffect(() => {
     if (!wtMenuOpen) return
     const checkDir = dir.trim() || '~/'
@@ -1316,9 +1320,9 @@ export function NewAgentDialog({
     }
   }, [wtMenuOpen])
   const linkedWtInfo = useMemo(
-    () => (activeHostId > 0 ? getCachedWorktreeForDir(activeHostId, dir) : null),
+    () => (activeHostId > 0 ? getCachedWorktreeForDir(activeHostId, dir, browseSessionId) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [activeHostId, dir, wtCacheVer],
+    [activeHostId, dir, browseSessionId, wtCacheVer],
   )
   const cachedWtList = useMemo(
     () => (activeHostId > 0 ? peekCachedWorktrees(activeHostId, dir, browseSessionId) : null),

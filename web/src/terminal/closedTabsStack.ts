@@ -4,6 +4,7 @@
 import { isDraftTabKey } from './draftTabPolicy'
 
 export const MAX_CLOSED_TABS = 20
+export const CLOSED_TAB_MISSING_GRACE_MS = 15_000
 
 export interface ClosedTabLike {
   id: string
@@ -212,4 +213,67 @@ export function popReopenableTab<T extends ClosedTabLike>(
     insertIndex: 0,
     fellBackToActiveGroup: false,
   }
+}
+
+export interface ClassifyClosedTabParams {
+  key: string
+  goneKeys: ReadonlySet<string>
+  liveKeys: ReadonlySet<string>
+  summariesMissing: boolean
+  entriesEmpty: boolean
+  sessionReconnecting?: boolean
+  sessionSummaryMissing?: boolean
+  firstObservedMissingAt?: number
+  nowMs: number
+  graceMs?: number
+}
+
+// Track first-observed absence timestamp for closed tabs on ready, non-empty
+// session lists (resetting whenever summaries are unavailable or empty during a
+// gateway restart). Never falls back to entry.closedAt (Round 3 fix).
+export function syncClosedMissingSince(
+  closedKeys: readonly string[],
+  liveKeys: ReadonlySet<string>,
+  ready: boolean,
+  missingMap: Map<string, number>,
+  nowMs: number,
+): void {
+  if (!ready || liveKeys.size === 0) {
+    missingMap.clear()
+    return
+  }
+  const closedSet = new Set(closedKeys)
+  for (const k of [...missingMap.keys()]) {
+    if (!closedSet.has(k) || liveKeys.has(k)) missingMap.delete(k)
+  }
+  for (const k of closedSet) {
+    if (!liveKeys.has(k) && !missingMap.has(k)) {
+      missingMap.set(k, nowMs)
+    }
+  }
+}
+
+// Classify a closed tab's availability for reopen without discarding older
+// closed tabs on a brief partial list during gateway restart.
+export function classifyClosedTabAvailability(params: ClassifyClosedTabParams): ClosedTabStatus {
+  const {
+    key,
+    goneKeys,
+    liveKeys,
+    summariesMissing,
+    entriesEmpty,
+    sessionReconnecting = false,
+    sessionSummaryMissing = false,
+    firstObservedMissingAt,
+    nowMs,
+    graceMs = CLOSED_TAB_MISSING_GRACE_MS,
+  } = params
+  if (goneKeys.has(key)) return 'confirmed_gone'
+  if (liveKeys.has(key)) return 'valid'
+  if (summariesMissing || entriesEmpty) return 'uncertain'
+  if (sessionReconnecting || sessionSummaryMissing) return 'uncertain'
+  if (firstObservedMissingAt !== undefined && nowMs - firstObservedMissingAt >= graceMs) {
+    return 'confirmed_gone'
+  }
+  return 'uncertain'
 }

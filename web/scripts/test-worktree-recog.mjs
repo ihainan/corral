@@ -345,13 +345,13 @@ assert.equal(r2.main_path, '/home/alice/acme')
 await cache.fetchHostWorktrees('s1', 10, '/home/alice/acme/nested-wt')
 assert.equal(apiCalls, 1, 'worktree path returned in list should hit cache')
 // Longest-prefix lookup returns linked worktree state for nested subdir, not main repo false state.
-assert.deepEqual(cache.getCachedWorktreeForDir(10, '/home/alice/acme/nested-wt/src'), {
+assert.deepEqual(cache.getCachedWorktreeForDir(10, '/home/alice/acme/nested-wt/src', 's1'), {
   worktree: true,
   path: '/home/alice/acme/nested-wt',
   mainPath: '/home/alice/acme',
   branch: 'feat/nested',
 })
-assert.deepEqual(cache.getCachedWorktreeForDir(10, '/home/alice/acme/src'), {
+assert.deepEqual(cache.getCachedWorktreeForDir(10, '/home/alice/acme/src', 's1'), {
   worktree: false,
   path: '/home/alice/acme',
 })

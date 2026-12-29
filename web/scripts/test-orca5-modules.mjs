@@ -334,6 +334,32 @@ const i18n = await import(i18nUrl)
   })
   assert.equal(ac.getWorkerSplitEntry(armed, id.tabId, id.childKey).deadlineMs, 125_000)
 
+  // Round-3 Fix 1: normalizeWorkerLifecycleStatus & isActiveWorkerStatus/isSettledWorkerStatus are 100% idempotent.
+  const reconciledActive = ac.reconcileWorkerLifecycleStatus('idle', 'working', true)
+  assert.equal(reconciledActive, 'active')
+  assert.equal(ac.normalizeWorkerLifecycleStatus(reconciledActive), 'active')
+  assert.equal(ac.isActiveWorkerStatus(reconciledActive), true, 'already-normalized active must stay active')
+  assert.equal(ac.isSettledWorkerStatus('settled'), true, 'already-normalized settled must stay settled')
+  let idemSt = ac.registerWorkerSplit(ac.createWorkerSplitAutoCloseState(), {
+    identity: id,
+    autoCloseEligible: true,
+    status: reconciledActive,
+    armedOnOpenWhileRunning: false,
+    nowMs: 50_000,
+  })
+  assert.equal(ac.getWorkerSplitEntry(idemSt, id.tabId, id.childKey).observedActive, true)
+  assert.equal(ac.getWorkerSplitEntry(idemSt, id.tabId, id.childKey).deadlineMs, null)
+  idemSt = ac.syncWorkerSplitStatus(idemSt, {
+    identity: id,
+    status: 'settled',
+    nowMs: 60_000,
+  })
+  assert.equal(
+    ac.getWorkerSplitEntry(idemSt, id.tabId, id.childKey).deadlineMs,
+    60_000 + 120_000,
+    'reconciled active -> settled must arm exact 120s deadline even when armedOnOpenWhileRunning=false',
+  )
+
   // Banner render tests (zh-CN and en).
   i18n.setLang('zh-CN')
   const runHtml = renderToStaticMarkup(
@@ -451,6 +477,79 @@ const i18n = await import(i18nUrl)
   assert.equal(r2.fellBackToActiveGroup, true)
   assert.equal(r2.insertIndex, 2, 'pinned tab clamped to pinned run boundary [0..pinnedCount]')
   assert.deepEqual(r2.nextStack, [])
+
+  // Round-3 Fix 3: 60s-old closed tab A + brief partial list [B] during gateway restart
+  // must preserve A via firstObservedMissingAt (NOT closedAt), reopen B, then reopen A once [A, B] returns.
+  const t0 = 1_000_000
+  const stackAB = [
+    mkEntry('k-a', { s: 'sess-a', groupId: 'g1', index: 1, closedAt: t0 - 60_000 }),
+    mkEntry('k-b', { s: 'sess-b', groupId: 'g1', index: 2, closedAt: t0 - 50_000 }),
+  ]
+  const closedMiss = new Map()
+  const partialLive = new Set(['k-b'])
+  closed.syncClosedMissingSince(['k-a', 'k-b'], partialLive, true, closedMiss, t0)
+  assert.equal(closedMiss.get('k-a'), t0, 'first observed absence recorded at t0, not closedAt')
+  assert.equal(closedMiss.has('k-b'), false)
+
+  const popPartial = closed.popReopenableTab(stackAB, new Set(), {
+    classifyEntry: (e) =>
+      closed.classifyClosedTabAvailability({
+        key: e.tab.key,
+        goneKeys: new Set(),
+        liveKeys: partialLive,
+        summariesMissing: false,
+        entriesEmpty: false,
+        firstObservedMissingAt: closedMiss.get(e.tab.key),
+        nowMs: t0 + 2_000,
+      }),
+    groups,
+    activeGroupId: 'g1',
+  })
+  assert.equal(popPartial.entry?.tab.key, 'k-b', 'valid tab B reopens while uncertain 60s-old tab A is skipped')
+  assert.deepEqual(
+    popPartial.nextStack.map((x) => x.tab.key),
+    ['k-a'],
+    '60s-old tab A MUST stay preserved in nextStack during brief partial list',
+  )
+
+  // Gateway finishes recovering -> [A, B] returns -> A clears missing timestamp and reopens cleanly!
+  const recoveredLive = new Set(['k-a', 'k-b'])
+  closed.syncClosedMissingSince(['k-a'], recoveredLive, true, closedMiss, t0 + 4_000)
+  assert.equal(closedMiss.has('k-a'), false, 'recovery clears missing timestamp')
+  const popRecovered = closed.popReopenableTab(popPartial.nextStack, new Set(['k-b']), {
+    classifyEntry: (e) =>
+      closed.classifyClosedTabAvailability({
+        key: e.tab.key,
+        goneKeys: new Set(),
+        liveKeys: recoveredLive,
+        summariesMissing: false,
+        entriesEmpty: false,
+        firstObservedMissingAt: closedMiss.get(e.tab.key),
+        nowMs: t0 + 4_000,
+      }),
+    groups,
+    activeGroupId: 'g1',
+  })
+  assert.equal(popRecovered.entry?.tab.key, 'k-a', 'tab A reopens once gateway returns [A, B]')
+  assert.deepEqual(popRecovered.nextStack, [])
+
+  // Confirmed absence >= 15s on ready non-empty list DOES mark confirmed_gone.
+  closed.syncClosedMissingSince(['k-gone'], new Set(['k-b']), true, closedMiss, t0)
+  assert.equal(
+    closed.classifyClosedTabAvailability({
+      key: 'k-gone',
+      goneKeys: new Set(),
+      liveKeys: new Set(['k-b']),
+      summariesMissing: false,
+      entriesEmpty: false,
+      firstObservedMissingAt: closedMiss.get('k-gone'),
+      nowMs: t0 + 15_000,
+    }),
+    'confirmed_gone',
+  )
+  // Empty list resets missing map so gateway restart never ages out closed tabs.
+  closed.syncClosedMissingSince(['k-gone'], new Set(), true, closedMiss, t0 + 15_000)
+  assert.equal(closedMiss.size, 0)
 }
 
 // ============================================================================

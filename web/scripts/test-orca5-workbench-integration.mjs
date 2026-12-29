@@ -201,7 +201,7 @@ const termCss = readSrc('../src/styles/terminal.css')
   assert.match(newAgentSrc, /<WorktreePickerDialog[\s\S]*?preferHostApi=\{preferHostBrowseApi\}/)
   assert.match(wtPickerSrc, /preferHostApi && hostId > 0 \? undefined : sessionId/)
 
-  // P1-1 worktreeCache target-scoped isolation: host:42 and sess:old-1 MUST NOT pollute each other!
+  // P1-1 & Round-3 Fix 2: worktreeCache target-scoped isolation for BOTH listCache AND agentStateCache + clear on repo: false!
   const wtCacheSrc = readSrc('../src/terminal/worktreeCache.ts')
     .replace(/^import \{ api \} from '\.\.\/api'\r?\n/m, 'const api = (...a) => globalThis.__wtIntApi(...a);\n')
     .replace(
@@ -215,15 +215,45 @@ const termCss = readSrc('../src/styles/terminal.css')
   const wtCalls = []
   globalThis.__wtIntApi = async (_m, url) => {
     wtCalls.push(url)
-    return url.includes('/sessions/')
-      ? { repo: true, main_path: '/home/dev/old-host', worktrees: [{ path: '/home/dev/old-host', main: true, branch: 'old' }] }
-      : { repo: true, main_path: '/home/dev/new-host', worktrees: [{ path: '/home/dev/new-host', main: true, branch: 'new' }] }
+    if (url.includes('/sessions/sess-old/')) {
+      return {
+        repo: true,
+        main_path: '/home/dev/old',
+        worktrees: [
+          { path: '/home/dev/old', main: true, branch: 'main' },
+          { path: '/home/dev/current', main: false, branch: 'feat/old' },
+        ],
+      }
+    }
+    if (url.includes('/hosts/42/') && url.includes('current')) {
+      return { repo: false, reason: 'norepo' }
+    }
+    return {
+      repo: true,
+      main_path: '/home/dev/new-host',
+      worktrees: [{ path: '/home/dev/new-host', main: true, branch: 'new' }],
+    }
   }
-  const fromSess = await wtCache.fetchHostWorktrees('sess-old', 42, '/home/dev/repo')
-  const fromHost = await wtCache.fetchHostWorktrees(undefined, 42, '/home/dev/repo')
-  assert.equal(fromSess.main_path, '/home/dev/old-host')
-  assert.equal(fromHost.main_path, '/home/dev/new-host', 'host:42 must not receive stale cached entry from sess:sess-old')
+  const fromSess = await wtCache.fetchHostWorktrees('sess-old', 42, '/home/dev/current')
+  assert.equal(fromSess.main_path, '/home/dev/old')
+  assert.equal(wtCache.getCachedWorktreeForDir(42, '/home/dev/current', 'sess-old')?.mainPath, '/home/dev/old')
+  // Before host:42 even responds, sess-old metadata MUST NOT leak into host:42!
+  assert.equal(wtCache.getCachedWorktreeForDir(42, '/home/dev/current', undefined), null)
+  // Seed stale host:42 metadata (e.g. from pre-edit host), then query host:42 returning { repo: false, reason: 'norepo' } -> MUST clear stale metadata!
+  wtCache.recordAgentWorktree(42, '/home/dev/current', { path: '/home/dev/current', main: '/home/dev/old', branch: 'stale' })
+  assert.equal(wtCache.getCachedWorktreeForDir(42, '/home/dev/current', undefined)?.mainPath, '/home/dev/old')
+  const fromHostNoRepo = await wtCache.fetchHostWorktrees(undefined, 42, '/home/dev/current')
+  assert.equal(fromHostNoRepo.repo, false)
+  assert.equal(
+    wtCache.getCachedWorktreeForDir(42, '/home/dev/current', undefined),
+    null,
+    'host:42 norepo response must clear stale agentStateCache metadata instead of returning /home/dev/old',
+  )
+  // sess-old remains intact in its own namespace.
+  assert.equal(wtCache.getCachedWorktreeForDir(42, '/home/dev/current', 'sess-old')?.mainPath, '/home/dev/old')
   assert.equal(wtCalls.length, 2)
+  assert.match(newAgentSrc, /const wtScope =\s*preferHostBrowseApi \|\| !browseSessionId[\s\S]*?const wtTargetKey = `\$\{wtScope\}\\0/)
+  assert.match(newAgentSrc, /getCachedWorktreeForDir\(activeHostId, dir, browseSessionId\)/)
 
   // P1-3: Initial prompt sent flag derived strictly from r.prompt_sent === true (never unsent composer draft).
   assert.match(newAgentSrc, /const initialPromptSent = Boolean\(launchFirst\.trim\(\)\) && r\.prompt_sent === true/)
@@ -233,9 +263,10 @@ const termCss = readSrc('../src/styles/terminal.css')
   assert.equal(wsMod.reconcileWorkerLifecycleStatus('idle', 'working', true), 'active')
   assert.equal(wsMod.reconcileWorkerLifecycleStatus('idle', 'blocked', true), 'blocked')
   assert.equal(wsMod.reconcileWorkerLifecycleStatus('idle', 'idle', false), 'unknown')
+  assert.equal(wsMod.isActiveWorkerStatus('active'), true)
   assert.match(agentsChatSrc, /reconcileWorkerLifecycleStatus\(/)
-  assert.match(agentsChatSrc, /if \(!isSettledWorkerStatus\(liveChildStatus\)\) \{[\s\S]*?syncWorkerSplitStatus/)
-  assert.match(agentsChatSrc, /currentChildStatus:\s*liveChildStatus/)
+  assert.match(agentsChatSrc, /if \(!isSettledWorkerStatus\(reconciledCommit\)\) \{[\s\S]*?syncWorkerSplitStatus/)
+  assert.match(agentsChatSrc, /currentChildStatus:\s*reconciledCommit/)
 
   // P1-5a & P1-5b: Mobile/narrow SVG falls back to TextPreview (no 415 PictureDialog), and :line jumps preserve lines.
   assert.match(agentsChatSrc, /isSvgPath\(q\)\s*\?\s*\(setViewing\(null\), setReadingEnd\(false\), setReadingAt\(undefined\), setReading\(q\)\)/)
@@ -247,10 +278,12 @@ const termCss = readSrc('../src/styles/terminal.css')
   assert.match(convoSrc, /case 'answer':\s*return <Answer it=\{it\} onCopy=\{copy\} onShow=\{onShow && onShow !== noShow \? onShow : undefined\} \/>/)
   assert.match(convoSrc, /case 'turnFooter':\s*return <TurnFooter it=\{it\} onShow=\{onShow && onShow !== noShow \? onShow : undefined\} \/>/)
 
-  // P1-7: Reopen closed tab uses classifyEntry with 15s grace / empty-list / reconnecting protection.
+  // P1-7 & Round-3 Fix 3: Reopen closed tab uses classifyClosedTabAvailability + closedMissingSinceRef (never closedAt).
+  assert.match(agentsChatSrc, /const closedMissingSinceRef = useRef\(new Map<string, number>\(\)\)/)
+  assert.match(agentsChatSrc, /syncClosedMissingSince\(/)
   assert.match(agentsChatSrc, /classifyEntry:\s*classifyClosedEntry/)
-  assert.match(agentsChatSrc, /if \(sMissing \|\| entriesRef\.current\.length === 0\) return 'uncertain'/)
-  assert.match(agentsChatSrc, /if \(nowMs - entry\.closedAt < MISSING_MS\) return 'uncertain'/)
+  assert.match(agentsChatSrc, /classifyClosedTabAvailability\(\{/)
+  assert.doesNotMatch(agentsChatSrc, /nowMs - entry\.closedAt < MISSING_MS/)
 
   // P2-8 & P2-10: dockSink forwards opts.group; LazyDock receives hostId.
   assert.match(convoSrc, /file:\s*\(path, lines, opts\) => toFiles\.current\(\{ kind: 'file', path, lines, group: opts\?\.group \}\)/)

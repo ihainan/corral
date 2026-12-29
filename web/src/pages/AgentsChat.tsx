@@ -109,7 +109,14 @@ const SessionOpDialog = lazyRetry(() => import('../terminal/sessionOps').then((m
 import { isLogPic, logPic, lookAt, useDownload } from '../terminal/pictureMeta'
 import { IMAGE_EXT, isDockImagePath, isSvgPath } from '../terminal/filePreviewMeta'
 import { CORRAL_FILE_DRAG_MIME, decodeCorralFileDrag, hasCorralFileDrag } from '../terminal/fileDragPayload'
-import { popReopenableTab, pushClosedTabs, type ClosedTabEntry, type ClosedTabStatus } from '../terminal/closedTabsStack'
+import {
+  classifyClosedTabAvailability,
+  popReopenableTab,
+  pushClosedTabs,
+  syncClosedMissingSince,
+  type ClosedTabEntry,
+  type ClosedTabStatus,
+} from '../terminal/closedTabsStack'
 import { isConfirmedLineageSource } from '../terminal/waitingSubagents'
 import {
   createWorkerSplitAutoCloseState,
@@ -1578,6 +1585,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const [closedTabs, setClosedTabs] = useState<ClosedTabEntry<AgentTab>[]>([])
   const closedTabsRef = useRef<ClosedTabEntry<AgentTab>[]>([])
   closedTabsRef.current = closedTabs
+  const closedMissingSinceRef = useRef(new Map<string, number>())
   useEffect(() => {
     setClosedTabsCount(closedTabs.length)
   }, [closedTabs.length])
@@ -1586,6 +1594,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       onAuthChange(() => {
         setClosedTabs([])
         setClosedTabsCount(0)
+        closedMissingSinceRef.current.clear()
         setWorkerSplitState(createWorkerSplitAutoCloseState())
         setWorkerBlockedTabs({})
       }),
@@ -1673,19 +1682,31 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const sMissing = !sList || sList.some(summaryMissing)
     const sById = new Map((sList ?? []).map((x) => [x.id, x]))
     const nowMs = Date.now()
+    syncClosedMissingSince(
+      closedTabsRef.current.map((e) => e.tab.key),
+      liveKeys,
+      !sMissing,
+      closedMissingSinceRef.current,
+      nowMs,
+    )
     // Distinguish confirmed-gone sessions from hosts that are currently reconnecting,
-    // loading summaries, empty during gateway restart, or within the 15s grace window.
-    // Uncertain entries are skipped for this pop but PRESERVED in nextStack (P1-7).
+    // loading summaries, empty during gateway restart, or within the 15s grace window
+    // from first observed absence (never closedAt). Uncertain entries are skipped for
+    // this pop and PRESERVED in nextStack (P1-7).
     const classifyClosedEntry = (entry: ClosedTabEntry<AgentTab>): ClosedTabStatus => {
-      if (goneRef.current.has(entry.tab.key)) return 'confirmed_gone'
-      if (liveKeys.has(entry.tab.key)) return 'valid'
-      if (sMissing || entriesRef.current.length === 0) return 'uncertain'
       const sess = sById.get(entry.tab.s)
-      if (sess && (sess.state === 'reconnecting' || summaryMissing(sess))) return 'uncertain'
-      const missAt = missingSince.current.get(entry.tab.key)
-      if (missAt !== undefined && nowMs - missAt < MISSING_MS) return 'uncertain'
-      if (nowMs - entry.closedAt < MISSING_MS) return 'uncertain'
-      return 'confirmed_gone'
+      return classifyClosedTabAvailability({
+        key: entry.tab.key,
+        goneKeys: goneRef.current,
+        liveKeys,
+        summariesMissing: sMissing,
+        entriesEmpty: entriesRef.current.length === 0,
+        sessionReconnecting: sess?.state === 'reconnecting',
+        sessionSummaryMissing: Boolean(sess && summaryMissing(sess)),
+        firstObservedMissingAt: closedMissingSinceRef.current.get(entry.tab.key),
+        nowMs,
+        graceMs: MISSING_MS,
+      })
     }
     const pop = popReopenableTab(closedTabsRef.current, openKeys, {
       classifyEntry: classifyClosedEntry,
@@ -2069,15 +2090,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const isRunningNow = isActiveWorkerStatus(reconciledChildStatus)
     const shouldArmOnOpen = Boolean(opts?.armedOnOpenWhileRunning) || isRunningNow
     const childStatus =
-      reconciledChildStatus === 'active'
-        ? 'working'
-        : reconciledChildStatus === 'blocked'
-          ? 'blocked'
-          : reconciledChildStatus === 'settled'
-            ? 'idle'
-            : opts?.armedOnOpenWhileRunning
-              ? 'working'
-              : ''
+      reconciledChildStatus !== 'unknown'
+        ? reconciledChildStatus
+        : opts?.armedOnOpenWhileRunning
+          ? 'active'
+          : ''
     const childParentKey =
       childEntry.row && !childEntry.row.lost && childEntry.row.a.parent_pane
         ? agentKey(childEntry.s, childEntry.row.a.parent_pane)
@@ -2945,6 +2962,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [missingSig, missTick]) // (each due in its turn: the next one set once the first has come)
+  useEffect(() => {
+    syncClosedMissingSince(
+      closedTabs.map((e) => e.tab.key),
+      new Set(entries.map((e) => e.key)),
+      Boolean(sessions) && !summariesMissing,
+      closedMissingSinceRef.current,
+      Date.now(),
+    )
+  }, [entries, sessions, summariesMissing, closedTabs])
   const longMissing = (k: string) => {
     const at = missingSince.current.get(k)
     return at !== undefined && Date.now() - at >= MISSING_MS
@@ -4706,14 +4732,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       secEntry?.row?.status,
       Boolean(secEntry),
     )
-    const liveSt =
-      reconciledSync === 'active'
-        ? 'working'
-        : reconciledSync === 'blocked'
-          ? 'blocked'
-          : reconciledSync === 'settled'
-            ? 'idle'
-            : ''
     const lost = Boolean(!secEntry || secEntry.row?.lost || secEntry.row?.reconnecting || secEntry.s.state === 'reconnecting')
     const blockedInput = Boolean(workerBlockedTabs[secondaryFront.id]) || lost
     setWorkerSplitState((prev) =>
@@ -4724,7 +4742,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           childKey: secondaryFront.key,
           parentKey: primaryFront.key,
         },
-        status: liveSt,
+        status: reconciledSync,
         isBlockedOnInput: blockedInput,
         nowMs: Date.now(),
       }),
@@ -4772,19 +4790,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         secEntry?.row?.status,
         Boolean(secEntry),
       )
-      const liveChildStatus =
-        reconciledCommit === 'active'
-          ? 'working'
-          : reconciledCommit === 'blocked'
-            ? 'blocked'
-            : reconciledCommit === 'settled'
-              ? 'idle'
-              : ''
       const lost = Boolean(!secEntry || secEntry.row?.lost || secEntry.row?.reconnecting || secEntry.s.state === 'reconnecting')
       const isBlockedOnInput = Boolean(workerBlockedTabsRef.current[secFront.id]) || lost
       // If child resumed working/blocked or became unknown before the status-sync effect ran,
       // immediately suspend instead of closing (P1-4).
-      if (!isSettledWorkerStatus(liveChildStatus)) {
+      if (!isSettledWorkerStatus(reconciledCommit)) {
         const primaryFront = vis[0].tabs.find((x) => x.id === vis[0].front)
         setWorkerSplitState((prev) =>
           syncWorkerSplitStatus(prev, {
@@ -4794,7 +4804,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               childKey: secFront.key,
               parentKey: primaryFront?.key ?? entry.identity.parentKey,
             },
-            status: liveChildStatus,
+            status: reconciledCommit,
             isBlockedOnInput,
             nowMs: now,
           }),
@@ -4809,7 +4819,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         })),
         primaryGroupId: vis[0].id,
         isBlockedOnInput,
-        currentChildStatus: liveChildStatus,
+        currentChildStatus: reconciledCommit,
       }
       if (shouldCommitWorkerSplitClose(entry, snapshot, now)) {
         setWorkerSplitState((prev) => removeWorkerSplitEntry(prev, entry.identity.tabId, entry.identity.childKey))

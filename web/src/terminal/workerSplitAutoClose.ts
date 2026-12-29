@@ -4,16 +4,28 @@
 export const GRACE_MS = 120_000
 export const WORKER_SPLIT_GRACE_MS = GRACE_MS
 
-export type WorkerSplitStatus = 'working' | 'busy' | 'blocked' | 'waiting' | 'done' | 'idle' | 'ended' | 'failed' | string
+export type WorkerSplitStatus =
+  | 'working'
+  | 'busy'
+  | 'active'
+  | 'blocked'
+  | 'waiting'
+  | 'done'
+  | 'idle'
+  | 'ended'
+  | 'failed'
+  | 'settled'
+  | 'unknown'
+  | string
 export type NormalizedWorkerLifecycleStatus = 'active' | 'blocked' | 'settled' | 'unknown'
 
 export function normalizeWorkerLifecycleStatus(
   raw: WorkerSplitStatus | null | undefined,
 ): NormalizedWorkerLifecycleStatus {
   const s = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
-  if (s === 'working' || s === 'busy') return 'active'
+  if (s === 'working' || s === 'busy' || s === 'active') return 'active'
   if (s === 'blocked' || s === 'waiting') return 'blocked'
-  if (s === 'done' || s === 'idle' || s === 'ended' || s === 'failed') return 'settled'
+  if (s === 'done' || s === 'idle' || s === 'ended' || s === 'failed' || s === 'settled') return 'settled'
   return 'unknown'
 }
 
