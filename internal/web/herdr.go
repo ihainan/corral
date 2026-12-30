@@ -1933,7 +1933,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			}
 		}
 	}
-	lookupProc := func(paneID, termID, agent string) (int64, int64) {
+	lookupProc := func(paneID, termID, agent, session string) (int64, int64) {
 		if paneProcs != nil {
 			if pi, ok := paneProcs[paneID]; ok && pi.pid > 0 && pi.start > 0 {
 				if termID == "" || pi.termID == "" || sanitizeTermID(termID) == sanitizeTermID(pi.termID) {
@@ -1944,6 +1944,11 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 		if agyPaneProcs != nil && isAgyAgent(agent) {
 			if pi, ok := agyPaneProcs[paneID]; ok && pi.pid > 0 && pi.start > 0 {
 				if termID == "" || pi.termID == "" || sanitizeTermID(termID) == sanitizeTermID(pi.termID) {
+					if pi.sid != "" {
+						if wantSID := normalizeSessionID(session); wantSID != "" && pi.sid != wantSID {
+							return 0, 0
+						}
+					}
 					return pi.pid, pi.start
 				}
 			}
@@ -2023,7 +2028,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			// the exact same stable pane and NOT a demonstrably distinct live
 			// process/session/agent, do NOT treat this stale live agent as newly started (R3-4).
 			if !a.Exited && hasSnapEvSeq {
-				livePID, liveStart := lookupProc(a.PaneID, a.TerminalID, a.Agent)
+				livePID, liveStart := lookupProc(a.PaneID, a.TerminalID, a.Agent, a.Session)
 				liveSess := normalizeSessionID(a.Session)
 				var newerExit *herdrExitedInst
 				for _, ex := range t.exited {
@@ -2079,7 +2084,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 				// Early exit event arrived for this pane before we had a snapshot of it.
 				wasActive := a.Status == herdr.StatusWorking || a.Status == herdr.StatusBlocked
 				abnormal, failKind, conf := classifyAgentExitDetailed(pend.code, pend.signal, pend.reason, wasActive)
-				procPID, procStart := lookupProc(a.PaneID, a.TerminalID, a.Agent)
+				procPID, procStart := lookupProc(a.PaneID, a.TerminalID, a.Agent, a.Session)
 				instID := t.computeInstanceIDLocked(s, sessionID, stable, procPID, procStart, a.Agent, a.Session)
 				if t.evicted[instID] > 0 {
 					continue
@@ -2216,7 +2221,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			liveStable[stable] = true
 			delete(t.returnedToShell, stable)
 			t.clearDeadSuppressedLocked(t.scope.serviceBootID, stable)
-			procPID, procStart := lookupProc(a.PaneID, a.TerminalID, a.Agent)
+			procPID, procStart := lookupProc(a.PaneID, a.TerminalID, a.Agent, a.Session)
 			act := t.active[stable]
 			nextInstID := t.computeLiveInstanceIDLocked(s, sessionID, stable, procPID, procStart, a.Agent, a.Session, act)
 			sameProcess := false

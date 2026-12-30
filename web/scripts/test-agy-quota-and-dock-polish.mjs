@@ -323,10 +323,10 @@ const { describeConversationRefusal } = await loadTS('../src/terminal/conversati
     null,
     'multi-line PromptModel composer draft with unnumbered quota text must return null',
   )
-  // Folded PromptModel draft with auxiliary lines above `>`, context divider, ActiveItems & wrapped status footer
+  // Folded PromptModel draft with auxiliary lines above `>`, matching-width context divider, ActiveItems & wrapped status footer
   assert.equal(
     readAgyQuotaLimitDialog([
-      '──── ctx 42% ────',
+      '────── ctx 42% ─────────',
       '  ↑ 5 more lines',
       '  📎 1 image',
       '> Quota limit reached',
@@ -357,6 +357,36 @@ const { describeConversationRefusal } = await loadTS('../src/terminal/conversati
     ]),
     null,
     'PromptModel with interrupt chrome, pasted Keyboard footer, and ActiveItems divider box must return null',
+  )
+  // Round 2 counterexample A: indented 20-char rule pasted inside a 60-col PromptModel composer box
+  assert.equal(
+    readAgyQuotaLimitDialog([
+      '─'.repeat(60),
+      '> Explain this',
+      '  ' + '─'.repeat(20),
+      '  Quota limit reached',
+      '  > Not now',
+      '    Switch model',
+      '─'.repeat(60),
+      '? for shortcuts   auto · Gemini',
+    ]),
+    null,
+    'indented 20-char rule pasted inside 60-col PromptModel box must return null',
+  )
+  // Round 2 counterexample B: full-width 60-char rule pasted inside a 60-col PromptModel box below `> Explain this`
+  assert.equal(
+    readAgyQuotaLimitDialog([
+      '─'.repeat(60),
+      '> Explain this',
+      '─'.repeat(60),
+      '  Quota limit reached',
+      '  > Not now',
+      '    Switch model',
+      '─'.repeat(60),
+      '? for shortcuts   auto · Gemini',
+    ]),
+    null,
+    'full-width 60-char rule pasted inside 60-col PromptModel box must return null',
   )
   // Genuine LimitOptionsModel surrounded by top/bottom decorative rules still parses cleanly
   const fencedGenuine = readAgyQuotaLimitDialog([

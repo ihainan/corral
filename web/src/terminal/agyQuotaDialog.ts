@@ -120,9 +120,45 @@ function joinWrappedProse(lines: string[]): string {
   return out
 }
 
-function isDividerRule(line: string): boolean {
-  const s = line.trim()
-  if (s.length < 12) return false
+function displayWidth(s: string): number {
+  let width = 0
+  for (const ch of s) {
+    const cp = ch.codePointAt(0) ?? 0
+    if (
+      cp === 0 ||
+      (cp >= 0x0300 && cp <= 0x036f) ||
+      (cp >= 0xfe00 && cp <= 0xfe0f) ||
+      cp === 0x200d
+    ) {
+      continue
+    }
+    if (
+      (cp >= 0x1100 && cp <= 0x115f) ||
+      (cp >= 0x2e80 && cp <= 0x303e) ||
+      (cp >= 0x3040 && cp <= 0xa4cf) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe19) ||
+      (cp >= 0xfe30 && cp <= 0xfe6f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6) ||
+      (cp >= 0x1f300 && cp <= 0x1faff) ||
+      (cp >= 0x20000 && cp <= 0x3fffd)
+    ) {
+      width += 2
+    } else {
+      width += 1
+    }
+  }
+  return width
+}
+
+// Real Antigravity PromptModel horizontal dividers always start at column 0
+// (no leading spaces/tabs) and span the full pane width (>= 12 cells).
+function isPromptDividerRule(line: string): boolean {
+  if (/^[ \t]/.test(line)) return false
+  const s = line.trimEnd()
+  if (displayWidth(s) < 12) return false
   if (FULL_RULE_RE.test(s)) return true
   if (/[>❯›]/.test(s)) return false
   return /^[─━]{3,}.*[─━]{3,}$/.test(s)
@@ -137,39 +173,46 @@ function hasActivePromptModelBox(lines: readonly string[]): boolean {
   while (end >= 0 && isPromptFooterLine(lines[end])) {
     end--
   }
-  if (end < 2 || !isDividerRule(lines[end])) return false
+  if (end < 2 || !isPromptDividerRule(lines[end])) return false
 
   // Allow up to 2 shifts upward in case an ActiveItems section sits between
   // its own bottom divider and the PromptModel bottom divider.
   let botRule = end
   for (let shift = 0; shift < 3 && botRule >= 2; shift++) {
+    const botWidth = displayWidth(lines[botRule].trimEnd())
     const floor = Math.max(0, botRule - 28)
-    let topRule = -1
+    let firstMatchingRule = -1
+
     for (let i = botRule - 1; i >= floor; i--) {
-      if (isDividerRule(lines[i])) {
-        topRule = i
-        break
+      if (!isPromptDividerRule(lines[i])) continue
+      if (displayWidth(lines[i].trimEnd()) !== botWidth) continue
+      if (firstMatchingRule < 0) firstMatchingRule = i
+
+      const inside = lines.slice(i + 1, botRule)
+      const promptIdx = inside.findIndex((l) => PROMPT_PREFIX_RE.test(l))
+      if (promptIdx >= 0) {
+        // In PromptModel, only blank lines or auxiliary chrome (e.g. "↑ 5 more lines",
+        // "📎 1 image", "⎿ Interrupted") can appear above the column-0 prompt chevron;
+        // a genuine fenced LimitOptionsModel always places its quota header above `>`.
+        const abovePrompt = inside.slice(0, promptIdx)
+        const hasQuotaHeaderAbove = abovePrompt.some((l) => {
+          const t = normalizeSpaces(l)
+          return !!t && (QUOTA_HEADER_RE.test(t) || EYEBROW_RE.test(t))
+        })
+        if (!hasQuotaHeaderAbove) return true
+        // Stop scanning past a genuine fenced LimitOptionsModel (quota header above `>`
+        // plus an interactive Keyboard footer inside the same divider pair).
+        const hasFooterInside = inside.some((l) => isFooterChunk(normalizeSpaces(l)))
+        if (hasFooterInside) return false
       }
-    }
-    if (topRule < 0) return false
-
-    const inside = lines.slice(topRule + 1, botRule)
-    const promptIdx = inside.findIndex((l) => PROMPT_PREFIX_RE.test(l))
-    if (promptIdx >= 0) {
-      // In PromptModel, only blank lines or auxiliary chrome (e.g. "↑ 5 more lines",
-      // "📎 1 image", "⎿ Interrupted") can appear above the column-0 prompt chevron;
-      // a genuine fenced LimitOptionsModel always places its quota header above `>`.
-      const abovePrompt = inside.slice(0, promptIdx)
-      const hasQuotaHeaderAbove = abovePrompt.some((l) => {
-        const t = normalizeSpaces(l)
-        return !!t && (QUOTA_HEADER_RE.test(t) || EYEBROW_RE.test(t))
-      })
-      if (!hasQuotaHeaderAbove) return true
+      // Keep scanning upward past any pasted full-width rule inside a multi-line draft
+      // if no col-0 prompt chevron was found yet between `i` and `botRule`.
     }
 
-    // Only continue shifting upward if the enclosed block looked like ActiveItems/footer chrome.
-    if (inside.every(isPromptFooterLine)) {
-      botRule = topRule
+    if (firstMatchingRule < 0) return false
+    const firstInside = lines.slice(firstMatchingRule + 1, botRule)
+    if (firstInside.every(isPromptFooterLine)) {
+      botRule = firstMatchingRule
       continue
     }
     return false

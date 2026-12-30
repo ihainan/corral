@@ -665,7 +665,8 @@ type agyTitler struct {
 	nextModelGen uint64                       // monotonic generation to discard stale in-flight scans across restarts
 	modelGen     map[string]uint64            // pane -> current live-instance generation
 	termIDs      map[string]string            // pane -> sanitized terminal_id for proc freshness
-	procs        map[string]herdrPaneProcInfo // pane -> /proc (pid, start, termID) from latest scan
+	trackSIDs    map[string]string            // pane -> latest normalized session ID seen by track()
+	procs        map[string]herdrPaneProcInfo // pane -> /proc (pid, start, termID, sid) from latest scan
 	found        map[string]string            // pane -> resolved subtitle
 	models       map[string]string            // pane -> latest model id
 	paneSID      map[string]string            // pane -> last seen conversation UUID
@@ -696,6 +697,7 @@ func newAgyTitler(
 		wantModel:  map[string]bool{},
 		modelGen:   map[string]uint64{},
 		termIDs:    map[string]string{},
+		trackSIDs:  map[string]string{},
 		procs:      map[string]herdrPaneProcInfo{},
 		found:      map[string]string{},
 		models:     map[string]string{},
@@ -874,6 +876,7 @@ func (a *agyTitler) track(sum *herdrSummary) {
 			wantModel[ag.PaneID] = true
 			tid := sanitizeTermID(ag.TerminalID)
 			termIDs[ag.PaneID] = tid
+			newSID := normalizeSessionID(ag.Session)
 			if !a.wantModel[ag.PaneID] {
 				a.nextModelGen++
 				a.modelGen[ag.PaneID] = a.nextModelGen
@@ -883,6 +886,15 @@ func (a *agyTitler) track(sum *herdrSummary) {
 				a.modelGen[ag.PaneID] = a.nextModelGen
 				delete(a.procs, ag.PaneID)
 				a.soon = true
+			} else if oldSID := a.trackSIDs[ag.PaneID]; oldSID != "" && newSID != "" && oldSID != newSID {
+				delete(a.procs, ag.PaneID)
+				delete(a.models, ag.PaneID)
+				a.nextModelGen++
+				a.modelGen[ag.PaneID] = a.nextModelGen
+				a.soon = true
+			}
+			if newSID != "" {
+				a.trackSIDs[ag.PaneID] = newSID
 			}
 			if ag.BareTitle {
 				want[ag.PaneID] = true
@@ -917,6 +929,11 @@ func (a *agyTitler) track(sum *herdrSummary) {
 	for p := range a.modelGen {
 		if !wantModel[p] {
 			delete(a.modelGen, p)
+		}
+	}
+	for p := range a.trackSIDs {
+		if !wantModel[p] {
+			delete(a.trackSIDs, p)
 		}
 	}
 	a.want = want
@@ -1112,11 +1129,16 @@ func (a *agyTitler) run(ctx context.Context) {
 				delete(a.procs, p)
 				continue
 			}
+			infoSID := normalizeSessionID(info.SID)
+			if curSID := a.trackSIDs[p]; curSID != "" && infoSID != "" && infoSID != curSID {
+				continue
+			}
 			if info.PID > 0 && info.Start > 0 {
 				a.procs[p] = herdrPaneProcInfo{
 					pid:    info.PID,
 					start:  info.Start,
 					termID: a.termIDs[p],
+					sid:    infoSID,
 				}
 			} else {
 				delete(a.procs, p)
@@ -1146,8 +1168,13 @@ func (a *agyTitler) run(ctx context.Context) {
 				continue
 			}
 			dig := agyTitleDigest(info)
+			infoSID := normalizeSessionID(info.SID)
 			a.mu.Lock()
 			if !a.want[p] || gen == 0 || a.modelGen[p] != gen {
+				a.mu.Unlock()
+				continue
+			}
+			if curSID := a.trackSIDs[p]; curSID != "" && infoSID != "" && infoSID != curSID {
 				a.mu.Unlock()
 				continue
 			}
@@ -1172,6 +1199,10 @@ func (a *agyTitler) run(ctx context.Context) {
 
 			a.mu.Lock()
 			if !a.want[p] || gen == 0 || a.modelGen[p] != gen {
+				a.mu.Unlock()
+				continue
+			}
+			if curSID := a.trackSIDs[p]; curSID != "" && infoSID != "" && infoSID != curSID {
 				a.mu.Unlock()
 				continue
 			}

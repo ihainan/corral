@@ -1162,3 +1162,167 @@ func TestAgyTitleStaleScanDiscardedAcrossRestartSameTerm(t *testing.T) {
 		t.Fatalf("process B scan #2 state = (proc=%+v, model=%q, title=%q), want PID=20002 Start=60002 term_1 fresh-model-B 'Fresh Title B'", gotProc, gotModel, gotTitle)
 	}
 }
+
+// TestAgyTitleDirectSessionSwapWithoutShellSnapshot verifies the remaining P1-4
+// race: process A (SID_A) exits and process B (SID_B) starts directly in the
+// same pane/term_1 WITHOUT an intermediate shell snapshot being observed.
+// Both an in-flight agyTitler scan for SID_A and a cached SID_A proc entry in
+// decorateExitsWithServer MUST NOT poison SID_B with process A's PID/model/title.
+func TestAgyTitleDirectSessionSwapWithoutShellSnapshot(t *testing.T) {
+	const (
+		sidA = "11111111-1111-4111-8111-111111111111"
+		sidB = "22222222-2222-4222-8222-222222222222"
+	)
+
+	// Part 1: Direct SID_A -> SID_B swap in track() while scan #1 for SID_A is in flight.
+	scan1Started := make(chan struct{})
+	releaseScan1 := make(chan struct{})
+	scan2Done := make(chan struct{})
+	var scanCalls atomic.Int32
+
+	at := newAgyTitler(
+		func(ctx context.Context) (map[string]agyPaneTitleInfo, error) {
+			n := scanCalls.Add(1)
+			if n == 1 {
+				close(scan1Started)
+				<-releaseScan1
+				return map[string]agyPaneTitleInfo{
+					"w5Q:p1": {
+						Pane:         "w5Q:p1",
+						SID:          sidA,
+						PID:          10001,
+						Start:        50001,
+						SummaryTitle: "Stale Title A",
+						Model:        "stale-model-A",
+					},
+				}, nil
+			}
+			defer func() {
+				if n == 2 {
+					close(scan2Done)
+				}
+			}()
+			return map[string]agyPaneTitleInfo{
+				"w5Q:p1": {
+					Pane:         "w5Q:p1",
+					SID:          sidB,
+					PID:          20002,
+					Start:        60002,
+					SummaryTitle: "Fresh Title B",
+					Model:        "fresh-model-B",
+				},
+			}, nil
+		},
+		func(_ context.Context, _ string, info agyPaneTitleInfo) (string, bool) {
+			return agyFallbackTitle(info), false
+		},
+		nil,
+	)
+	at.every = time.Hour
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		at.run(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	makeLive := func(sid string) herdrSummary {
+		return herdrSummary{
+			serverLifecycle: "srv-direct-swap",
+			Workspaces: []herdrWorkspace{{
+				ID: "w5Q",
+				Agents: []herdrAgent{{
+					PaneID:     "w5Q:p1",
+					TerminalID: "term_1",
+					Agent:      "agy",
+					Title:      "agy",
+					BareTitle:  true,
+					Session:    sid,
+				}},
+			}},
+		}
+	}
+
+	sA := makeLive(sidA)
+	at.track(&sA)
+	select {
+	case <-scan1Started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for scan #1 to start")
+	}
+
+	// Direct SID_A -> SID_B swap in the same pane/term_1 with NO shell snapshot in between.
+	sB := makeLive(sidB)
+	at.track(&sB)
+	close(releaseScan1)
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if procs := at.snapshotProcs(); len(procs) > 0 && procs["w5Q:p1"].pid == 10001 {
+			t.Fatalf("direct swap leaked stale PID 10001 into SID_B: %+v", procs)
+		}
+		at.mu.Lock()
+		m := at.models["w5Q:p1"]
+		at.mu.Unlock()
+		if m == "stale-model-A" {
+			t.Fatalf("direct swap leaked stale model into SID_B: %q", m)
+		}
+		if title := at.titleOf("w5Q:p1"); title == "Stale Title A" {
+			t.Fatalf("direct swap leaked stale title into SID_B: %q", title)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	select {
+	case <-scan2Done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for scan #2 for SID_B")
+	}
+	var gotProc herdrPaneProcInfo
+	var gotModel, gotTitle string
+	deadline2 := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline2) {
+		procs := at.snapshotProcs()
+		at.mu.Lock()
+		gotModel = at.models["w5Q:p1"]
+		at.mu.Unlock()
+		gotTitle = at.titleOf("w5Q:p1")
+		if p, ok := procs["w5Q:p1"]; ok && p.pid == 20002 && gotModel == "fresh-model-B" && gotTitle == "Fresh Title B" {
+			gotProc = p
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if gotProc.pid != 20002 || gotProc.start != 60002 || gotProc.sid != sidB || gotModel != "fresh-model-B" || gotTitle != "Fresh Title B" {
+		t.Fatalf("direct swap scan #2 state = (proc=%+v, model=%q, title=%q)", gotProc, gotModel, gotTitle)
+	}
+
+	// Part 2: In decorateExitsWithServer, a cached SID_A proc entry MUST NOT be
+	// attributed to a newly observed SID_B on the same pane/term_1.
+	h := newHarness(t, func(c *config.Config) { c.ExitedAgents = true })
+	me := h.admin()
+	uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
+	hid := mustCreateTestHost(t, me, "agy-swap-host", "10.20.99.3")
+	sessID := "herdr-agy-direct-swap"
+	h.srv.herdrSocks.setExitScope(sessID, uid, hid, "srv-direct-swap", "default")
+
+	atCached := newAgyTitler(nil, nil, nil)
+	atCached.mu.Lock()
+	atCached.procs["w5Q:p1"] = herdrPaneProcInfo{pid: 10001, start: 50001, termID: "term_1", sid: sidA}
+	atCached.mu.Unlock()
+	h.srv.herdrSocks.setAgyTitles(sessID, atCached)
+
+	sBOnly := makeLive(sidB)
+	h.srv.herdrSocks.decorateExitsWithServer(h.srv, sessID, &sBOnly)
+	h.srv.herdrSocks.mu.Lock()
+	actB := h.srv.herdrSocks.exitTrack[sessID].active["term:term_1"]
+	h.srv.herdrSocks.mu.Unlock()
+	if actB == nil || actB.procPID != 0 {
+		t.Fatalf("stale SID_A proc entry must not bind to SID_B; got act=%+v", actB)
+	}
+}
