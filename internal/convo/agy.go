@@ -522,6 +522,10 @@ func (c *Agy) userInput(r agyRow) {
 			if cs := agyExtractTag(r.Content, "CONTEXT_SUMMARY"); cs != "" {
 				c.emitContextSummary(r, cs)
 			}
+			if strings.Contains(r.Content, "<SYSTEM_MESSAGE>") {
+				c.systemMessage(r)
+			}
+			return
 		}
 		if strings.Contains(r.Content, "<SYSTEM_MESSAGE>") {
 			c.systemMessage(r)
@@ -553,9 +557,13 @@ func (c *Agy) userInput(r agyRow) {
 	}
 
 	// Rule 1: <USER_REQUEST> is present. If <CONTEXT_SUMMARY> precedes
-	// <USER_REQUEST> in the same row, emit compaction summary first.
+	// <USER_REQUEST> in the same row, emit compaction summary first and filter
+	// out historical media retained exclusively from <CONTEXT_SUMMARY>.
 	reqIdx := strings.Index(r.Content, "<USER_REQUEST>")
+	var csBlock, postSummary string
 	if csIdx := strings.Index(r.Content, "<CONTEXT_SUMMARY>"); csIdx >= 0 && csIdx < reqIdx {
+		csBlock = r.Content[csIdx:reqIdx]
+		postSummary = r.Content[reqIdx:]
 		if cs := agyExtractTag(r.Content[:reqIdx], "CONTEXT_SUMMARY"); cs != "" {
 			c.emitContextSummary(r, cs)
 		}
@@ -573,7 +581,27 @@ func (c *Agy) userInput(r agyRow) {
 	// Extract strictly from <USER_REQUEST>...</USER_REQUEST> without stripping
 	// any literal XML tags the user quoted inside their message.
 	text := agyExtractUserRequest(r.Content)
-	parts := agyUserMediaParts(r.StepIndex, r.Media, text)
+	mediaForTurn := r.Media
+	if csBlock != "" && len(r.Media) > 0 {
+		filtered := make([]agyMedia, 0, len(r.Media))
+		for _, m := range r.Media {
+			uri := strings.TrimSpace(m.URI)
+			rawPath := strings.TrimPrefix(uri, "file://")
+			cleanPath := agyMediaPath(uri)
+			inSummary := (uri != "" && strings.Contains(csBlock, uri)) ||
+				(rawPath != "" && strings.Contains(csBlock, rawPath)) ||
+				(cleanPath != "" && strings.Contains(csBlock, cleanPath))
+			inPost := (uri != "" && strings.Contains(postSummary, uri)) ||
+				(rawPath != "" && strings.Contains(postSummary, rawPath)) ||
+				(cleanPath != "" && strings.Contains(postSummary, cleanPath))
+			if inSummary && !inPost {
+				continue
+			}
+			filtered = append(filtered, m)
+		}
+		mediaForTurn = filtered
+	}
+	parts := agyUserMediaParts(r.StepIndex, mediaForTurn, text)
 	if text != "" && c.title == "" {
 		if cleaned := CleanPromptTitle("<USER_REQUEST>\n" + text + "\n</USER_REQUEST>"); cleaned != "" {
 			c.title = clip(clean(cleaned), maxTitle)

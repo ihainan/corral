@@ -338,18 +338,22 @@ function matchesUnprotectedAgyTraySubmission(
   const { agyTrayPics, normalPics: normalStructured } = splitAgyTrayPics(structuredPics)
   if (agyTrayPics.length === 0) return false
   const w = wordsOf(sent)
-  if (!w) return false
   const loggedWords = wordsOf(sub.text)
-  let allowTruncated = false
-  if (loggedWords !== w) {
-    const isTruncated = sub.truncated === true || utf8ByteLength(sub.text) >= BACKEND_TRUNCATE_MIN_BYTES
-    if (!isTruncated || !loggedWords || !w.startsWith(loggedWords)) return false
-    allowTruncated = true
-  }
-  if (requireLineMatch && !lineWordsMatch(sub.text, sent, sub.truncated)) return false
   const sentPics = picturesIn(sent)
   const loggedTokens = sub.text.match(IMAGE_TOKEN)?.length ?? 0
   const inlinePics = effectiveInlinePics(sub)
+  let allowTruncated = false
+  if (!w) {
+    if (sentPics.length === 0 || loggedWords !== '') return false
+    if (sub.truncated === true || utf8ByteLength(sub.text) >= BACKEND_TRUNCATE_MIN_BYTES) return false
+  } else {
+    if (loggedWords !== w) {
+      const isTruncated = sub.truncated === true || utf8ByteLength(sub.text) >= BACKEND_TRUNCATE_MIN_BYTES
+      if (!isTruncated || !loggedWords || !w.startsWith(loggedWords)) return false
+      allowTruncated = true
+    }
+    if (requireLineMatch && !lineWordsMatch(sub.text, sent, sub.truncated)) return false
+  }
   if (!isOrderedSubsequence(inlinePics, sentPics)) return false
   if (!isOrderedSubsequence(normalStructured, sentPics)) return false
   const concreteLogged = mergeConcreteAgyPics(inlinePics, normalStructured)
@@ -359,6 +363,7 @@ function matchesUnprotectedAgyTraySubmission(
     if (idx < 0) return false
     remaining.splice(idx, 1)
   }
+  if (!w) return remaining.length > 0 && remaining.length === loggedTokens + agyTrayPics.length
   if (allowTruncated) return true
   return remaining.length <= loggedTokens + agyTrayPics.length
 }
@@ -1516,6 +1521,64 @@ export function pairSent<P extends Waiting>(
         idx: merged.idxs[0],
         match: { p: merged.group[0], s: x, strength: 'strong', mergedGroup: merged.group },
       })
+    } else if (
+      mergedRes.status === 'none' &&
+      x.seq !== undefined &&
+      !x.truncated &&
+      utf8ByteLength(x.text) < BACKEND_TRUNCATE_MIN_BYTES &&
+      wordsOf(x.text) === '' &&
+      x.structuredImagePaths &&
+      x.structuredImagePaths.length > 0
+    ) {
+      const { agyTrayPics, normalPics: normalStructured } = splitAgyTrayPics(x.structuredImagePaths)
+      if (agyTrayPics.length >= 2) {
+        const inlinePics = effectiveInlinePics(x)
+        const concreteLogged = mergeConcreteAgyPics(inlinePics, normalStructured)
+        const targetUnmatched = (x.text.match(IMAGE_TOKEN)?.length ?? 0) + agyTrayPics.length
+        let firstIdx = -1
+        for (let i = 0; i < nWaiting; i++) {
+          if (claimedWaitingIdx.has(i)) continue
+          if (waiting[i].state === 'stuck' || waiting[i].unqueued) continue
+          if (!camesAfter(x, waiting[i])) break
+          if (isAgyTrayProtected(waiting[i]) || wIsCmd[i] || wWords[i] !== '' || wPics[i].length === 0) break
+          firstIdx = i
+          break
+        }
+        if (firstIdx >= 0) {
+          const groupIdxs: number[] = []
+          const groupPics: string[] = []
+          const limit = Math.min(nWaiting, firstIdx + MERGED_GROUP_MAX)
+          let matchedGroupIdxs: number[] | null = null
+          for (let i = firstIdx; i < limit; i++) {
+            if (claimedWaitingIdx.has(i)) break
+            if (isAgyTrayProtected(waiting[i]) || wIsCmd[i] || wWords[i] !== '' || wPics[i].length === 0) break
+            if (!camesAfter(x, waiting[i])) break
+            groupIdxs.push(i)
+            for (const p of wPics[i]) groupPics.push(p)
+            if (groupIdxs.length < 2) continue
+            if (groupPics.length - concreteLogged.length > targetUnmatched) break
+            if (
+              groupPics.length - concreteLogged.length === targetUnmatched &&
+              isOrderedSubsequence(inlinePics, groupPics) &&
+              isOrderedSubsequence(normalStructured, groupPics) &&
+              isOrderedSubsequence(concreteLogged, groupPics) &&
+              !allMembersHaveDedicatedOneToOne(groupIdxs, x.key)
+            ) {
+              matchedGroupIdxs = [...groupIdxs]
+              break
+            }
+          }
+          if (matchedGroupIdxs) {
+            for (const mIdx of matchedGroupIdxs) claimedWaitingIdx.add(mIdx)
+            takenSubs.add(x.key)
+            const group = matchedGroupIdxs.map((i) => waiting[i])
+            outWithIdx.push({
+              idx: matchedGroupIdxs[0],
+              match: { p: group[0], s: x, strength: 'strong', mergedGroup: group },
+            })
+          }
+        }
+      }
     }
   }
 

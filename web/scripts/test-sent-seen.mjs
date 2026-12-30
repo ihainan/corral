@@ -450,6 +450,205 @@ assert.equal(squeezed('!  echo   hi '), '! echo hi')
     0,
     'state=stuck item must NOT match via AGY tray wildcard',
   )
+
+  // Pure image-only AGY reconciliation (no caption text):
+  const subPureImg1Empty = {
+    key: 38,
+    seq: 38,
+    ts: laterTs,
+    text: '',
+    imagePaths: [agyTray0],
+    inlineImagePaths: [],
+    structuredImagePaths: [agyTray0],
+  }
+  const subPureImg1TrayText = {
+    key: 39,
+    seq: 39,
+    ts: laterTs,
+    text: agyTray0,
+    imagePaths: [agyTray0],
+    structuredImagePaths: [agyTray0],
+  }
+  const subPureImg2 = {
+    key: 40,
+    seq: 40,
+    ts: laterTs,
+    text: '',
+    imagePaths: [agyTray0, agyTray1],
+    inlineImagePaths: [],
+    structuredImagePaths: [agyTray0, agyTray1],
+  }
+
+  // 1. Single pure-image send reconciles against AGY pure-image turn (text: "" or text: agyTray0)
+  const pPure1a = pairSent([{ id: 320, text: up1, at: now, after: 30 }], [subPureImg1Empty], new Set())
+  assert.equal(pPure1a.length, 1, 'single pure-image send must reconcile against AGY text="" tray turn')
+  assert.equal(pPure1a[0].p.id, 320)
+
+  const pPure1b = pairSent([{ id: 321, text: up1, at: now, after: 30 }], [subPureImg1TrayText], new Set())
+  assert.equal(pPure1b.length, 1, 'single pure-image send must reconcile against AGY text=agyTray0 tray turn')
+  assert.equal(pPure1b[0].p.id, 321)
+
+  // 2. Single 2-image send reconciles against 2-tray-image turn and does NOT reconcile against 1-tray-image turn
+  const pPure2ok = pairSent([{ id: 322, text: `${up1} ${up2}`, at: now, after: 30 }], [subPureImg2], new Set())
+  assert.equal(pPure2ok.length, 1, '2-image pure send must reconcile against 2-tray AGY turn')
+  assert.equal(pPure2ok[0].p.id, 322)
+  assert.equal(
+    pairSent([{ id: 323, text: `${up1} ${up2}`, at: now, after: 30 }], [subPureImg1Empty], new Set()).length,
+    0,
+    '2-image pure send must NOT reconcile against 1-tray AGY turn',
+  )
+
+  // 3. Two separate queued pure-image sends merged by AGY into ONE pure-image turn reconcile BOTH
+  const pMergedPure = pairSent(
+    [
+      { id: 324, text: up1, at: now, after: 30 },
+      { id: 325, text: up2, at: now + 300, after: 30 },
+    ],
+    [subPureImg2],
+    new Set(),
+  )
+  assert.equal(pMergedPure.length, 1)
+  assert.deepEqual(
+    (pMergedPure[0].mergedGroup ?? [pMergedPure[0].p]).map((x) => x.id),
+    [324, 325],
+    'two separate queued pure-image sends must reconcile together against merged 2-tray AGY turn',
+  )
+
+  // 4. Two separate pure-image sends against ONLY ONE 1-image AGY turn reconcile ONLY the first and leave second pending
+  const pOnlyFirst = pairSent(
+    [
+      { id: 326, text: up1, at: now, after: 30 },
+      { id: 327, text: up2, at: now + 300, after: 30 },
+    ],
+    [subPureImg1Empty],
+    new Set(),
+  )
+  assert.equal(pOnlyFirst.length, 1)
+  assert.deepEqual(
+    (pOnlyFirst[0].mergedGroup ?? [pOnlyFirst[0].p]).map((x) => x.id),
+    [326],
+    '1-tray AGY turn must reconcile only the first pure-image send and leave the second pending',
+  )
+
+  // 5. Protected (was, unknownResult, sending) and state='stuck' pure-image sends NEVER reconcile or merge via AGY tray count
+  assert.equal(
+    pairSent([{ id: 328, text: up1, at: now, after: 30, was: 'draft' }], [subPureImg1Empty], new Set()).length,
+    0,
+    'protected was pure-image send must NOT reconcile via AGY tray count',
+  )
+  assert.equal(
+    pairSent([{ id: 329, text: up1, at: now, after: 30, unknownResult: true }], [subPureImg1Empty], new Set()).length,
+    0,
+    'protected unknownResult pure-image send must NOT reconcile via AGY tray count',
+  )
+  assert.equal(
+    pairSent([{ id: 330, text: up1, at: now, after: 30, state: 'sending' }], [subPureImg1Empty], new Set()).length,
+    0,
+    'protected sending pure-image send must NOT reconcile via AGY tray count',
+  )
+  assert.equal(
+    pairSent([{ id: 331, text: up1, at: now, after: 30, state: 'stuck' }], [subPureImg1Empty], new Set()).length,
+    0,
+    'state=stuck pure-image send must NOT reconcile via AGY tray count',
+  )
+  assert.equal(
+    pairSent(
+      [
+        { id: 332, text: up1, at: now, after: 30 },
+        { id: 333, text: up2, at: now + 300, after: 30, state: 'stuck' },
+      ],
+      [subPureImg2],
+      new Set(),
+    ).length,
+    0,
+    'merged pure-image group must NOT include state=stuck waiting item',
+  )
+  assert.equal(
+    pairSent(
+      [
+        { id: 334, text: up1, at: now, after: 30, was: 'draft' },
+        { id: 335, text: up2, at: now + 300, after: 30 },
+      ],
+      [subPureImg2],
+      new Set(),
+    ).length,
+    0,
+    'merged pure-image group must NOT include protected was waiting item',
+  )
+
+  // Non-AGY pure-image turn without .user_uploaded/uploaded_media_* still returns 0 matches
+  const nonAgyPure = {
+    key: 41,
+    seq: 41,
+    ts: laterTs,
+    text: '',
+    imagePaths: ['/other/unrelated.png'],
+    inlineImagePaths: [],
+    structuredImagePaths: ['/other/unrelated.png'],
+  }
+  assert.equal(
+    pairSent([{ id: 336, text: up1, at: now, after: 30 }], [nonAgyPure], new Set()).length,
+    0,
+    'non-AGY unrelated pure-image path must NOT reconcile',
+  )
+
+  // Two separate individual 1-image logged turns must NOT be merged into a 2-image turn if dedicated 1:1 turns exist
+  const subPureImg1b = {
+    key: 42,
+    seq: 42,
+    ts: laterTs,
+    text: '',
+    imagePaths: [agyTray1],
+    inlineImagePaths: [],
+    structuredImagePaths: [agyTray1],
+  }
+  const pSeparate = pairSent(
+    [
+      { id: 337, text: up1, at: now, after: 30 },
+      { id: 338, text: up2, at: now + 300, after: 30 },
+    ],
+    [subPureImg2, subPureImg1Empty, subPureImg1b],
+    new Set(),
+  )
+  assert.equal(pSeparate.length, 2, 'separate dedicated 1-image AGY turns prevent premature 2-image merge')
+  assert.deepEqual(
+    pSeparate.map((m) => [m.p.id, m.s.key]),
+    [
+      [337, 38],
+      [338, 42],
+    ],
+  )
+
+  // Safety hardening: do NOT skip past an unclaimed unknownResult/was/sending item or unclaimed
+  // earlier text item in FIFO queue, while still skipping state='stuck' / unqueued items sitting unsubmitted.
+  assert.equal(
+    pairSent(
+      [
+        { id: 339, text: up1, at: now, after: 30, unknownResult: true },
+        { id: 340, text: up2, at: now + 100, after: 30 },
+        { id: 341, text: up3, at: now + 200, after: 30 },
+      ],
+      [subPureImg2],
+      new Set(),
+    ).length,
+    0,
+    'must refuse ambiguous [1,2] vs [2,3] when leading pure-image item has unknownResult=true',
+  )
+  const pAfterStuck = pairSent(
+    [
+      { id: 342, text: up1, at: now, after: 30, state: 'stuck' },
+      { id: 343, text: up2, at: now + 100, after: 30 },
+      { id: 344, text: up3, at: now + 200, after: 30 },
+    ],
+    [subPureImg2],
+    new Set(),
+  )
+  assert.equal(pAfterStuck.length, 1)
+  assert.deepEqual(
+    (pAfterStuck[0].mergedGroup ?? [pAfterStuck[0].p]).map((x) => x.id),
+    [343, 344],
+    'state=stuck leading item sits unsubmitted in composer, so [2, 3] cleanly reconciles against 2-tray AGY turn',
+  )
 }
 
 console.log('sentSeen: all tests passed')

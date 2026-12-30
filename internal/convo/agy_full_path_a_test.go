@@ -641,3 +641,101 @@ func TestAgyDBTurnStepsDisambiguation(t *testing.T) {
 		t.Fatalf("qTotal mismatch must fail closed as InstanceNotFound, got %+v", mWrongTot)
 	}
 }
+
+func TestAgyContextSummaryCompactionRetainedMediaNoLeak(t *testing.T) {
+	// Case A: USER_INPUT with <CONTEXT_SUMMARY> (no <USER_REQUEST>, no <SYSTEM_MESSAGE>)
+	// and retained historical media -> emits EventCompact + RoleSummary ONLY, never a
+	// phantom RoleUser image entry, and preserves c.pending.
+	agA := NewAgy()
+	agA.Feed([]byte(strings.Join([]string{
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-30T00:00:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 1"}}]}`,
+		`{"step_index":2,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-30T00:00:02Z","content":"<CONTEXT_SUMMARY>\nPrior summary with [Attachment: image/png (/home/u/.gemini/antigravity-cli/brain/s/.user_uploaded/uploaded_media_0.png)]\n</CONTEXT_SUMMARY>","media":[{"mime_type":"image/png","uri":"/home/u/.gemini/antigravity-cli/brain/s/.user_uploaded/uploaded_media_0.png"}]}`,
+	}, "\n") + "\n"))
+	if len(agA.pending) != 1 {
+		t.Fatalf("Case A: compaction-only USER_INPUT must not wipe c.pending, got len=%d", len(agA.pending))
+	}
+	var sawCompact, sawSummary, sawUser bool
+	for _, e := range agA.Since(0) {
+		switch e.Role {
+		case RoleNote:
+			for _, p := range e.Parts {
+				if p.Kind == KindEvent && p.Event != nil && p.Event.Kind == EventCompact {
+					sawCompact = true
+				}
+			}
+		case RoleSummary:
+			sawSummary = true
+		case RoleUser:
+			sawUser = true
+		}
+	}
+	if !sawCompact || !sawSummary {
+		t.Fatalf("Case A: expected EventCompact and RoleSummary, got compact=%v summary=%v", sawCompact, sawSummary)
+	}
+	if sawUser {
+		t.Fatalf("Case A: compaction-only USER_INPUT with retained media must NOT emit a RoleUser entry")
+	}
+
+	// Case B1: USER_INPUT with <CONTEXT_SUMMARY> preceding <USER_REQUEST> and retained
+	// historical image in media (mentioned only in <CONTEXT_SUMMARY>) -> RoleUser has
+	// text "继续吧" with ZERO retained image parts.
+	oldURI := "/home/u/.gemini/antigravity-cli/brain/s/.user_uploaded/uploaded_media_old.png"
+	newURI := "/home/u/.gemini/antigravity-cli/brain/s/.user_uploaded/uploaded_media_new.png"
+	agB1 := NewAgy()
+	rowB1, _ := json.Marshal(map[string]any{
+		"step_index": 10,
+		"type":       "USER_INPUT",
+		"status":     "DONE",
+		"created_at": "2026-12-30T00:01:00Z",
+		"content":    "<CONTEXT_SUMMARY>\nOld attachment: [Attachment: image/png (" + oldURI + ")]\n</CONTEXT_SUMMARY>\n<USER_REQUEST>\n继续吧\n</USER_REQUEST>",
+		"media": []map[string]any{
+			{"mime_type": "image/png", "uri": oldURI},
+		},
+	})
+	agB1.Feed(append(rowB1, '\n'))
+	var userEntB1 *Entry
+	for _, e := range agB1.Since(0) {
+		if e.Role == RoleUser {
+			ent := e
+			userEntB1 = &ent
+		}
+	}
+	if userEntB1 == nil {
+		t.Fatalf("Case B1: expected RoleUser entry")
+	}
+	if len(userEntB1.Parts) != 1 || userEntB1.Parts[0].Kind != KindText || userEntB1.Parts[0].Text != "继续吧" {
+		t.Fatalf("Case B1: retained historical image leaked onto RoleUser parts: %+v", userEntB1.Parts)
+	}
+
+	// Case B2: Same row ALSO has a newly uploaded image referenced in <ADDITIONAL_METADATA>
+	// after <USER_REQUEST> -> old image is filtered out, new image IS preserved.
+	agB2 := NewAgy()
+	rowB2, _ := json.Marshal(map[string]any{
+		"step_index": 11,
+		"type":       "USER_INPUT",
+		"status":     "DONE",
+		"created_at": "2026-12-30T00:02:00Z",
+		"content": "<CONTEXT_SUMMARY>\nOld attachment: [Attachment: image/png (" + oldURI + ")]\n</CONTEXT_SUMMARY>\n" +
+			"<USER_REQUEST>\n看下新图\n</USER_REQUEST>\n" +
+			"<ADDITIONAL_METADATA>\nThe user has uploaded 1 image(s): " + newURI + "\n</ADDITIONAL_METADATA>",
+		"media": []map[string]any{
+			{"mime_type": "image/png", "uri": "file://" + oldURI},
+			{"mime_type": "image/png", "uri": newURI},
+		},
+	})
+	agB2.Feed(append(rowB2, '\n'))
+	var userEntB2 *Entry
+	for _, e := range agB2.Since(0) {
+		if e.Role == RoleUser {
+			ent := e
+			userEntB2 = &ent
+		}
+	}
+	if userEntB2 == nil {
+		t.Fatalf("Case B2: expected RoleUser entry")
+	}
+	if len(userEntB2.Parts) != 2 || userEntB2.Parts[0].Kind != KindText || userEntB2.Parts[0].Text != "看下新图" ||
+		userEntB2.Parts[1].Kind != KindImage || userEntB2.Parts[1].Path != newURI {
+		t.Fatalf("Case B2: expected text + new image only, got parts: %+v", userEntB2.Parts)
+	}
+}
