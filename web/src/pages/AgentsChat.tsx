@@ -1,5 +1,6 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
 import { memo, useCallback, useContext, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, Check, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, ExternalLink, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, RotateCw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink } from 'lucide-react'
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
@@ -276,7 +277,7 @@ import { PhoneTabBar } from '../app'
 import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
 import { isCorraldUnknownResult } from '../corraldLogic'
-import { AgentTabBar, newGroupId, newTabId, OPEN_PICKER, readWorkspace, setClosedTabsCount, takePickInTabRequest, writeFront, writeWindowView, writeWorkspace, type AgentTab, type PickHow, type TabView } from './agentTabs'
+import { AgentTabBar, AgentTabStateGlyph, newGroupId, newTabId, OPEN_PICKER, readWorkspace, setClosedTabsCount, takePickInTabRequest, writeFront, writeWindowView, writeWorkspace, type AgentTab, type PickHow, type TabView } from './agentTabs'
 import {
   appendNewWindowParams,
   clearPendingWindowXferId,
@@ -320,13 +321,19 @@ import {
   pinTabInWorkspace,
   reconcileMigratedUrlPick,
   reconcileMigratedUrlTarget,
+  renameTabInWorkspace,
+  resolveDisambiguatedTabLabels,
   resolveSplitEdgeZone,
   setSplitDirectionInWorkspace,
   setSplitRatioInWorkspace,
+  setTabColorInWorkspace,
   shouldFocusGroupOnEvent,
   splitAgentTab,
   swapGroupsInWorkspace,
+  toggleTruePinInWorkspace,
   unpinTabInWorkspace,
+  updateMruTabOrder,
+  type AgentTabColor,
   type AgentTabGroup,
   type AgentWorkspaceState,
   type SplitDirection,
@@ -1355,6 +1362,18 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const res = unpinTabInWorkspace(workspaceRef.current, id)
     if (res.changed) putWorkspace(res.state)
   }
+  const toggleTruePinTab = (id: string) => {
+    const res = toggleTruePinInWorkspace(workspaceRef.current, id)
+    if (res.changed) putWorkspace(res.state)
+  }
+  const renameTab = (id: string, customTitle: string | null) => {
+    const res = renameTabInWorkspace(workspaceRef.current, id, customTitle)
+    if (res.changed) putWorkspace(res.state)
+  }
+  const setTabColor = (id: string, color: AgentTabColor | null) => {
+    const res = setTabColorInWorkspace(workspaceRef.current, id, color)
+    if (res.changed) putWorkspace(res.state)
+  }
   const pinTabByKey = (key: string) => {
     const res = pinTabByKeyInWorkspace(workspaceRef.current, key)
     if (res.changed) putWorkspace(res.state)
@@ -1991,6 +2010,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       reopenClosedTab()
       return
     }
+    if (a.type === 'recent-tabs') {
+      openRecentSwitcherRef.current('palette')
+      return
+    }
     if (a.type === 'move-tab-to-new-window') {
       const targetTab = (a.tabId ? findTabInWorkspace(ws, a.tabId)?.tab : null) ?? getFocusedTab(ws)
       if (targetTab && !isDraftTabKey(targetTab.key)) moveTabToNewWindow(targetTab)
@@ -2004,7 +2027,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (!targetId) return
     if (a.type === 'close-tab') closeTabs(new Set([targetId]))
     else if (a.type === 'close-other-tabs') {
-      const others = new Set(flattenWorkspaceTabs(ws).filter((x) => x.id !== targetId).map((x) => x.id))
+      const others = new Set(flattenWorkspaceTabs(ws).filter((x) => x.id !== targetId && !x.pinned).map((x) => x.id))
       if (others.size) closeTabs(others)
     } else if (a.type === 'pin-tab') pinTab(targetId)
     else if (a.type === 'unpin-tab') unpinTab(targetId)
@@ -3452,9 +3475,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   const buildTabView = (x: AgentTab): TabView => {
     if (isDraftTabKey(x.key)) {
+      const draftTitle = t('newAgent.draftTabTitle')
       return {
         tab: x,
-        title: t('newAgent.draftTabTitle'),
+        baseTitle: draftTitle,
+        title: draftTitle,
         program: undefined,
         status: '',
         mark: '',
@@ -3467,6 +3492,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const arrivingForTab = !e ? [...arriving.values()].find((a) => a.key === x.key) : undefined
     const isArrivingTab = !!arrivingForTab
     let title = x.title ?? ''
+    let topic: string | undefined
     if (e && r) {
       const kept = e.row?.a.exited || e.s.standalone_exited ? undefined : keptConvoState(e.s.id, e.pane)
       const overlay = resolveHerdrKeptOverlay({
@@ -3485,6 +3511,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         paneName(r.a, hostShort) ||
         readPersistedAgentTitle(r.a.session) ||
         ''
+      topic = named || undefined
       title =
         e.s.persistence === 'tmux'
           ? tmuxRowTitle({
@@ -3603,9 +3630,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const tabReconnecting = !e && isTabReconnecting(x)
     const tabInst = instFromKey(x.key, exitedAgentsOn)
     const exitedInstGone = !!tabInst && isExitedAgentsSettled()
+    const autoTitle = title || t('nav.agents')
+    const branch = r?.a.worktree?.branch || (r?.a as { git_branch?: string } | undefined)?.git_branch || undefined
     return {
       tab: x,
-      title: title || t('nav.agents'),
+      baseTitle: autoTitle,
+      title: x.customTitle || autoTitle,
+      topic,
+      hostName: e?.s.host_name,
+      cwd: r?.a.cwd,
+      branch,
       program: r?.a.agent ?? (arrivingForTab ? arrivingForTab.kind : undefined) ?? x.program,
       status,
       mark: tabReconnecting ? resolveAgentDisplayStatus({ status: 'unknown', reconnecting: true }).mark : tabDisplay.mark,
@@ -3618,25 +3652,148 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   for (const x of tabs) tabViewById.set(x.id, buildTabView(x))
   // (Its name and program kept with it: what it says once its agent is gone.)
   const viewsKey = [...tabViewById.values()]
-    .map((v) => (entries.some((e) => e.key === v.tab.key) ? `${v.tab.id}\t${v.title}\t${v.program ?? ''}` : ''))
+    .map((v) => {
+      const autoTitle = v.baseTitle ?? v.title
+      return entries.some((e) => e.key === v.tab.key) ? `${v.tab.id}\t${autoTitle}\t${v.program ?? ''}` : ''
+    })
     .join('\n')
   useEffect(() => {
     const res = mapWorkspaceTabs(workspaceRef.current, (x) => {
       const v = tabViewById.get(x.id)
-      return v && entries.some((e) => e.key === x.key) && (v.title !== x.title || v.program !== x.program)
-        ? { ...x, title: v.title, program: v.program }
+      const autoTitle = v?.baseTitle ?? v?.title
+      return v && autoTitle && entries.some((e) => e.key === x.key) && (autoTitle !== x.title || v.program !== x.program)
+        ? { ...x, title: autoTitle, program: v.program }
         : x
     })
     if (res.changed) putWorkspace(res.state)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewsKey])
+
+  // MRU recent-tabs switcher (Alt+Q everywhere, Ctrl+Tab in standalone PWA, Command Palette).
+  const mruOrderRef = useRef<string[]>([])
+  const allTabIdKey = tabs.map((x) => x.id).join(',')
+  useEffect(() => {
+    mruOrderRef.current = updateMruTabOrder(
+      mruOrderRef.current,
+      front,
+      new Set(tabs.map((x) => x.id)),
+    )
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [front, allTabIdKey])
+  const [recentSwitcher, setRecentSwitcher] = useState<{
+    groupId: string
+    ids: string[]
+    index: number
+    holdKey: 'Alt' | 'Control' | null
+  } | null>(null)
+  const recentSwitcherRef = useRef(recentSwitcher)
+  recentSwitcherRef.current = recentSwitcher
+  const commitRecentSwitcherRef = useRef<(overrideIdx?: number) => void>(() => {})
+  commitRecentSwitcherRef.current = (overrideIdx) => {
+    const curSw = recentSwitcherRef.current
+    if (!curSw) return
+    const idx = overrideIdx ?? curSw.index
+    const pickId = curSw.ids[idx]
+    setRecentSwitcher(null)
+    if (!pickId) return
+    const found = findTabInWorkspace(workspaceRef.current, pickId)
+    if (found) goTab(found.tab, found.group.id)
+  }
+  const openRecentSwitcherRef = useRef<(source: 'alt-q' | 'ctrl-tab' | 'palette', dir?: 1 | -1) => void>(() => {})
+  openRecentSwitcherRef.current = (source, dir = 1) => {
+    if (!activeRef.current || !bar || stack) return
+    const g = getFocusedGroup(workspaceRef.current)
+    if (g.tabs.length <= 1) return
+    const curSw = recentSwitcherRef.current
+    if (curSw && curSw.groupId === g.id && curSw.ids.length > 1) {
+      setRecentSwitcher({
+        ...curSw,
+        index: (curSw.index + dir + curSw.ids.length) % curSw.ids.length,
+      })
+      return
+    }
+    const orderedIds = updateMruTabOrder(
+      mruOrderRef.current,
+      g.front,
+      new Set(g.tabs.map((x) => x.id)),
+    )
+    if (orderedIds.length <= 1) return
+    const initialIndex = dir > 0 ? 1 : orderedIds.length - 1
+    setRecentSwitcher({
+      groupId: g.id,
+      ids: orderedIds,
+      index: initialIndex,
+      holdKey: source === 'alt-q' ? 'Alt' : source === 'ctrl-tab' ? 'Control' : null,
+    })
+  }
+  useEffect(() => {
+    if (!recentSwitcher) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      const curSw = recentSwitcherRef.current
+      if (!curSw) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setRecentSwitcher(null)
+        return
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault()
+        e.stopPropagation()
+        commitRecentSwitcherRef.current()
+        return
+      }
+      if (e.key === 'ArrowDown' || (e.key === 'Tab' && !e.shiftKey)) {
+        e.preventDefault()
+        e.stopPropagation()
+        setRecentSwitcher((prev) =>
+          prev && prev.ids.length ? { ...prev, index: (prev.index + 1) % prev.ids.length } : prev,
+        )
+        return
+      }
+      if (e.key === 'ArrowUp' || (e.key === 'Tab' && e.shiftKey)) {
+        e.preventDefault()
+        e.stopPropagation()
+        setRecentSwitcher((prev) =>
+          prev && prev.ids.length ? { ...prev, index: (prev.index - 1 + prev.ids.length) % prev.ids.length } : prev,
+        )
+        return
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyQ') {
+        e.preventDefault()
+        e.stopPropagation()
+        const d = e.shiftKey ? -1 : 1
+        setRecentSwitcher((prev) =>
+          prev && prev.ids.length ? { ...prev, index: (prev.index + d + prev.ids.length) % prev.ids.length } : prev,
+        )
+      }
+    }
+    const onKeyUp = (e: KeyboardEvent) => {
+      const curSw = recentSwitcherRef.current
+      if (!curSw || !curSw.holdKey) return
+      if (e.key === curSw.holdKey) {
+        e.preventDefault()
+        commitRecentSwitcherRef.current()
+      }
+    }
+    const onBlur = () => setRecentSwitcher(null)
+    window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('keyup', onKeyUp, true)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('keyup', onKeyUp, true)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [recentSwitcher !== null])
+
   // The tab keys, in an installed app's window (a browser keeps them for its
   // own tabs), act on the focused editor group: Ctrl+Tab / Ctrl+Shift+Tab,
   // ⌘1…⌘9, ⌘⇧[ ⌘⇧], ⌘T (Ctrl+Shift+T), Ctrl+Shift+PageUp/PageDown.
   useEffect(() => {
     if (!active || !bar || stack || !standalone) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.altKey || e.isComposing || e.keyCode === 229 || modalShown()) return
+      if (recentSwitcherRef.current || e.altKey || e.isComposing || e.keyCode === 229 || modalShown()) return
       const g = getFocusedGroup(workspaceRef.current)
       const l = g.tabs
       const at = l.findIndex((x) => x.id === g.front)
@@ -3645,7 +3802,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const bracket = e.key === '{' || (!plain && e.code === 'BracketLeft') ? -1 : e.key === '}' || (!plain && e.code === 'BracketRight') ? 1 : 0
       const step = (d: number) => () => l.length > 1 && at >= 0 && goTab(l[(at + d + l.length) % l.length], g.id)
       let act: (() => void) | null = null
-      if (e.key === 'Tab' && e.ctrlKey && !e.metaKey) act = step(e.shiftKey ? -1 : 1)
+      if (e.key === 'Tab' && e.ctrlKey && !e.metaKey) act = () => l.length > 1 && openRecentSwitcherRef.current('ctrl-tab', e.shiftKey ? -1 : 1)
       else if (e.ctrlKey && e.shiftKey && !e.metaKey && (e.key === 'PageUp' || e.key === 'PageDown')) act = () => at >= 0 && moveTab(g.id, l[at].id, at + (e.key === 'PageUp' ? -1 : 1))
       else if (isMac && e.metaKey && !e.ctrlKey) {
         const digit = /^Digit([1-9])$/.exec(e.code)
@@ -3667,10 +3824,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   })
   // Browser-safe workspace shortcuts (work in both browser tabs and standalone PWA):
   // ⌥[ / ⌥] (Alt+[ / Alt+]) step tabs in the focused group; ⌥\ (Alt+\) toggles split view;
+  // ⌥Q (Alt+Q) opens the MRU recent-tab switcher;
   // Cmd/Ctrl+Shift+T reopens the most recently closed tab (leaves Alt+T thinking toggle intact).
   const wsHotkeysRef = useRef<(e: KeyboardEvent) => void>(() => {})
   wsHotkeysRef.current = (e) => {
-    if (!activeRef.current || !bar || stack || modalShown()) return
+    if (!activeRef.current || !bar || stack || recentSwitcherRef.current || modalShown()) return
     const isShiftT = !e.altKey && e.shiftKey && (e.code === 'KeyT' || e.key.toLowerCase() === 't')
     if (isShiftT && ((isMac && e.metaKey && !e.ctrlKey) || (!isMac && e.ctrlKey && !e.metaKey))) {
       e.preventDefault()
@@ -3685,6 +3843,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       !el.classList.contains('xterm-helper-textarea') &&
       !el.closest('.composer-input') &&
       (el.isContentEditable || el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit', 'range', 'color', 'file'].includes((el as HTMLInputElement).type)))
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyQ' && !e.isComposing && e.keyCode !== 229) {
+      if (terminalHasKeys(e, prefs.keysFirst) || inNonComposerField) return
+      const g = getFocusedGroup(workspaceRef.current)
+      if (g.tabs.length <= 1) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (!e.repeat) openRecentSwitcherRef.current('alt-q', e.shiftKey ? -1 : 1)
+      return
+    }
     const dir = tabStepKey(e)
     if (dir !== 0) {
       if (terminalHasKeys(e, prefs.keysFirst) || inNonComposerField) return
@@ -6045,7 +6212,29 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const renderGroupHeader = (g: AgentTabGroup<AgentTab>, idx: number) => {
     if (!bar || isZeroHostColdStart) return null
     const isFocused = g.id === focusedGroup.id
-    const groupTabViews = g.tabs.map((x) => tabViewById.get(x.id) ?? buildTabView(x))
+    const rawGroupViews = g.tabs.map((x) => tabViewById.get(x.id) ?? buildTabView(x))
+    const resolvedLabels = resolveDisambiguatedTabLabels(
+      rawGroupViews.map((v) => ({
+        id: v.tab.id,
+        customTitle: v.tab.customTitle,
+        primary: v.baseTitle ?? v.title,
+        topic: v.topic,
+        branch: v.branch,
+        cwdDir: v.cwd ? dirName(v.cwd) : undefined,
+        hostName: v.hostName,
+        isDraft: isDraftTabKey(v.tab.key),
+      })),
+    )
+    const groupTabViews = rawGroupViews.map((v) => {
+      const res = resolvedLabels.get(v.tab.id)
+      if (!res) return v
+      return {
+        ...v,
+        title: res.primary,
+        subtitle: res.subtitle || undefined,
+        hasCollision: res.hasCollision,
+      }
+    })
     const isTabBarDropTarget =
       crossDrag?.target?.kind === 'move' &&
       crossDrag.target.targetGroupId === g.id &&
@@ -6083,6 +6272,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           front={isFocused && !!pick?.explicit && unresolved ? null : g.front}
           onGo={(tab) => goTab(tab, g.id)}
           onPin={(tab) => pinTab(tab.id)}
+          onToggleTruePin={(tab) => toggleTruePinTab(tab.id)}
+          onRename={(tab, customTitle) => renameTab(tab.id, customTitle)}
+          onSetColor={(tab, color) => setTabColor(tab.id, color)}
           onClose={(tab) => closeTabs(new Set([tab.id]))}
           onCloseMany={(list) => closeTabs(new Set(list.map((x) => x.id)))}
           onReopenClosed={reopenClosedTab}
@@ -6303,6 +6495,53 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     <div className={'term-root agents-chat ' + (scheme.dark ? 'dark' : 'light') + (active ? '' : ' inactive') + (stack ? ' is-stack is-' + screen : '') + (wbOn ? ' wb-on' : '')} inert={!active} aria-hidden={active ? undefined : true} style={chromeVars(scheme) as React.CSSProperties} ref={rootRef}>
       {corraldHintDialog}
       {reopenConnect.dialogs}
+      {recentSwitcher &&
+        createPortal(
+          <div
+            className="agent-recent-switcher-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('agentTabs.recentTitle')}
+            onPointerDown={(e) => {
+              if (e.target === e.currentTarget) setRecentSwitcher(null)
+            }}
+          >
+            <div className="agent-recent-switcher">
+              <div className="agent-recent-head">
+                <span>{t('agentTabs.recentTitle')}</span>
+              </div>
+              <div className="agent-recent-list" role="listbox" aria-label={t('agentTabs.recentTitle')}>
+                {recentSwitcher.ids.map((id, idx) => {
+                  const v = tabViewById.get(id)
+                  if (!v) return null
+                  const selected = idx === recentSwitcher.index
+                  const subText = [v.topic && v.topic !== v.title ? v.topic : '', v.hostName, v.branch].filter(Boolean).join(' · ')
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      className={'agent-recent-row' + (selected ? ' is-selected' : '')}
+                      onMouseEnter={() => setRecentSwitcher((prev) => (prev ? { ...prev, index: idx } : prev))}
+                      onClick={() => commitRecentSwitcherRef.current(idx)}
+                    >
+                      <AgentIcon program={v.program} size={15} bare />
+                      <span className="agent-recent-row-text">
+                        <span className="agent-recent-row-title">{v.title}</span>
+                        {subText && <span className="agent-recent-row-sub">{subText}</span>}
+                      </span>
+                      {v.tab.color && <span className={'agent-tab-color-dot is-' + v.tab.color} aria-hidden="true" />}
+                      {!v.ended && v.mark && <AgentTabStateGlyph mark={v.mark} />}
+                    </button>
+                  )
+                })}
+              </div>
+              <div className="agent-recent-foot">{t('agentTabs.recentHint')}</div>
+            </div>
+          </div>,
+          document.body,
+        )}
       {broadcastOpen && sessions !== null && (
         <LazyDialogSlot
           reset={BroadcastDialog.reset}

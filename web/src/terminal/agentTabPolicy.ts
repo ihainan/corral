@@ -1,5 +1,15 @@
 // Pure state transitions for agent tabs (tested directly in web/scripts).
 
+export const AGENT_TAB_COLORS = ['blue', 'emerald', 'amber', 'rose', 'violet', 'cyan'] as const
+export type AgentTabColor = (typeof AGENT_TAB_COLORS)[number]
+
+const AGENT_TAB_COLOR_SET: ReadonlySet<string> = new Set(AGENT_TAB_COLORS)
+const AGENT_TAB_CUSTOM_TITLE_MAX = 80
+
+export function isValidAgentTabColor(v: unknown): v is AgentTabColor {
+  return typeof v === 'string' && AGENT_TAB_COLOR_SET.has(v)
+}
+
 export type AgentTabLike = {
   id: string
   key: string
@@ -11,6 +21,12 @@ export type AgentTabLike = {
   program?: string
   // True for the single preview (unpinned) tab; omitted for normal/pinned tabs.
   preview?: boolean
+  // True for desktop left-locked pinned tabs (distinct from non-preview normal tabs).
+  pinned?: boolean
+  // User-renamed tab title override (trimmed, max 80 chars).
+  customTitle?: string
+  // Optional 6-color tag for visual grouping.
+  color?: AgentTabColor
 }
 
 export type OpenAgentTabTarget = {
@@ -35,29 +51,86 @@ function withoutPreview<T extends AgentTabLike>(tab: T): T {
   return next
 }
 
-// Sanitize persisted tabs so only explicit `preview: true` is kept and at most
-// one preview tab exists (if multiple exist from older/raced writes, only the
-// last one remains a preview tab and earlier ones are promoted to normal).
-export function normalizeAgentTabs<T extends AgentTabLike>(tabs: readonly T[]): T[] {
-  let lastPreview = -1
-  for (let i = 0; i < tabs.length; i++) {
-    if (tabs[i].preview === true) lastPreview = i
+function sanitizeCustomTitle(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const cleaned = raw.replace(/[\r\n\t]+/g, ' ').trim().slice(0, AGENT_TAB_CUSTOM_TITLE_MAX).trim()
+  return cleaned.length > 0 ? cleaned : undefined
+}
+
+function sanitizeAgentTabMeta<T extends AgentTabLike>(tab: T): T {
+  const isDraft = typeof tab.key === 'string' && tab.key.startsWith('draft:')
+  const keepPinned = tab.pinned === true && !isDraft
+  const nextCustomTitle = sanitizeCustomTitle(tab.customTitle)
+  const keepColor = isValidAgentTabColor(tab.color) ? tab.color : undefined
+
+  const pinnedNeedsFix = keepPinned ? tab.pinned !== true : 'pinned' in tab
+  const previewNeedsFix = keepPinned && 'preview' in tab
+  const titleNeedsFix =
+    nextCustomTitle !== undefined ? tab.customTitle !== nextCustomTitle : 'customTitle' in tab
+  const colorNeedsFix = keepColor !== undefined ? tab.color !== keepColor : 'color' in tab
+
+  if (!pinnedNeedsFix && !previewNeedsFix && !titleNeedsFix && !colorNeedsFix) {
+    return tab
   }
-  return tabs.map((tab, i) => {
+  const next = { ...tab }
+  if (keepPinned) {
+    next.pinned = true
+    delete next.preview
+  } else {
+    delete next.pinned
+  }
+  if (nextCustomTitle !== undefined) {
+    next.customTitle = nextCustomTitle
+  } else {
+    delete next.customTitle
+  }
+  if (keepColor !== undefined) {
+    next.color = keepColor
+  } else {
+    delete next.color
+  }
+  return next
+}
+
+// Sanitize persisted tabs so:
+// - `pinned: true` is kept only on non-draft tabs (stripping `preview`).
+// - `customTitle` is trimmed/sanitized (<= 80 chars) and `color` is validated.
+// - All `pinned: true` tabs sit contiguously at the left front, preserving
+//   relative order within pinned and within unpinned tabs.
+// - Only explicit `preview: true` is kept on unpinned tabs and at most one
+//   preview tab exists (keeping the last one).
+export function normalizeAgentTabs<T extends AgentTabLike>(tabs: readonly T[]): T[] {
+  const pinnedTabs: T[] = []
+  const unpinnedTabs: T[] = []
+  for (const raw of tabs) {
+    const clean = sanitizeAgentTabMeta(raw)
+    if (clean.pinned === true) {
+      pinnedTabs.push(clean)
+    } else {
+      unpinnedTabs.push(clean)
+    }
+  }
+  let lastPreview = -1
+  for (let i = 0; i < unpinnedTabs.length; i++) {
+    if (unpinnedTabs[i].preview === true) lastPreview = i
+  }
+  const cleanUnpinned = unpinnedTabs.map((tab, i) => {
     if (i === lastPreview) return tab.preview === true ? tab : { ...tab, preview: true }
-    if (tab.preview !== undefined) return withoutPreview(tab)
+    if ('preview' in tab) return withoutPreview(tab)
     return tab
   })
+  return [...pinnedTabs, ...cleanUnpinned]
 }
 
 // Open or focus a conversation in the tab bar following VSCode's preview-tab
 // semantics:
 // - If already open as a tab's primary agent (or live split pane), focus that
 //   tab; if mode === 'pinned' and that tab is preview, promote it to normal.
-// - Otherwise, in 'preview' mode, reuse the single existing preview tab in
-//   place (if any) or insert a new preview tab right after the front tab.
+// - Otherwise, in 'preview' mode, reuse the single existing unpinned preview
+//   tab in place (if any) or insert a new preview tab right after the front
+//   tab (never splitting the left-pinned cluster).
 // - In 'pinned' mode, insert a new normal (non-preview) tab right after the
-//   front tab.
+//   front tab (never splitting the left-pinned cluster).
 export function openAgentTab<T extends AgentTabLike>(
   tabs: readonly T[],
   front: string | null,
@@ -92,7 +165,7 @@ export function openAgentTab<T extends AgentTabLike>(
   }
 
   if (mode === 'preview') {
-    const previewIdx = tabs.findIndex((x) => x.preview === true)
+    const previewIdx = tabs.findIndex((x) => x.preview === true && !x.pinned)
     if (previewIdx >= 0) {
       const prev = tabs[previewIdx]
       const replaced: T = {
@@ -106,6 +179,8 @@ export function openAgentTab<T extends AgentTabLike>(
         program: undefined,
         preview: true,
       }
+      delete replaced.customTitle
+      delete replaced.color
       const next = tabs.map((x, i) => (i === previewIdx ? replaced : x))
       return { tabs: next, front: replaced.id, existing: null, changed: true }
     }
@@ -119,8 +194,9 @@ export function openAgentTab<T extends AgentTabLike>(
     ...(mode === 'preview' ? { preview: true } : {}),
   } as T
   const next = [...tabs]
+  const pinnedCount = next.filter((x) => x.pinned === true).length
   const frontIdx = front ? next.findIndex((x) => x.id === front) : -1
-  const insertAt = frontIdx >= 0 ? frontIdx + 1 : next.length
+  const insertAt = Math.max(pinnedCount, frontIdx >= 0 ? frontIdx + 1 : next.length)
   next.splice(insertAt, 0, created)
   return { tabs: next, front: created.id, existing: null, changed: true }
 }
@@ -137,17 +213,100 @@ export function pinAgentTab<T extends AgentTabLike>(
   return { tabs: next, changed: true }
 }
 
-// Turn a normal (pinned) tab back into the single preview (unpinned) tab,
+// Turn a normal (non-pinned) tab back into the single preview (unpinned) tab,
 // promoting any other preview tab so the at-most-one-preview invariant holds.
+// True left-pinned tabs (`pinned: true`) cannot be demoted to preview.
 export function unpinAgentTab<T extends AgentTabLike>(
   tabs: readonly T[],
   id: string | null,
 ): { tabs: T[]; changed: boolean } {
   if (!id) return { tabs: [...tabs], changed: false }
   const idx = tabs.findIndex((x) => x.id === id)
-  if (idx < 0 || tabs[idx].preview) return { tabs: [...tabs], changed: false }
+  if (idx < 0 || tabs[idx].preview || tabs[idx].pinned === true) return { tabs: [...tabs], changed: false }
   const next = tabs.map((x, i) => (i === idx ? { ...x, preview: true } : x.preview ? withoutPreview(x) : x))
   return { tabs: next, changed: true }
+}
+
+// Toggle a tab's true left-locked pinned state (distinct from preview/normal).
+// Draft tabs cannot be true-pinned. Pinning moves the tab to the end of the
+// pinned cluster and strips `preview`; unpinning moves it to the start of the
+// unpinned cluster right after remaining pinned tabs.
+export function toggleTruePinAgentTab<T extends AgentTabLike>(
+  tabs: readonly T[],
+  id: string | null,
+): { tabs: T[]; changed: boolean } {
+  if (!id) return { tabs: [...tabs], changed: false }
+  const idx = tabs.findIndex((x) => x.id === id)
+  if (idx < 0) return { tabs: [...tabs], changed: false }
+  const tab = tabs[idx]
+  if (tab.key.startsWith('draft:')) return { tabs: [...tabs], changed: false }
+
+  const remaining = tabs.filter((_, i) => i !== idx)
+  const remainingPinnedCount = remaining.filter((x) => x.pinned === true).length
+  let updated: T
+  if (tab.pinned === true) {
+    updated = { ...tab }
+    delete updated.pinned
+  } else {
+    updated = { ...withoutPreview(tab), pinned: true }
+  }
+  const next = [...remaining]
+  next.splice(remainingPinnedCount, 0, updated)
+  return { tabs: next, changed: true }
+}
+
+// Set or clear a tab's custom user-defined title (trimmed, max 80 chars).
+// Setting a non-empty title also promotes a preview tab to normal.
+export function setAgentTabCustomTitle<T extends AgentTabLike>(
+  tabs: readonly T[],
+  id: string | null,
+  customTitle: string | null | undefined,
+): { tabs: T[]; changed: boolean } {
+  if (!id) return { tabs: [...tabs], changed: false }
+  const idx = tabs.findIndex((x) => x.id === id)
+  if (idx < 0) return { tabs: [...tabs], changed: false }
+  const tab = tabs[idx]
+  const cleaned = sanitizeCustomTitle(customTitle)
+  if (cleaned !== undefined) {
+    if (tab.customTitle === cleaned && !tab.preview) {
+      return { tabs: [...tabs], changed: false }
+    }
+    const updated: T = { ...withoutPreview(tab), customTitle: cleaned }
+    return { tabs: tabs.map((x, i) => (i === idx ? updated : x)), changed: true }
+  }
+  if (!('customTitle' in tab)) {
+    return { tabs: [...tabs], changed: false }
+  }
+  const updated = { ...tab }
+  delete updated.customTitle
+  return { tabs: tabs.map((x, i) => (i === idx ? updated : x)), changed: true }
+}
+
+// Set or clear a tab's 6-color tag. Setting a valid color also promotes a
+// preview tab to normal.
+export function setAgentTabColor<T extends AgentTabLike>(
+  tabs: readonly T[],
+  id: string | null,
+  color: AgentTabColor | null | undefined,
+): { tabs: T[]; changed: boolean } {
+  if (!id) return { tabs: [...tabs], changed: false }
+  const idx = tabs.findIndex((x) => x.id === id)
+  if (idx < 0) return { tabs: [...tabs], changed: false }
+  const tab = tabs[idx]
+  const validColor = isValidAgentTabColor(color) ? color : undefined
+  if (validColor !== undefined) {
+    if (tab.color === validColor && !tab.preview) {
+      return { tabs: [...tabs], changed: false }
+    }
+    const updated: T = { ...withoutPreview(tab), color: validColor }
+    return { tabs: tabs.map((x, i) => (i === idx ? updated : x)), changed: true }
+  }
+  if (!('color' in tab)) {
+    return { tabs: [...tabs], changed: false }
+  }
+  const updated = { ...tab }
+  delete updated.color
+  return { tabs: tabs.map((x, i) => (i === idx ? updated : x)), changed: true }
 }
 
 // Promote any preview tab hosting `key` (as primary or split pane) to a normal tab.
@@ -166,18 +325,28 @@ export function pinAgentTabByKey<T extends AgentTabLike>(
 }
 
 // Reorder a tab in the tab bar; moving a preview tab also pins it (matches VSCode).
+// Clamps destination within the tab's partition (pinned tabs stay within the
+// left-pinned cluster; unpinned tabs stay to the right of pinned tabs).
 export function moveAgentTab<T extends AgentTabLike>(
   tabs: readonly T[],
   id: string,
   to: number,
 ): { tabs: T[]; changed: boolean } {
   const from = tabs.findIndex((x) => x.id === id)
-  if (from < 0 || to < 0 || to >= tabs.length || from === to) {
+  if (from < 0 || to < 0 || to >= tabs.length) {
+    return { tabs: [...tabs], changed: false }
+  }
+  const pinnedCount = tabs.filter((x) => x.pinned === true).length
+  const clampedTo =
+    tabs[from].pinned === true
+      ? Math.max(0, Math.min(pinnedCount - 1, to))
+      : Math.max(pinnedCount, Math.min(tabs.length - 1, to))
+  if (clampedTo === from) {
     return { tabs: [...tabs], changed: false }
   }
   const next = [...tabs]
   const [moved] = next.splice(from, 1)
-  next.splice(to, 0, withoutPreview(moved))
+  next.splice(clampedTo, 0, withoutPreview(moved))
   return { tabs: next, changed: true }
 }
 
@@ -809,10 +978,13 @@ export function moveTabInWorkspace<T extends AgentTabLike>(
   const nextSourceFront = pickAdjacentTabId(sourceGroup.tabs, removedIds, sourceGroup.front)
 
   const destTabs = [...destGroup.tabs]
+  const destPinnedCount = destTabs.filter((x) => x.pinned === true).length
+  const minIdx = movedTab.pinned === true ? 0 : destPinnedCount
+  const maxIdx = movedTab.pinned === true ? destPinnedCount : destTabs.length
   const clampedIdx =
     targetIndex === undefined
-      ? destTabs.length
-      : Math.max(0, Math.min(destTabs.length, targetIndex))
+      ? maxIdx
+      : Math.max(minIdx, Math.min(maxIdx, targetIndex))
   destTabs.splice(clampedIdx, 0, movedTab)
 
   const updatedDest: AgentTabGroup<T> = {
@@ -978,6 +1150,53 @@ export function unpinTabInWorkspace<T extends AgentTabLike>(
   let changed = false
   const nextGroups = state.groups.map((g) => {
     const res = unpinAgentTab(g.tabs, tabId)
+    if (!res.changed) return g
+    changed = true
+    return { ...g, tabs: res.tabs }
+  })
+  return changed ? { state: { ...state, groups: nextGroups }, changed: true } : { state, changed: false }
+}
+
+export function toggleTruePinInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  tabId: string,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  if (!tabId) return { state, changed: false }
+  let changed = false
+  const nextGroups = state.groups.map((g) => {
+    const res = toggleTruePinAgentTab(g.tabs, tabId)
+    if (!res.changed) return g
+    changed = true
+    return { ...g, tabs: res.tabs }
+  })
+  return changed ? { state: { ...state, groups: nextGroups }, changed: true } : { state, changed: false }
+}
+
+export function renameTabInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  tabId: string,
+  customTitle: string | null | undefined,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  if (!tabId) return { state, changed: false }
+  let changed = false
+  const nextGroups = state.groups.map((g) => {
+    const res = setAgentTabCustomTitle(g.tabs, tabId, customTitle)
+    if (!res.changed) return g
+    changed = true
+    return { ...g, tabs: res.tabs }
+  })
+  return changed ? { state: { ...state, groups: nextGroups }, changed: true } : { state, changed: false }
+}
+
+export function setTabColorInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  tabId: string,
+  color: AgentTabColor | null | undefined,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  if (!tabId) return { state, changed: false }
+  let changed = false
+  const nextGroups = state.groups.map((g) => {
+    const res = setAgentTabColor(g.tabs, tabId, color)
     if (!res.changed) return g
     changed = true
     return { ...g, tabs: res.tabs }
@@ -1643,4 +1862,242 @@ export function deserializeWorkspace<T extends AgentTabLike>(
     ratioCol,
   })
   return { state, migrated: true }
+}
+
+// ============================================================================
+// Batch Close Selector, Smart Tab Disambiguation & MRU Order Helpers
+// ============================================================================
+
+export type BatchCloseTabMode = 'others' | 'right' | 'left' | 'idle' | 'ended'
+
+export type ClosableTabDescriptor = {
+  id: string
+  key: string
+  pinned?: boolean
+  ended?: boolean
+  mark?: string
+  status?: string
+}
+
+// Select tab IDs eligible for batch closing under `mode`.
+// True left-pinned tabs (`pinned: true`) are NEVER returned under any mode.
+export function selectBatchClosableTabIds(
+  tabs: readonly ClosableTabDescriptor[],
+  mode: BatchCloseTabMode,
+  anchorId?: string | null,
+): string[] {
+  if (mode === 'others') {
+    if (!anchorId) return []
+    return tabs.filter((x) => !x.pinned && x.id !== anchorId).map((x) => x.id)
+  }
+  if (mode === 'right') {
+    if (!anchorId) return []
+    const at = tabs.findIndex((x) => x.id === anchorId)
+    if (at < 0) return []
+    return tabs
+      .slice(at + 1)
+      .filter((x) => !x.pinned)
+      .map((x) => x.id)
+  }
+  if (mode === 'left') {
+    if (!anchorId) return []
+    const at = tabs.findIndex((x) => x.id === anchorId)
+    if (at <= 0) return []
+    return tabs
+      .slice(0, at)
+      .filter((x) => !x.pinned)
+      .map((x) => x.id)
+  }
+  if (mode === 'ended') {
+    return tabs
+      .filter((x) => !x.pinned && !x.key.startsWith('draft:') && Boolean(x.ended))
+      .map((x) => x.id)
+  }
+  // 'idle'
+  return tabs
+    .filter(
+      (x) =>
+        !x.pinned &&
+        !x.ended &&
+        !x.key.startsWith('draft:') &&
+        (!x.mark || x.mark === '') &&
+        (x.status === 'idle' || x.status === 'done'),
+    )
+    .map((x) => x.id)
+}
+
+export type TabLabelCandidate = {
+  id: string
+  customTitle?: string
+  primary: string
+  topic?: string
+  branch?: string
+  cwdDir?: string
+  hostName?: string
+  isDraft?: boolean
+}
+
+export type ResolvedTabLabel = {
+  primary: string
+  subtitle: string
+  hasCollision: boolean
+}
+
+function cleanLabelSegment(raw?: string): string {
+  if (typeof raw !== 'string') return ''
+  return raw.replace(/[\r\n\t]+/g, ' ').trim()
+}
+
+type DisambigField = 'topic' | 'branch' | 'cwdDir' | 'hostName'
+const DISAMBIG_FIELDS: readonly DisambigField[] = ['topic', 'branch', 'cwdDir', 'hostName']
+
+// Resolve each tab's primary label + optional subtitle and disambiguate
+// duplicate non-draft primary titles by topic/branch/cwdDir/hostName, falling
+// back to 1-based `#1`/`#2` numbering when identical (primary, subtitle) pairs
+// remain.
+export function resolveDisambiguatedTabLabels(
+  items: readonly TabLabelCandidate[],
+): Map<string, ResolvedTabLabel> {
+  type Entry = {
+    item: TabLabelCandidate
+    primary: string
+    subtitle: string
+    hasCollision: boolean
+    isDraft: boolean
+  }
+
+  const entries: Entry[] = items.map((item) => {
+    const cleanPrimary = cleanLabelSegment(item.primary)
+    if (item.isDraft) {
+      return { item, primary: cleanPrimary, subtitle: '', hasCollision: false, isDraft: true }
+    }
+    const cleanCustom = cleanLabelSegment(item.customTitle)
+    if (cleanCustom) {
+      return { item, primary: cleanCustom, subtitle: '', hasCollision: false, isDraft: false }
+    }
+    const cleanTopic = cleanLabelSegment(item.topic)
+    const subtitle = cleanTopic && cleanTopic !== cleanPrimary ? cleanTopic : ''
+    return { item, primary: cleanPrimary, subtitle, hasCollision: false, isDraft: false }
+  })
+
+  const groups = new Map<string, Entry[]>()
+  for (const entry of entries) {
+    if (entry.isDraft) continue
+    const key = entry.primary.toLowerCase()
+    const list = groups.get(key)
+    if (list) {
+      list.push(entry)
+    } else {
+      groups.set(key, [entry])
+    }
+  }
+
+  const fieldValue = (entry: Entry, field: DisambigField): string => {
+    const v = cleanLabelSegment(entry.item[field])
+    return v && v !== entry.primary ? v : ''
+  }
+
+  for (const group of groups.values()) {
+    if (group.length < 2) continue
+    for (const entry of group) entry.hasCollision = true
+
+    // Determine which candidate fields actually vary across the colliding group.
+    const varyingFields = new Set<DisambigField>()
+    for (const field of DISAMBIG_FIELDS) {
+      const distinct = new Set<string>()
+      for (const entry of group) {
+        distinct.add(fieldValue(entry, field).toLowerCase())
+      }
+      if (distinct.size >= 2) varyingFields.add(field)
+    }
+
+    for (const entry of group) {
+      if (entry.subtitle !== '') continue
+      let picked = ''
+      for (const field of DISAMBIG_FIELDS) {
+        if (!varyingFields.has(field)) continue
+        const val = fieldValue(entry, field)
+        if (val) {
+          picked = val
+          break
+        }
+      }
+      if (!picked) {
+        // Secondary check: if other entries already have non-empty subtitles
+        // (e.g. from topic), pick a non-empty candidate that differs from them.
+        const existingOtherSubs = new Set(
+          group.filter((o) => o !== entry && o.subtitle !== '').map((o) => o.subtitle.toLowerCase()),
+        )
+        if (existingOtherSubs.size > 0) {
+          for (const field of DISAMBIG_FIELDS) {
+            const val = fieldValue(entry, field)
+            if (val && !existingOtherSubs.has(val.toLowerCase())) {
+              picked = val
+              break
+            }
+          }
+        }
+      }
+      if (picked) entry.subtitle = picked
+    }
+
+    // Final disambiguation pass: append #1, #2, ... for any remaining
+    // identical (primary, subtitle) pairs in tab order.
+    const bySub = new Map<string, Entry[]>()
+    for (const entry of group) {
+      const subKey = entry.subtitle.toLowerCase()
+      const list = bySub.get(subKey)
+      if (list) {
+        list.push(entry)
+      } else {
+        bySub.set(subKey, [entry])
+      }
+    }
+    for (const dupes of bySub.values()) {
+      if (dupes.length < 2) continue
+      for (let i = 0; i < dupes.length; i++) {
+        const suffix = `#${i + 1}`
+        dupes[i].subtitle = dupes[i].subtitle ? `${dupes[i].subtitle} · ${suffix}` : suffix
+      }
+    }
+  }
+
+  const out = new Map<string, ResolvedTabLabel>()
+  for (const entry of entries) {
+    out.set(entry.item.id, {
+      primary: entry.primary,
+      subtitle: entry.subtitle,
+      hasCollision: entry.hasCollision,
+    })
+  }
+  return out
+}
+
+// Update MRU tab order: place `activeId` (if valid) at index 0, preserve
+// existing order of remaining valid IDs without duplicates, and append any
+// remaining valid IDs not yet present.
+export function updateMruTabOrder(
+  order: readonly string[],
+  activeId: string | null | undefined,
+  validIds: ReadonlySet<string>,
+): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  if (activeId && validIds.has(activeId)) {
+    out.push(activeId)
+    seen.add(activeId)
+  }
+  for (const id of order) {
+    if (id && validIds.has(id) && !seen.has(id)) {
+      out.push(id)
+      seen.add(id)
+    }
+  }
+  for (const id of validIds) {
+    if (id && !seen.has(id)) {
+      out.push(id)
+      seen.add(id)
+    }
+  }
+  return out
 }

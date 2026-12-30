@@ -1058,6 +1058,19 @@ function Palette({
         run: () => openInNewTab(location.origin + '/agents?new_win=1'),
       })
 
+      if (isAgentsPage && wide700) {
+        pushCmd({
+          key: 'c recent-tabs',
+          icon: <History size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.recentTabs'),
+          sub: catTab,
+          shortcut: mac ? '⌥Q' : 'Alt+Q',
+          keywords: 'recent tabs switch mru history 最近 标签 切换',
+          contextBoost: 1,
+          run: () => dispatchPaletteAction({ type: 'recent-tabs' }),
+        })
+      }
+
       if (isAgentsPage && wide700 && getClosedTabsCount() > 0) {
         pushCmd({
           key: 'c reopen-closed-tab',

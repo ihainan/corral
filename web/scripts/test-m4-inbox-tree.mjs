@@ -1728,4 +1728,31 @@ function dPathMatch(node, dirPath) {
   return node.kind === 'dir' && node.dirPath === dirPath
 }
 
+// ============================================================================
+// Sidebar session icon de-greying class modifiers (has-bg-running / is-dead)
+// ============================================================================
+{
+  const treeCompSrc = readSrc('../src/terminal/HostProjectTree.tsx')
+  assert.match(
+    treeCompSrc,
+    /const\s+hasBgRunning\s*=\s*node\.bgIndicator\?\.kind\s*===\s*'running'\s*\|\|\s*it\.bg\s*===\s*'running'/,
+    'HostProjectTree.tsx must compute hasBgRunning from node.bgIndicator.kind === running or it.bg === running',
+  )
+  assert.match(
+    treeCompSrc,
+    /const\s+isDead\s*=\s*Boolean\(it\.exited\s*\|\|\s*it\.lost\)/,
+    'HostProjectTree.tsx must compute isDead from it.exited || it.lost',
+  )
+  assert.match(
+    treeCompSrc,
+    /\(hasBgRunning\s*\?\s*' has-bg-running'\s*:\s*''\)/,
+    'HostProjectTree.tsx must emit has-bg-running class modifier on .wb-tree-session',
+  )
+  assert.match(
+    treeCompSrc,
+    /\(isDead\s*\?\s*' is-dead'\s*:\s*''\)/,
+    'HostProjectTree.tsx must emit is-dead class modifier on .wb-tree-session',
+  )
+}
+
 console.log('m4-inbox-tree: all assertions passed')

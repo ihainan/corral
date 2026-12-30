@@ -925,6 +925,8 @@ export const HostProjectTree = memo(function HostProjectTree({
               const it = node.item
               const gitBadge = node.isOutcome ? formatGitLandedBadge(it.gitLanded) : null
               const bgInd = !node.isHardAsk && !node.isRunning && !node.isOutcome ? node.bgIndicator : null
+              const hasBgRunning = node.bgIndicator?.kind === 'running' || it.bg === 'running'
+              const isDead = Boolean(it.exited || it.lost)
               const bgTooltip = bgInd
                 ? bgInd.kind === 'stale'
                   ? bgInd.note
@@ -968,7 +970,9 @@ export const HostProjectTree = memo(function HostProjectTree({
                     (it.inSplit ? ' is-split' : '') +
                     (node.isRunning ? ' is-running' : '') +
                     (node.isHardAsk ? ' is-ask' : '') +
-                    (node.isSnoozed ? ' is-snoozed' : '')
+                    (node.isSnoozed ? ' is-snoozed' : '') +
+                    (hasBgRunning ? ' has-bg-running' : '') +
+                    (isDead ? ' is-dead' : '')
                   }
                 >
                   {node.hasChildren && (
