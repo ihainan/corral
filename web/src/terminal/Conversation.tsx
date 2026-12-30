@@ -2,7 +2,7 @@ import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, ExternalLink, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquare, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, Wrench, X } from 'lucide-react'
+import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, ExternalLink, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitCompareArrows, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquare, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, Wrench, X } from 'lucide-react'
 import { effortName, getI18nRev, getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
 import { api, authGen, errorText, onAuthChange, type Forward } from '../api'
 import { useSession } from '../app'
@@ -377,10 +377,21 @@ export function writeConvoSideWidth(v: number): void {
 export function toggleConvoSidebar() {
   writeConvoSideFolded(!readConvoSideFolded())
 }
+export const WB_SIDE_DRAWER_EVENT = 'corral:wb-side-drawer'
 export function showConvoSidebar() {
   writeConvoSideFolded(false)
-  if (typeof window !== 'undefined' && window.innerWidth < SIDE_MIN) {
-    window.dispatchEvent(new Event(SIDE_SEARCH_EVENT))
+  if (typeof window !== 'undefined') {
+    const wbLayout = typeof document !== 'undefined' ? document.querySelector<HTMLElement>('.wb-agent-layout') : null
+    const availW =
+      wbLayout && wbLayout.clientWidth > 0
+        ? wbLayout.clientWidth
+        : window.innerWidth >= 760
+          ? window.innerWidth - 48
+          : window.innerWidth
+    if (availW < SIDE_MIN) {
+      if (wbLayout) window.dispatchEvent(new Event(WB_SIDE_DRAWER_EVENT))
+      else window.dispatchEvent(new Event(SIDE_SEARCH_EVENT))
+    }
   }
 }
 // (The agents left in their terminal view, this device: the last so many. UI 14.)
@@ -791,6 +802,8 @@ export function ConversationView({
   stop,
   side,
   externalSide,
+  externalSideDrawerOpen,
+  onOpenExternalSide,
   selfRow,
   selfKey,
   tabTitle,
@@ -874,6 +887,8 @@ export function ConversationView({
   stop?: string // what became of the last stop pressed, to say
   side?: { rows: ConvoListRow[] } // the agents to go to: beside the thread where there is room, else from the bar
   externalSide?: boolean // desktop workbench mounts one persistent AgentSidePane in .wb-side-slot instead of portaling per conversation
+  externalSideDrawerOpen?: boolean // true while the workbench slide-over left sidebar drawer is open
+  onOpenExternalSide?: () => void // opens the workbench slide-over left sidebar drawer when !sideShown
   selfRow?: ConvoListRow // this pane's own list row (keeps pane header/title independent of sidebar's focused-group highlight)
   selfKey?: string // this pane's agent key (prevents falling back to sidebar's focused `r.current` when selfRow is temporarily absent)
   tabTitle?: string // persisted title of this group's active tab (fallback when selfRow/summary is temporarily missing)
@@ -3239,12 +3254,12 @@ export function ConversationView({
       setOpenStrip((cur) => (cur === 'running' || cur === 'tasks' ? null : runningCount > 0 ? 'running' : 'tasks'))
     }
   }, [openRunsRequest, sideBind, convo.running?.length])
-  // The dock (dock.tsx): on a screen 768 wide or more; open, its tab and
+  // The dock (dock.tsx): on a screen 760 wide or more; open, its tab and
   // width the person's. Beside the thread where the thread keeps DOCK_THREAD
   // of its own beside the list, else over it, from the right.
-  const [dockable, setDockable] = useState(() => window.matchMedia('(min-width: 768px)').matches)
+  const [dockable, setDockable] = useState(() => window.matchMedia('(min-width: 760px)').matches)
   useEffect(() => {
-    const mq = window.matchMedia('(min-width: 768px)')
+    const mq = window.matchMedia('(min-width: 760px)')
     const on = () => setDockable(mq.matches)
     on() // (shown again from a tab behind: the width may have changed meanwhile)
     mq.addEventListener('change', on)
@@ -4267,12 +4282,30 @@ export function ConversationView({
   // and the mode are what the next message is sent with).
   const [runsSlot, setRunsSlot] = useState<HTMLElement | null>(null)
   const [modelSlot, setModelSlot] = useState<HTMLElement | null>(null) // (in the composer: see ComposerModelSlot)
+  const barEl = useRef<HTMLDivElement>(null)
+  const hasConvoBar = name.length > 0 || !!status || showBgBadge || convo.failing || !!side || !!lead
+  useLayoutEffect(() => {
+    const el = root.current
+    if (!el) return
+    const bar = barEl.current
+    if (!hasConvoBar || !bar) {
+      el.style.setProperty('--convo-bar-h', '0px')
+      return
+    }
+    const sync = () => {
+      el.style.setProperty('--convo-bar-h', `${Math.round(bar.getBoundingClientRect().height)}px`)
+    }
+    sync()
+    const ro = new ResizeObserver(sync)
+    ro.observe(bar)
+    return () => ro.disconnect()
+  }, [hasConvoBar])
   const runsAt = (head: boolean) =>
     shouldShowRuns({ status: convo.status, reason: convo.reason, hasMeta: !!convo.meta, metaModel: convo.meta?.model, hasModelSwitch: !!model }) ? (
       <Runs
           head={head}
           statusAt={head && inWb && kActive ? runsSlot : undefined}
-          modelAt={head && inWb ? modelSlot : undefined}
+          modelAt={modelSlot}
           quiet={head && inWb && !kActive}
           meta={convo.meta ?? {}}
           goal={convo.bind?.agent === 'codex' ? goal : undefined}
@@ -4377,8 +4410,8 @@ export function ConversationView({
         onPointerDownCapture={splitShown ? () => splitPane?.onFocus('primary') : undefined}
         onFocusCapture={splitShown ? () => splitPane?.onFocus('primary') : undefined}
       >
-      {(name.length > 0 || status || showBgBadge || convo.failing || side || lead) && (
-        <div className="convo-bar">
+      {hasConvoBar && (
+        <div className="convo-bar" ref={barEl}>
           {lead}
           {side && wide && (
             <button
@@ -4394,14 +4427,30 @@ export function ConversationView({
             </button>
           )}
           {/* (Too narrow for the list beside, on the workbench — a tablet upright: the same button where it was, the
-              list as the picker — turned, it does not go from under the finger. 11-23) */}
+              list as the workbench slide-over drawer — turned, it does not go from under the finger. 11-23) */}
           {side && !wide && inWb && (
-            <button type="button" className="icon-btn convo-side-btn" aria-haspopup="dialog" aria-expanded={!!picking} onClick={(e) => setPickerState({ search: false, anchorEl: e.currentTarget })} aria-label={t('convo.pick')} title={t('convo.pick')}>
+            <button
+              type="button"
+              className="icon-btn convo-side-btn"
+              aria-haspopup="dialog"
+              aria-expanded={onOpenExternalSide ? !!externalSideDrawerOpen : !!picking}
+              onClick={(e) => (onOpenExternalSide ? onOpenExternalSide() : setPickerState({ search: false, anchorEl: e.currentTarget }))}
+              aria-label={t('convo.pick')}
+              title={t('convo.pick')}
+            >
               <PanelLeft size={16} strokeWidth={1.75} aria-hidden="true" />
             </button>
           )}
           {side && !sideShown ? (
-            <button type="button" className="convo-bar-pick" aria-haspopup="dialog" aria-expanded={!!picking} aria-label={t('convo.pick')} title={[barTip, t('convo.pickKey', { key: keySearch(wbWide) })].filter(Boolean).join('\n')} onClick={(e) => setPickerState({ search: false, anchorEl: e.currentTarget })}>
+            <button
+              type="button"
+              className="convo-bar-pick"
+              aria-haspopup="dialog"
+              aria-expanded={onOpenExternalSide ? !!externalSideDrawerOpen : !!picking}
+              aria-label={t('convo.pick')}
+              title={[barTip, t('convo.pickKey', { key: keySearch(wbWide) })].filter(Boolean).join('\n')}
+              onClick={(e) => (onOpenExternalSide ? onOpenExternalSide() : setPickerState({ search: false, anchorEl: e.currentTarget }))}
+            >
               {label}
             </button>
           ) : (
@@ -4519,7 +4568,17 @@ export function ConversationView({
                 }}
               >
                 {!isEndedBadge && <span className="convo-bar-bg-dot" aria-hidden="true" />}
-                <span>{t(isEndedBadge ? 'convo.bgBadgeEnded' : 'convo.bgBadge', { n: badgeCount })}</span>
+                {(() => {
+                  const full = t(isEndedBadge ? 'convo.bgBadgeEnded' : 'convo.bgBadge', { n: '\0' })
+                  const [pre, post = ''] = full.split('\0')
+                  return (
+                    <span className="convo-bar-bg-text">
+                      {pre ? <span className="convo-bar-bg-word">{pre}</span> : null}
+                      <span className="convo-bar-bg-num">{badgeCount}</span>
+                      {post ? <span className="convo-bar-bg-word">{post}</span> : null}
+                    </span>
+                  )
+                })()}
               </button>
             )
           })()}
@@ -4547,7 +4606,7 @@ export function ConversationView({
             <button
               ref={acpModePillRef}
               type="button"
-              className="convo-acp-mode-pill"
+              className="convo-acp-mode-pill is-pty"
               aria-haspopup="menu"
               aria-expanded={!!acpModePop}
               title={t('convo.acp.modeTerminal')}
@@ -4715,6 +4774,9 @@ export function ConversationView({
                   // again what the button next to it does; review of 11-24: then a phone, a split, had no way to it.)
                   ...(!dockable && files?.open
                     ? [{ label: t('files.title'), icon: <FolderOpen size={16} />, onSelect: () => files.open!('.') }]
+                    : []),
+                  ...(!dockable && convo.of && convo.status === 'ready'
+                    ? [{ label: t('dock.changes'), icon: <GitCompareArrows size={16} />, onSelect: () => setGitChanges({ against: 'work' }) }]
                     : []),
                   ...(convo.of && convo.status === 'ready' && (dockable || !cardBtn.current?.offsetParent)
                     ? [{
@@ -5369,7 +5431,7 @@ export function ConversationView({
           />
         )}
         <ComposerHiddenCtx.Provider value={termShown}>
-          <ComposerSlotOf.Provider value={inWb && !termShown ? setModelSlot : null}>{composer}</ComposerSlotOf.Provider>
+          <ComposerSlotOf.Provider value={!termShown ? setModelSlot : null}>{composer}</ComposerSlotOf.Provider>
         </ComposerHiddenCtx.Provider>
         {!termShown && !inWb && runsAt(false)}
       </div>
@@ -5578,51 +5640,59 @@ export function ConversationView({
         )
       })()}
       {/* (The dock in the panels' slot: put aside while one of them is open.) */}
-      {dockable && dockOpen && convo.of && convo.status === 'ready' && !(changes && shownEdits) && !subs?.length && !bgCmd && (
-        <LazyDock
-          of={convo.of}
-          ident={bindIdent}
-          pane={convo.of.split(' ')[1] || convo.bind?.pane || ''}
-          hostId={agent?.hostId}
-          tab={dockTab}
-          onTab={setDockTab}
-          info={sessionCardData ? { data: sessionCardData, acts: sessionCardActs, quota: dockCardQuota } : undefined}
-          turnEdits={dockTurnEdits}
-          terminal={
-            dockTerminal
-              ? {
-                  can: dockTerminal.can,
-                  agent: convo.bind?.agent,
-                  who: convo.bind?.agent === 'claude' ? 'Claude Code' : agentName(convo.bind?.agent),
-                  letters: dockTerminal.letters,
-                  press: dockTerminal.press,
-                  onSettled: dockTerminal.onSettled ?? convo.refresh,
-                  onInput: dockTerminal.onInput,
-                  onFull: dockTerminal.onFull,
-                }
-              : undefined
-          }
-          start={dockStart}
-          ask={filesAsk}
-          onInsert={(p) => dockSink?.insert(p)}
-          onQuoteSelection={onDraft}
-          acts={files ? { view: (p) => files.view(p), open: files.open } : undefined}
-          review={review}
-          over={
-            splitShown ||
-            viewW < 1120 ||
-            (paneW > 0 ? paneW - dockW < DOCK_THREAD : viewW - (sideShown ? sideWidth : 0) - dockW < DOCK_THREAD)
-          }
-          expanded={dockBig ? (paneW > 0 ? paneW : viewW - (sideShown ? sideWidth : 0)) : 0}
-          canExpand={(paneW > 0 ? paneW : viewW - (sideShown ? sideWidth : 0)) > dockW + 80}
-          onExpand={setDockBig}
-          width={dockW}
-          onWidth={setDockW}
-          onClose={requestCloseDock}
-          onUploadingChange={setDockUploads}
-          active={active}
-        />
-      )}
+      {dockable && dockOpen && convo.of && convo.status === 'ready' && !(changes && shownEdits) && !subs?.length && !bgCmd && (() => {
+        const dockOverNow =
+          splitShown ||
+          viewW < 1120 ||
+          (paneW > 0 ? paneW - dockW < DOCK_THREAD : viewW - (sideShown ? sideWidth : 0) - dockW < DOCK_THREAD)
+        const dockExpandedNow = dockBig ? (paneW > 0 ? paneW : viewW - (sideShown ? sideWidth : 0)) : 0
+        return (
+          <>
+            {(dockOverNow || dockExpandedNow > 0) && (
+              <div className="convo-tray-scrim" aria-hidden="true" onClick={requestCloseDock} />
+            )}
+            <LazyDock
+              of={convo.of}
+              ident={bindIdent}
+              pane={convo.of.split(' ')[1] || convo.bind?.pane || ''}
+              hostId={agent?.hostId}
+              tab={dockTab}
+              onTab={setDockTab}
+              info={sessionCardData ? { data: sessionCardData, acts: sessionCardActs, quota: dockCardQuota } : undefined}
+              turnEdits={dockTurnEdits}
+              terminal={
+                dockTerminal
+                  ? {
+                      can: dockTerminal.can,
+                      agent: convo.bind?.agent,
+                      who: convo.bind?.agent === 'claude' ? 'Claude Code' : agentName(convo.bind?.agent),
+                      letters: dockTerminal.letters,
+                      press: dockTerminal.press,
+                      onSettled: dockTerminal.onSettled ?? convo.refresh,
+                      onInput: dockTerminal.onInput,
+                      onFull: dockTerminal.onFull,
+                    }
+                  : undefined
+              }
+              start={dockStart}
+              ask={filesAsk}
+              onInsert={(p) => dockSink?.insert(p)}
+              onQuoteSelection={onDraft}
+              acts={files ? { view: (p) => files.view(p), open: files.open } : undefined}
+              review={review}
+              over={dockOverNow}
+              expanded={dockExpandedNow}
+              canExpand={(paneW > 0 ? paneW : viewW - (sideShown ? sideWidth : 0)) > dockW + 80}
+              onExpand={setDockBig}
+              width={dockW}
+              onWidth={setDockW}
+              onClose={requestCloseDock}
+              onUploadingChange={setDockUploads}
+              active={active}
+            />
+          </>
+        )
+      })()}
       {confirmCloseDock && dockUploads > 0 && (
         <Confirm
           title={t('files.leaveTitle')}
@@ -7855,6 +7925,14 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
         {popPortal}
       </>
     ) // (the status bar's place not there yet)
+  if (!head && !statusAt && toComposer && !goal && !onSide && !meta.branch && !where && !showCtxBtn) {
+    return (
+      <>
+        {modelPart}
+        {popPortal}
+      </>
+    )
+  }
   const row = (
     // (The focus gone elsewhere, as by Tab, while the model menu is open, the list read or not: closed.)
     <div className={'convo-runs' + (used > 0 ? ' has-ctx' : '') + (statusAt ? ' in-status' : head ? ' in-head' : '')} ref={box} onBlur={(e) => (open === 'model' || open === 'effort' || open === 'mode') && !inside(e.relatedTarget as Node | null) && setOpen(false)}>

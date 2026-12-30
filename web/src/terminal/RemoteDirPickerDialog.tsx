@@ -154,6 +154,17 @@ export function RemoteDirPickerDialog({
   const listRef = useRef<HTMLDivElement>(null)
   const mkdirInputRef = useRef<HTMLInputElement>(null)
   const rowRefs = useRef<(HTMLButtonElement | null)[]>([])
+  const longPressRef = useRef<{ timer: number; x: number; y: number } | null>(null)
+  const suppressClickRef = useRef(false)
+
+  const clearLongPress = useCallback(() => {
+    if (longPressRef.current) {
+      window.clearTimeout(longPressRef.current.timer)
+      longPressRef.current = null
+    }
+  }, [])
+
+  useEffect(() => () => clearLongPress(), [clearLongPress])
 
   const applyListing = useCallback(
     (l: FileListing) => {
@@ -805,7 +816,10 @@ export function RemoteDirPickerDialog({
                   className={'dir-picker-row' + (active ? ' is-active' : '')}
                   onMouseEnter={() => setActiveIdx(idx)}
                   onFocus={() => setActiveIdx(idx)}
-                  onClick={() => enterDir(d)}
+                  onClick={() => {
+                    if (suppressClickRef.current) { suppressClickRef.current = false; return }
+                    enterDir(d)
+                  }}
                   onContextMenu={(e) => {
                     if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
                     if (!path || loading || error) return
@@ -819,6 +833,43 @@ export function RemoteDirPickerDialog({
                       trigger: e.currentTarget,
                     })
                   }}
+                  onTouchStart={(e) => {
+                    if (e.touches.length !== 1 || !path || loading || error) {
+                      clearLongPress()
+                      return
+                    }
+                    const touch = e.touches[0]
+                    const targetEl = e.currentTarget
+                    const x = touch.clientX
+                    const y = touch.clientY
+                    clearLongPress()
+                    suppressClickRef.current = false
+                    const timer = window.setTimeout(() => {
+                      longPressRef.current = null
+                      suppressClickRef.current = true
+                      setActiveIdx(idx)
+                      setCtxMenu({
+                        kind: 'row',
+                        entry: d,
+                        anchor: new DOMRect(x, y, 0, 0),
+                        trigger: targetEl,
+                      })
+                    }, 500)
+                    longPressRef.current = { timer, x, y }
+                  }}
+                  onTouchMove={(e) => {
+                    const lp = longPressRef.current
+                    if (!lp || e.touches.length !== 1) {
+                      clearLongPress()
+                      return
+                    }
+                    const touch = e.touches[0]
+                    if (Math.hypot(touch.clientX - lp.x, touch.clientY - lp.y) > 8) {
+                      clearLongPress()
+                    }
+                  }}
+                  onTouchEnd={clearLongPress}
+                  onTouchCancel={clearLongPress}
                 >
                   <Folder size={15} className="dir-picker-row-ic" aria-hidden="true" />
                   <span className="dir-picker-row-name">

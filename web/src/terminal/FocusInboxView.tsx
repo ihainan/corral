@@ -1,6 +1,6 @@
-import { Check, CheckCheck, ChevronDown, ChevronRight, GitBranch, GitFork, Inbox, Pause, Play, Sparkles } from 'lucide-react'
+import { Check, CheckCheck, ChevronDown, ChevronRight, GitBranch, GitFork, Inbox, MoreHorizontal, Pause, Play, Sparkles } from 'lucide-react'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { MenuLayer, type MenuItem } from '../components/ui'
+import { Menu, MenuLayer, type MenuItem } from '../components/ui'
 import { t, type I18nKey } from '../i18n'
 import { AgentIcon } from './agentIcons'
 import { extractCleanTaskFromWhere, formatTreeShortAgo } from './hostTreePolicy'
@@ -170,6 +170,36 @@ export const FocusInboxView = memo(function FocusInboxView({
     onMarkAllOutcomesRead()
   }, [onMarkAllOutcomesRead])
 
+  const renderCardMenu = useCallback(
+    (card: InboxCard) => {
+      if (!menuOf) return null
+      const items = menuOf(card.key).filter(Boolean) as MenuItem[]
+      if (!items.length) return null
+      return (
+        <span className="wb-inbox-card-menu" onClick={(e) => e.stopPropagation()}>
+          <Menu
+            label={t('common.more')}
+            heading={card.title}
+            items={() => menuOf(card.key)}
+            button={(open, toggle) => (
+              <button
+                type="button"
+                className="wb-inbox-menu-btn"
+                aria-label={t('common.more')}
+                aria-expanded={open}
+                aria-haspopup="menu"
+                onClick={toggle}
+              >
+                <MoreHorizontal size={14} aria-hidden="true" />
+              </button>
+            )}
+          />
+        </span>
+      )
+    },
+    [menuOf],
+  )
+
   const isEmpty = projection.asks.length === 0 && projection.outcomes.length === 0
 
   return (
@@ -260,6 +290,7 @@ export const FocusInboxView = memo(function FocusInboxView({
                           </button>
                         )
                       )}
+                      {renderCardMenu(card)}
                     </span>
                   </div>
                 )
@@ -303,6 +334,7 @@ export const FocusInboxView = memo(function FocusInboxView({
                     const primaryTargetKey = card.askTargets?.[0]?.key ?? card.key
                     const multiTargets = card.askTargets && card.askTargets.length > 1 ? card.askTargets : null
                     const showHost = !singleHostMode && !!card.hostName
+                    const askCardMenu = renderCardMenu(card)
                     return (
                       <div
                         key={card.key}
@@ -312,6 +344,7 @@ export const FocusInboxView = memo(function FocusInboxView({
                         aria-current={isSelected ? 'true' : undefined}
                         onContextMenu={(e) => openCardContextMenu(card, e)}
                       >
+                        <div className="wb-inbox-card-row">
                         <button
                           type="button"
                           className="wb-inbox-card-main"
@@ -376,6 +409,8 @@ export const FocusInboxView = memo(function FocusInboxView({
                           )}
                           {formattedAskSummary && <span className="wb-inbox-card-summary">{formattedAskSummary}</span>}
                         </button>
+                        {askCardMenu && <span className="wb-inbox-card-trail is-menu-only">{askCardMenu}</span>}
+                        </div>
                         {multiTargets && (
                           <div
                             className="wb-inbox-ask-targets"
@@ -527,6 +562,7 @@ export const FocusInboxView = memo(function FocusInboxView({
                               <Check size={13} aria-hidden="true" />
                               <span className="sr-only">{t('inbox.markOutcomeDone')}</span>
                             </button>
+                            {renderCardMenu(card)}
                           </span>
                         </div>
                       </div>

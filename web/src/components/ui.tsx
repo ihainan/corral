@@ -11,6 +11,13 @@ import { placePopoverLeft, shouldCloseOnScroll, type PopoverSide } from './popov
 export const isCoarse = () =>
   typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches
 
+const SHEET_QUERY = '(max-width: 520px)'
+
+const isNarrowSheet = () =>
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia(SHEET_QUERY).matches
+
+export const isCoarseSheet = () => isCoarse() && isNarrowSheet()
+
 // Whether a media query matches, kept up to date (a window resized, a tablet turned).
 export function useMedia(query: string): boolean {
   const [on, setOn] = useState(
@@ -438,11 +445,11 @@ export function Dialog(props: { title: string; onClose: () => void; onGuardedClo
 // A bottom sheet pulled down closes (11-18: the bar on its top said it
 // could be, and nothing came of it). Only where it is drawn as a sheet
 // (narrow, app.css), not while it may not be closed (guard, busy); a pull
-// is taken only from where nothing above the finger is scrolled down, in
-// a field nothing, and only downwards and more down than across — else
-// the sheet's own scrolling (or a wide screen's, sideways) is left alone.
-// Let go past a fifth of it, or flicked down, it goes; else it springs back.
-const SHEET_QUERY = '(max-width: 520px)'
+// is taken from the grab handle / header, or from where nothing above the
+// finger is scrolled down, in a field nothing, and only downwards and more
+// down than across — else the sheet's own scrolling (or a wide screen's,
+// sideways) is left alone. Let go past 64px (or a fifth of a short sheet),
+// or flicked down, it goes; else it springs back.
 function useSheetDrag(ref: React.RefObject<HTMLDivElement | null>, on: boolean, onClose: () => void, springBackOnTrigger = false) {
   const closeRef = useRef(onClose)
   closeRef.current = onClose
@@ -472,7 +479,8 @@ function useSheetDrag(ref: React.RefObject<HTMLDivElement | null>, on: boolean, 
       state = 'off'
       if (ev.touches.length !== 1 || !window.matchMedia(SHEET_QUERY).matches) return
       const tgt = ev.target as Element | null
-      if (tgt?.closest('input, textarea, select, [contenteditable="true"], .convo-panelwin-screen') || scrolledAbove(tgt)) return
+      const fromHandle = !!tgt?.closest('.handle, .sheet-heading, .dialog-head, .dlg-head')
+      if (!fromHandle && (tgt?.closest('input, textarea, select, [contenteditable="true"], .convo-panelwin-screen') || scrolledAbove(tgt))) return
       y0 = ev.touches[0].clientY; x0 = ev.touches[0].clientX; dy = 0
       trail = [{ y: y0, t: ev.timeStamp }]
       state = 'maybe'
@@ -498,7 +506,8 @@ function useSheetDrag(ref: React.RefObject<HTMLDivElement | null>, on: boolean, 
       const a = trail[0], b = trail[trail.length - 1]
       // (Moving as it let go: held still after, it was no flick.)
       const fast = !!ev && dy > 24 && ev.timeStamp - b.t < 60 && (b.y - a.y) / Math.max(1, b.t - a.t) > 0.5 // (px/ms)
-      if (dy > el.offsetHeight / 5 || fast) {
+      const dismissDist = el.offsetHeight > 0 ? Math.min(64, el.offsetHeight / 5) : 64
+      if (dy > dismissDist || fast) {
         if (springRef.current) {
           back()
           closeRef.current()
@@ -794,7 +803,7 @@ export function Menu(props: { label: string; heading?: string; button: (open: bo
   const toggle = (e: React.MouseEvent<HTMLElement>) => {
     if (anchor) return close()
     trigger.current = e.currentTarget
-    setSheet(isCoarse())
+    setSheet(isCoarseSheet())
     setAnchor(e.currentTarget.getBoundingClientRect())
   }
   const triggerOf = useCallback(() => trigger.current, [])
@@ -843,7 +852,10 @@ export function MenuLayer(props: { label: string; heading?: string; anchor: DOMR
       {list.map((it, i) => <MenuEntry key={i} item={it} close={props.onClose} onSub={openSub} />)}
     </>
   )
-  return props.sheet ? (
+  const asSheet =
+    props.sheet &&
+    (typeof window === 'undefined' || typeof window.matchMedia !== 'function' || window.matchMedia(SHEET_QUERY).matches)
+  return asSheet ? (
     <Dialog title={sub ? sub.label : props.label} onClose={props.onClose} hideTitle returnFocus={props.trigger}>
       <div className="handle" aria-hidden="true" />
       {props.heading && !sub && <div className="sheet-heading">{props.heading}</div>}

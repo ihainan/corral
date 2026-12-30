@@ -31,6 +31,7 @@ import { fitToEdge } from './fit'
 import { terminalCtrlEnterBytes } from './sendNowKeys'
 import { remeasureTerminalOnFontLoad } from './termFont'
 import { createTerminalKeyGate, isTerminalBeforeInput, measurePtyBlankTrim, paneFocusAction, shouldResizePty, type TermDims } from './termViewKeep'
+import { shouldBlockAlternateWheel } from './wheelPolicy'
 
 const FONT_STACK = "'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', monospace"
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
@@ -95,6 +96,7 @@ export function PaneTerminal({
   const [taking, setTaking] = useState(false)
   const [connSeq, setConnSeq] = useState(0)
   const [blankTrim, setBlankTrim] = useState<{ topPx: number; clipHeight?: number }>({ topPx: 0 })
+  const [hasSelection, setHasSelection] = useState(false)
   const [ctxMenu, setCtxMenu] = useState<{ anchor: DOMRect; hasSelection: boolean; canPaste: boolean } | null>(null)
 
   const leaseRef = useRef<PaneLeaseSnapshot>(leaseState)
@@ -207,6 +209,39 @@ export function PaneTerminal({
     setConnSeq((n) => n + 1)
   }, [])
 
+  const handleTouchCopy = useCallback(() => {
+    const term = termRef.current
+    const sel = term?.hasSelection?.() ? term.getSelection() : ''
+    if (!sel) return
+    void copyToClipboard(sel).then((ok) => {
+      toastRef.current(ok ? t('common.copied') : t('term.remoteCopyFailed'), !ok)
+      term?.clearSelection?.()
+      setHasSelection(false)
+    })
+  }, [])
+
+  const handleTouchPaste = useCallback(async () => {
+    if (status !== 'open' || !canTransmitPaneAction(leaseRef.current, 'input')) return
+    if (!navigator.clipboard?.readText) {
+      toastRef.current(t('term.pasteFailed'), true)
+      return
+    }
+    try {
+      const text = await navigator.clipboard.readText()
+      if (!text) return
+      // Re-verify control is still held after the async clipboard read.
+      if (!canTransmitPaneAction(leaseRef.current, 'input')) return
+      const ws = wsRef.current
+      if (!ws || ws.readyState !== WebSocket.OPEN) return
+      const term = termRef.current
+      if (!term) return
+      onInputRef.current?.()
+      term.paste(text)
+    } catch {
+      toastRef.current(t('term.pasteFailed'), true)
+    }
+  }, [status])
+
   useEffect(() => () => clearTimeout(settleTimer.current), [])
   useEffect(() => {
     const token = Symbol('pane-terminal')
@@ -314,6 +349,32 @@ export function PaneTerminal({
       return true
     })
 
+    term.attachCustomWheelEventHandler?.((e) => {
+      const bufferType = term.buffer?.active?.type === 'alternate' ? 'alternate' : 'normal'
+      const mouseTrackingMode = term.modes?.mouseTrackingMode ?? 'none'
+      if (
+        shouldBlockAlternateWheel({
+          persistence: 'herdr',
+          bufferType,
+          mouseTrackingMode,
+          shiftKey: e.shiftKey,
+        })
+      ) {
+        e.preventDefault()
+        return false
+      }
+      if (bufferType === 'alternate' && !canTransmitPaneAction(leaseRef.current, 'input')) {
+        e.preventDefault()
+        return false
+      }
+      return true
+    })
+
+    setHasSelection(false)
+    const selectionSub = term.onSelectionChange?.(() => {
+      setHasSelection(Boolean(term.hasSelection?.()))
+    })
+
     const dataSub = term.onData((data) => {
       if (!data) return
       const isAuto = isTerminalAutoReplyPayload(data)
@@ -360,6 +421,183 @@ export function PaneTerminal({
     ta?.addEventListener('paste', onPaste)
     ta?.addEventListener('compositionend', onCompositionEnd)
     ta?.addEventListener('beforeinput', onBeforeInput)
+
+    // Single-finger touch scrolling with momentum and alternate-screen safety.
+    // Multi-touch gestures are ignored so pinch-zoom or browser gestures stay intact.
+    let touchTracking = false
+    let touchMoved = false
+    let touchStartX = 0
+    let touchStartY = 0
+    let touchLastY = 0
+    let touchAt = { x: 0, y: 0 }
+    let touchAcc = 0
+    let touchTrail: { y: number; t: number }[] = []
+    let touchInertia = 0
+
+    const cancelTouchInertia = () => {
+      if (touchInertia && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(touchInertia)
+      }
+      touchInertia = 0
+    }
+
+    const touchCellHeight = () => {
+      const tRef = termRef.current
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const measured: number | undefined = (tRef as any)?._core?._renderService?.dimensions?.css?.cell?.height
+      if (measured && measured > 0) return measured
+      if (tRef && tRef.rows > 0 && el.clientHeight > 0) return el.clientHeight / tRef.rows
+      return 18
+    }
+
+    const dispatchTouchScrollLines = (lines: number): number => {
+      const tRef = termRef.current
+      if (!tRef || lines === 0) return 0
+      const n = Math.min(Math.abs(lines), 10)
+      const dir = Math.sign(lines)
+      const bufferType = tRef.buffer?.active?.type === 'alternate' ? 'alternate' : 'normal'
+      const mouseTrackingMode = tRef.modes?.mouseTrackingMode ?? 'none'
+      const blocked = shouldBlockAlternateWheel({
+        persistence: 'herdr',
+        bufferType,
+        mouseTrackingMode,
+        shiftKey: false,
+      })
+      if (bufferType !== 'alternate') {
+        tRef.scrollLines?.(dir * n)
+        return dir * n
+      }
+      if (blocked || !canTransmitPaneAction(leaseRef.current, 'input')) {
+        return dir * n
+      }
+      const target = el.querySelector?.('.xterm-screen') ?? el
+      for (let i = 0; i < n; i++) {
+        target.dispatchEvent?.(
+          new WheelEvent('wheel', {
+            deltaY: dir,
+            deltaMode: WheelEvent.DOM_DELTA_LINE,
+            bubbles: true,
+            cancelable: true,
+            clientX: touchAt.x,
+            clientY: touchAt.y,
+          }),
+        )
+      }
+      return dir * n
+    }
+
+    const onTouchStart = (e: TouchEvent) => {
+      cancelTouchInertia()
+      if (e.touches.length !== 1) {
+        touchTracking = false
+        touchMoved = false
+        touchAcc = 0
+        touchTrail = []
+        return
+      }
+      const touch = e.touches[0]
+      touchTracking = true
+      touchMoved = false
+      touchAcc = 0
+      touchStartX = touch.clientX
+      touchStartY = touchLastY = touch.clientY
+      touchAt = { x: touch.clientX, y: touch.clientY }
+      touchTrail = [{ y: touchLastY, t: performance.now() }]
+    }
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        touchTracking = false
+        touchMoved = false
+        touchAcc = 0
+        touchTrail = []
+        return
+      }
+      if (!touchTracking) return
+      const touch = e.touches[0]
+      if (!touchMoved) {
+        const dx = Math.abs(touch.clientX - touchStartX)
+        const dyTotal = Math.abs(touch.clientY - touchStartY)
+        if (dyTotal <= 6) return
+        if (dx > dyTotal) {
+          touchTracking = false
+          return
+        }
+        touchMoved = true
+      }
+      e.preventDefault()
+      e.stopPropagation()
+      const now = performance.now()
+      const y = touch.clientY
+      const delta = touchLastY - y
+      touchTrail.push({ y, t: now })
+      while (touchTrail.length > 2 && now - touchTrail[0].t > 100) touchTrail.shift()
+      touchLastY = y
+      touchAt = { x: touch.clientX, y }
+      touchAcc += delta
+      const ch = touchCellHeight()
+      const lines = Math.trunc(touchAcc / ch)
+      if (lines !== 0) touchAcc -= dispatchTouchScrollLines(lines) * ch
+    }
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length > 0) {
+        touchTracking = false
+        touchMoved = false
+        touchAcc = 0
+        touchTrail = []
+        return
+      }
+      const wasMoved = touchMoved
+      touchTracking = false
+      touchMoved = false
+      if (!wasMoved) {
+        touchAcc = 0
+        touchTrail = []
+        return
+      }
+      e.preventDefault()
+      const first = touchTrail[0]
+      const last = touchTrail[touchTrail.length - 1]
+      const now = performance.now()
+      let v = first && last && last.t > first.t && now - last.t < 60 ? -(last.y - first.y) / (last.t - first.t) : 0
+      const ch = touchCellHeight()
+      let rest = touchAcc
+      touchAcc = 0
+      touchTrail = []
+      if (Math.abs(v) < 0.15) v = 0
+      if ((v !== 0 || Math.abs(rest) >= ch) && typeof requestAnimationFrame === 'function') {
+        let prev = now
+        const step = (ts: number) => {
+          const dt = Math.min(32, Math.max(0, ts - prev))
+          prev = ts
+          v *= Math.pow(0.998, dt)
+          if (Math.abs(v) < 0.03) v = 0
+          rest += v * dt
+          const lines = Math.trunc(rest / ch)
+          if (lines !== 0) rest -= dispatchTouchScrollLines(lines) * ch
+          if (v !== 0 || Math.abs(rest) >= ch) {
+            touchInertia = requestAnimationFrame(step)
+          } else {
+            touchInertia = 0
+          }
+        }
+        touchInertia = requestAnimationFrame(step)
+      }
+    }
+
+    const onTouchCancel = () => {
+      cancelTouchInertia()
+      touchTracking = false
+      touchMoved = false
+      touchAcc = 0
+      touchTrail = []
+    }
+
+    el.addEventListener?.('touchstart', onTouchStart, { passive: true, capture: true })
+    el.addEventListener?.('touchmove', onTouchMove, { passive: false, capture: true })
+    el.addEventListener?.('touchend', onTouchEnd, { passive: false, capture: true })
+    el.addEventListener?.('touchcancel', onTouchCancel, { capture: true })
 
     termRef.current = term
     fitRef.current = fit
@@ -420,6 +658,11 @@ export function PaneTerminal({
     ro.observe(el)
 
     return () => {
+      cancelTouchInertia()
+      el.removeEventListener?.('touchstart', onTouchStart, { capture: true })
+      el.removeEventListener?.('touchmove', onTouchMove, { capture: true })
+      el.removeEventListener?.('touchend', onTouchEnd, { capture: true })
+      el.removeEventListener?.('touchcancel', onTouchCancel, { capture: true })
       stopFontWatch()
       clearTimeout(fitTimer)
       ro.disconnect()
@@ -427,6 +670,7 @@ export function PaneTerminal({
       scrollSub?.dispose()
       cursorSub?.dispose()
       resizeSub?.dispose()
+      selectionSub?.dispose()
       keyGate.reset()
       dataSub.dispose()
       osc52Sub.dispose()
@@ -697,6 +941,7 @@ export function PaneTerminal({
   const keyBar = isCoarse()
   const leaseBanner = describePaneLeaseBanner(leaseState)
   const canTypeNow = leaseState.lease === 'control'
+  const canPasteNow = status === 'open' && canTransmitPaneAction(leaseState, 'input')
 
   const onLeaseAction = () => {
     if (leaseBanner.action === 'takeover' || leaseBanner.action === 'reclaim') requestTakeover()
@@ -745,6 +990,30 @@ export function PaneTerminal({
       <div className={'convo-pane-lease-bar is-' + leaseBanner.tone} role="status" aria-live="polite">
         <span className="convo-pane-lease-dot" aria-hidden="true" />
         <span className="convo-pane-lease-text">{t(leaseBanner.labelKey)}</span>
+        {keyBar && (hasSelection || canPasteNow) && (
+          <div className="convo-pty-touch-tools">
+            {hasSelection && (
+              <button
+                type="button"
+                className="convo-pty-touch-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleTouchCopy}
+              >
+                {t('common.copy')}
+              </button>
+            )}
+            {canPasteNow && (
+              <button
+                type="button"
+                className="convo-pty-touch-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void handleTouchPaste()}
+              >
+                {t('term.paste')}
+              </button>
+            )}
+          </div>
+        )}
         {leaseBanner.action && leaseBanner.actionKey && (
           <button type="button" className="link-btn convo-pane-lease-act" onClick={onLeaseAction}>
             {t(leaseBanner.actionKey)}

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Plus, RefreshCw, RotateCw, Search, Sparkles, X } from 'lucide-react'
 import { t } from '../i18n'
 import { isDark } from '../prefs'
+import { isCoarse, keysInUse } from '../components/ui'
 import { AgentGlyph, ModelGlyph, modelMark } from './agentIcons'
 import {
   AGENT_INSTALL_GUIDES,
@@ -90,8 +91,15 @@ const EMPTY_CATALOG: HarnessModelCatalogEntry = {
 
 function isNarrowSheetViewport(): boolean {
   if (typeof window === 'undefined') return false
-  if (typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 559.98px)').matches) return true
-  return window.innerWidth < 560
+  if (
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(max-width: 599.98px), (max-height: 500px)').matches
+  ) {
+    return true
+  }
+  const vv = window.visualViewport
+  const vh = vv && Number.isFinite(vv.height) && vv.height > 0 ? vv.height : window.innerHeight
+  return window.innerWidth < 600 || vh <= 500
 }
 
 function resolvePreviewHostModel(
@@ -255,9 +263,10 @@ export function NewAgentHarnessModelPicker({
     [closePicker, onCommit],
   )
 
-  // Focus search input when opening on desktop
+  // Focus search input when opening on desktop or with hardware keyboard (never force-pop iPad soft keyboard on touch tap)
   useEffect(() => {
     if (!open || sheetMode) return
+    if (!keysInUse() && isCoarse()) return
     requestAnimationFrame(() => {
       if (modelChoice === CUSTOM_MODEL_VALUE && customOpen) {
         customInputRef.current?.focus({ preventScroll: true })
@@ -276,7 +285,7 @@ export function NewAgentHarnessModelPicker({
     }
   }, [open, searchQuery, onSearchAllHarnesses])
 
-  // Position desktop popover, clamp to viewport, auto-flip above/below, listen to passive ancestor scrollParents
+  // Position desktop/tablet popover, clamp to visualViewport, auto-flip above/below, listen to visualViewport & passive ancestor scrollParents
   useEffect(() => {
     if (!open) return
     const updatePos = () => {
@@ -284,25 +293,34 @@ export function NewAgentHarnessModelPicker({
       const trig = triggerRef.current
       if (!trig) return
       const rect = trig.getBoundingClientRect()
-      const vw = window.innerWidth
-      const vh = window.innerHeight
+      const vv = window.visualViewport
+      const vl = vv && Number.isFinite(vv.offsetLeft) ? vv.offsetLeft : 0
+      const vt = vv && Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0
+      const vw = vv && Number.isFinite(vv.width) && vv.width > 0 ? vv.width : window.innerWidth
+      const vh = vv && Number.isFinite(vv.height) && vv.height > 0 ? vv.height : window.innerHeight
+      const vr = vl + vw
+      const vb = vt + vh
       const width = Math.min(512, Math.max(300, vw - 24))
-      const left = Math.max(12, Math.min(rect.left, vw - width - 12))
-      const spaceAbove = Math.max(160, rect.top - 12)
-      const spaceBelow = Math.max(160, vh - rect.bottom - 12)
-      if (spaceBelow >= 360 || spaceBelow >= spaceAbove) {
+      const left = Math.max(vl + 12, Math.min(rect.left, vr - width - 12))
+      const rawAbove = Math.max(0, rect.top - vt - 12)
+      const rawBelow = Math.max(0, vb - rect.bottom - 12)
+      if (rawBelow >= 360 || rawBelow >= rawAbove) {
+        const maxHeight = Math.max(140, Math.min(480, rawBelow - 6))
+        const top = Math.max(vt + 12, Math.min(vb - Math.min(maxHeight, 140) - 12, rect.bottom + 6))
         setPopPos({
           left,
-          top: Math.min(vh - 120, rect.bottom + 6),
+          top,
           width,
-          maxHeight: Math.min(480, spaceBelow - 6),
+          maxHeight,
         })
       } else {
+        const maxHeight = Math.max(140, Math.min(480, rawAbove - 6))
+        const bottom = Math.max(window.innerHeight - vb + 12, window.innerHeight - rect.top + 6)
         setPopPos({
           left,
-          bottom: Math.max(12, vh - rect.top + 6),
+          bottom,
           width,
-          maxHeight: Math.min(480, spaceAbove - 6),
+          maxHeight,
         })
       }
     }
@@ -332,14 +350,19 @@ export function NewAgentHarnessModelPicker({
       scrollParents.push(curEl)
       curEl = curEl.parentElement
     }
+    const vv = window.visualViewport
     window.addEventListener('resize', updatePos)
     window.addEventListener('scroll', updatePos)
+    vv?.addEventListener('resize', updatePos)
+    vv?.addEventListener('scroll', updatePos)
     for (const sp of scrollParents) sp.addEventListener('scroll', updatePos, { passive: true })
     document.addEventListener('pointerdown', onPointerDown, true)
     window.addEventListener('keydown', onWinKeyDown, true)
     return () => {
       window.removeEventListener('resize', updatePos)
       window.removeEventListener('scroll', updatePos)
+      vv?.removeEventListener('resize', updatePos)
+      vv?.removeEventListener('scroll', updatePos)
       for (const sp of scrollParents) sp.removeEventListener('scroll', updatePos)
       document.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('keydown', onWinKeyDown, true)
@@ -621,8 +644,10 @@ export function NewAgentHarnessModelPicker({
     </div>
   )
 
-  const renderSearchResults = () => (
-    <div ref={modelsListRef} className="new-agent-hm-search-results">
+  const renderSearchResults = () => {
+    const searchMaxH = !sheetMode && popPos && popPos.maxHeight < 402 ? Math.max(100, popPos.maxHeight - 42) : undefined
+    return (
+    <div ref={modelsListRef} className="new-agent-hm-search-results" style={searchMaxH !== undefined ? { maxHeight: searchMaxH } : undefined}>
       {searchGroups.length === 0 && !canUseSearchAsCustom ? (
         <p className="new-agent-hm-empty">{t('newAgent.hmNoResults')}</p>
       ) : (
@@ -684,7 +709,8 @@ export function NewAgentHarnessModelPicker({
         </>
       )}
     </div>
-  )
+    )
+  }
 
   const renderModelsColumn = () => {
     if (previewMissing) {
@@ -977,6 +1003,7 @@ export function NewAgentHarnessModelPicker({
 
   const renderDesktopPopover = () => {
     if (!popPos) return null
+    const colMaxH = popPos.maxHeight < 380 ? Math.max(100, popPos.maxHeight - 42) : undefined
     return createPortal(
       <div
         ref={popRef}
@@ -997,7 +1024,10 @@ export function NewAgentHarnessModelPicker({
         {isSearching ? (
           renderSearchResults()
         ) : (
-          <div className="new-agent-hm-columns">
+          <div
+            className="new-agent-hm-columns"
+            style={colMaxH !== undefined ? { height: colMaxH, maxHeight: colMaxH } : undefined}
+          >
             <div
               className="new-agent-hm-rail"
               role="tablist"

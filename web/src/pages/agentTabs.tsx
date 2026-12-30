@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject, type WheelEvent as ReactWheelEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowLeftRight, ArrowUpDown, BookmarkCheck, ChevronDown, Columns2, ExternalLink, Link2, Palette, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, Search, X } from 'lucide-react'
+import { ArrowLeftRight, ArrowUpDown, BookmarkCheck, ChevronDown, Columns2, ExternalLink, Link2, MoreHorizontal, Palette, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, Search, X } from 'lucide-react'
 import { authGen } from '../api'
 import { t, type I18nKey } from '../i18n'
 import { session } from '../storage'
@@ -361,6 +361,25 @@ function TabHoverCard({ view: v, anchor }: { view: TabView; anchor: DOMRect }) {
   )
 }
 
+let recentKeyboardInput = false
+if (typeof window !== 'undefined') {
+  window.addEventListener(
+    'keydown',
+    () => {
+      recentKeyboardInput = true
+    },
+    true,
+  )
+  window.addEventListener(
+    'pointerdown',
+    () => {
+      recentKeyboardInput = false
+    },
+    true,
+  )
+}
+const lastInputWasKeyboard = () => recentKeyboardInput
+
 function AgentTabsOverflowPopover(props: {
   views: TabView[]
   front: string | null
@@ -369,9 +388,10 @@ function AgentTabsOverflowPopover(props: {
   trigger: () => HTMLElement | null
   onGo: (tab: AgentTab) => void
   onCloseTab: (tab: AgentTab) => void
+  onOpenMenu?: (v: TabView, anchor: DOMRect) => void
   onDismiss: () => void
 }) {
-  const { views, front, isFocused, anchor, trigger, onGo, onCloseTab, onDismiss } = props
+  const { views, front, isFocused, anchor, trigger, onGo, onCloseTab, onOpenMenu, onDismiss } = props
   const popRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const onDismissRef = useRef(onDismiss)
@@ -432,7 +452,13 @@ function AgentTabsOverflowPopover(props: {
   }, [anchor])
 
   useEffect(() => {
-    inputRef.current?.focus()
+    const isCoarsePointer =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches
+    if (!isCoarsePointer || lastInputWasKeyboard()) {
+      inputRef.current?.focus()
+    }
     const onDown = (e: PointerEvent) => {
       const target = e.target as Node | null
       if (popRef.current?.contains(target) || triggerRef.current()?.contains(target)) return
@@ -530,6 +556,21 @@ function AgentTabsOverflowPopover(props: {
                   {v.tab.pinned && <Pin size={11} className="agent-tab-pin-ico" aria-label={t('agentTabs.pinned')} />}
                   {!v.ended && v.mark && <AgentTabStateGlyph mark={v.mark} />}
                 </button>
+                {onOpenMenu && (
+                  <button
+                    type="button"
+                    className="agent-tabs-overflow-more"
+                    aria-label={t('tabs.menu.label', { name: v.title })}
+                    title={t('common.more')}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      const rect = e.currentTarget.getBoundingClientRect()
+                      onOpenMenu(v, rect)
+                    }}
+                  >
+                    <MoreHorizontal size={14} aria-hidden="true" />
+                  </button>
+                )}
                 {!v.tab.pinned && (
                   <button
                     type="button"
@@ -795,7 +836,7 @@ export function AgentTabBar(p: {
       return
     }
     const measure = () => {
-      if (window.innerWidth < 700 || el.clientWidth <= 0) {
+      if (window.innerWidth < 760 || el.clientWidth <= 0) {
         setStickyPins((prev) => (prev.active || prev.lefts.length ? { active: false, lefts: [] } : prev))
         return
       }
@@ -1311,23 +1352,7 @@ export function AgentTabBar(p: {
           onClose={() => setMenu(null)}
         />
       )}
-      {all && coarse && (
-        <MenuLayer
-          label={t('agentTabs.all')}
-          heading={t('agentTabs.all')}
-          anchor={all}
-          sheet={true}
-          trigger={() => allBtn.current}
-          items={p.views.map((v) => ({
-            label: v.title,
-            icon: <AgentIcon program={v.program} size={16} bare />,
-            hint: [v.tab.preview ? t('agentTabs.preview') : '', v.ended ? t('agentTabs.ended') : statusWord(v.mark, v.status, v.bgNote)].filter(Boolean).join(' · ') || undefined,
-            onSelect: () => (v.tab.id !== p.front || p.isFocused === false) && p.onGo(v.tab),
-          }))}
-          onClose={() => setAll(null)}
-        />
-      )}
-      {all && !coarse && (
+      {all && (
         <AgentTabsOverflowPopover
           views={p.views}
           front={p.front}
@@ -1336,6 +1361,10 @@ export function AgentTabBar(p: {
           trigger={() => allBtn.current}
           onGo={p.onGo}
           onCloseTab={p.onClose}
+          onOpenMenu={(v, rect) => {
+            setAll(null)
+            setMenu({ id: v.tab.id, anchor: rect, at: 'below' })
+          }}
           onDismiss={() => setAll(null)}
         />
       )}

@@ -215,9 +215,11 @@ export function Dock({
     const up = () => {
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', up)
+      window.removeEventListener('pointercancel', up)
     }
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', up)
+    window.addEventListener('pointercancel', up)
   }
   const gripKeys = (e: ReactKeyboardEvent) => {
     const step = e.shiftKey ? 80 : 20

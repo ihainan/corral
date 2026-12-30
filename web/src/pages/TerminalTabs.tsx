@@ -35,7 +35,7 @@ import { selectMountedTerminalTabs } from '../terminal/convoPerf'
 
 // Tabs where there is room for them: desktops and tablets (an iPad with a
 // keyboard switches with Ctrl+Tab too). Phones keep the session switcher.
-const TABS_QUERY = '(min-width: 700px)'
+const TABS_QUERY = '(min-width: 760px)'
 export const AGENTS = 'agents' // (TerminalTabs' current for the agents page)
 // (TerminalTabs' current for the terminals' page itself, /t: the terminal last in
 // front there, else the first; none running, a page that says so.)

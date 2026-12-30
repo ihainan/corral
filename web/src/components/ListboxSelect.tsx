@@ -6,7 +6,7 @@ import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useR
 import { createPortal } from 'react-dom'
 import { Check, ChevronDown, Search } from 'lucide-react'
 import { t } from '../i18n'
-import { CLOSE_MENUS, Dialog, leaveField, swallowNextClick, useLayer, useMedia } from './ui'
+import { CLOSE_MENUS, Dialog, isCoarse, keysInUse, leaveField, swallowNextClick, useLayer, useMedia } from './ui'
 import { shouldCloseOnScroll } from './popoverScroll'
 import {
   computePopoverPosition,
@@ -106,7 +106,7 @@ export function ListboxSelect<T extends string = string>({
 
   const coarse = useMedia('(pointer: coarse)')
   const narrow = useMedia('(max-width: 520px)')
-  const useSheetMode = coarse || narrow
+  const useSheetMode = coarse && narrow
 
   const triggerRef = useRef<HTMLButtonElement>(null)
   const sheetListRef = useRef<HTMLDivElement>(null)
@@ -247,12 +247,12 @@ export function ListboxSelect<T extends string = string>({
     [close, commitValue],
   )
 
-  // Focus sheet listbox (or desktop search box when searchable) on open and scroll active option into view.
+  // Focus sheet listbox (or desktop/keyboard search box when searchable) on open and scroll active option into view.
   useEffect(() => {
     if (!open) return
     if (sheet) {
       sheetListRef.current?.focus({ preventScroll: true })
-    } else if (searchable) {
+    } else if (searchable && (keysInUse() || !isCoarse())) {
       requestAnimationFrame(() => searchInputRef.current?.focus({ preventScroll: true }))
     }
   }, [open, sheet, searchable])

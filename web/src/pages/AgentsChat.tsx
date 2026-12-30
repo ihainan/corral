@@ -91,7 +91,7 @@ import type { CodexRewind, LinkPane, RenameTarget, RewindTarget } from '../termi
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
 import { agentWho, ChimeCounter, chime, countsOf } from '../terminal/chime'
-import { AgentList, AgentSidePane, BROADCAST_AGENTS, GlobalQuotaOverviewChip, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerHiddenCtx, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, readConvoSideFolded, showConvoSidebar, waitKindOfKept, writeConvoSideFolded, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
+import { AgentList, AgentSidePane, BROADCAST_AGENTS, GlobalQuotaOverviewChip, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerHiddenCtx, ComposerModelSlot, ConversationView, WB_SIDE_DRAWER_EVENT, glanceOf, holdSideScroll, readConvoSideFolded, showConvoSidebar, waitKindOfKept, writeConvoSideFolded, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
 import type { BroadcastTargetOption } from '../terminal/BroadcastDialog'
 import {
   broadcastIdentityFromBind,
@@ -4219,6 +4219,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const sidebarRowMenuRef = useRef<((e: Entry) => (MenuItem | null)[]) | null>(null)
   const previewTabKey = focusedGroup.tabs.find((x) => x.preview)?.key ?? tabs.find((x) => x.preview)?.key ?? null
   const [fallbackSideShown, setFallbackSideShown] = useState(true)
+  const [wbSideDrawerOpen, setWbSideDrawerOpen] = useState(false)
+  const wbDrawerSwipeRef = useRef<{ x: number; y: number } | null>(null)
   const [fallbackClosing, setFallbackClosing] = useState<Entry | null>(null)
   const [fallbackRenaming, setFallbackRenaming] = useState<RenameTarget | null>(null)
   const [placedAs, setPlacedAs] = useState<{ key: string; as: NonNullable<ConvoListRow['placeAs']> } | null>(() => {
@@ -4228,6 +4230,41 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   useEffect(() => void (carry().placed = placedAs ? { key: placedAs.key, as: placedAs.as } : undefined), [placedAs])
 
   const wbOn = wb && !!bar && !stack
+  useEffect(() => {
+    if (fallbackSideShown || stack || !wbOn || !active) {
+      setWbSideDrawerOpen(false)
+    }
+  }, [fallbackSideShown, stack, wbOn, active])
+
+  useEffect(() => {
+    if (!wbOn || stack || !active) return
+    const onOpenDrawer = () => {
+      if (!fallbackSideShown) setWbSideDrawerOpen(true)
+    }
+    const onNewAgent = () => setWbSideDrawerOpen(false)
+    window.addEventListener(WB_SIDE_DRAWER_EVENT, onOpenDrawer)
+    window.addEventListener(NEW_AGENT, onNewAgent)
+    return () => {
+      window.removeEventListener(WB_SIDE_DRAWER_EVENT, onOpenDrawer)
+      window.removeEventListener(NEW_AGENT, onNewAgent)
+    }
+  }, [wbOn, stack, active, fallbackSideShown])
+
+  useEffect(() => {
+    if (!wbSideDrawerOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      const otherModal = [...document.querySelectorAll('[aria-modal="true"], [role="menu"], [role="dialog"]')].some(
+        (el) => !el.classList.contains('wb-side-drawer') && el.getClientRects().length > 0,
+      )
+      if (otherModal) return
+      e.preventDefault()
+      e.stopPropagation()
+      setWbSideDrawerOpen(false)
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [wbSideDrawerOpen])
   const focusedKey = focusedEntry?.key ?? null
   const idleScopeKey = resolveIdleExpandedScope({
     isPhone: stack,
@@ -4937,8 +4974,17 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (!e) return
       chooseFromListRef.current(e, how)
       if (stack) setScreen('chat')
+      setWbSideDrawerOpen(false)
     },
     [entryByKey, stack],
+  )
+
+  const handleSelectInboxCardExplicit = useCallback(
+    (card: InboxCard, explicitTargetKey?: string) => {
+      selectEntryByInboxCard(card, explicitTargetKey)
+      setWbSideDrawerOpen(false)
+    },
+    [selectEntryByInboxCard],
   )
 
   const sidebarViewSwitcher = useMemo(
@@ -5010,7 +5056,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             if (!e) return []
             return sidebarRowMenuRef.current ? sidebarRowMenuRef.current(e) : fallbackRowMenuRef.current(e)
           }}
-          onSelectCard={selectEntryByInboxCard}
+          onSelectCard={handleSelectInboxCardExplicit}
           onArchiveOutcome={handleArchiveInboxOutcome}
           onMarkAllOutcomesRead={handleMarkAllInboxOutcomesRead}
           onSnooze={(card) => handleSnoozeInboxCard(card, DEFAULT_SNOOZE_MS)}
@@ -5041,7 +5087,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     effectiveFocusedKey,
     inboxBusyKeys,
     markingAllOutcomes,
-    selectEntryByInboxCard,
+    handleSelectInboxCardExplicit,
     handleArchiveInboxOutcome,
     handleMarkAllInboxOutcomesRead,
     handleSnoozeInboxCard,
@@ -5641,6 +5687,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           menuOf={(e) => (sidebarRowMenuRef.current ? sidebarRowMenuRef.current(e) : fallbackRowMenuRef.current(e))}
           viewSwitcher={sidebarViewSwitcher}
           customListBody={sidebarCustomBody}
+          viewKey={sidebarView}
         />
       )
     }
@@ -5689,11 +5736,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         pickKey.current = null
         runInternalNav(() => navigate('/agents', true))
       }
-      if (window.innerWidth >= 900) {
+      const wbLayoutW = rootRef.current?.querySelector<HTMLElement>('.wb-agent-layout')?.clientWidth ?? (wbOn ? window.innerWidth - 48 : window.innerWidth)
+      if (wbLayoutW >= 900) {
         writeConvoSideFolded(false)
         requestAnimationFrame(() => {
           rootRef.current?.querySelector<HTMLElement>('.convo-side .convo-list-row, .convo-side .list-search input')?.focus()
         })
+      } else if (wbOn) {
+        setWbSideDrawerOpen(true)
       } else {
         requestAnimationFrame(() => {
           window.dispatchEvent(new Event(OPEN_PICKER))
@@ -5804,8 +5854,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                       type="button"
                       className="btn btn-ghost"
                       onClick={() => {
-                        if (window.innerWidth >= 900) {
+                        const wbLayoutW = rootRef.current?.querySelector<HTMLElement>('.wb-agent-layout')?.clientWidth ?? (wbOn ? window.innerWidth - 48 : window.innerWidth)
+                        if (wbLayoutW >= 900) {
                           writeConvoSideFolded(false)
+                        } else if (wbOn) {
+                          setWbSideDrawerOpen(true)
                         } else {
                           window.dispatchEvent(new Event(OPEN_PICKER))
                         }
@@ -6082,6 +6135,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         isSecondary={!ownsSidebar}
         isInSplit={isSplitVisible}
         externalSide={wbOn}
+        externalSideDrawerOpen={wbSideDrawerOpen}
+        onOpenExternalSide={wbOn && !fallbackSideShown ? () => setWbSideDrawerOpen((v) => !v) : undefined}
         sharedRows={sidebarRows}
         sidebarRowMenuRef={ownsSidebar ? sidebarRowMenuRef : undefined}
         tabTitle={gFrontTab?.title}
@@ -6860,6 +6915,44 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               )}
             </div>
           )}
+          {!isZeroHostColdStart && !fallbackSideShown && wbSideDrawerOpen && sessions !== null && (
+            <>
+              <div
+                className="wb-side-drawer-scrim"
+                aria-hidden="true"
+                onClick={() => setWbSideDrawerOpen(false)}
+              />
+              <aside
+                className={'convo-side is-drawer wb-side-drawer' + (sidebarView === 'inbox' ? ' is-inbox' : '')}
+                role="dialog"
+                aria-modal="true"
+                aria-label={t('convo.agents')}
+                onTouchStart={(e) => {
+                  if (e.touches.length === 1) {
+                    wbDrawerSwipeRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY }
+                  } else {
+                    wbDrawerSwipeRef.current = null
+                  }
+                }}
+                onTouchEnd={(e) => {
+                  const start = wbDrawerSwipeRef.current
+                  wbDrawerSwipeRef.current = null
+                  if (!start || e.changedTouches.length !== 1) return
+                  const dx = e.changedTouches[0].clientX - start.x
+                  const dy = e.changedTouches[0].clientY - start.y
+                  if (dx < -56 && Math.abs(dx) > 2 * Math.abs(dy)) {
+                    setWbSideDrawerOpen(false)
+                  }
+                }}
+                onTouchCancel={() => {
+                  wbDrawerSwipeRef.current = null
+                }}
+              >
+                {sidebarViewSwitcher}
+                {sidebarCustomBody}
+              </aside>
+            </>
+          )}
           <div className="wb-agent-main">
             {banners}
             {!isZeroHostColdStart && !fallbackSideShown && corraldHintBanner && <div className="convo-corrald-hint-top">{corraldHintBanner}</div>}
@@ -7534,7 +7627,7 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onMoveToNewWindow, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, convertingKeys, onConvertAgyMode, onSetupCorraldForAcp, resolveAgyConvertFor, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
+function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, externalSideDrawerOpen, onOpenExternalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onMoveToNewWindow, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, convertingKeys, onConvertAgyMode, onSetupCorraldForAcp, resolveAgyConvertFor, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
@@ -7593,6 +7686,8 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
   isSecondary?: boolean
   isInSplit?: boolean
   externalSide?: boolean
+  externalSideDrawerOpen?: boolean
+  onOpenExternalSide?: () => void
   sharedRows: ConvoListRow[]
   sidebarRowMenuRef?: { current: ((e: Entry) => (MenuItem | null)[]) | null }
   tabTitle?: string
@@ -11956,7 +12051,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
     reviveItem(cur),
     !isStandaloneExited && !isCurAcp
       ? {
-          label: t('convo.showTerminal'),
+          label: t('convo.openStandaloneTerminal'),
           icon: <SquareTerminal size={16} />,
           group: t('menu.group.agent'),
           separator: !!isInSplit && (!!onSplitSwap || !!onSplitExpand),
@@ -12840,6 +12935,8 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       stop={stopNote}
       side={isSecondary ? undefined : { rows }}
       externalSide={externalSide}
+      externalSideDrawerOpen={externalSideDrawerOpen}
+      onOpenExternalSide={onOpenExternalSide}
       selfRow={curLineageRow}
       selfKey={cur.key}
       tabTitle={tabTitle}
@@ -14684,7 +14781,13 @@ const KEYED_COMPOSER = '(min-width: 760px) and (hover: hover) and (pointer: fine
 // no group headings — each row says its state — and the old ones folded
 // past a few of each of their groups, as there: a line where the rest of
 // the group would be, opened and shut by the group, as there.
-let listScroll = 0
+const phoneListScroll: Record<'inbox' | 'tree' | 'legacy', number> = {
+  inbox: 0,
+  tree: 0,
+  legacy: 0,
+}
+const getPhoneListScroller = (root: HTMLElement | null): HTMLElement | null =>
+  root?.querySelector<HTMLElement>('.wb-tree-scroll, .wb-inbox-scroll, .convo-list-groups') ?? root
 // query, onQuery: what it is searched for, kept by the page (as the side
 // list's is): still searched, back from a conversation.
 function PhoneList({
@@ -14696,6 +14799,7 @@ function PhoneList({
   menuOf,
   viewSwitcher,
   customListBody,
+  viewKey,
 }: {
   entries: Entry[]
   all: SessionInfo[]
@@ -14705,6 +14809,7 @@ function PhoneList({
   menuOf?: (e: Entry) => (MenuItem | null)[]
   viewSwitcher?: ReactNode
   customListBody?: ReactNode
+  viewKey?: 'inbox' | 'tree'
 }) {
   // A phone's list of the agents: the side list's own (AgentList), the
   // whole screen — its groups, its rows, its search — as the switcher in a
@@ -14758,15 +14863,31 @@ function PhoneList({
   const waitingCount = waitingRows.length
   const unseenCount = unseenRows.length
   const hasAnyAgent = useMemo(() => entries.some((e) => !!e.row), [entries])
-  // (Back from a conversation: where it was scrolled to.)
+  // (Back from a conversation or switching Inbox <-> Projects: restore per-view inner scrollTop.)
   const box = useRef<HTMLDivElement>(null)
+  const scrollBucket: 'inbox' | 'tree' | 'legacy' = customListBody ? (viewKey ?? 'tree') : 'legacy'
+  const scrollBucketRef = useRef(scrollBucket)
+  scrollBucketRef.current = scrollBucket
   useLayoutEffect(() => {
-    const el = box.current
-    if (el) el.scrollTop = listScroll
-    return () => {
-      if (el) listScroll = el.scrollTop
+    const scroller = getPhoneListScroller(box.current)
+    const expectedSel =
+      scrollBucket === 'tree'
+        ? '.wb-tree-scroll'
+        : scrollBucket === 'inbox'
+          ? '.wb-inbox-scroll'
+          : '.convo-list-groups'
+    if (scroller) {
+      const saved = phoneListScroll[scrollBucket]
+      scroller.scrollTop = saved
+      if (saved > 0 && scroller.classList.contains('wb-tree-scroll')) {
+        scroller.dispatchEvent(new Event('scroll'))
+      }
     }
-  }, [])
+    return () => {
+      const cur = box.current?.querySelector<HTMLElement>(expectedSel) ?? (scrollBucket === 'legacy' ? box.current : null)
+      if (cur) phoneListScroll[scrollBucket] = cur.scrollTop
+    }
+  }, [scrollBucket])
   const restoreFocusRef = useRef(false)
   const statusSpecs = buildStatusFilterChips(waitingCount, unseenCount, phoneFilter)
   useLayoutEffect(() => {
@@ -14811,7 +14932,17 @@ function PhoneList({
     </>
   ) : undefined
   return (
-    <div className="agents-list agents-phone" ref={box}>
+    <div
+      className="agents-list agents-phone"
+      ref={box}
+      onScrollCapture={(e) => {
+        const target = e.target as HTMLElement | null
+        if (!target) return
+        if (target === box.current || target.matches('.wb-tree-scroll, .wb-inbox-scroll, .convo-list-groups')) {
+          phoneListScroll[scrollBucketRef.current] = target.scrollTop
+        }
+      }}
+    >
       {!hasAnyAgent && (
         <div className="agents-phone-no-agents">
           <p>{t('agents.noneInMux')}</p>

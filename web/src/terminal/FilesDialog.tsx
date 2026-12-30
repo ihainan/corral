@@ -5,7 +5,7 @@ import { FileTypeIcon } from './fileIcons'
 import { api, ApiError, errorText, postFile, type FileEntry, type FileListing } from '../api'
 import { registerReloadBlocker } from '../leaveGuard'
 import { getLang, hasKey, t } from '../i18n'
-import { Confirm, Dialog, Field, LoadError, Menu, MenuLayer, copyText, isCoarse, useToast, type MenuItem } from '../components/ui'
+import { Confirm, Dialog, Field, LoadError, Menu, MenuLayer, copyText, isCoarseSheet, useToast, type MenuItem } from '../components/ui'
 import { local } from '../storage'
 import { PictureDialog } from './picture'
 import { useDownload } from './pictureMeta'
@@ -1096,7 +1096,7 @@ function FilesPanel({
       setRowMenu(null)
       return
     }
-    setRowMenu({ dir, entry, anchor: anchorEl.getBoundingClientRect(), at: 'below', sheet: isCoarse(), trigger: triggerEl })
+    setRowMenu({ dir, entry, anchor: anchorEl.getBoundingClientRect(), at: 'below', sheet: isCoarseSheet(), trigger: triggerEl })
   }
 
   const submitPath = (ev: FormEvent) => {

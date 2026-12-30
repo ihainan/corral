@@ -125,6 +125,15 @@ export const HostProjectTree = memo(function HostProjectTree({
     | null
   >(null)
   const [finePointerInside, setFinePointerInside] = useState(false)
+  const [touchPressed, setTouchPressed] = useState(false)
+  const touchReleaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const longPressRef = useRef<{
+    timer: ReturnType<typeof setTimeout> | null
+    clearFiredTimer: ReturnType<typeof setTimeout> | null
+    startX: number
+    startY: number
+    fired: boolean
+  }>({ timer: null, clearFiredTimer: null, startX: 0, startY: 0, fired: false })
   const [openRowMenuKeys, setOpenRowMenuKeys] = useState<Set<string>>(() => new Set())
   const [orderLatch, setOrderLatch] = useState<HostTreeOrderLatch | null>(null)
   const releaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -134,6 +143,89 @@ export const HostProjectTree = memo(function HostProjectTree({
       : false,
   )
   const scrollRef = useRef<HTMLDivElement>(null)
+
+  const clearTouchReleaseTimer = useCallback(() => {
+    if (touchReleaseTimerRef.current !== null) {
+      clearTimeout(touchReleaseTimerRef.current)
+      touchReleaseTimerRef.current = null
+    }
+  }, [])
+
+  const cancelLongPress = useCallback(() => {
+    if (longPressRef.current.timer !== null) {
+      clearTimeout(longPressRef.current.timer)
+      longPressRef.current.timer = null
+    }
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      clearTouchReleaseTimer()
+      cancelLongPress()
+      if (longPressRef.current.clearFiredTimer !== null) {
+        clearTimeout(longPressRef.current.clearFiredTimer)
+        longPressRef.current.clearFiredTimer = null
+      }
+    }
+  }, [clearTouchReleaseTimer, cancelLongPress])
+
+  const makeLongPressHandlers = useCallback(
+    (
+      openMenu: (x: number, y: number, el: HTMLElement) => void,
+      ignoreTarget?: (target: EventTarget | null) => boolean,
+    ) => ({
+      onTouchStart: (e: React.TouchEvent<HTMLElement>) => {
+        cancelLongPress()
+        if (e.touches.length !== 1 || ignoreTarget?.(e.target)) return
+        const touch = e.touches[0]
+        const el = e.currentTarget
+        const startX = touch.clientX
+        const startY = touch.clientY
+        longPressRef.current.startX = startX
+        longPressRef.current.startY = startY
+        longPressRef.current.fired = false
+        longPressRef.current.timer = setTimeout(() => {
+          longPressRef.current.timer = null
+          if (!el.isConnected) return
+          longPressRef.current.fired = true
+          if (longPressRef.current.clearFiredTimer !== null) {
+            clearTimeout(longPressRef.current.clearFiredTimer)
+          }
+          longPressRef.current.clearFiredTimer = setTimeout(() => {
+            longPressRef.current.clearFiredTimer = null
+            longPressRef.current.fired = false
+          }, 500)
+          openMenu(startX, startY, el)
+        }, 500)
+      },
+      onTouchMove: (e: React.TouchEvent<HTMLElement>) => {
+        if (longPressRef.current.timer === null || e.touches.length !== 1) return
+        const touch = e.touches[0]
+        const dx = touch.clientX - longPressRef.current.startX
+        const dy = touch.clientY - longPressRef.current.startY
+        if (Math.hypot(dx, dy) > 8) {
+          cancelLongPress()
+        }
+      },
+      onTouchEnd: () => {
+        cancelLongPress()
+      },
+      onTouchCancel: () => {
+        cancelLongPress()
+      },
+      onClickCapture: (e: React.MouseEvent<HTMLElement>) => {
+        if (!longPressRef.current.fired) return
+        longPressRef.current.fired = false
+        if (longPressRef.current.clearFiredTimer !== null) {
+          clearTimeout(longPressRef.current.clearFiredTimer)
+          longPressRef.current.clearFiredTimer = null
+        }
+        e.preventDefault()
+        e.stopPropagation()
+      },
+    }),
+    [cancelLongPress],
+  )
 
   const setFilter = useCallback((next: HostTreeFilter) => {
     persistedTreeState.filter = next
@@ -191,7 +283,7 @@ export const HostProjectTree = memo(function HostProjectTree({
   const hasLiveCtxMenu =
     ctxMenu !== null && (ctxMenu.kind !== 'session' || liveItemKeys.has(ctxMenu.key))
 
-  const engaged = !discoveryMode && sortMode === 'recent' && (finePointerInside || hasOpenRowMenu || hasLiveCtxMenu)
+  const engaged = !discoveryMode && sortMode === 'recent' && (finePointerInside || touchPressed || hasOpenRowMenu || hasLiveCtxMenu)
 
   const latestTreeInputsRef = useRef({
     items,
@@ -713,6 +805,24 @@ export const HostProjectTree = memo(function HostProjectTree({
             setFinePointerInside(false)
           }
         }}
+        onTouchStart={() => {
+          clearTouchReleaseTimer()
+          setTouchPressed(true)
+        }}
+        onTouchEnd={() => {
+          clearTouchReleaseTimer()
+          touchReleaseTimerRef.current = setTimeout(() => {
+            touchReleaseTimerRef.current = null
+            setTouchPressed(false)
+          }, 250)
+        }}
+        onTouchCancel={() => {
+          clearTouchReleaseTimer()
+          touchReleaseTimerRef.current = setTimeout(() => {
+            touchReleaseTimerRef.current = null
+            setTouchPressed(false)
+          }, 250)
+        }}
         role="tree"
         aria-label={t('wb.view.tree')}
       >
@@ -725,6 +835,14 @@ export const HostProjectTree = memo(function HostProjectTree({
               const globalIdx = win.startIndex + visIdx
               const prevNode = globalIdx > 0 ? tree.nodes[globalIdx - 1] : null
               if (node.kind === 'host') {
+                const hostLongPress = makeLongPressHandlers((x, y, el) =>
+                  setCtxMenu({
+                    kind: 'host',
+                    id: node.id,
+                    anchor: new DOMRect(x, y, 0, 0),
+                    el,
+                  }),
+                )
                 return (
                   <button
                     key={node.id}
@@ -743,6 +861,7 @@ export const HostProjectTree = memo(function HostProjectTree({
                         el: e.currentTarget,
                       })
                     }}
+                    {...hostLongPress}
                   >
                     <span className="wb-tree-chev" aria-hidden="true">
                       {node.collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
@@ -810,6 +929,16 @@ export const HostProjectTree = memo(function HostProjectTree({
                       .filter(Boolean)
                       .join('\n')
                   : node.dirPath
+                const dirLongPress = makeLongPressHandlers(
+                  (x, y, el) =>
+                    setCtxMenu({
+                      kind: 'dir',
+                      id: node.id,
+                      anchor: new DOMRect(x, y, 0, 0),
+                      el,
+                    }),
+                  (target) => target instanceof Element && Boolean(target.closest('.wb-tree-dir-new')),
+                )
                 return (
                   <div
                     key={node.id}
@@ -825,6 +954,7 @@ export const HostProjectTree = memo(function HostProjectTree({
                         el: e.currentTarget,
                       })
                     }}
+                    {...dirLongPress}
                     className={
                       'wb-tree-row wb-tree-dir' +
                       dirMarginCls +
@@ -940,6 +1070,20 @@ export const HostProjectTree = memo(function HostProjectTree({
                   ? formatTreeShortAgo(it.since || it.createdAt, nowMs)
                   : ''
               const rowMenu = buildRowMenu(node)
+              const hasRowMenu = rowMenu.some(Boolean)
+              const sessionLongPress = makeLongPressHandlers(
+                (x, y, el) => {
+                  if (!hasRowMenu) return
+                  setCtxMenu({
+                    kind: 'session',
+                    key: node.key,
+                    anchor: new DOMRect(x, y, 0, 0),
+                    el,
+                  })
+                },
+                (target) =>
+                  target instanceof Element && Boolean(target.closest('.wb-tree-menu, .wb-tree-expand')),
+              )
               return (
                 <div
                   key={node.id}
@@ -958,6 +1102,7 @@ export const HostProjectTree = memo(function HostProjectTree({
                       el: e.currentTarget,
                     })
                   }}
+                  {...sessionLongPress}
                   className={
                     'wb-tree-row wb-tree-session' +
                     (node.hasChildren ? ' has-children' : '') +

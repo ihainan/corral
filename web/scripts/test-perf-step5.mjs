@@ -1067,6 +1067,7 @@ export const {
     './sendNowKeys': transpileToDataUrl(`export const terminalCtrlEnterBytes = () => null`),
     './termFont': transpileToDataUrl(`export const remeasureTerminalOnFontLoad = () => () => {}`),
     './termViewKeep': termViewKeepUrl,
+    './wheelPolicy': transpileFile('src/terminal/wheelPolicy.ts'),
   }
 
   const paneMod = await import(transpileFile('src/terminal/PaneTerminal.tsx', paneStubs, true))

@@ -125,6 +125,17 @@ export function WorktreePickerDialog({
   const [ctxMenu, setCtxMenu] = useState<{ row: WorktreeRowView; anchor: DOMRect; trigger: HTMLElement | null } | null>(null)
   const seq = useRef(0)
   const rowRefs = useRef<(HTMLButtonElement | null)[]>([])
+  const longPressRef = useRef<{ timer: number; x: number; y: number } | null>(null)
+  const suppressClickRef = useRef(false)
+
+  const clearLongPress = useCallback(() => {
+    if (longPressRef.current) {
+      window.clearTimeout(longPressRef.current.timer)
+      longPressRef.current = null
+    }
+  }, [])
+
+  useEffect(() => () => clearLongPress(), [clearLongPress])
 
   const doLoad = useCallback(
     async (force = false) => {
@@ -298,8 +309,6 @@ export function WorktreePickerDialog({
                     (selected ? ' is-active' : '') +
                     (!row.selectable ? ' is-disabled' : '')
                   }
-                  onClick={() => row.selectable && setSelectedPath(row.path)}
-                  onDoubleClick={() => row.selectable && confirm(row.path)}
                   onContextMenu={(e) => {
                     if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
                     e.preventDefault()
@@ -311,6 +320,47 @@ export function WorktreePickerDialog({
                       trigger: e.currentTarget,
                     })
                   }}
+                  onClick={() => {
+                    if (suppressClickRef.current) { suppressClickRef.current = false; return }
+                    if (row.selectable) setSelectedPath(row.path)
+                  }}
+                  onDoubleClick={() => row.selectable && confirm(row.path)}
+                  onTouchStart={(e) => {
+                    if (e.touches.length !== 1) {
+                      clearLongPress()
+                      return
+                    }
+                    const touch = e.touches[0]
+                    const targetEl = e.currentTarget
+                    const x = touch.clientX
+                    const y = touch.clientY
+                    clearLongPress()
+                    suppressClickRef.current = false
+                    const timer = window.setTimeout(() => {
+                      longPressRef.current = null
+                      suppressClickRef.current = true
+                      if (row.selectable) setSelectedPath(row.path)
+                      setCtxMenu({
+                        row,
+                        anchor: new DOMRect(x, y, 0, 0),
+                        trigger: targetEl,
+                      })
+                    }, 500)
+                    longPressRef.current = { timer, x, y }
+                  }}
+                  onTouchMove={(e) => {
+                    const lp = longPressRef.current
+                    if (!lp || e.touches.length !== 1) {
+                      clearLongPress()
+                      return
+                    }
+                    const touch = e.touches[0]
+                    if (Math.hypot(touch.clientX - lp.x, touch.clientY - lp.y) > 8) {
+                      clearLongPress()
+                    }
+                  }}
+                  onTouchEnd={clearLongPress}
+                  onTouchCancel={clearLongPress}
                 >
                   <GitFork size={16} className="wt-picker-row-ic" aria-hidden="true" />
                   <span className="wt-picker-row-body">

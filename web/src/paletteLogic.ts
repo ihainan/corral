@@ -194,7 +194,8 @@ export interface PaletteRowRef {
 export function resolveFocusedAgentKey(opts: {
   path: string
   search: string
-  wide700: boolean
+  wide760?: boolean
+  wide700?: boolean
   frontTab: PaletteTabLike | null
   rows: readonly PaletteRowRef[]
 }): string | null {
@@ -203,7 +204,8 @@ export function resolveFocusedAgentKey(opts: {
   const sParam = params.get('s')
   const paneParam = params.get('pane')
   const instParam = params.get('inst')?.trim() || ''
-  const { frontTab, wide700, rows } = opts
+  const { frontTab, rows } = opts
+  const isWide = opts.wide760 ?? opts.wide700 ?? false
 
   const tabRow = frontTab ? rows.find((r) => r.key === frontTab.key) : undefined
   const frontKeyInst =
@@ -229,7 +231,7 @@ export function resolveFocusedAgentKey(opts: {
           (!paneParam || paneParam === (frontTab.pane ?? '')) &&
           (!frontIsExited || !hasLiveMatchForUrl)
 
-  if (wide700 && frontTab && urlMatchesFront && frontTab.split && frontTab.focus === 'secondary') {
+  if (isWide && frontTab && urlMatchesFront && frontTab.split && frontTab.focus === 'secondary') {
     if (!rows.length || rows.some((r) => r.key === frontTab.split)) {
       return frontTab.split
     }
@@ -252,7 +254,7 @@ export function resolveFocusedAgentKey(opts: {
       rows.find((r) => r.s.id === sParam && (!paneParam || r.a.pane_id === paneParam))
     if (hit) return hit.key
   }
-  if (!wide700 && !sParam) return null
+  if (!isWide && !sParam) return null
   return frontTab?.key ?? null
 }
 

@@ -2739,9 +2739,42 @@ export function NewAgentDialog({
 
   useEffect(() => {
     if (tab === 'resume') {
-      requestAnimationFrame(() => searchInput.current?.focus())
+      const isTouch = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
+      if (!isTouch) requestAnimationFrame(() => searchInput.current?.focus())
     }
   }, [tab])
+
+  // On mobile (< 760px), when the virtual keyboard shrinks visualViewport, keep
+  // the currently focused input/textarea smoothly scrolled into view above the
+  // sticky .dialog-actions footer without trapping focus.
+  useEffect(() => {
+    if (mode === 'tab' || typeof window === 'undefined') return
+    const form = formRef.current
+    if (!form) return
+    const scrollFocusedIntoView = () => {
+      if (window.innerWidth >= 760) return
+      const active = document.activeElement as HTMLElement | null
+      if (!active || !form.contains(active)) return
+      if (!active.matches('input, textarea, select, [contenteditable="true"]')) return
+      requestAnimationFrame(() => {
+        if (document.activeElement === active && typeof active.scrollIntoView === 'function') {
+          active.scrollIntoView({ block: 'nearest' })
+        }
+      })
+    }
+    const onFocusIn = (e: FocusEvent) => {
+      const tgt = e.target as HTMLElement | null
+      if (!tgt || !tgt.matches('input, textarea, select, [contenteditable="true"]')) return
+      scrollFocusedIntoView()
+    }
+    form.addEventListener('focusin', onFocusIn)
+    const vv = window.visualViewport
+    vv?.addEventListener('resize', scrollFocusedIntoView)
+    return () => {
+      form.removeEventListener('focusin', onFocusIn)
+      vv?.removeEventListener('resize', scrollFocusedIntoView)
+    }
+  }, [mode])
 
   const focusedInitialKindRef = useRef(false)
   const showingMainForm =

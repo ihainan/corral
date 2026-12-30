@@ -295,7 +295,7 @@ function Palette({
   const prefs = usePrefs()
   const toast = useToast()
   const wb = useWorkbench()
-  const wide700 = useMedia('(min-width: 700px)')
+  const wide760 = useMedia('(min-width: 760px)')
   const wide900 = useMedia('(min-width: 900px)')
   const phoneSheet = useMedia('(max-width: 599.98px)')
   const coarse = useMedia('(pointer: coarse)')
@@ -376,11 +376,11 @@ function Palette({
       resolveFocusedAgentKey({
         path,
         search: urlSearch,
-        wide700,
+        wide760,
         frontTab,
         rows,
       }),
-    [path, urlSearch, rows, frontTab, wide700],
+    [path, urlSearch, rows, frontTab, wide760],
   )
 
   const activeTab = useMemo(
@@ -412,7 +412,7 @@ function Palette({
   const hasActiveAgentFilters = agentFilters.size > 0 && parsed.mode !== 'commands'
   const showFilterChips = (parsed.mode === 'all' || parsed.mode === 'agents') && rows.length > 0
   const isAgentsPage = isAgentsWorkbenchPath(path, prefs.defaultHome)
-  const inAgentConvo = isAgentsPage && (!!currentAgentKey || (wide700 && !!activeTab))
+  const inAgentConvo = isAgentsPage && (!!currentAgentKey || (wide760 && !!activeTab))
   const context = useMemo(() => resolvePaletteContext({ path, inAgentConvo }), [path, inAgentConvo])
   const contextLabelKey = CONTEXT_LABEL_KEYS[context]
   const termMatch = useMemo(() => match('/t/:id', path), [path])
@@ -814,7 +814,7 @@ function Palette({
         })
 
         // 2. Tab & split workspace commands (contextBoost: 1)
-        if (wide700 && activeTab) {
+        if (wide760 && activeTab) {
           pushCmd({
             key: 'c split-toggle',
             icon: <Columns2 size={15} strokeWidth={1.75} aria-hidden="true" />,
@@ -1078,7 +1078,7 @@ function Palette({
         run: () => openInNewTab(location.origin + '/agents?new_win=1'),
       })
 
-      if (isAgentsPage && wide700) {
+      if (isAgentsPage && wide760) {
         pushCmd({
           key: 'c recent-tabs',
           icon: <History size={15} strokeWidth={1.75} aria-hidden="true" />,
@@ -1091,7 +1091,7 @@ function Palette({
         })
       }
 
-      if (isAgentsPage && wide700 && getClosedTabsCount() > 0) {
+      if (isAgentsPage && wide760 && getClosedTabsCount() > 0) {
         pushCmd({
           key: 'c reopen-closed-tab',
           icon: <RotateCcw size={15} strokeWidth={1.75} aria-hidden="true" />,
@@ -1267,7 +1267,7 @@ function Palette({
         contextBoost: 2,
         run: () => navigate(primaryNavHref('agents', getPrefs().defaultHome)),
       })
-      if (wide700) {
+      if (wide760) {
         pushCmd({
           key: 'c terms',
           icon: <SquareTerminal size={15} strokeWidth={1.75} aria-hidden="true" />,
@@ -1537,7 +1537,7 @@ function Palette({
     wtVer,
     openTabKeys,
     inAgentConvo,
-    wide700,
+    wide760,
     wide900,
     activeTab,
     hasSplitGroups,
