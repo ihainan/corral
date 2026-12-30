@@ -2364,7 +2364,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
   .convo-runs-row.is-narrow-only { display: flex; }
 }
 .convo-col {
-  max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px;
+  width: 100%; max-width: 800px; box-sizing: border-box; margin: 0 auto; display: flex; flex-direction: column; gap: 12px;
   padding: 16px max(16px, env(safe-area-inset-right, 0px)) 28px max(16px, env(safe-area-inset-left, 0px));
   font-family: var(--font-ui); font-size: var(--fs-body); line-height: var(--lh-body); overflow-wrap: anywhere;
 }
@@ -2882,6 +2882,9 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-failed { flex: none; margin-left: 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500; color: var(--term-danger-text); white-space: nowrap; }
 .convo-work-body { display: flex; flex-direction: column; gap: 2px; padding: 4px 0 2px 24px; }
 .convo-work-body.is-solo { padding: 0; }
+@media (min-width: 640.02px) {
+  .convo-work-body:not(.is-solo) > .convo-trouble { margin-left: -24px; }
+}
 .convo-step { display: flex; flex-direction: column; min-width: 0; }
 .convo-step.has-head-acts { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px; }
 .convo-step.has-head-acts > .convo-step-head { flex: 1 1 0; min-width: 0; width: auto; }
@@ -5206,14 +5209,14 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-unread::before, .convo-unread::after { content: ''; flex: 1 1 24px; border-top: 1px solid color-mix(in srgb, var(--term-accent-text) 45%, transparent); }
 .convo-jump { position: absolute; right: 16px; bottom: 12px; display: flex; flex-direction: column; gap: 4px; z-index: 2; }
 /* (Room beside the thread's column: the buttons there, off the text.) */
-@container (min-width: 900px) { .convo-jump { right: calc(50% - 390px - 52px); } }
+@container (min-width: 900px) { .convo-jump { right: max(8px, calc(50% - 400px - 52px)); } }
 /* (A phone: the way to the latest only; one's own messages are in the menu.) */
 @media (max-width: 640px) { .convo-jump { display: none; } }
 .convo-jump .icon-btn { background: var(--term-chrome); border: 1px solid var(--term-line); box-shadow: 0 1px 4px rgb(0 0 0 / 10%); }
 /* The turns at the side: a short line for each of the person's messages, the
    one read now marked; over one, what it said. (Only beside the column, with
    a pointer that hovers: the keys and the turns panel are the way otherwise.) */
-.convo-rail { display: none; position: absolute; top: 50%; transform: translateY(-50%); right: calc(50% - 390px - 52px); width: 34px; max-height: calc(100% - 168px); flex-direction: column; padding: 4px 0; z-index: 2; }
+.convo-rail { display: none; position: absolute; top: 50%; transform: translateY(-50%); right: max(8px, calc(50% - 400px - 52px)); width: 34px; max-height: calc(100% - 168px); flex-direction: column; padding: 4px 0; z-index: 2; }
 /* (A window too low for its lines to be told apart: none.) */
 @container (min-width: 900px) { @media (hover: hover) and (pointer: fine) and (min-height: 520px) { .convo-rail { display: flex; } } }
 .convo-rail-tick { flex: 0 1 12px; min-height: 0; width: 100%; padding: 0; border: 0; background: none; cursor: pointer; display: flex; align-items: center; justify-content: center; }
@@ -7268,6 +7271,9 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-notice-key { font-size: var(--fs-note); line-height: var(--lh-note); opacity: 0.72; }
 .convo-notice-stat { margin: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-2); }
 .convo-notice-stat.is-bad { color: var(--term-warn-text); }
+.convo-agy-quota { gap: 10px; }
+.convo-agy-quota-sub { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-2); overflow-wrap: anywhere; }
+.convo-agy-quota-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 2px; }
 @media (pointer: coarse) { .convo-notice-act { min-height: 40px; padding: 8px 14px; } }
 .convo-panelwin-screen { width: 100%; box-sizing: border-box; margin: 0; padding: 10px 12px; max-height: min(56vh, 520px); overflow: auto; background: var(--panel-bg); color: var(--panel-fg); font-family: var(--font-mono, ui-monospace, Menlo, Consolas, monospace); font-size: 12.5px; line-height: 1.35; font-variant-ligatures: none; font-kerning: none; letter-spacing: 0; text-spacing-trim: space-all; text-autospace: no-autospace; white-space: pre; outline: none; }
 .convo-panelwin-lines { min-width: 100%; width: max-content; }

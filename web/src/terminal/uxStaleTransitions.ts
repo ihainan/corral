@@ -4,12 +4,16 @@ export interface SendErrorSnapshot {
   bind: string
   endSeq: number
   entryCount: number
+  blockerBacked?: boolean
 }
 
 export interface ModelSwitchErrorSnapshot {
   bind: string
   model: string
   effort: string
+  endSeq?: number
+  entryCount?: number
+  blockerBacked?: boolean
 }
 
 export interface PostAnswerGraceSnapshot {
@@ -81,20 +85,37 @@ export function shouldShowToolbarTerminalButton(input: {
  */
 export function shouldClearSendError(
   err: SendErrorSnapshot | null | undefined,
-  current: { bindKey: string; endSeq: number; entryCount: number },
+  current: {
+    bindKey: string
+    endSeq: number
+    entryCount: number
+    hasActiveBlocker?: boolean
+    sawBlockerClear?: boolean
+  },
 ): boolean {
   if (!err) return false
   if (err.bind !== current.bindKey) return true
-  return current.endSeq > err.endSeq || current.entryCount > err.entryCount
+  if (current.endSeq > err.endSeq || current.entryCount > err.entryCount) return true
+  if (err.blockerBacked && current.hasActiveBlocker === false && current.sawBlockerClear === true) return true
+  return false
 }
 
 /**
  * #2.2: Automatically clear a sticky model/effort switch error once the
- * conversation changes binding or reports a different non-empty model or effort.
+ * conversation changes binding, advances past the error turn, clears its
+ * backing terminal blocker, or reports a different non-empty model or effort.
  */
 export function shouldClearModelSwitchError(
   err: ModelSwitchErrorSnapshot | null | undefined,
-  current: { bindKey: string; model?: string; effort?: string },
+  current: {
+    bindKey: string
+    model?: string
+    effort?: string
+    endSeq?: number
+    entryCount?: number
+    hasActiveBlocker?: boolean
+    sawBlockerClear?: boolean
+  },
 ): boolean {
   if (!err) return false
   if (err.bind !== current.bindKey) return true
@@ -102,6 +123,9 @@ export function shouldClearModelSwitchError(
   const curEffort = current.effort ?? ''
   if (curModel && curModel !== err.model) return true
   if (curEffort && curEffort !== err.effort) return true
+  if (err.endSeq !== undefined && current.endSeq !== undefined && current.endSeq > err.endSeq) return true
+  if (err.entryCount !== undefined && current.entryCount !== undefined && current.entryCount > err.entryCount) return true
+  if (err.blockerBacked && current.hasActiveBlocker === false && current.sawBlockerClear === true) return true
   return false
 }
 

@@ -1735,6 +1735,11 @@ function dPathMatch(node, dirPath) {
   const treeCompSrc = readSrc('../src/terminal/HostProjectTree.tsx')
   assert.match(
     treeCompSrc,
+    /const\s+bgInd\s*=\s*!node\.isHardAsk\s*&&\s*!node\.isRunning\s*&&\s*!node\.isOutcome\s*&&\s*node\.bgIndicator\?\.kind\s*===\s*'running'\s*\?\s*node\.bgIndicator\s*:\s*null/,
+    'HostProjectTree.tsx must only show .wb-tree-bg-ind when bgIndicator.kind === running (hiding stale gray icon on idle rows)',
+  )
+  assert.match(
+    treeCompSrc,
     /const\s+hasBgRunning\s*=\s*node\.bgIndicator\?\.kind\s*===\s*'running'\s*\|\|\s*it\.bg\s*===\s*'running'/,
     'HostProjectTree.tsx must compute hasBgRunning from node.bgIndicator.kind === running or it.bg === running',
   )

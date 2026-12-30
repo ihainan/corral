@@ -8466,6 +8466,8 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
         openedEndSeq: endSeqNow.current,
       })
     } else if (decision === 'open' && isLiveReason(code)) {
+      setSendErr((cur) => (cur && cur.bind === bindKey ? null : cur))
+      setModelSwitchErr((cur) => (cur && cur.bind === bindKey ? null : cur))
       setBlocker({
         bind: bindKey,
         reason: code,
@@ -8509,6 +8511,8 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
         action: {
           label: t('convo.showTerminal'),
           run: () => {
+            setSendErr((cur) => (cur && cur.bind === bindKey ? null : cur))
+            setModelSwitchErr((cur) => (cur && cur.bind === bindKey ? null : cur))
             if (activeBlockerNow.current && activeBlockerNow.current.bind === bindKey) {
               setBlocker((cur) => (cur && cur.bind === bindKey ? { ...cur, mode: 'terminal' } : cur))
             } else {
@@ -8532,13 +8536,14 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       convo.refresh() // (read at once: the gateway looks again for what the pane runs)
       readSessionsNow()
     }
-    const agentKind = codex ? 'codex' : opencode ? 'opencode' : devin ? 'devin' : convo.bind?.agent
+    const agentKind = codex ? 'codex' : agy ? 'agy' : opencode ? 'opencode' : devin ? 'devin' : convo.bind?.agent
     return describeConversationRefusal(e, { agent: agentKind, hasDialog: !!agent?.dialog, forModel })
   }
   const toastRefusal = (e: unknown, forModel = false) => {
     const res = e instanceof ApiError ? applyLive(e.code, convo.bind?.agent, e.extra) : undefined
-    if (res?.decision === 'draft_card' || res?.decision === 'survey_card' || res?.decision === 'trust_card') return
+    if (res?.decision === 'draft_card' || res?.decision === 'survey_card' || res?.decision === 'trust_card' || res?.decision === 'open') return res
     toast(refusal(e, false, forModel), true, res?.action)
+    return res
   }
   const [recentInterrupt, setRecentInterrupt] = useState<RecentInterrupt | null>(null)
   const recentInterruptRef = useRef<RecentInterrupt | null>(null)
@@ -8638,9 +8643,13 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       },
       { timeoutMs: PRESS_MS },
     )
-      .then(settle)
+      .then(() => {
+        setBlockerClearedBind(bindKey)
+        settle()
+      })
       .catch((e) => {
-        if (!(e instanceof ApiError && e.code === 'no_dialog')) toastRefusal(e) // (closed already: the read says so)
+        if (e instanceof ApiError && e.code === 'no_dialog') setBlockerClearedBind(bindKey)
+        else toastRefusal(e) // (closed already: the read says so)
         settle()
       })
   }
@@ -8723,11 +8732,26 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
   // only. Only while it is at rest: the picker takes over its input.
   const [models, setModels] = useState<{ list: ModelOpt[] | null; bind: string; at?: number; unread?: boolean; error?: string; byLog?: boolean } | null>(null)
   const [modelBusy, setModelBusy] = useState(false)
-  const [modelSwitchErr, setModelSwitchErr] = useState<{ bind: string; text: string; model: string; effort: string } | null>(null)
+  const [modelSwitchErr, setModelSwitchErr] = useState<{
+    bind: string
+    text: string
+    model: string
+    effort: string
+    endSeq?: number
+    entryCount?: number
+    blockerBacked?: boolean
+  } | null>(null)
   const [sendErr, setSendErr] = useState<{ bind: string; text: string; action?: ToastAction; endSeq: number; entryCount: number } | null>(null)
+  const sendErrBlockerRef = useRef<{ bind: string; text: string } | null>(null)
+  const [blockerClearedBind, setBlockerClearedBind] = useState('')
+  const prevBlockerPresentRef = useRef<{ bind: string; present: boolean }>({ bind: '', present: false })
+  const isBlockerBackedCode = (code?: string) => !!code && (isLiveReason(code) || code === 'dialog_open' || code === 'opencode_picker_open')
   const metaNowRef = useRef({ model: convo.meta?.model ?? '', effort: convo.meta?.effort ?? '' })
   metaNowRef.current = { model: convo.meta?.model ?? '', effort: convo.meta?.effort ?? '' }
-  if (sendErr && sendErr.bind !== bindKey) setSendErr(null)
+  if (sendErr && sendErr.bind !== bindKey) {
+    sendErrBlockerRef.current = null
+    setSendErr(null)
+  }
   const bindKeyNow = useRef(bindKey)
   bindKeyNow.current = bindKey
   const agySlashProbeRef = useRef<{ cancel: () => void } | null>(null)
@@ -8747,10 +8771,12 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
     for (const tm of firstMsgSessionTimersRef.current) clearTimeout(tm)
     firstMsgSessionTimersRef.current = []
   }, [procBindKey, sid])
-  const reportSendError = (sentBind: string, msg: string, action?: ToastAction) => {
+  const reportSendError = (sentBind: string, msg: string, action?: ToastAction, blockerBacked = false) => {
     if (shouldToastSendError({ sameBind: bindKeyNow.current === sentBind, active: activeNow.current })) {
       toast(msg, true, action)
     } else {
+      setBlockerClearedBind('')
+      sendErrBlockerRef.current = blockerBacked ? { bind: sentBind, text: msg } : null
       setSendErr({
         bind: sentBind,
         text: msg,
@@ -8840,9 +8866,25 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
         toast(t('convo.effortSet', { e: t(`convo.effort.${took}` as I18nKey) }))
       })
       .catch((e) => {
-        const why = refusal(e, false, true)
-        setModelSwitchErr({ bind, text: why, model: metaNowRef.current.model, effort: metaNowRef.current.effort })
-        toastRefusal(e, true)
+        const liveRes = toastRefusal(e, true)
+        if (
+          liveRes?.decision !== 'open' &&
+          liveRes?.decision !== 'draft_card' &&
+          liveRes?.decision !== 'survey_card' &&
+          liveRes?.decision !== 'trust_card'
+        ) {
+          const why = refusal(e, false, true)
+          setBlockerClearedBind('')
+          setModelSwitchErr({
+            bind,
+            text: why,
+            model: metaNowRef.current.model,
+            effort: metaNowRef.current.effort,
+            endSeq: endSeqNow.current,
+            entryCount: interruptEntriesNow.current.length,
+            blockerBacked: e instanceof ApiError && isBlockerBackedCode(e.code),
+          })
+        }
       })
       .finally(() => setEffortBusy(false))
   }
@@ -8900,7 +8942,14 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
         const liveRes = e instanceof ApiError ? applyLive(e.code, convo.bind?.agent, e.extra) : undefined
         const why = refusal(e, false, true)
         setModels((m) => (m?.bind === bind ? { list: null, bind, unread: true, error: why } : m))
-        if (liveRes?.decision !== 'draft_card') toast(why, true, liveRes?.action)
+        if (
+          liveRes?.decision !== 'draft_card' &&
+          liveRes?.decision !== 'survey_card' &&
+          liveRes?.decision !== 'trust_card' &&
+          liveRes?.decision !== 'open'
+        ) {
+          toast(why, true, liveRes?.action)
+        }
       })
       .finally(() => setModelBusy(false))
   }
@@ -8952,9 +9001,25 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
         convo.refresh()
       })
       .catch((e) => {
-        const why = refusal(e, false, true)
-        setModelSwitchErr({ bind, text: why, model: metaNowRef.current.model, effort: metaNowRef.current.effort })
-        toastRefusal(e, true)
+        const liveRes = toastRefusal(e, true)
+        if (
+          liveRes?.decision !== 'open' &&
+          liveRes?.decision !== 'draft_card' &&
+          liveRes?.decision !== 'survey_card' &&
+          liveRes?.decision !== 'trust_card'
+        ) {
+          const why = refusal(e, false, true)
+          setBlockerClearedBind('')
+          setModelSwitchErr({
+            bind,
+            text: why,
+            model: metaNowRef.current.model,
+            effort: metaNowRef.current.effort,
+            endSeq: endSeqNow.current,
+            entryCount: interruptEntriesNow.current.length,
+            blockerBacked: e instanceof ApiError && isBlockerBackedCode(e.code),
+          })
+        }
       })
       .finally(() => setModelBusy(false))
   }
@@ -9675,6 +9740,43 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
   const showBlockerTerminal = activeBlocker?.mode === 'terminal'
   const showManualTerminal = !panelOpen && !waits && !showDraftCard && !showSurveyCard && !showTrustCard && !showBlockerTerminal && liveOf === bindKey
   const showInlineLive = showBlockerTerminal || showManualTerminal
+  const hasActiveBlocker = !!activeBlocker || showInlineLive || panelOpen
+  useEffect(() => {
+    const prev = prevBlockerPresentRef.current
+    prevBlockerPresentRef.current = { bind: bindKey, present: hasActiveBlocker }
+    if (prev.bind === bindKey && prev.present && !hasActiveBlocker) {
+      setBlockerClearedBind(bindKey)
+    }
+  }, [bindKey, hasActiveBlocker])
+  const sawBlockerClear = blockerClearedBind === bindKey
+  if (
+    sendErr &&
+    shouldClearSendError(
+      {
+        ...sendErr,
+        blockerBacked:
+          sendErrBlockerRef.current?.bind === sendErr.bind && sendErrBlockerRef.current?.text === sendErr.text,
+      },
+      { bindKey, endSeq, entryCount: convo.entries.length, hasActiveBlocker, sawBlockerClear },
+    )
+  ) {
+    sendErrBlockerRef.current = null
+    setSendErr(null)
+  }
+  if (
+    modelSwitchErr &&
+    shouldClearModelSwitchError(modelSwitchErr, {
+      bindKey,
+      model: convo.meta?.model,
+      effort: convo.meta?.effort,
+      endSeq,
+      entryCount: convo.entries.length,
+      hasActiveBlocker,
+      sawBlockerClear,
+    })
+  ) {
+    setModelSwitchErr(null)
+  }
 
   const applyBlockerObs = useCallback(
     (obs: BlockerObservation) => {
@@ -9684,6 +9786,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
         if (res.resolved) {
           dismissedLiveRef.current.delete(bindKey)
           setDraftCardError('')
+          setBlockerClearedBind(bindKey)
         }
         return res.next
       })
@@ -10499,7 +10602,9 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
         )
       }
     }
+    sendErrBlockerRef.current = null
     setSendErr(null)
+    setModelSwitchErr((cur) => (cur && cur.bind === sentBind && cur.blockerBacked ? null : cur))
     setSending(true)
     setSentAt(Date.now())
     const last = convo.entries.length ? convo.entries[convo.entries.length - 1] : undefined
@@ -10878,7 +10983,12 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
             return { ok: false, status: 'rejected', error: refusal(e, false), errorCode: errCode }
           }
           putBack() // (it never went: what was typed comes back, to be sent again)
-          if (liveRes?.decision === 'draft_card' || liveRes?.decision === 'survey_card' || liveRes?.decision === 'trust_card') {
+          if (
+            liveRes?.decision === 'draft_card' ||
+            liveRes?.decision === 'survey_card' ||
+            liveRes?.decision === 'trust_card' ||
+            liveRes?.decision === 'open'
+          ) {
             return { ok: false, status: 'rejected', error: refusal(e, false), errorCode: errCode }
           }
           // (A Codex read with no log, which has begun one since — its first
@@ -10914,7 +11024,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
             convo.refresh()
           }
           const msg = refusal(e, false)
-          reportSendError(sentBind, msg, liveHint)
+          reportSendError(sentBind, msg, liveHint, isBlockerBackedCode(errCode))
           return { ok: false, status: 'rejected', error: msg, errorCode: errCode }
         })
 
@@ -14105,6 +14215,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
             onClose: showBlockerTerminal ? onDismissBlocker : onCloseInlineLive,
             onFull: onOpenTerminal,
             onBlocker: showBlockerTerminal ? onBlockerScreenObs : undefined,
+            canNotice: true,
             letters: convoBindAgent === 'codex',
           }}
         />
@@ -14153,7 +14264,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           onInsertFilePath?.(pathToInsert)
         }}
       >
-        {blocked && !askHides && (
+        {blocked && !askHides && !(showInlineLive && showBlockerTerminal) && (
           <div className={'composer-blocked-bar is-' + (composerBlock.tone ?? 'waiting')} role="status" aria-live="polite">
             <span className={'composer-blocked-dot' + (composerBlock.tone === 'progress' ? ' is-pulse' : '')} aria-hidden="true" />
             <span className="composer-blocked-text">{blocked}</span>

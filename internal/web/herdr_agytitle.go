@@ -107,6 +107,8 @@ func agyTitleBare(agent, title, cwd string) bool {
 type agyPaneTitleInfo struct {
 	Pane         string   `json:"pane"`
 	SID          string   `json:"sid"`
+	PID          int64    `json:"pid,omitempty"`
+	Start        int64    `json:"start,omitempty"`
 	SummaryTitle string   `json:"summary_title"`
 	Preview      string   `json:"preview"`
 	First        string   `json:"first"`
@@ -192,16 +194,18 @@ def direct_children(pid):
         pass
     return out
 
-def is_fg(pid):
+def proc_stat(pid):
     try:
         s = open(f'/proc/{pid}/stat', 'rb').read().decode('utf-8', 'replace')
         rp = s.rfind(')')
         if rp < 0:
-            return False
+            return False, 0
         parts = s[rp+2:].split()
-        return len(parts) > 5 and parts[2] == parts[5]
+        fg = len(parts) > 5 and parts[2] == parts[5]
+        start = int(parts[19]) if len(parts) > 19 and parts[19].isdigit() else 0
+        return fg, start
     except Exception:
-        return False
+        return False, 0
 
 by_pane = {}
 for name in os.listdir('/proc'):
@@ -286,10 +290,10 @@ for name in os.listdir('/proc'):
 
     if not sid:
         continue
-    fg = is_fg(pid)
+    fg, start = proc_stat(pid)
     prev = by_pane.get(env_pane)
     if prev is None or (fg and not prev[0]) or (fg == prev[0] and pid > prev[1]):
-        by_pane[env_pane] = (fg, pid, sid, base)
+        by_pane[env_pane] = (fg, pid, start, sid, base)
 
 db_cache = {}
 meta_cache = {}
@@ -430,12 +434,14 @@ def extract_user_inputs(base, sid):
     return first, recent, model
 
 out = []
-for pane, (_, _, sid, base) in by_pane.items():
+for pane, (_, pid, start, sid, base) in by_pane.items():
     stitle, preview = read_summary(base, sid)
     first, recent, model = extract_user_inputs(base, sid)
     out.append({
         'pane': pane,
         'sid': sid,
+        'pid': pid,
+        'start': start,
         'summary_title': stitle,
         'preview': preview,
         'first': first,
@@ -655,13 +661,15 @@ func cleanAgyLLMTitle(raw string) string {
 type agyTitler struct {
 	mu         sync.Mutex
 	want       map[string]bool
-	wantModel  map[string]bool   // all live AGY panes (including custom-titled) for model hover
-	found      map[string]string // pane -> resolved subtitle
-	models     map[string]string // pane -> latest model id
-	paneSID    map[string]string // pane -> last seen conversation UUID
-	digest     map[string]string // pane -> last resolved topic digest
-	pendingLLM map[string]bool   // pane -> last resolve requested LLM generation
-	inFlight   map[string]bool   // pane -> async LLM summarization running for digest
+	wantModel  map[string]bool              // all live AGY panes (including custom-titled) for model hover
+	termIDs    map[string]string            // pane -> sanitized terminal_id for proc freshness
+	procs      map[string]herdrPaneProcInfo // pane -> /proc (pid, start, termID) from latest scan
+	found      map[string]string            // pane -> resolved subtitle
+	models     map[string]string            // pane -> latest model id
+	paneSID    map[string]string            // pane -> last seen conversation UUID
+	digest     map[string]string            // pane -> last resolved topic digest
+	pendingLLM map[string]bool              // pane -> last resolve requested LLM generation
+	inFlight   map[string]bool              // pane -> async LLM summarization running for digest
 	failAt     map[string]time.Time
 	soon       bool
 	nudged     bool
@@ -684,6 +692,8 @@ func newAgyTitler(
 	return &agyTitler{
 		want:       map[string]bool{},
 		wantModel:  map[string]bool{},
+		termIDs:    map[string]string{},
+		procs:      map[string]herdrPaneProcInfo{},
 		found:      map[string]string{},
 		models:     map[string]string{},
 		paneSID:    map[string]string{},
@@ -851,6 +861,7 @@ func (a *agyTitler) track(sum *herdrSummary) {
 	a.mu.Lock()
 	want := map[string]bool{}
 	wantModel := map[string]bool{}
+	termIDs := map[string]string{}
 	var needSeed []struct{ pane, sid string }
 	for _, w := range sum.Workspaces {
 		for _, ag := range w.Agents {
@@ -858,7 +869,12 @@ func (a *agyTitler) track(sum *herdrSummary) {
 				continue
 			}
 			wantModel[ag.PaneID] = true
+			tid := sanitizeTermID(ag.TerminalID)
+			termIDs[ag.PaneID] = tid
 			if !a.wantModel[ag.PaneID] {
+				a.soon = true
+			} else if tid != "" && a.termIDs[ag.PaneID] != "" && a.termIDs[ag.PaneID] != tid {
+				delete(a.procs, ag.PaneID)
 				a.soon = true
 			}
 			if ag.BareTitle {
@@ -886,8 +902,14 @@ func (a *agyTitler) track(sum *herdrSummary) {
 			delete(a.models, p)
 		}
 	}
+	for p := range a.procs {
+		if !wantModel[p] {
+			delete(a.procs, p)
+		}
+	}
 	a.want = want
 	a.wantModel = wantModel
+	a.termIDs = termIDs
 	seedFn := a.seedBySID
 	soon := a.soon
 	a.mu.Unlock()
@@ -949,6 +971,24 @@ func (a *agyTitler) titleOf(pane string) string {
 	return a.found[pane]
 }
 
+func (a *agyTitler) snapshotProcs() map[string]herdrPaneProcInfo {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.procs) == 0 {
+		return nil
+	}
+	out := make(map[string]herdrPaneProcInfo, len(a.procs))
+	for k, v := range a.procs {
+		if v.pid > 0 && v.start > 0 {
+			out[k] = v
+		}
+	}
+	return out
+}
+
 func (a *agyTitler) decorate(sum *herdrSummary) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -1001,6 +1041,10 @@ func (a *agyTitler) run(ctx context.Context) {
 		due := len(a.want) > 0 || len(a.wantModel) > 0
 		a.soon = false
 		a.nudged = false
+		scanTermIDs := make(map[string]string, len(a.termIDs))
+		for k, v := range a.termIDs {
+			scanTermIDs[k] = v
+		}
 		a.mu.Unlock()
 		if !due {
 			continue
@@ -1040,7 +1084,7 @@ func (a *agyTitler) run(ctx context.Context) {
 		a.mu.Unlock()
 
 		changed := false
-		// Update latest model for all live AGY panes (including custom-titled panes).
+		// Update latest model and /proc (pid, start) for all live AGY panes (including custom-titled panes).
 		a.mu.Lock()
 		for _, p := range modelPanes {
 			info, ok := got[p]
@@ -1049,7 +1093,20 @@ func (a *agyTitler) run(ctx context.Context) {
 					delete(a.models, p)
 					changed = true
 				}
+				delete(a.procs, p)
 				continue
+			}
+			if info.PID > 0 && info.Start > 0 {
+				curTID := a.termIDs[p]
+				if curTID == "" || curTID == scanTermIDs[p] {
+					a.procs[p] = herdrPaneProcInfo{
+						pid:    info.PID,
+						start:  info.Start,
+						termID: curTID,
+					}
+				}
+			} else {
+				delete(a.procs, p)
 			}
 			m := cleanAgyModelID(info.Model)
 			if m != "" && a.models[p] != m {

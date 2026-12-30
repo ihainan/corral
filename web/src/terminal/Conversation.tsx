@@ -5141,6 +5141,7 @@ export function ConversationView({
               <Tasks
                 tasks={convo.tasks}
                 fold={!!ask || compactStrips}
+                activeWorking={working || convo.agentStatus === 'busy'}
                 open={compactStrips ? openStrip === 'tasks' : undefined}
                 onOpenChange={compactStrips ? toggleStrip('tasks') : undefined}
               />
@@ -12470,7 +12471,19 @@ export function AgentSidePane({
 // line (how far, what now) that opens to all of it. Folded at first on
 // every screen: the line says what is under way; the thread keeps the room.
 // fold: a question is being answered over it: one line, unless opened then.
-function Tasks({ tasks, fold, open: openProp, onOpenChange }: { tasks: ConvoTask[]; fold?: boolean; open?: boolean; onOpenChange?: (open: boolean) => void }) {
+function Tasks({
+  tasks,
+  fold,
+  activeWorking = true,
+  open: openProp,
+  onOpenChange,
+}: {
+  tasks: ConvoTask[]
+  fold?: boolean
+  activeWorking?: boolean
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
+}) {
   const [opened, setOpened] = useState(false)
   const [asked, setAsked] = useState<boolean | null>(null) // (chosen while folded for a question)
   useEffect(() => setAsked(null), [fold])
@@ -12485,7 +12498,7 @@ function Tasks({ tasks, fold, open: openProp, onOpenChange }: { tasks: ConvoTask
   }
   const done = tasks.filter((x) => x.status === 'completed').length
   if (done === tasks.length) return null
-  const summary = formatTasksSummary(tasks, open, t)
+  const summary = formatTasksSummary(tasks, open, t, activeWorking)
   return (
     <div className="convo-tasks" data-strip-expanded={open ? '1' : undefined}>
       <button type="button" className="convo-tasks-head" aria-expanded={open} onClick={() => setOpen(!open)}>
@@ -12502,7 +12515,7 @@ function Tasks({ tasks, fold, open: openProp, onOpenChange }: { tasks: ConvoTask
               {x.subject}
               {/* (Its state is in its look: said in words too; the one under way, to all.) */}
               {x.status === 'in_progress' ? (
-                <span className="convo-tasks-now">{' · ' + t('convo.taskDoing')}</span>
+                <span className="convo-tasks-now">{' · ' + t(activeWorking ? 'convo.taskDoing' : 'convo.taskPaused')}</span>
               ) : (
                 <span className="sr-only">{' · ' + t(x.status === 'completed' ? 'convo.taskDone' : 'convo.taskTodo')}</span>
               )}

@@ -3316,6 +3316,74 @@ def read_tail_lines(path, limit):
     except OSError:
         return [], False
 
+def read_initial_sys_sender(log_path):
+    if not log_path:
+        return ''
+    try:
+        with open(log_path, 'rb') as f:
+            seen = 0
+            rem = 65536
+            while seen < 3 and rem > 0:
+                line = f.readline(rem)
+                if not line:
+                    break
+                rem -= len(line)
+                if not line.strip():
+                    continue
+                seen += 1
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    if not line.endswith(b'\n'):
+                        txt = line.decode('utf-8', 'replace')
+                        ci = txt.find('"content":')
+                        frag = txt[ci + 10:] if ci >= 0 else txt
+                        unesc = frag.replace('\\r\\n', '\n').replace('\\n', '\n')
+                        u_pos = unesc.find('<USER_REQUEST>')
+                        s_pos = unesc.find('<SYSTEM_MESSAGE>')
+                        if u_pos >= 0 and (s_pos < 0 or u_pos < s_pos):
+                            return ''
+                        if s_pos >= 0 or '"SYSTEM_MESSAGE"' in txt[:ci if ci >= 0 else len(txt)]:
+                            inner = extract_sys_msg(unesc) or unesc
+                            sender, _, has_env = parse_sys_envelope(inner)
+                            if has_env and '/' not in sender:
+                                tok = sender.strip().lower()
+                                if uuid_re.match(tok):
+                                    return tok
+                    return ''
+                if not isinstance(r, dict):
+                    continue
+                rt = r.get('type') or ''
+                content = r.get('content') or ''
+                if rt == 'USER_INPUT':
+                    u_pos = find_standalone_open_tag(content, '<USER_REQUEST>')
+                    s_pos = find_standalone_open_tag(content, '<SYSTEM_MESSAGE>')
+                    if u_pos >= 0 and (s_pos < 0 or u_pos < s_pos):
+                        return ''
+                    if '<SYSTEM_MESSAGE>' in content:
+                        inner = extract_sys_msg(content)
+                        sender, _, has_env = parse_sys_envelope(inner)
+                        if has_env and '/' not in sender:
+                            tok = sender.strip().lower()
+                            if uuid_re.match(tok):
+                                return tok
+                    return ''
+                if rt == 'SYSTEM_MESSAGE':
+                    if not content.strip():
+                        continue
+                    inner = extract_sys_msg(content) or content
+                    sender, _, has_env = parse_sys_envelope(inner)
+                    if has_env and '/' not in sender:
+                        tok = sender.strip().lower()
+                        if uuid_re.match(tok):
+                            return tok
+                    return ''
+                if rt in ('PLANNER_RESPONSE', 'GENERIC', 'ERROR_MESSAGE'):
+                    return ''
+    except OSError:
+        return ''
+    return ''
+
 def child_is_stale_or_done(base, sub_id, path, st, now):
     age = now - st.st_mtime
     if age > ` + strconv.Itoa(int(subScanGone/time.Second)) + `:
@@ -3604,6 +3672,8 @@ for sid in watched:
             break
     if p_log is None:
         continue
+    own_parent_sid = read_initial_sys_sender(p_log)
+    recip_parent_cache = {}
     lines, _ = read_tail_lines(p_log, 524288)
     pending = []
     known = {}
@@ -3626,8 +3696,9 @@ for sid in watched:
                 if has_env and '/' not in sender:
                     tok = sender.lower()
                     if uuid_re.match(tok):
-                        cand_order.pop(tok, None)
-                        ended_in_parent.add(tok)
+                        if tok != own_parent_sid:
+                            cand_order.pop(tok, None)
+                            ended_in_parent.add(tok)
                         continue
                 gm = match_global_stop(r, content)
                 if gm and gm.group(1):
@@ -3661,10 +3732,17 @@ for sid in watched:
                         ended_in_parent.discard(sub_id)
             elif tname == 'send_message':
                 recip = arg_str(args, 'Recipient', 'to').strip().lower()
-                if uuid_re.match(recip) and recip != sid:
-                    cand_order.pop(recip, None)
-                    cand_order[recip] = (parse_ts_sec(r.get('created_at'), now), known.get(recip, ''))
-                    ended_in_parent.discard(recip)
+                if not uuid_re.match(recip) or recip == sid or (own_parent_sid and recip == own_parent_sid):
+                    continue
+                if recip not in from_invoke:
+                    if recip not in recip_parent_cache:
+                        rlf, _, rstate = safe_agy_log(p_base, recip)
+                        recip_parent_cache[recip] = read_initial_sys_sender(rlf) if (rstate == 'ok' and rlf is not None) else ''
+                    if recip_parent_cache[recip] != sid:
+                        continue
+                cand_order.pop(recip, None)
+                cand_order[recip] = (parse_ts_sec(r.get('created_at'), now), known.get(recip, ''))
+                ended_in_parent.discard(recip)
             elif tname == 'manage_subagents':
                 act = arg_str(args, 'Action', 'action').strip().lower()
                 if act == 'kill':
@@ -3686,8 +3764,9 @@ for sid in watched:
             if has_env and '/' not in sender:
                 tok = sender.lower()
                 if uuid_re.match(tok):
-                    cand_order.pop(tok, None)
-                    ended_in_parent.add(tok)
+                    if tok != own_parent_sid:
+                        cand_order.pop(tok, None)
+                        ended_in_parent.add(tok)
                     continue
             gm = match_global_stop(r, content)
             if gm and gm.group(1):

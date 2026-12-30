@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ihainan/corral/internal/config"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/store"
 )
@@ -758,5 +759,261 @@ func TestHerdrAgyBgWaitClassify(t *testing.T) {
 	}, "\n")
 	if w, k, _ := classifyAgyBgWait(pickerNumberedScreen); w {
 		t.Fatalf("pickerNumberedScreen must not trigger waiting (kind=%q)", k)
+	}
+}
+
+func TestAgyTitleExtractPinnedConversation(t *testing.T) {
+	const (
+		u1 = "244d8c47-0168-4c70-bc2c-1d9c8c4980e7"
+		u2 = "7741b9ca-3d5d-448a-8418-1a8464f064bf"
+		u3 = "513a6dde-6e11-4a02-bcd9-aec56443fd09"
+	)
+	cases := []struct {
+		title string
+		want  string
+	}{
+		{"agy --conversation " + u1, u1},
+		{"agy --conversation=" + strings.ToUpper(u2) + " --mode auto", u2},
+		{"✳ agy --model gemini-4 --conversation " + u3, u3},
+		{"/usr/local/bin/antigravity --conversation " + u3, u3},
+		{"agy --conversation " + u1 + " -- -p", u1},
+		{"aswap run 1 --share-history -- --conversation " + u1, ""},
+		{"agy -p hello --conversation " + u1, ""},
+		{"agy --conversation " + u1 + " --print", ""},
+		{"agy --prompt=hi --conversation " + u1, ""},
+		{"agy mcp --conversation " + u1, ""},
+		{"agy --mode auto acp --conversation " + u1, ""},
+		{"agy -- --conversation " + u1, ""},
+		{"debugging agy --conversation " + u1, ""},
+		{"agy --conversation not-a-uuid", ""},
+		{"agy", ""},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := extractPinnedAgyConversationFromTitle(tc.title); got != tc.want {
+			t.Errorf("extractPinnedAgyConversationFromTitle(%q) = %q, want %q", tc.title, got, tc.want)
+		}
+	}
+}
+
+// TestHerdrAgyPinnedConversationNoPhantomExit reproduces Bug 2 production cases:
+//  - Pane w5Q:p1 ("agy --conversation 244d8c47-...") briefly reports subagent
+//    37b2eeaa's .lock FD session then reverts.
+//  - Pane w1C:p1 ("agy --conversation 513a6dde-...") briefly reports child
+//    codex-review session 01a2a366-... then reverts.
+// Both agentSession() / summarize() and decorateExitsWithServer() must keep the
+// live pane stably bound to its pinned --conversation UUID and emit ZERO
+// phantom herdr:inferred exited records.
+func TestHerdrAgyPinnedConversationNoPhantomExit(t *testing.T) {
+	const (
+		pinnedW5Q  = "244d8c47-0168-4c70-bc2c-1d9c8c4980e7"
+		subagentID = "37b2eeaa-9999-4888-8777-666666666666"
+		pinnedW1C  = "513a6dde-6e11-4a02-bcd9-aec56443fd09"
+		codexRevID = "01a2a366-b9ef-7ae1-b796-bc4209d371f7"
+	)
+
+	// 1. summarize() / agentSession() overrides polluted child sessions with pinned UUID.
+	snap := &herdr.Snapshot{
+		ServerID: "srv-agy-pin",
+		Workspaces: []herdr.Workspace{
+			{ID: "w5Q", Label: "Model Hub Dev", Number: 1},
+			{ID: "w1C", Label: "Better AGY", Number: 2},
+		},
+		Panes: []herdr.Pane{
+			{
+				ID: "w5Q:p1", WorkspaceID: "w5Q", TerminalID: "term-w5q",
+				Agent: "agy", AgentStatus: herdr.StatusWorking,
+				Title:        "agy --conversation " + pinnedW5Q,
+				AgentSession: &herdr.AgentSessionInfo{Value: subagentID, Source: "herdr:agy", Agent: "agy"},
+			},
+			{
+				ID: "w1C:p1", WorkspaceID: "w1C", TerminalID: "term-w1c",
+				Agent: "agy", AgentStatus: herdr.StatusWorking,
+				Title:        "agy --conversation " + pinnedW1C,
+				AgentSession: &herdr.AgentSessionInfo{Value: codexRevID, Source: "herdr:codex", Agent: "codex"},
+			},
+		},
+	}
+	sum := summarize("default", snap, &agentTimes{at: map[string]agentTime{}}, false, true)
+	if got := sum.Workspaces[0].Agents[0].Session; got != pinnedW5Q {
+		t.Fatalf("summarize w5Q:p1 session = %q, want pinned %q", got, pinnedW5Q)
+	}
+	if got := sum.Workspaces[1].Agents[0].Session; got != pinnedW1C {
+		t.Fatalf("summarize w1C:p1 session = %q, want pinned %q", got, pinnedW1C)
+	}
+
+	// 2. decorateExitsWithServer() with NO /proc PID cached must still normalize
+	// a.Session to the pinned UUID and produce ZERO phantom exited records across
+	// repeated child session blips and reversions.
+	h := newHarness(t, func(c *config.Config) { c.ExitedAgents = true })
+	me := h.admin()
+	uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
+	hid := mustCreateTestHost(t, me, "agy-pin-host", "10.20.99.1")
+	sessID := "herdr-agy-pinned-repro"
+	h.srv.herdrSocks.setExitScope(sessID, uid, hid, "srv-agy-pin", "default")
+
+	makeSnap := func(sessW5Q, sessW1C string) herdrSummary {
+		return herdrSummary{
+			serverLifecycle: "srv-agy-pin",
+			Workspaces: []herdrWorkspace{
+				{
+					ID: "w5Q", Label: "Model Hub Dev", Number: 1,
+					Agents: []herdrAgent{{
+						PaneID: "w5Q:p1", TerminalID: "term-w5q", Agent: "agy",
+						Status: herdr.StatusWorking, Title: "agy --conversation " + pinnedW5Q,
+						Session: sessW5Q,
+					}},
+				},
+				{
+					ID: "w1C", Label: "Better AGY", Number: 2,
+					Agents: []herdrAgent{{
+						PaneID: "w1C:p1", TerminalID: "term-w1c", Agent: "agy",
+						Status: herdr.StatusWorking, Title: "agy --conversation " + pinnedW1C,
+						Session: sessW1C,
+					}},
+				},
+			},
+		}
+	}
+
+	s1 := makeSnap(pinnedW5Q, pinnedW1C)
+	h.srv.herdrSocks.decorateExitsWithServer(h.srv, sessID, &s1)
+	instW5Q := s1.Workspaces[0].Agents[0].InstanceID
+	instW1C := s1.Workspaces[1].Agents[0].InstanceID
+
+	// Blip both panes to child sessions, then revert back twice.
+	for _, pair := range [][2]string{
+		{subagentID, codexRevID},
+		{pinnedW5Q, pinnedW1C},
+		{subagentID, codexRevID},
+		{pinnedW5Q, pinnedW1C},
+	} {
+		sn := makeSnap(pair[0], pair[1])
+		h.srv.herdrSocks.decorateExitsWithServer(h.srv, sessID, &sn)
+		if len(sn.Workspaces[0].Agents) != 1 || sn.Workspaces[0].Agents[0].Exited {
+			t.Fatalf("w5Q:p1 produced unexpected exited agent after blip %q: %+v", pair[0], sn.Workspaces[0].Agents)
+		}
+		if len(sn.Workspaces[1].Agents) != 1 || sn.Workspaces[1].Agents[0].Exited {
+			t.Fatalf("w1C:p1 produced unexpected exited agent after blip %q: %+v", pair[1], sn.Workspaces[1].Agents)
+		}
+		if sn.Workspaces[0].Agents[0].Session != pinnedW5Q || sn.Workspaces[0].Agents[0].InstanceID != instW5Q {
+			t.Fatalf("w5Q:p1 session/instance drifted: got (%q, %q), want (%q, %q)",
+				sn.Workspaces[0].Agents[0].Session, sn.Workspaces[0].Agents[0].InstanceID, pinnedW5Q, instW5Q)
+		}
+		if sn.Workspaces[1].Agents[0].Session != pinnedW1C || sn.Workspaces[1].Agents[0].InstanceID != instW1C {
+			t.Fatalf("w1C:p1 session/instance drifted: got (%q, %q), want (%q, %q)",
+				sn.Workspaces[1].Agents[0].Session, sn.Workspaces[1].Agents[0].InstanceID, pinnedW1C, instW1C)
+		}
+	}
+
+	h.srv.herdrSocks.mu.Lock()
+	exCount := len(h.srv.herdrSocks.exitTrack[sessID].exited)
+	h.srv.herdrSocks.mu.Unlock()
+	if exCount != 0 {
+		t.Fatalf("expected 0 exited records in tracker, got %d", exCount)
+	}
+	if recs := h.srv.exitedAgents.listForOwner(context.Background(), uid); len(recs) != 0 {
+		t.Fatalf("expected 0 persisted exited_agents rows, got %+v", recs)
+	}
+}
+
+// TestExitedAgentsAgyBareProcFromTitler verifies that for a bare agy pane
+// ("agy" without --conversation in its title) when s.peers has no cached PID,
+// agyTitler's /proc (pid, start) keeps the live process identity stable across
+// transient child subagent / codex-review session blips, while still detecting
+// a genuine process replacement and never leaking agy PIDs onto non-agy panes.
+func TestExitedAgentsAgyBareProcFromTitler(t *testing.T) {
+	const (
+		parentSID  = "244d8c47-0168-4c70-bc2c-1d9c8c4980e7"
+		subagentID = "37b2eeaa-9999-4888-8777-666666666666"
+		newRunSID  = "88888888-1111-4222-8333-444444444444"
+	)
+
+	// 1. parseAgyTitles parses optional pid/start backward-compatibly.
+	parsed := parseAgyTitles([]byte(`[
+		{"pane":"w5Q:p1","sid":"244d8c47-0168-4c70-bc2c-1d9c8c4980e7","pid":313942,"start":987654,"summary_title":"Hub"},
+		{"pane":"w5Q:p2","sid":"513a6dde-6e11-4a02-bcd9-aec56443fd09","summary_title":"Legacy"}
+	]`))
+	if parsed["w5Q:p1"].PID != 313942 || parsed["w5Q:p1"].Start != 987654 {
+		t.Fatalf("parseAgyTitles pid/start = (%d, %d), want (313942, 987654)", parsed["w5Q:p1"].PID, parsed["w5Q:p1"].Start)
+	}
+	if parsed["w5Q:p2"].PID != 0 || parsed["w5Q:p2"].Start != 0 {
+		t.Fatalf("parseAgyTitles legacy pid/start = (%d, %d), want (0, 0)", parsed["w5Q:p2"].PID, parsed["w5Q:p2"].Start)
+	}
+
+	// 2. Wire agyTitler into herdrSockets with empty s.peers and verify bare agy
+	//    session blips produce zero phantom exits when PID+Start stay unchanged.
+	h := newHarness(t, func(c *config.Config) { c.ExitedAgents = true })
+	me := h.admin()
+	uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
+	hid := mustCreateTestHost(t, me, "agy-bare-host", "10.20.99.2")
+	sessID := "herdr-agy-bare-proc"
+	h.srv.herdrSocks.setExitScope(sessID, uid, hid, "srv-agy-bare", "default")
+
+	at := newAgyTitler(nil, nil, nil)
+	at.mu.Lock()
+	at.procs["w5Q:p1"] = herdrPaneProcInfo{pid: 313942, start: 987654, termID: "term-bare"}
+	at.mu.Unlock()
+	h.srv.herdrSocks.setAgyTitles(sessID, at)
+
+	makeBare := func(agent, sid string) herdrSummary {
+		return herdrSummary{
+			serverLifecycle: "srv-agy-bare",
+			Workspaces: []herdrWorkspace{{
+				ID: "w5Q", Label: "Bare AGY", Number: 1,
+				Agents: []herdrAgent{{
+					PaneID: "w5Q:p1", TerminalID: "term-bare", Agent: agent,
+					Status: herdr.StatusWorking, Title: agent, BareTitle: true,
+					Session: sid,
+				}},
+			}},
+		}
+	}
+
+	s1 := makeBare("agy", parentSID)
+	h.srv.herdrSocks.decorateExitsWithServer(h.srv, sessID, &s1)
+	inst1 := s1.Workspaces[0].Agents[0].InstanceID
+
+	// Subagent session blip under same (pid=313942, start=987654): no exit!
+	s2 := makeBare("agy", subagentID)
+	h.srv.herdrSocks.decorateExitsWithServer(h.srv, sessID, &s2)
+	if len(s2.Workspaces[0].Agents) != 1 || s2.Workspaces[0].Agents[0].Exited || s2.Workspaces[0].Agents[0].InstanceID != inst1 {
+		t.Fatalf("bare agy blip caused false exit or ID drift: %+v (want inst=%q)", s2.Workspaces[0].Agents, inst1)
+	}
+
+	// Revert back to parentSID: still same process, 0 exits!
+	s3 := makeBare("agy", parentSID)
+	h.srv.herdrSocks.decorateExitsWithServer(h.srv, sessID, &s3)
+	if len(s3.Workspaces[0].Agents) != 1 || s3.Workspaces[0].Agents[0].Exited || s3.Workspaces[0].Agents[0].InstanceID != inst1 {
+		t.Fatalf("bare agy revert caused false exit or ID drift: %+v (want inst=%q)", s3.Workspaces[0].Agents, inst1)
+	}
+
+	// Genuine new agy process (different PID+Start): previous run transitions cleanly to exited.
+	at.mu.Lock()
+	at.procs["w5Q:p1"] = herdrPaneProcInfo{pid: 400001, start: 999999, termID: "term-bare"}
+	at.mu.Unlock()
+	s4 := makeBare("agy", newRunSID)
+	h.srv.herdrSocks.decorateExitsWithServer(h.srv, sessID, &s4)
+	h.srv.herdrSocks.mu.Lock()
+	exCount := len(h.srv.herdrSocks.exitTrack[sessID].exited)
+	h.srv.herdrSocks.mu.Unlock()
+	if exCount != 1 {
+		t.Fatalf("expected 1 exited record after genuine PID replacement, got %d", exCount)
+	}
+	if recs := h.srv.exitedAgents.listForOwner(context.Background(), uid); len(recs) != 1 || recs[0].ProcPID != 313942 {
+		t.Fatalf("expected 1 persisted exited_agents row for PID 313942, got %+v", recs)
+	}
+
+	// Verify agyTitler proc fallback is NEVER applied to a non-agy agent on the same pane.
+	sessClaude := "herdr-non-agy-isolation"
+	h.srv.herdrSocks.setExitScope(sessClaude, uid, hid, "srv-non-agy", "default")
+	h.srv.herdrSocks.setAgyTitles(sessClaude, at)
+	sc1 := makeBare("claude", parentSID)
+	h.srv.herdrSocks.decorateExitsWithServer(h.srv, sessClaude, &sc1)
+	h.srv.herdrSocks.mu.Lock()
+	actClaude := h.srv.herdrSocks.exitTrack[sessClaude].active["term:term-bare"]
+	h.srv.herdrSocks.mu.Unlock()
+	if actClaude == nil || actClaude.procPID != 0 {
+		t.Fatalf("non-agy pane must not inherit agyTitler PID; got %+v", actClaude)
 	}
 }

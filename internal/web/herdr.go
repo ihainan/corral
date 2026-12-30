@@ -525,7 +525,96 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool, e
 	return out
 }
 
+var (
+	agyNonInterSubcmds = map[string]bool{
+		"acp": true, "agent": true, "agents": true, "changelog": true,
+		"help": true, "install": true, "mcp": true, "mic-serve": true,
+		"models": true, "plugin": true, "plugins": true,
+		"remote-control": true, "update": true,
+	}
+	agyFlagTakesArg = map[string]bool{
+		"-i": true, "--prompt-interactive": true, "--add-dir": true, "--agent": true,
+		"--conversation": true, "--effort": true, "--input-format": true,
+		"--json-schema": true, "--log-file": true, "--mode": true, "--model": true,
+		"--output-format": true, "--print-timeout": true, "--project": true, "--settings": true,
+	}
+)
+
+// extractPinnedAgyConversationFromTitle extracts the normalized lowercase 36-char
+// conversation UUID from an interactive agy pane title such as
+// "agy --conversation <uuid>" or "agy --conversation=<uuid>". Returns "" for
+// aswap wrappers, non-interactive invocations (-p/--print/--prompt or
+// subcommands), flags after "--", or custom titles.
+func extractPinnedAgyConversationFromTitle(title string) string {
+	s := strings.TrimSpace(strings.TrimLeftFunc(title, func(r rune) bool {
+		return unicode.IsSpace(r) || (r >= 0x2800 && r <= 0x28ff) || strings.ContainsRune("·✢✳✶✻✽*◐◑◒◓○●◌", r)
+	}))
+	if s == "" {
+		return ""
+	}
+	fields := strings.Fields(s)
+	if len(fields) < 2 {
+		return ""
+	}
+	low0 := strings.ToLower(fields[0])
+	isAgyCmd := low0 == "agy" || low0 == "antigravity" ||
+		(strings.HasPrefix(low0, "/") && (strings.HasSuffix(low0, "/agy") || strings.HasSuffix(low0, "/antigravity")))
+	if !isAgyCmd {
+		return ""
+	}
+	var pinned string
+	skipVal := false
+	for i := 1; i < len(fields); i++ {
+		tok := fields[i]
+		if skipVal {
+			skipVal = false
+			continue
+		}
+		if tok == "--" {
+			break
+		}
+		low := strings.ToLower(tok)
+		if low == "-p" || low == "--print" || low == "--prompt" ||
+			strings.HasPrefix(low, "--print=") || strings.HasPrefix(low, "--prompt=") {
+			return ""
+		}
+		if strings.HasPrefix(low, "--conversation=") {
+			val := strings.Trim(tok[len("--conversation="):], `"'`)
+			if convoUUID.MatchString(val) {
+				pinned = strings.ToLower(val)
+			}
+			continue
+		}
+		if low == "--conversation" {
+			if i+1 < len(fields) {
+				val := strings.Trim(fields[i+1], `"'`)
+				if convoUUID.MatchString(val) {
+					pinned = strings.ToLower(val)
+				}
+				skipVal = true
+			}
+			continue
+		}
+		if agyFlagTakesArg[low] {
+			skipVal = true
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			continue
+		}
+		if agyNonInterSubcmds[low] {
+			return ""
+		}
+	}
+	return pinned
+}
+
 func agentSession(p herdr.Pane) string {
+	if !p.Exited && p.AgentStatus != "exited" && isAgyAgent(p.Agent) {
+		if pinned := extractPinnedAgyConversationFromTitle(p.Title); pinned != "" {
+			return pinned
+		}
+	}
 	if p.AgentSession == nil || len(p.AgentSession.Value) > 128 || !herdrSessionOK(p.Agent, p.AgentSession.Source, p.AgentSession.Agent, p.AgentSession.Value) {
 		return ""
 	}
@@ -1742,6 +1831,17 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 		sc := t.scope
 		loadScope = &sc
 	}
+	var agyTitlers []*agyTitler
+	if h.agyTitles != nil {
+		if at := h.agyTitles[sessionID]; at != nil {
+			agyTitlers = append(agyTitlers, at)
+		}
+		for _, psid := range peerSessions {
+			if at := h.agyTitles[psid]; at != nil {
+				agyTitlers = append(agyTitlers, at)
+			}
+		}
+	}
 	h.mu.Unlock()
 
 	if loadScope != nil && s != nil {
@@ -1816,18 +1916,39 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			}
 		}
 	}
-	lookupProc := func(paneID, termID string) (int64, int64) {
-		if paneProcs == nil {
-			return 0, 0
+	var agyPaneProcs map[string]herdrPaneProcInfo
+	for _, at := range agyTitlers {
+		am := at.snapshotProcs()
+		if len(am) == 0 {
+			continue
 		}
-		pi, ok := paneProcs[paneID]
-		if !ok || pi.pid <= 0 || pi.start <= 0 {
-			return 0, 0
+		if agyPaneProcs == nil {
+			agyPaneProcs = map[string]herdrPaneProcInfo{}
 		}
-		if termID != "" && pi.termID != "" && sanitizeTermID(termID) != sanitizeTermID(pi.termID) {
-			return 0, 0
+		for paneID, pi := range am {
+			if cur, exists := agyPaneProcs[paneID]; !exists || cur.pid <= 0 || cur.start <= 0 {
+				if pi.pid > 0 && pi.start > 0 {
+					agyPaneProcs[paneID] = pi
+				}
+			}
 		}
-		return pi.pid, pi.start
+	}
+	lookupProc := func(paneID, termID, agent string) (int64, int64) {
+		if paneProcs != nil {
+			if pi, ok := paneProcs[paneID]; ok && pi.pid > 0 && pi.start > 0 {
+				if termID == "" || pi.termID == "" || sanitizeTermID(termID) == sanitizeTermID(pi.termID) {
+					return pi.pid, pi.start
+				}
+			}
+		}
+		if agyPaneProcs != nil && isAgyAgent(agent) {
+			if pi, ok := agyPaneProcs[paneID]; ok && pi.pid > 0 && pi.start > 0 {
+				if termID == "" || pi.termID == "" || sanitizeTermID(termID) == sanitizeTermID(pi.termID) {
+					return pi.pid, pi.start
+				}
+			}
+		}
+		return 0, 0
 	}
 
 	var toPersist []store.ExitedAgent
@@ -1867,6 +1988,14 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 		keptAgents := ws.Agents[:0]
 		for j := range ws.Agents {
 			a := ws.Agents[j]
+			// When a live interactive agy pane explicitly pins --conversation <uuid>
+			// in its terminal title, keep a.Session bound to that UUID so transient
+			// child subagent .lock FD or codex-review blips cannot cause false exits.
+			if !a.Exited && isAgyAgent(a.Agent) {
+				if pinnedSID := extractPinnedAgyConversationFromTitle(a.Title); pinnedSID != "" && a.Session != pinnedSID {
+					a.Session = pinnedSID
+				}
+			}
 			// Preserve moved pane identity even when herdr does not report terminal_id.
 			var stable string
 			if tid := sanitizeTermID(a.TerminalID); tid != "" {
@@ -1894,7 +2023,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			// the exact same stable pane and NOT a demonstrably distinct live
 			// process/session/agent, do NOT treat this stale live agent as newly started (R3-4).
 			if !a.Exited && hasSnapEvSeq {
-				livePID, liveStart := lookupProc(a.PaneID, a.TerminalID)
+				livePID, liveStart := lookupProc(a.PaneID, a.TerminalID, a.Agent)
 				liveSess := normalizeSessionID(a.Session)
 				var newerExit *herdrExitedInst
 				for _, ex := range t.exited {
@@ -1950,7 +2079,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 				// Early exit event arrived for this pane before we had a snapshot of it.
 				wasActive := a.Status == herdr.StatusWorking || a.Status == herdr.StatusBlocked
 				abnormal, failKind, conf := classifyAgentExitDetailed(pend.code, pend.signal, pend.reason, wasActive)
-				procPID, procStart := lookupProc(a.PaneID, a.TerminalID)
+				procPID, procStart := lookupProc(a.PaneID, a.TerminalID, a.Agent)
 				instID := t.computeInstanceIDLocked(s, sessionID, stable, procPID, procStart, a.Agent, a.Session)
 				if t.evicted[instID] > 0 {
 					continue
@@ -2087,7 +2216,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			liveStable[stable] = true
 			delete(t.returnedToShell, stable)
 			t.clearDeadSuppressedLocked(t.scope.serviceBootID, stable)
-			procPID, procStart := lookupProc(a.PaneID, a.TerminalID)
+			procPID, procStart := lookupProc(a.PaneID, a.TerminalID, a.Agent)
 			act := t.active[stable]
 			nextInstID := t.computeLiveInstanceIDLocked(s, sessionID, stable, procPID, procStart, a.Agent, a.Session, act)
 			sameProcess := false

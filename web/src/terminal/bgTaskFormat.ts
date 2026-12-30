@@ -201,13 +201,17 @@ export function formatTasksSummary(
   tasks: readonly TaskLike[],
   open: boolean,
   tr: BgTaskTranslator,
+  activeWorking = true,
 ): { head: string; detail: string } {
   const done = tasks.filter((x) => x.status === 'completed').length
   const head = tr('convo.tasks', { done, n: tasks.length })
   if (open) return { head, detail: '' }
   const nowIdx = tasks.findIndex((x) => x.status === 'in_progress')
   if (nowIdx >= 0) {
-    return { head, detail: tr('convo.taskNowAt', { i: nowIdx + 1, s: tasks[nowIdx].subject }) }
+    return {
+      head,
+      detail: tr(activeWorking ? 'convo.taskNowAt' : 'convo.taskPausedAt', { i: nowIdx + 1, s: tasks[nowIdx].subject }),
+    }
   }
   const nextIdx = tasks.findIndex((x) => x.status !== 'completed')
   if (nextIdx >= 0) {
