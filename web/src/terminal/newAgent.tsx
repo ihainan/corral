@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type HTMLAttributes, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { Bot, Check, ChevronDown, Copy, Download, Folder, Gauge, GitBranch, GitFork, History, Plus, RefreshCw, RotateCw, Search, Shield, X } from 'lucide-react'
+import { ArrowLeft, Bot, Check, ChevronDown, Copy, Download, Folder, Gauge, GitBranch, GitFork, History, Lightbulb, Monitor, MoreHorizontal, Plus, RefreshCw, RotateCw, Search, Shield, X } from 'lucide-react'
 import { api, ApiError, authGen, errorText, type DiscoveredShell, type Host, type HostChoices, type SessionInfo } from '../api'
 import { createMuxSession } from '../connect'
 
@@ -27,6 +27,7 @@ import { ListboxSelect, type ListboxOption } from '../components/ListboxSelect'
 import { local } from '../storage'
 import { isDark } from '../prefs'
 import { AgentGlyph, ModelGlyph } from './agentIcons'
+import { NewAgentHarnessModelPicker, type HarnessModelCatalogEntry } from './NewAgentHarnessModelPicker'
 import { SafeMarkdown } from './markdown'
 import { paneName } from './agents'
 import { MuxBadge, MuxIcon, SessionOptionRow } from './muxIcons'
@@ -1336,6 +1337,10 @@ export function NewAgentDialog({
   const [fetchingModels, setFetchingModels] = useState(false)
   const [refreshingModels, setRefreshingModels] = useState(false)
   const [refreshNotice, setRefreshNotice] = useState('')
+  const [hmPickerOpen, setHmPickerOpen] = useState(false)
+  const [hmCatalogs, setHmCatalogs] = useState<Record<string, HarnessModelCatalogEntry>>({})
+  const hmCatalogsRef = useRef<Record<string, HarnessModelCatalogEntry>>({})
+  const preserveModelOnKindCommitRef = useRef('')
   const [dirPickerOpen, setDirPickerOpen] = useState(false)
   const [wtPickerOpen, setWtPickerOpen] = useState(false)
   const [wtMenuOpen, setWtMenuOpen] = useState(false)
@@ -1410,6 +1415,20 @@ export function NewAgentDialog({
       ctl?.abort()
     }
   }, [wtMenuOpen, canBrowseRemote, browseSessionId, activeHostId, dir, wtTargetKey])
+  useEffect(() => {
+    if (mode !== 'tab' || parent || tab !== 'new' || wtMenuOpen) return
+    const checkDir = dir.trim() || '~/'
+    if (!canBrowseRemote || activeHostId <= 0 || !isValidAgentDir(checkDir)) return
+    if (peekCachedWorktrees(activeHostId, checkDir, browseSessionId)) return
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
+    const timer = window.setTimeout(() => {
+      void fetchHostWorktrees(browseSessionId, activeHostId, checkDir, ctl ? { signal: ctl.signal } : undefined).catch(() => {})
+    }, 250)
+    return () => {
+      window.clearTimeout(timer)
+      ctl?.abort()
+    }
+  }, [mode, parent, tab, wtMenuOpen, canBrowseRemote, browseSessionId, activeHostId, dir])
   useEffect(() => {
     if (!wtMenuOpen) return
     const onKey = (e: globalThis.KeyboardEvent) => {
@@ -1583,27 +1602,54 @@ export function NewAgentDialog({
     effectiveHostAgents?.[kind] === 'missing' || effectiveHostAgents?.[kind] === 'broken'
   const preflightBlocksSubmit =
     tab === 'new' && (!!preflightDirWarn || !!preflightBackendWarn || preflightKindMissing)
+  const updateHmCatalog = (key: string, patch: Partial<HarnessModelCatalogEntry>) => {
+    const prev = hmCatalogsRef.current[key] ?? {
+      models: [],
+      source: 'none' as const,
+      canRefresh: false,
+      loading: false,
+      refreshing: false,
+      failed: false,
+      notice: '',
+    }
+    const next = { ...prev, ...patch }
+    hmCatalogsRef.current = { ...hmCatalogsRef.current, [key]: next }
+    setHmCatalogs(hmCatalogsRef.current)
+  }
   useEffect(() => {
     const seq = ++modelReqSeq.current
     const targetKey = `${sessId}|${sessHostId}|${kind}`
+    const preserveCommit = preserveModelOnKindCommitRef.current === targetKey
+    if (preserveCommit) preserveModelOnKindCommitRef.current = ''
     if (prevModelTargetRef.current !== targetKey) {
       const [prevSess, prevHost, prevKind] = prevModelTargetRef.current.split('|')
       const loadedOnly = !prevSess && !!sessId && prevKind === kind && (!(Number(prevHost) > 0) || Number(prevHost) === sessHostId)
       prevModelTargetRef.current = targetKey
-      // (A model/effort chosen while the session list was loading stays.)
-      if (!loadedOnly) {
+      // (A model/effort chosen while the session list was loading stays, or committed atomically via Two-Level Picker.)
+      if (!loadedOnly && !preserveCommit) {
         setModelChoice('')
         setCustomModel('')
         setEffortChoice('')
       }
     }
-    setCachedModels([])
-    setModelSource('none')
-    setCanRefreshModels(false)
-    setModelLoadFailed(false)
-    setFetchingModels(false)
-    setRefreshingModels(false)
-    setRefreshNotice('')
+    const preseeded = hmCatalogsRef.current[targetKey]
+    if (preserveCommit && preseeded && preseeded.models.length > 0) {
+      setCachedModels(preseeded.models)
+      setModelSource(preseeded.source)
+      setCanRefreshModels(preseeded.canRefresh)
+      setModelLoadFailed(preseeded.failed)
+      setFetchingModels(false)
+      setRefreshingModels(preseeded.refreshing)
+      setRefreshNotice(preseeded.notice)
+    } else {
+      setCachedModels([])
+      setModelSource('none')
+      setCanRefreshModels(false)
+      setModelLoadFailed(false)
+      setFetchingModels(false)
+      setRefreshingModels(false)
+      setRefreshNotice('')
+    }
     if (!sessId || noneInstalled || !agentSupportsStartupModel(kind)) {
       return
     }
@@ -1616,20 +1662,31 @@ export function NewAgentDialog({
       if (!isCurrent()) return
       const nextList = Array.isArray(rr.models) ? rr.models : []
       if (rr.refreshed === false) {
+        const noticeText = t(modelRefreshErrorKey(reqKind, rr.refresh_error))
         if (!preserveExistingOnFail || nextList.length > 0) {
           if (!preserveExistingOnFail) {
+            const nextSrc = rr.source ?? (nextList.length > 0 ? 'detected' : 'none')
             setCachedModels(nextList)
-            setModelSource(rr.source ?? (nextList.length > 0 ? 'detected' : 'none'))
+            setModelSource(nextSrc)
+            updateHmCatalog(targetKey, { models: nextList, source: nextSrc, canRefresh: !!rr.can_refresh || true, failed: false, notice: noticeText })
+          } else {
+            updateHmCatalog(targetKey, { canRefresh: !!rr.can_refresh || true, failed: false, notice: noticeText })
           }
+        } else {
+          updateHmCatalog(targetKey, { canRefresh: !!rr.can_refresh || true, failed: false, notice: noticeText })
         }
         setCanRefreshModels(!!rr.can_refresh || true)
         setModelLoadFailed(false)
-        setRefreshNotice(t(modelRefreshErrorKey(reqKind, rr.refresh_error)))
+        setRefreshNotice(noticeText)
         return
       }
+      const nextSrc = rr.source ?? (nextList.length > 0 ? 'detected' : 'none')
       if (!preserveExistingOnFail || nextList.length > 0) {
         setCachedModels(nextList)
-        setModelSource(rr.source ?? (nextList.length > 0 ? 'detected' : 'none'))
+        setModelSource(nextSrc)
+        updateHmCatalog(targetKey, { models: nextList, source: nextSrc, canRefresh: !!rr.can_refresh, failed: false, notice: '' })
+      } else {
+        updateHmCatalog(targetKey, { canRefresh: !!rr.can_refresh, failed: false, notice: '' })
       }
       setCanRefreshModels(!!rr.can_refresh)
       setModelLoadFailed(false)
@@ -1643,20 +1700,25 @@ export function NewAgentDialog({
       if (!background) setFetchingModels(true)
       setRefreshingModels(true)
       setRefreshNotice('')
+      updateHmCatalog(targetKey, { loading: !background, refreshing: true, notice: '' })
       void p
         .then((rr) => applyRefreshResult(rr, background))
         .catch((err) => {
           if (!isCurrent()) return
           const code = err instanceof ApiError && (err.code === 'timeout' || err.code === 'aborted') ? 'timeout' : undefined
-          setRefreshNotice(t(modelRefreshErrorKey(reqKind, code)))
+          const noticeText = t(modelRefreshErrorKey(reqKind, code))
+          setRefreshNotice(noticeText)
+          updateHmCatalog(targetKey, { notice: noticeText })
           if (opts?.restoreCacheOnError) {
             void api<AgentModelsResponse>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(reqKind)}`)
               .then((r) => {
                 if (!isCurrent()) return
                 const list = Array.isArray(r.models) ? r.models : []
+                const nextSrc = r.source ?? (list.length > 0 ? 'detected' : 'none')
                 setCachedModels(list)
-                setModelSource(r.source ?? (list.length > 0 ? 'detected' : 'none'))
+                setModelSource(nextSrc)
                 setCanRefreshModels(!!r.can_refresh)
+                updateHmCatalog(targetKey, { models: list, source: nextSrc, canRefresh: !!r.can_refresh })
               })
               .catch(() => {})
           }
@@ -1665,6 +1727,7 @@ export function NewAgentDialog({
           if (!isCurrent()) return
           setFetchingModels(false)
           setRefreshingModels(false)
+          updateHmCatalog(targetKey, { loading: false, refreshing: false })
         })
     }
 
@@ -1677,9 +1740,11 @@ export function NewAgentDialog({
           if (!isCurrent()) return
           const list = Array.isArray(r.models) ? r.models : []
           if (list.length > 0) {
+            const nextSrc = r.source ?? 'detected'
             setCachedModels(list)
-            setModelSource(r.source ?? 'detected')
+            setModelSource(nextSrc)
             setFetchingModels(false)
+            updateHmCatalog(targetKey, { models: list, source: nextSrc, loading: false })
           }
         })
         .catch(() => {})
@@ -1689,7 +1754,10 @@ export function NewAgentDialog({
       }
     }
 
-    setFetchingModels(true)
+    if (!(preserveCommit && preseeded && preseeded.models.length > 0)) {
+      setFetchingModels(true)
+      updateHmCatalog(targetKey, { loading: true, failed: false, notice: '' })
+    }
     void api<AgentModelsResponse>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(reqKind)}`)
       .then((r) => {
         if (!isCurrent()) return
@@ -1700,6 +1768,7 @@ export function NewAgentDialog({
         setModelSource(src)
         setCanRefreshModels(canRef)
         setModelLoadFailed(false)
+        updateHmCatalog(targetKey, { models: list, source: src, canRefresh: canRef, failed: false, notice: '' })
         const needInitial = shouldAutoFetchAgentModels(reqKind) && canRef && (src === 'none' || src === 'fallback')
         const needStale =
           shouldAutoFetchAgentModels(reqKind) &&
@@ -1720,6 +1789,7 @@ export function NewAgentDialog({
           attachRefresh(p, { background: runBackground })
         } else {
           setFetchingModels(false)
+          updateHmCatalog(targetKey, { loading: false })
         }
       })
       .catch((err) => {
@@ -1731,7 +1801,9 @@ export function NewAgentDialog({
         setFetchingModels(false)
         const isTimeout = err instanceof ApiError && (err.code === 'timeout' || err.code === 'aborted')
         const isBusy = err instanceof ApiError && err.code === 'ssh_channels_busy'
-        setRefreshNotice(t(isTimeout ? 'newAgent.modelLoadTimeout' : isBusy ? 'newAgent.modelRefreshBusy' : 'newAgent.modelLoadFailed'))
+        const noticeText = t(isTimeout ? 'newAgent.modelLoadTimeout' : isBusy ? 'newAgent.modelRefreshBusy' : 'newAgent.modelLoadFailed')
+        setRefreshNotice(noticeText)
+        updateHmCatalog(targetKey, { models: [], source: 'none', canRefresh: false, failed: true, loading: false, refreshing: false, notice: noticeText })
       })
     return () => {
       alive = false
@@ -2539,7 +2611,7 @@ export function NewAgentDialog({
     )
   useEffect(() => {
     if (!showingMainForm || tab !== 'new') return
-    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || confirmDiscard || inlineInstallHost) return
+    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || hmPickerOpen || confirmDiscard || inlineInstallHost) return
     const active = typeof document !== 'undefined' ? document.activeElement : null
     const droppedToBody =
       typeof document !== 'undefined' &&
@@ -2558,6 +2630,20 @@ export function NewAgentDialog({
       }
       return
     }
+    if (mode === 'tab' && !parent) {
+      const isTouch = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
+      if (isTouch) {
+        focusedInitialKindRef.current = true
+        return
+      }
+      const target = draftInputRef.current
+      if (!target) return
+      focusedInitialKindRef.current = true
+      if (!formRef.current || !active || !formRef.current.contains(active)) {
+        target.focus({ preventScroll: true })
+      }
+      return
+    }
     if (visibleKinds.length === 0) return
     focusedInitialKindRef.current = true
     const idx = visibleKinds.indexOf(kind)
@@ -2566,7 +2652,7 @@ export function NewAgentDialog({
     if (!formRef.current || !active || !formRef.current.contains(active)) {
       target.focus({ preventScroll: true })
     }
-  }, [showingMainForm, tab, noneInstalled, visibleKinds, kind, dirPickerOpen, wtPickerOpen, confirmDiscard, inlineInstallHost, recheckingAgents, activeHostId])
+  }, [showingMainForm, tab, mode, parent, noneInstalled, visibleKinds, kind, dirPickerOpen, wtPickerOpen, wtMenuOpen, hmPickerOpen, confirmDiscard, inlineInstallHost, recheckingAgents, activeHostId])
 
   const isSearchMode = searchQ.trim().length > 0
   const bodySearchDirty = isSearchMode && (bodyStatus !== 'done' || bodySearchSig !== historyFilterSig)
@@ -2811,10 +2897,10 @@ export function NewAgentDialog({
   }
   const tabDismissRef = useRef<() => void>(() => {})
   tabDismissRef.current = () => {
-    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || confirmDiscard || !!inlineInstallHost) return
+    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || hmPickerOpen || confirmDiscard || !!inlineInstallHost) return
     const form = formRef.current
     if (form?.querySelector('[aria-haspopup][aria-expanded="true"]')) return
-    if (typeof document !== 'undefined' && document.querySelector('[aria-modal="true"], [role="dialog"], .menu[role="menu"], .listbox-select-pop')) return
+    if (typeof document !== 'undefined' && document.querySelector('[aria-modal="true"], [role="dialog"], .menu[role="menu"], .listbox-select-pop, .new-agent-hm-pop, .new-agent-hm-sheet')) return
     handleDialogDismiss()
   }
   const tabAutoFocusedRef = useRef(false)
@@ -2833,7 +2919,9 @@ export function NewAgentDialog({
       tabAutoFocusedRef.current = true
       return
     }
-    const target = form.querySelector<HTMLElement>('.new-agent-kinds [role="radio"][aria-checked="true"]')
+    const target = !parent && tab === 'new'
+      ? (noneInstalled ? recheckAgentsBtnRef.current : draftInputRef.current)
+      : form.querySelector<HTMLElement>('.new-agent-kinds [role="radio"][aria-checked="true"]')
     if (target) {
       target.focus()
       tabAutoFocusedRef.current = true
@@ -2847,7 +2935,7 @@ export function NewAgentDialog({
       if (e.key !== 'Escape') return
       const form = formRef.current
       if (form && form.querySelector('[aria-haspopup][aria-expanded="true"]')) return
-      if (document.querySelector('[aria-modal="true"], [role="dialog"], .menu[role="menu"], .listbox-select-pop')) return
+      if (document.querySelector('[aria-modal="true"], [role="dialog"], .menu[role="menu"], .listbox-select-pop, .new-agent-hm-pop, .new-agent-hm-sheet')) return
       e.preventDefault()
       tabDismissRef.current()
     }
@@ -4169,7 +4257,7 @@ export function NewAgentDialog({
     const form = formRef.current
     if (!form) return false
     if (form.querySelector('[aria-haspopup][aria-expanded="true"]')) return true
-    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || agyRunModePopOpen || !!corraldSetup || confirmDiscard || !!inlineInstallHost || !!histCtxMenu) return true
+    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || hmPickerOpen || agyRunModePopOpen || !!corraldSetup || confirmDiscard || !!inlineInstallHost || !!histCtxMenu) return true
     return false
   }
 
@@ -4263,14 +4351,333 @@ export function NewAgentDialog({
   const wtTriggerLabel = inWorktree
     ? worktreeBranch.trim()
       ? `+ ${worktreeBranch.trim()}`
-      : `+ ${t('newAgent.wtInline.newShort')}`
+      : `+ ${t(isDraftComposer ? 'newAgent.wtInline.newWorktreeShort' : 'newAgent.wtInline.newShort')}`
     : isLinkedWt
       ? effectiveLinkedWtInfo?.branch?.trim() || formatShortDir(effectiveLinkedWtInfo?.path || dir)
-      : mainWtEntry?.branch?.trim() || t('newAgent.wtInline.localShort')
+      : mainWtEntry?.branch?.trim() || t(isDraftComposer ? 'newAgent.wtInline.mainCheckoutShort' : 'newAgent.wtInline.localShort')
+  const showDraftBranchChip = (canWorktree || canBrowseRemote) && !(wtExplicitNoRepo && !inWorktree)
   const linkedWorktrees = activeWtPopData?.repo
     ? (activeWtPopData.worktrees ?? []).filter((w) => !w.main && !w.bare && !w.prunable)
     : []
   const curDirNorm = normalizeLaunchDir(dir)
+  const wtPopNode = isDraftComposer && wtMenuOpen ? (
+    <div
+      ref={wtPopRef}
+      className="new-agent-wt-pop"
+      role="menu"
+      aria-label={t('worktree.picker.title')}
+    >
+      <div className="new-agent-wt-pop-sec">
+        <button
+          id="new-agent-wt-opt-local"
+          type="button"
+          role="menuitemradio"
+          aria-checked={!inWorktree && !isLinkedWt}
+          className={'new-agent-wt-opt' + (!inWorktree && !isLinkedWt ? ' is-selected' : '')}
+          onClick={() => {
+            cancelPendingStart()
+            setWorktree(false)
+            setWorktreeBranch('')
+            if (effectiveLinkedWtInfo?.worktree && mainCheckoutPath) {
+              pickDir(mainCheckoutPath)
+            }
+            setWtMenuOpen(false)
+          }}
+        >
+          <GitBranch size={14} className="new-agent-wt-opt-ic" aria-hidden="true" />
+          <span className="new-agent-wt-opt-body">
+            <span className="new-agent-wt-opt-title">{t('newAgent.wtInline.currentFolder')}</span>
+            <span className="new-agent-wt-opt-sub">
+              {mainWtEntry?.branch?.trim() || formatShortDir(mainCheckoutPath || dir)}
+            </span>
+          </span>
+          {!inWorktree && !isLinkedWt && <Check size={14} className="new-agent-wt-opt-chk" aria-hidden="true" />}
+        </button>
+        {canWorktree && (
+          <button
+            id="new-agent-wt-opt-new"
+            type="button"
+            role="menuitemradio"
+            aria-checked={inWorktree}
+            className={'new-agent-wt-opt' + (inWorktree ? ' is-selected' : '')}
+            onClick={() => {
+              cancelPendingStart()
+              setWorktree(true)
+              if (effectiveLinkedWtInfo?.worktree && mainCheckoutPath) {
+                pickDir(mainCheckoutPath)
+              }
+              if (!canCustomWorktreeBranch) {
+                setWtMenuOpen(false)
+              } else {
+                requestAnimationFrame(() => wtBranchInputRef.current?.focus())
+              }
+            }}
+          >
+            <Plus size={14} className="new-agent-wt-opt-ic" aria-hidden="true" />
+            <span className="new-agent-wt-opt-body">
+              <span className="new-agent-wt-opt-title">{t('newAgent.worktreeShort')}</span>
+            </span>
+            {inWorktree && <Check size={14} className="new-agent-wt-opt-chk" aria-hidden="true" />}
+          </button>
+        )}
+        {inWorktree && (
+          <div className="new-agent-wt-pop-newcfg">
+            <p className="hint">
+              {t(
+                isHerdrSess && (kind === 'agy' || kind === 'opencode' || kind === 'devin' || !!worktreeBranch.trim())
+                  ? 'newAgent.worktreeHintHerdr'
+                  : 'newAgent.worktreeHint',
+                { agent: t(`newAgent.kind.${kind}`) },
+              )}
+            </p>
+            {canCustomWorktreeBranch && (
+              <label className="field new-agent-wt-branch">
+                <span>{t('newAgent.worktreeBranch')}</span>
+                <input
+                  ref={wtBranchInputRef}
+                  id="new-agent-wt-branch-input"
+                  className="input"
+                  value={worktreeBranch}
+                  maxLength={120}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  placeholder={t('newAgent.worktreeBranchHint')}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      setWtMenuOpen(false)
+                    }
+                  }}
+                  onChange={(e) => {
+                    cancelPendingStart()
+                    setWorktreeBranch(e.target.value)
+                  }}
+                />
+              </label>
+            )}
+          </div>
+        )}
+      </div>
+
+      {activeWtPopLoading ? (
+        <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
+          <p className="new-agent-wt-pop-note">{t('common.loading')}</p>
+        </div>
+      ) : activeWtPopErr ? (
+        <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
+          <p className="new-agent-wt-pop-note">{activeWtPopErr}</p>
+        </div>
+      ) : activeWtPopData && !activeWtPopData.repo ? (
+        <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
+          <p className="new-agent-wt-pop-note">{t('worktree.err.norepo')}</p>
+        </div>
+      ) : linkedWorktrees.length > 0 ? (
+        <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
+          <div className="new-agent-wt-pop-head">{t('newAgent.wtInline.existingHeading')}</div>
+          <div className="new-agent-wt-pop-list">
+            {linkedWorktrees.map((w) => {
+              const selected = !inWorktree && normalizeLaunchDir(w.path) === curDirNorm
+              const wTitle =
+                w.branch?.trim() ||
+                (w.detached && w.head ? t('worktree.detachedHead', { head: w.head.slice(0, 7) }) : formatShortDir(w.path))
+              const wPath = formatDisplayDir(w.path, currentHost?.username)
+              return (
+                <button
+                  key={w.path}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={selected}
+                  className={'new-agent-wt-opt' + (selected ? ' is-selected' : '')}
+                  title={w.path}
+                  onClick={() => {
+                    cancelPendingStart()
+                    setWorktree(false)
+                    setWorktreeBranch('')
+                    pickDir(w.path)
+                    setWtMenuOpen(false)
+                  }}
+                >
+                  <GitFork size={13} className="new-agent-wt-opt-ic" aria-hidden="true" />
+                  <span className="new-agent-wt-opt-body">
+                    <span className="new-agent-wt-opt-title">{wTitle}</span>
+                    <span className="new-agent-wt-opt-sub">{wPath}</span>
+                  </span>
+                  {selected && <Check size={14} className="new-agent-wt-opt-chk" aria-hidden="true" />}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      <div className="new-agent-wt-pop-foot">
+        <button
+          id="new-agent-wt-manage-btn"
+          type="button"
+          className="new-agent-wt-manage"
+          disabled={!canBrowseRemote || busy}
+          onClick={() => {
+            cancelPendingStart()
+            setWtMenuOpen(false)
+            setWtPickerOpen(true)
+          }}
+        >
+          <GitFork size={13} aria-hidden="true" />
+          <span>{t('newAgent.wtInline.manage')}</span>
+        </button>
+      </div>
+    </div>
+  ) : null
+  const crossHostDirSuggestNode = crossHostDirSuggest && crossHostDirSuggest.candidates.length > 0 && !busy ? (
+    <div className="new-agent-dir-suggest" role="status">
+      <span className="new-agent-dir-suggest-label">
+        <Folder size={13} aria-hidden="true" />
+        <span>{t('newAgent.dirSuggest.label')}</span>
+      </span>
+      {crossHostDirSuggest.candidates.length === 1 ? (
+        <>
+          <code className="new-agent-dir-suggest-path" title={crossHostDirSuggest.candidates[0]}>
+            <bdi dir="ltr">{formatShortDir(crossHostDirSuggest.candidates[0])}</bdi>
+          </code>
+          <span className="new-agent-dir-suggest-acts">
+            <button
+              type="button"
+              className="btn new-agent-dir-suggest-btn is-adopt"
+              onClick={() => pickDir(crossHostDirSuggest.candidates[0])}
+            >
+              {t('newAgent.dirSuggest.adopt')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost new-agent-dir-suggest-btn"
+              onClick={() => setCrossHostDirSuggest(null)}
+            >
+              {t('newAgent.dirSuggest.dismiss')}
+            </button>
+          </span>
+        </>
+      ) : (
+        <div className="new-agent-dir-suggest-chips">
+          {crossHostDirSuggest.candidates.map((cand) => (
+            <button
+              key={cand}
+              type="button"
+              className="new-agent-dir-suggest-chip"
+              title={cand}
+              onClick={() => pickDir(cand)}
+            >
+              <bdi dir="ltr">{formatShortDir(cand)}</bdi>
+            </button>
+          ))}
+          <button
+            type="button"
+            className="btn btn-ghost new-agent-dir-suggest-btn"
+            onClick={() => setCrossHostDirSuggest(null)}
+          >
+            {t('newAgent.dirSuggest.dismiss')}
+          </button>
+        </div>
+      )}
+    </div>
+  ) : null
+  const draftBottomStrip = (
+    <div className="new-agent-draft-bottom">
+      <label htmlFor="new-agent-dir-input" className="sr-only">{t('newAgent.dir')}</label>
+      <div className={'new-agent-draft-folder-chip' + (dirFocused ? ' is-focused' : '') + (preflightDirWarn ? ' is-invalid' : '')}>
+        <button
+          ref={browseDirBtn}
+          type="button"
+          className="new-agent-dir-browse"
+          aria-label={t('newAgent.dirBrowse')}
+          title={t('newAgent.dirBrowse')}
+          disabled={!canBrowseRemote || busy}
+          onClick={() => {
+            cancelPendingStart()
+            setDirPickerOpen(true)
+          }}
+        >
+          <Folder size={14} aria-hidden="true" />
+        </button>
+        <div className="new-agent-dir-field">
+          <input
+            id="new-agent-dir-input"
+            className={'input new-agent-dir-input' + (!dirFocused && displayDir ? ' is-masked' : '')}
+            value={dir}
+            title={dir.trim() || displayDir}
+            aria-label={t('newAgent.dir')}
+            data-touch-nofocus=""
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            disabled={busy}
+            onFocus={() => setDirFocused(true)}
+            onBlur={() => setDirFocused(false)}
+            onChange={(e) => {
+              setWtMenuOpen(false)
+              pickDir(e.target.value)
+            }}
+          />
+          {displayDir && (
+            <span className={'new-agent-dir-display' + (dirFocused ? ' is-hidden' : '')} aria-hidden="true">
+              <span className="new-agent-dir-display-text">
+                <bdi dir="ltr">{displayDir}</bdi>
+              </span>
+            </span>
+          )}
+        </div>
+        {dirs.length > 0 && (
+          <Menu
+            label={t('newAgent.dirRecent')}
+            heading={t('newAgent.dirRecent')}
+            items={buildRecentDirMenuItems}
+            button={(open, toggle) => (
+              <button
+                type="button"
+                className="new-agent-dir-recent"
+                aria-label={t('newAgent.dirRecent')}
+                title={t('newAgent.dirRecent')}
+                aria-haspopup="menu"
+                aria-expanded={open}
+                disabled={busy}
+                onClick={toggle}
+              >
+                <ChevronDown size={13} aria-hidden="true" />
+              </button>
+            )}
+          />
+        )}
+      </div>
+      {showDraftBranchChip && (
+        <>
+          <span className="new-agent-dot-sep" aria-hidden="true">·</span>
+          <div className="new-agent-draft-wt-wrap">
+            <button
+              ref={wtTriggerRef}
+              id="new-agent-worktree-trigger"
+              type="button"
+              className={'new-agent-ghost-chip new-agent-dir-wt-trigger' + (isWtActive ? ' is-active' : '') + (wtMenuOpen ? ' is-open' : '')}
+              aria-haspopup="menu"
+              aria-expanded={wtMenuOpen}
+              title={wtTriggerLabel}
+              disabled={busy}
+              onClick={() => setWtMenuOpen((v) => !v)}
+            >
+              {isLinkedWt ? (
+                <GitFork size={13} aria-hidden="true" />
+              ) : (
+                <GitBranch size={13} aria-hidden="true" />
+              )}
+              <span className="new-agent-dir-wt-label">{wtTriggerLabel}</span>
+              <ChevronDown size={12} aria-hidden="true" />
+            </button>
+            {wtPopNode}
+          </div>
+        </>
+      )}
+    </div>
+  )
   const dirField = (
     <div className="field">
       <div className="new-agent-field-head">
@@ -4342,27 +4749,6 @@ export function NewAgentDialog({
               )}
             />
           )}
-          {isDraftComposer && (canWorktree || canBrowseRemote) && (
-            <button
-              ref={wtTriggerRef}
-              id="new-agent-worktree-trigger"
-              type="button"
-              className={'new-agent-dir-wt-trigger' + (isWtActive ? ' is-active' : '') + (wtMenuOpen ? ' is-open' : '')}
-              aria-haspopup="menu"
-              aria-expanded={wtMenuOpen}
-              title={wtTriggerLabel}
-              disabled={busy}
-              onClick={() => setWtMenuOpen((v) => !v)}
-            >
-              {isLinkedWt ? (
-                <GitFork size={13} aria-hidden="true" />
-              ) : (
-                <GitBranch size={13} aria-hidden="true" />
-              )}
-              <span className="new-agent-dir-wt-label">{wtTriggerLabel}</span>
-              <ChevronDown size={12} aria-hidden="true" />
-            </button>
-          )}
           <button
             ref={browseDirBtn}
             type="button"
@@ -4378,229 +4764,8 @@ export function NewAgentDialog({
             <Folder size={16} aria-hidden="true" />
           </button>
         </div>
-        {isDraftComposer && wtMenuOpen && (
-          <div
-            ref={wtPopRef}
-            className="new-agent-wt-pop"
-            role="menu"
-            aria-label={t('worktree.picker.title')}
-          >
-            <div className="new-agent-wt-pop-sec">
-              <button
-                id="new-agent-wt-opt-local"
-                type="button"
-                role="menuitemradio"
-                aria-checked={!inWorktree && !isLinkedWt}
-                className={'new-agent-wt-opt' + (!inWorktree && !isLinkedWt ? ' is-selected' : '')}
-                onClick={() => {
-                  cancelPendingStart()
-                  setWorktree(false)
-                  setWorktreeBranch('')
-                  if (effectiveLinkedWtInfo?.worktree && mainCheckoutPath) {
-                    pickDir(mainCheckoutPath)
-                  }
-                  setWtMenuOpen(false)
-                }}
-              >
-                <GitBranch size={14} className="new-agent-wt-opt-ic" aria-hidden="true" />
-                <span className="new-agent-wt-opt-body">
-                  <span className="new-agent-wt-opt-title">{t('newAgent.wtInline.currentFolder')}</span>
-                  <span className="new-agent-wt-opt-sub">
-                    {mainWtEntry?.branch?.trim() || formatShortDir(mainCheckoutPath || dir)}
-                  </span>
-                </span>
-                {!inWorktree && !isLinkedWt && <Check size={14} className="new-agent-wt-opt-chk" aria-hidden="true" />}
-              </button>
-              {canWorktree && (
-                <button
-                  id="new-agent-wt-opt-new"
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={inWorktree}
-                  className={'new-agent-wt-opt' + (inWorktree ? ' is-selected' : '')}
-                  onClick={() => {
-                    cancelPendingStart()
-                    setWorktree(true)
-                    if (effectiveLinkedWtInfo?.worktree && mainCheckoutPath) {
-                      pickDir(mainCheckoutPath)
-                    }
-                    if (!canCustomWorktreeBranch) {
-                      setWtMenuOpen(false)
-                    } else {
-                      requestAnimationFrame(() => wtBranchInputRef.current?.focus())
-                    }
-                  }}
-                >
-                  <Plus size={14} className="new-agent-wt-opt-ic" aria-hidden="true" />
-                  <span className="new-agent-wt-opt-body">
-                    <span className="new-agent-wt-opt-title">{t('newAgent.worktreeShort')}</span>
-                  </span>
-                  {inWorktree && <Check size={14} className="new-agent-wt-opt-chk" aria-hidden="true" />}
-                </button>
-              )}
-              {inWorktree && (
-                <div className="new-agent-wt-pop-newcfg">
-                  <p className="hint">
-                    {t(
-                      isHerdrSess && (kind === 'agy' || kind === 'opencode' || kind === 'devin' || !!worktreeBranch.trim())
-                        ? 'newAgent.worktreeHintHerdr'
-                        : 'newAgent.worktreeHint',
-                      { agent: t(`newAgent.kind.${kind}`) },
-                    )}
-                  </p>
-                  {canCustomWorktreeBranch && (
-                    <label className="field new-agent-wt-branch">
-                      <span>{t('newAgent.worktreeBranch')}</span>
-                      <input
-                        ref={wtBranchInputRef}
-                        id="new-agent-wt-branch-input"
-                        className="input"
-                        value={worktreeBranch}
-                        maxLength={120}
-                        autoCapitalize="none"
-                        autoCorrect="off"
-                        spellCheck={false}
-                        placeholder={t('newAgent.worktreeBranchHint')}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault()
-                            e.stopPropagation()
-                            setWtMenuOpen(false)
-                          }
-                        }}
-                        onChange={(e) => {
-                          cancelPendingStart()
-                          setWorktreeBranch(e.target.value)
-                        }}
-                      />
-                    </label>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {activeWtPopLoading ? (
-              <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
-                <p className="new-agent-wt-pop-note">{t('common.loading')}</p>
-              </div>
-            ) : activeWtPopErr ? (
-              <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
-                <p className="new-agent-wt-pop-note">{activeWtPopErr}</p>
-              </div>
-            ) : activeWtPopData && !activeWtPopData.repo ? (
-              <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
-                <p className="new-agent-wt-pop-note">{t('worktree.err.norepo')}</p>
-              </div>
-            ) : linkedWorktrees.length > 0 ? (
-              <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
-                <div className="new-agent-wt-pop-head">{t('newAgent.wtInline.existingHeading')}</div>
-                <div className="new-agent-wt-pop-list">
-                  {linkedWorktrees.map((w) => {
-                    const selected = !inWorktree && normalizeLaunchDir(w.path) === curDirNorm
-                    const wTitle =
-                      w.branch?.trim() ||
-                      (w.detached && w.head ? t('worktree.detachedHead', { head: w.head.slice(0, 7) }) : formatShortDir(w.path))
-                    const wPath = formatDisplayDir(w.path, currentHost?.username)
-                    return (
-                      <button
-                        key={w.path}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={selected}
-                        className={'new-agent-wt-opt' + (selected ? ' is-selected' : '')}
-                        title={w.path}
-                        onClick={() => {
-                          cancelPendingStart()
-                          setWorktree(false)
-                          setWorktreeBranch('')
-                          pickDir(w.path)
-                          setWtMenuOpen(false)
-                        }}
-                      >
-                        <GitFork size={13} className="new-agent-wt-opt-ic" aria-hidden="true" />
-                        <span className="new-agent-wt-opt-body">
-                          <span className="new-agent-wt-opt-title">{wTitle}</span>
-                          <span className="new-agent-wt-opt-sub">{wPath}</span>
-                        </span>
-                        {selected && <Check size={14} className="new-agent-wt-opt-chk" aria-hidden="true" />}
-                      </button>
-                    )
-                  })}
-                </div>
-              </div>
-            ) : null}
-
-            <div className="new-agent-wt-pop-foot">
-              <button
-                id="new-agent-wt-manage-btn"
-                type="button"
-                className="new-agent-wt-manage"
-                disabled={!canBrowseRemote || busy}
-                onClick={() => {
-                  cancelPendingStart()
-                  setWtMenuOpen(false)
-                  setWtPickerOpen(true)
-                }}
-              >
-                <GitFork size={13} aria-hidden="true" />
-                <span>{t('newAgent.wtInline.manage')}</span>
-              </button>
-            </div>
-          </div>
-        )}
       </div>
-      {crossHostDirSuggest && crossHostDirSuggest.candidates.length > 0 && !busy && (
-        <div className="new-agent-dir-suggest" role="status">
-          <span className="new-agent-dir-suggest-label">
-            <Folder size={13} aria-hidden="true" />
-            <span>{t('newAgent.dirSuggest.label')}</span>
-          </span>
-          {crossHostDirSuggest.candidates.length === 1 ? (
-            <>
-              <code className="new-agent-dir-suggest-path" title={crossHostDirSuggest.candidates[0]}>
-                <bdi dir="ltr">{formatShortDir(crossHostDirSuggest.candidates[0])}</bdi>
-              </code>
-              <span className="new-agent-dir-suggest-acts">
-                <button
-                  type="button"
-                  className="btn new-agent-dir-suggest-btn is-adopt"
-                  onClick={() => pickDir(crossHostDirSuggest.candidates[0])}
-                >
-                  {t('newAgent.dirSuggest.adopt')}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost new-agent-dir-suggest-btn"
-                  onClick={() => setCrossHostDirSuggest(null)}
-                >
-                  {t('newAgent.dirSuggest.dismiss')}
-                </button>
-              </span>
-            </>
-          ) : (
-            <div className="new-agent-dir-suggest-chips">
-              {crossHostDirSuggest.candidates.map((cand) => (
-                <button
-                  key={cand}
-                  type="button"
-                  className="new-agent-dir-suggest-chip"
-                  title={cand}
-                  onClick={() => pickDir(cand)}
-                >
-                  <bdi dir="ltr">{formatShortDir(cand)}</bdi>
-                </button>
-              ))}
-              <button
-                type="button"
-                className="btn btn-ghost new-agent-dir-suggest-btn"
-                onClick={() => setCrossHostDirSuggest(null)}
-              >
-                {t('newAgent.dirSuggest.dismiss')}
-              </button>
-            </div>
-          )}
-        </div>
-      )}
+      {crossHostDirSuggestNode}
       {preflightDirWarn && (
         <p className="err new-agent-field-err" role="status">
           {preflightDirWarn}
@@ -4789,6 +4954,191 @@ export function NewAgentDialog({
         setRefreshingModels(false)
         setFetchingModels(false)
       }
+    }
+  }
+
+  const loadHarnessCatalog = (targetKind: Kind, opts?: { forceRefresh?: boolean }) => {
+    if (!sessId || !agentSupportsStartupModel(targetKind)) return
+    const key = `${sessId}|${sessHostId}|${targetKind}`
+    const existing = hmCatalogsRef.current[key]
+    if (!opts?.forceRefresh && existing && (existing.loading || existing.refreshing || existing.models.length > 0 || existing.source !== 'none')) {
+      return
+    }
+    if (targetKind === kind && opts?.forceRefresh) {
+      if (modelLoadFailed) setModelRetryTick((n) => n + 1)
+      else void refreshModelList()
+      return
+    }
+    const flightKey = agentModelFlightKey(sessHostId, sessId, targetKind)
+    const startAuthGen = authGen()
+    const isFresh = () => mountedRef.current && authGen() === startAuthGen
+
+    if (opts?.forceRefresh) {
+      if (agentModelFlights.has(flightKey)) return
+      const hadList = (existing?.models.length ?? 0) > 0
+      updateHmCatalog(key, { refreshing: true, loading: !hadList, failed: false, notice: '' })
+      const p = agentModelFlights.run(flightKey, () =>
+        api<AgentModelsResponse>(
+          'GET',
+          `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(targetKind)}&refresh=1`,
+        ),
+      )
+      void p
+        .then((r) => {
+          if (!isFresh()) return
+          const list = Array.isArray(r.models) ? r.models : []
+          const src: ModelListSource = r.source ?? (list.length > 0 ? 'detected' : 'none')
+          if (r.refreshed === false) {
+            const notice = t(modelRefreshErrorKey(targetKind, r.refresh_error))
+            updateHmCatalog(key, {
+              ...(hadList ? {} : { models: list, source: src }),
+              canRefresh: !!r.can_refresh || true,
+              failed: false,
+              notice,
+            })
+          } else {
+            updateHmCatalog(key, {
+              ...(list.length > 0 || !hadList ? { models: list, source: src } : {}),
+              canRefresh: !!r.can_refresh,
+              failed: false,
+              notice: '',
+            })
+          }
+        })
+        .catch((err) => {
+          if (!isFresh()) return
+          const code = err instanceof ApiError && (err.code === 'timeout' || err.code === 'aborted') ? 'timeout' : undefined
+          updateHmCatalog(key, { notice: t(modelRefreshErrorKey(targetKind, code)) })
+        })
+        .finally(() => {
+          if (!isFresh()) return
+          updateHmCatalog(key, { loading: false, refreshing: false })
+        })
+      return
+    }
+
+    updateHmCatalog(key, { loading: true, failed: false, notice: '' })
+    void api<AgentModelsResponse>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(targetKind)}`)
+      .then((r) => {
+        if (!isFresh()) return
+        const list = Array.isArray(r.models) ? r.models : []
+        const src: ModelListSource = r.source ?? (list.length > 0 ? 'detected' : 'none')
+        const canRef = !!r.can_refresh
+        updateHmCatalog(key, { models: list, source: src, canRefresh: canRef, failed: false, notice: '', loading: false })
+        const needInitial = shouldAutoFetchAgentModels(targetKind) && canRef && (src === 'none' || src === 'fallback')
+        const needStale =
+          shouldAutoFetchAgentModels(targetKind) &&
+          canRef &&
+          src === 'detected' &&
+          isAgentModelCacheStale(r) &&
+          !wasModelAutoRefreshed(flightKey)
+        if (needInitial || needStale) {
+          if (needStale) markModelAutoRefreshed(flightKey)
+          const runBg = list.length > 0
+          updateHmCatalog(key, { refreshing: true, loading: !runBg })
+          const p = agentModelFlights.run(flightKey, () =>
+            api<AgentModelsResponse>(
+              'GET',
+              `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(targetKind)}&refresh=1`,
+            ),
+          )
+          void p
+            .then((rr) => {
+              if (!isFresh()) return
+              const nl = Array.isArray(rr.models) ? rr.models : []
+              const ns: ModelListSource = rr.source ?? (nl.length > 0 ? 'detected' : 'none')
+              if (rr.refreshed === false) {
+                updateHmCatalog(key, {
+                  ...(!runBg ? { models: nl, source: ns } : {}),
+                  canRefresh: !!rr.can_refresh || true,
+                  notice: t(modelRefreshErrorKey(targetKind, rr.refresh_error)),
+                })
+              } else {
+                updateHmCatalog(key, {
+                  ...(!runBg || nl.length > 0 ? { models: nl, source: ns } : {}),
+                  canRefresh: !!rr.can_refresh,
+                  notice: '',
+                })
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              if (isFresh()) updateHmCatalog(key, { loading: false, refreshing: false })
+            })
+        }
+      })
+      .catch((err) => {
+        if (!isFresh()) return
+        const isTimeout = err instanceof ApiError && (err.code === 'timeout' || err.code === 'aborted')
+        const isBusy = err instanceof ApiError && err.code === 'ssh_channels_busy'
+        updateHmCatalog(key, {
+          models: [],
+          source: 'none',
+          canRefresh: false,
+          failed: true,
+          loading: false,
+          refreshing: false,
+          notice: t(isTimeout ? 'newAgent.modelLoadTimeout' : isBusy ? 'newAgent.modelRefreshBusy' : 'newAgent.modelLoadFailed'),
+        })
+      })
+  }
+
+  const hmCatalogsByKind: Partial<Record<Kind, HarnessModelCatalogEntry>> = {}
+  for (const k of STARTABLE_AGENT_KINDS) {
+    if (k === kind) {
+      hmCatalogsByKind[k] = {
+        models: cachedModels,
+        source: modelSource,
+        canRefresh: canRefreshModels,
+        loading: fetchingModels,
+        refreshing: refreshingModels,
+        failed: modelLoadFailed,
+        notice: refreshNotice,
+      }
+    } else {
+      const entry = hmCatalogs[`${sessId}|${sessHostId}|${k}`]
+      if (entry) hmCatalogsByKind[k] = entry
+    }
+  }
+
+  const handlePickerCommit = (next: { kind: Kind; modelChoice: string; customModel?: string }) => {
+    cancelPendingStart()
+    const nextKind = next.kind
+    const nextModel = next.modelChoice
+    const nextCustom = nextModel === CUSTOM_MODEL ? (next.customModel ?? customModel) : ''
+    markKindPickedManually(nextKind)
+    const nextTargetKey = `${sessId}|${sessHostId}|${nextKind}`
+    const nextEntry = hmCatalogsRef.current[nextTargetKey]
+    const nextModels = nextKind === kind ? cachedModels : (nextEntry?.models ?? [])
+    const nextHostLaunchModel = launchInfo?.models?.[nextKind]
+    if (nextKind !== kind) {
+      preserveModelOnKindCommitRef.current = nextTargetKey
+      setKind(nextKind)
+      if (nextEntry && nextEntry.models.length > 0) {
+        setCachedModels(nextEntry.models)
+        setModelSource(nextEntry.source)
+        setCanRefreshModels(nextEntry.canRefresh)
+        setModelLoadFailed(nextEntry.failed)
+        setRefreshNotice(nextEntry.notice)
+      }
+    }
+    setModelChoice(nextModel)
+    setCustomModel(nextCustom)
+    const nextEffState = resolveEffortState({
+      kind: nextKind,
+      modelChoice: nextModel,
+      isCustom: nextModel === CUSTOM_MODEL,
+      cachedModels: nextModels,
+      hostModelRaw: (nextHostLaunchModel?.model ?? '').trim(),
+      hostEffortRaw: (nextHostLaunchModel?.effort ?? '').trim(),
+      hostLaunchInfo: nextHostLaunchModel,
+      customModelRaw: nextCustom,
+    })
+    if (
+      effortChoice !== '' &&
+      (nextEffState.disabled || !nextEffState.visible || !nextEffState.efforts.some((e) => e.level === effortChoice))
+    ) {
+      setEffortChoice('')
     }
   }
 
@@ -6544,33 +6894,408 @@ export function NewAgentDialog({
       )}
     </>
   )
-  const draftModeTabs = (
-    <div className="seg new-agent-draft-seg" role="tablist" aria-label={t('newAgent.title')}>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={tab === 'new'}
-        aria-pressed={tab === 'new'}
-        onClick={() => {
-          cancelPendingStart()
-          setTab('new')
+  const draftSessionChipAndExtra = (() => {
+    if (!isDraftComposer || isHistoryTab) return { chip: null as React.ReactNode, extra: null as React.ReactNode }
+    if (isAgyAcpLaunch) {
+      const chip = (
+        <div className="new-agent-draft-host-chip">
+          <span id="new-agent-session-label" className="sr-only">{t('newAgent.targetHost')}</span>
+          <ListboxSelect
+            id="new-agent-session-select"
+            label={t('newAgent.targetHost')}
+            labelledBy="new-agent-session-label"
+            value={acpHost ? String(acpHost.id) : ''}
+            placeholder={t('newAgent.selectSession')}
+            disabled={busy}
+            invalid={acpHostMissing || !acpAvailability.available}
+            className="new-agent-ghost-chip new-agent-host-trigger"
+            popMinWidth={360}
+            triggerContent={
+              acpHost ? (
+                <span className="new-agent-host-chip-inner">
+                  <Monitor size={14} className="new-agent-top-ic" aria-hidden="true" />
+                  <span className="new-agent-host-name">{acpHost.name}</span>
+                </span>
+              ) : (
+                <span className="new-agent-host-chip-inner">
+                  <Monitor size={14} className="new-agent-top-ic" aria-hidden="true" />
+                  <span>{t('newAgent.selectSession')}</span>
+                </span>
+              )
+            }
+            options={acpEligibleHosts.map((h) => {
+              const hDirs = dedupeHostDirs(computeHostDirs({ id: '', host_id: h.id }, local))
+              const hDef = computeHostDefaultDir({ id: '', host_id: h.id }, local)
+              const hint = resolveHostOptionDirHint(dir, hDirs, hDef)
+              const hintText = hint.path && hint.path !== '~/' ? formatShortDir(hint.path) : undefined
+              const hAvail = resolveAgyAcpAvailability({ host: h })
+              return {
+                value: String(h.id),
+                text: `${h.name} · ${h.username}@${h.address} · ACP`,
+                title: !hAvail.available ? t(agyAcpReasonI18nKey(hAvail.reason) as I18nKey) : `${h.name} (${h.username}@${h.address})`,
+                render: (
+                  <span className="session-opt" data-mux="acp">
+                    <span className="session-opt-main mux-name">
+                      <span className="session-opt-host">{h.name}</span>
+                      <span className="session-opt-sep" aria-hidden="true"> · </span>
+                      <span className="sr-only">, </span>
+                      <span className="session-opt-name">{`${h.username}@${h.address}`}</span>
+                    </span>
+                    {hintText && (
+                      <span className={'session-opt-dir' + (hint.matched ? ' is-match' : '')} title={hintText} aria-hidden="true">
+                        <bdi dir="ltr">{hintText}</bdi>
+                      </span>
+                    )}
+                    <span className="sr-only">, </span>
+                    <MuxBadge kind="acp" size={12} className="session-opt-kind" />
+                  </span>
+                ),
+              }
+            })}
+            onChange={switchAcpHost}
+          />
+        </div>
+      )
+      const extra = acpHostMissing ? (
+        <p className="err new-agent-field-err" role="alert">
+          {t('newAgent.acpHostDeleted')}
+        </p>
+      ) : null
+      return { chip, extra }
+    }
+    if (terminalPending && !terminalPickable) {
+      return {
+        chip: (
+          <div className="new-agent-draft-host-chip">
+            <span className="sr-only">{t('newAgent.where')}</span>
+            <div className="new-agent-session-static new-agent-ghost-chip" role="status" aria-busy="true">
+              <Monitor size={14} className="new-agent-top-ic" aria-hidden="true" />
+              <span>{t(terminalHostReconnecting ? 'newAgent.herdrReconnecting' : 'newAgent.loadingSessions')}</span>
+            </div>
+          </div>
+        ),
+        extra: null,
+      }
+    }
+    if (
+      !(
+        terminalPickable ||
+        sess ||
+        createKind ||
+        selectedDiscoveredShell ||
+        attachableDiscoveredShells.length > 0 ||
+        sessionGone ||
+        terminalHostUnavailable
+      )
+    ) {
+      return { chip: null, extra: null }
+    }
+    if (showStaticSession && sess && !sessionGone && !terminalHostUnavailable) {
+      return {
+        chip: (
+          <div className="new-agent-draft-host-chip">
+            <span className="sr-only">{t(sess.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
+            <div ref={staticSessionRef} tabIndex={-1} className="new-agent-session-static new-agent-ghost-chip">
+              <Monitor size={14} className="new-agent-top-ic" aria-hidden="true" />
+              <SessionOptionRow session={sess} hostOnly={sess.persistence === 'tmux'} />
+            </div>
+          </div>
+        ),
+        extra: preflightBackendWarn ? (
+          <p className="err new-agent-field-err" role="status">
+            {preflightBackendWarn}
+          </p>
+        ) : null,
+      }
+    }
+    const existingOptions: ListboxOption<string>[] = [
+      ...hostScopedExisting.map((s) => {
+        const hDirs = dedupeHostDirs(computeHostDirs(s, local))
+        const hDef = computeHostDefaultDir(s, local)
+        const hint = resolveHostOptionDirHint(dir, hDirs, hDef)
+        const hintText = hint.path && hint.path !== '~/' ? formatShortDir(hint.path) : undefined
+        return {
+          value: s.id,
+          text: sessionOptionLabel(s),
+          render: <SessionOptionRow session={s} dirHint={hintText} dirHintMatched={hint.matched} />,
+        }
+      }),
+      ...attachableDiscoveredShells.map((sh) => {
+        const labelInput = discoveredShellLabelInput(sh)
+        const hDirs = dedupeHostDirs(computeHostDirs({ id: '', host_id: sh.host_id }, local))
+        const hDef = computeHostDefaultDir({ id: '', host_id: sh.host_id }, local)
+        const hint = resolveHostOptionDirHint(dir, hDirs, hDef)
+        const hintText = hint.path && hint.path !== '~/' ? formatShortDir(hint.path) : undefined
+        return {
+          value: discoveredShellOptionValue(sh),
+          text: sessionOptionLabel(labelInput),
+          render: <SessionOptionRow session={labelInput} dirHint={hintText} dirHintMatched={hint.matched} />,
+        }
+      }),
+    ]
+    const fallbackNewHost = terminalHostUnavailable && newMuxOptions.length === 0 ? eligibleNewHosts[0] ?? null : null
+    const displayedNewMuxOptions =
+      newMuxOptions.length > 0
+        ? newMuxOptions
+        : fallbackNewHost
+          ? resolveHostNewMuxOptions(fallbackNewHost, allSessions)
+          : []
+    const newOptions: ListboxOption<string>[] = displayedNewMuxOptions.map((opt, idx) => {
+      const muxKind = opt.kind === 'herdr_new' ? 'herdr' : 'tmux'
+      const actionLabel = t(opt.kind === 'herdr_new' ? 'picker.herdrNew' : 'picker.tmuxNew')
+      return {
+        value: opt.kind === 'herdr_new' ? NEW_HERDR_SESSION_VALUE : NEW_TMUX_SESSION_VALUE,
+        text: `${actionLabel} · ${muxKind}`,
+        separator: existingOptions.length > 0 && idx === 0,
+        render: (
+          <span className="session-opt is-new-action" data-mux={muxKind}>
+            <Plus size={15} className="session-opt-ic" aria-hidden="true" />
+            <span className="session-opt-main">
+              <span className="session-opt-name">{actionLabel}</span>
+            </span>
+            <span className="sr-only">, </span>
+            <MuxBadge kind={muxKind} size={12} className="session-opt-kind" />
+          </span>
+        ),
+      }
+    })
+    const sessionSelectOptions = [...existingOptions, ...newOptions]
+    const sessionLabelText = t(sess?.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')
+    const sessionTriggerContent = sess ? (
+      <span className="new-agent-host-chip-inner">
+        <Monitor size={14} className="new-agent-top-ic" aria-hidden="true" />
+        <SessionOptionRow session={sess} />
+      </span>
+    ) : selectedDiscoveredShell ? (
+      <span className="new-agent-host-chip-inner">
+        <Monitor size={14} className="new-agent-top-ic" aria-hidden="true" />
+        <SessionOptionRow session={discoveredShellLabelInput(selectedDiscoveredShell)} />
+      </span>
+    ) : createKind ? (
+      <span className="new-agent-host-chip-inner">
+        <Monitor size={14} className="new-agent-top-ic" aria-hidden="true" />
+        <span>{t(createKind === 'herdr_new' ? 'picker.herdrNew' : 'picker.tmuxNew')}</span>
+      </span>
+    ) : undefined
+    const chip = (
+      <div
+        className="new-agent-draft-host-chip"
+        onFocus={() => {
+          sessionFieldHadFocusRef.current = true
+        }}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            sessionFieldHadFocusRef.current = false
+          }
         }}
       >
-        {t('newAgent.tab.new')}
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={tab === 'resume'}
-        aria-pressed={tab === 'resume'}
-        onClick={() => {
-          cancelPendingStart()
-          setTab('resume')
-        }}
-      >
-        {t('newAgent.tab.resume')}
-      </button>
-    </div>
+        <span id="new-agent-session-label" className="sr-only">{sessionLabelText}</span>
+        <ListboxSelect
+          id="new-agent-session-select"
+          label={sessionLabelText}
+          labelledBy="new-agent-session-label"
+          value={sess || createKind || selectedDiscoveredShell ? sid : ''}
+          placeholder={t(terminalPickable && !terminalHostReconnecting ? 'newAgent.loadingSessions' : 'newAgent.selectSession')}
+          triggerContent={sessionTriggerContent}
+          className="new-agent-ghost-chip new-agent-host-trigger"
+          popMinWidth={360}
+          disabled={busy}
+          invalid={sessionGone || terminalHostUnavailable}
+          fallbackFocus={() =>
+            staticSessionRef.current ??
+            formRef.current?.querySelector<HTMLElement>(
+              'button:not(:disabled), input:not(:disabled), textarea:not(:disabled)',
+            ) ??
+            null
+          }
+          options={sessionSelectOptions}
+          onChange={switchTargetSession}
+        />
+      </div>
+    )
+    const hasExtra =
+      terminalHostReconnecting ||
+      terminalHostUnavailable ||
+      sessionGone ||
+      !!preflightBackendWarn ||
+      Boolean(createKind && selectedNewHost)
+    const extra = hasExtra ? (
+      <div className="new-agent-draft-top-extra">
+        {terminalHostReconnecting && (
+          <p className="hint" role="status">
+            {t('newAgent.terminalHostReconnecting', {
+              name: resolvedTerminalHostName || terminalTargetHostObj?.name || String(resolvedTerminalHostId ?? ''),
+            })}
+          </p>
+        )}
+        {terminalHostUnavailable && (
+          <p className="err new-agent-field-err" role="alert">
+            {t('newAgent.hostNoSession', {
+              name: resolvedTerminalHostName || terminalTargetHostObj?.name || String(resolvedTerminalHostId ?? ''),
+            })}
+          </p>
+        )}
+        {!terminalHostUnavailable && sessionGone && (
+          <p className="err new-agent-field-err" role="alert">
+            {t('newAgent.sessionGone')}
+          </p>
+        )}
+        {!terminalHostUnavailable && !sessionGone && preflightBackendWarn && (
+          <p className="err new-agent-field-err" role="status">
+            {preflightBackendWarn}
+          </p>
+        )}
+        {createKind && selectedNewHost && (
+          <div className="new-agent-new-session">
+            {(canCreateForLockedHost || canCreateForUnlockedInitialHost || canCreateWithoutSessions) && (
+              <p className="hint">
+                {canCreateForLockedHost || canCreateForUnlockedInitialHost
+                  ? t('newAgent.hostNoSessionCreateHint', { name: selectedNewHost.name })
+                  : t('newAgent.noSessionsCreateHint')}
+              </p>
+            )}
+            {!hostLock && eligibleNewHosts.length > 1 && (
+              <div className="field">
+                <span id="new-agent-new-host-label">{t('newAgent.newSessionHost')}</span>
+                <ListboxSelect
+                  id="new-agent-new-host-select"
+                  label={t('newAgent.newSessionHost')}
+                  labelledBy="new-agent-new-host-label"
+                  value={String(selectedNewHost.id)}
+                  disabled={busy}
+                  options={eligibleNewHosts.map((h) => {
+                    const hDirs = dedupeHostDirs(computeHostDirs({ id: '', host_id: h.id }, local))
+                    const hDef = computeHostDefaultDir({ id: '', host_id: h.id }, local)
+                    const hint = resolveHostOptionDirHint(dir, hDirs, hDef)
+                    const hintText = hint.path && hint.path !== '~/' ? formatShortDir(hint.path) : undefined
+                    return {
+                      value: String(h.id),
+                      text: `${h.name} (${h.username}@${h.address})`,
+                      render: (
+                        <span className="session-opt">
+                          <span className="session-opt-main mux-name">
+                            <span className="session-opt-host">{h.name}</span>
+                            <span className="session-opt-sep" aria-hidden="true"> · </span>
+                            <span className="sr-only">, </span>
+                            <span className="session-opt-name">{h.username}@{h.address}</span>
+                          </span>
+                          {hintText && (
+                            <span
+                              className={'session-opt-dir' + (hint.matched ? ' is-match' : '')}
+                              title={hint.path}
+                            >
+                              <bdi dir="ltr">{hintText}</bdi>
+                            </span>
+                          )}
+                        </span>
+                      ),
+                    }
+                  })}
+                  onChange={(val) => {
+                    cancelPendingStart()
+                    setTerminalUserPicked(true)
+                    hostPickedRef.current = true
+                    const nextHostId = Number(val)
+                    if (nextHostId > 0) {
+                      setNewHostId(nextHostId)
+                      setNewSessionNameErr('')
+                      setError('')
+                    }
+                  }}
+                />
+              </div>
+            )}
+            <label className="field" htmlFor="new-agent-new-session-name">
+              <span>{t('picker.newName')}</span>
+              <input
+                id="new-agent-new-session-name"
+                className="input"
+                type="text"
+                maxLength={256}
+                autoComplete="off"
+                spellCheck={false}
+                disabled={busy}
+                value={newSessionName}
+                placeholder={t('newAgent.newSessionNamePlaceholder')}
+                aria-invalid={!!effectiveNewNameErr || undefined}
+                aria-describedby={effectiveNewNameErr ? 'new-agent-new-session-err' : undefined}
+                onChange={(e) => {
+                  cancelPendingStart()
+                  setNewSessionName(e.target.value)
+                  if (newSessionNameErr) setNewSessionNameErr('')
+                }}
+              />
+            </label>
+            {effectiveNewNameErr && (
+              <div id="new-agent-new-session-err" className="err" role="alert">
+                <span>{effectiveNewNameErr}</span>
+                {matchedTakenDiscoveredShell && (
+                  <>
+                    {' '}
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy}
+                      onClick={() => switchTargetSession(discoveredShellOptionValue(matchedTakenDiscoveredShell))}
+                    >
+                      {t('newAgent.useExistingSession')}
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+            {tmuxNewNamePreview && (
+              <p className="hint">{t('sessionRename.willSaveAs', { name: tmuxNewNamePreview })}</p>
+            )}
+            {!effectiveNewNameErr && !tmuxNewNamePreview && (
+              <p className="hint">
+                {t(createKind === 'herdr_new' ? 'picker.nameRule.herdrOnly' : 'picker.nameRule.tmuxOnly')}
+              </p>
+            )}
+          </div>
+        )}
+      </div>
+    ) : null
+    return { chip, extra }
+  })()
+  const closedDraftModelText =
+    modelChoice === ''
+      ? hostModelDisplay || t('newAgent.hmDefaultShort')
+      : modelChoice === CUSTOM_MODEL
+        ? customModel.trim() || t('newAgent.modelCustom')
+        : selectedModelDisplay
+  const closedDraftIconModelStr =
+    modelChoice === ''
+      ? hostModelDisplay ? hostModelIconArg : undefined
+      : modelChoice === CUSTOM_MODEL
+        ? customModel.trim() || undefined
+        : selectedModelIconArg
+  const closedDraftIconDescStr =
+    modelChoice === ''
+      ? hostModelDisplay || undefined
+      : modelChoice === CUSTOM_MODEL
+        ? undefined
+        : selectedModelIconDesc
+  const draftEffortValText = effortState.disabled
+    ? effortState.disabledReason === 'unsupported'
+      ? t('newAgent.effortUnsupported')
+      : t('newAgent.effortPickModelFirst')
+    : effortChoice !== ''
+      ? effortName(effortChoice)
+      : effortState.defaultEffort
+        ? effortName(effortState.defaultEffort)
+        : t('newAgent.thinkingValDefault')
+  const draftEffortTriggerContent = effortState.disabled ? (
+    <span className="new-agent-effort-val">
+      <Lightbulb size={13.5} className="new-agent-trigger-ic" aria-hidden="true" />
+      <span className="new-agent-chip-val">{draftEffortValText}</span>
+    </span>
+  ) : (
+    <span className="new-agent-effort-val">
+      <Lightbulb size={13.5} className="new-agent-trigger-ic" aria-hidden="true" />
+      <span className="new-agent-chip-cat">{t('newAgent.thinkingPrefix')}</span>
+      <span className="new-agent-chip-val">{draftEffortValText}</span>
+    </span>
   )
   const formNode = (
       <form ref={formRef} className={'new-agent' + (isHistoryTab ? ' is-history' : '') + (mode === 'tab' ? ' is-draft-tab' : '')} data-hosts-loaded={hostsLoaded ? '1' : '0'} onSubmit={submit} onKeyDown={onFormKeyDown}>
@@ -6596,7 +7321,22 @@ export function NewAgentDialog({
                   <span className="new-agent-draft-back-title">{t('newAgent.history.previewTitle')}</span>
                 </div>
               ) : (
-                draftModeTabs
+                <div className="new-agent-draft-back-row">
+                  <button
+                    id="new-agent-back-to-new-btn"
+                    type="button"
+                    className="new-agent-ghost-chip new-agent-draft-back-btn"
+                    onClick={() => {
+                      cancelPendingStart()
+                      setTab('new')
+                    }}
+                  >
+                    <ArrowLeft size={14} aria-hidden="true" />
+                    <span>{t('newAgent.hmBackToNew')}</span>
+                  </button>
+                  <span className="new-agent-dot-sep" aria-hidden="true">·</span>
+                  <span className="new-agent-draft-back-title">{t('newAgent.tab.resume')}</span>
+                </div>
               )}
             </div>
           ) : null
@@ -6713,37 +7453,19 @@ export function NewAgentDialog({
           mode === 'tab' && !parent ? (
             <div className="new-agent-draft-body">
               <div className="new-agent-draft-center">
-                <div className="new-agent-draft-head">{draftModeTabs}</div>
-                <div className="new-agent-draft-ctx">
-                  <div className="new-agent-draft-ctx-host">{sessionTargetField}</div>
-                  <div className="new-agent-draft-ctx-dir">{dirField}</div>
-                </div>
-
-                <div className="new-agent-draft-brands">{kindField}</div>
-
-                <div className="new-agent-draft-composer">
-                  <textarea
-                    ref={draftInputRef}
-                    id="new-agent-first-input"
-                    className="new-agent-draft-input"
-                    rows={3}
-                    value={first}
-                    aria-label={t('newAgent.first')}
-                    placeholder={t(isDevinNew ? 'newAgent.firstPlaceholderDevin' : 'newAgent.firstHint')}
-                    onChange={(e) => {
-                      cancelPendingStart()
-                      setFirst(normalizeSendText(e.target.value))
-                    }}
-                  />
-                  <div className="new-agent-draft-toolbar">
-                    <div className="new-agent-draft-triggers">
-                      {kind === 'agy' && !parent && !inSession && (
+                {/* Zone 1: Borderless Top Execution Bar */}
+                <div className="new-agent-draft-top">
+                  <div className="new-agent-draft-top-left">
+                    {draftSessionChipAndExtra.chip}
+                    {kind === 'agy' && !parent && !inSession && (
+                      <>
+                        {draftSessionChipAndExtra.chip && <span className="new-agent-dot-sep" aria-hidden="true">·</span>}
                         <button
                           ref={agyRunModeTriggerRef}
                           id="new-agent-agy-transport-trigger"
                           type="button"
                           className={
-                            'new-agent-acp-trigger' +
+                            'new-agent-ghost-chip new-agent-acp-trigger' +
                             (agyTransport === 'acp' ? ' is-acp' : '') +
                             (agyRunModePopOpen ? ' is-open' : '')
                           }
@@ -6752,12 +7474,9 @@ export function NewAgentDialog({
                           disabled={busy}
                           onClick={() => setAgyRunModePopOpen((v) => !v)}
                         >
-                          <MuxIcon
-                            kind={agyTransport === 'acp' ? 'acp' : sess?.persistence === 'tmux' ? 'tmux' : 'herdr'}
-                            size={13}
-                          />
-                          <span>
-                            {t(agyTransport === 'acp' ? 'newAgent.agyRunModePill.acp' : 'newAgent.agyRunModePill.terminal')}
+                          <span className="new-agent-chip-cat">{t('newAgent.runtimePrefix')}</span>
+                          <span className="new-agent-chip-val">
+                            {t(agyTransport === 'acp' ? 'newAgent.runtimeVal.acp' : 'newAgent.runtimeVal.terminal')}
                           </span>
                           {agyTransport === 'acp' && !effectiveAgySandbox && (
                             <span
@@ -6770,90 +7489,273 @@ export function NewAgentDialog({
                           )}
                           <ChevronDown size={12} className="new-agent-acp-trigger-chev" aria-hidden="true" />
                         </button>
-                      )}
-                      {modelField}
-                      {kind === 'agy' ? (
-                        <div className="field new-agent-perm-field">
-                          <span id="new-agent-agy-mode-label" className="sr-only">{t('newAgent.agyMode')}</span>
-                          <ListboxSelect
-                            id="new-agent-agy-mode-select"
-                            label={t('newAgent.agyMode')}
-                            labelledBy="new-agent-agy-mode-label"
-                            value={agyMode}
-                            options={agyModeOptions}
-                            triggerContent={
-                              <span className="new-agent-agy-mode-val">
-                                <Shield size={13} className="new-agent-trigger-ic" aria-hidden="true" />
-                                <span className="new-agent-model-val-text">
-                                  {agyMode === ''
-                                    ? t('newAgent.draftAgyModeDefault')
-                                    : agyMode === 'accept-edits'
-                                      ? t('convo.mode.acceptEdits')
-                                      : agyMode === 'auto'
-                                        ? t('convo.mode.auto')
-                                        : t('convo.mode.plan')}
-                                </span>
-                              </span>
-                            }
-                            disabled={busy}
-                            onChange={(v) => {
-                              cancelPendingStart()
-                              const nextMode = (v === 'accept-edits' || v === 'auto' || v === 'plan' ? v : '') as AgyStartupMode
-                              setAgyMode(nextMode)
-                              setPermissionMode((nextMode || 'default') as DraftPermissionMode)
-                              setPermissionResetNotice(false)
-                            }}
-                          />
+                      </>
+                    )}
+                  </div>
+                  <div className="new-agent-draft-top-right">
+                    <button
+                      id="new-agent-history-btn"
+                      type="button"
+                      className="new-agent-ghost-chip new-agent-history-btn"
+                      disabled={busy}
+                      onClick={() => {
+                        cancelPendingStart()
+                        setTab('resume')
+                      }}
+                    >
+                      <History size={13.5} aria-hidden="true" />
+                      <span>{t('newAgent.tab.resume')}</span>
+                    </button>
+                  </div>
+                </div>
+                {draftSessionChipAndExtra.extra}
+
+                {/* Zone 2: Center Hero Composer Card (sole bordered surface) */}
+                {noneInstalled ? (
+                  <div ref={noneBoxRef} className="new-agent-none-box" role="status">
+                    <p>{t(piInstalled ? 'newAgent.piOnlyInstalled' : 'newAgent.noneInstalled')}</p>
+                    <p className="hint">{t('newAgent.installOnServerHint')}</p>
+                    <div className="access-tier-cmds">
+                      {AGENT_INSTALL_GUIDES.map((g) => (
+                        <div key={g.kind} className="access-tier-cmd">
+                          <span className="access-tier-cmd-label">{t(`newAgent.kind.${g.kind}`)}</span>
+                          <div className="access-tier-cmd-box">
+                            <code>{g.cmd}</code>
+                            <button
+                              type="button"
+                              className="btn access-tier-copy"
+                              aria-label={copiedGuide === g.kind ? t('common.copied') : t('common.copy')}
+                              onClick={() => void copyGuideCmd(g.kind, g.cmd)}
+                            >
+                              {copiedGuide === g.kind ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                            </button>
+                          </div>
                         </div>
-                      ) : (
-                        permissionModeField
-                      )}
-                      <button
-                        type="button"
-                        className="new-agent-more-toggle new-agent-draft-more-btn"
-                        aria-expanded={moreOpen}
-                        aria-controls="new-agent-more-panel"
-                        onClick={() => setMoreOpen((v) => !v)}
-                      >
-                        <ChevronDown size={13} className="new-agent-more-caret" aria-hidden="true" />
-                        <span>{t('newAgent.draftMore')}</span>
-                      </button>
+                      ))}
                     </div>
-                    <div className="new-agent-draft-actions dialog-actions">
-                      <span className="new-agent-send-hint" aria-hidden="true">
-                        {typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘↵' : 'Ctrl+↵'}
-                      </span>
+                    {recheckErr && (
+                      <p className="err" role="alert">
+                        {recheckErr}
+                      </p>
+                    )}
+                    <div className="access-tier-acts">
                       <button
-                        type="submit"
-                        className="new-agent-launch-circle"
-                        title={
-                          !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession
-                            ? t('newAgent.launchWithEnter', { label: draftLaunchLabel })
-                            : draftLaunchLabel
-                        }
-                        aria-label={draftLaunchLabel}
-                        aria-busy={busy || waitingPreflight || undefined}
-                        disabled={submitDisabled || intentLockResend}
+                        ref={recheckAgentsBtnRef}
+                        type="button"
+                        className="btn"
+                        disabled={!activeHostId}
+                        aria-disabled={recheckingAgents || !activeHostId || undefined}
+                        aria-busy={recheckingAgents || undefined}
+                        onClick={() => {
+                          if (recheckingAgents || !activeHostId) return
+                          void recheckHostAgents()
+                        }}
                       >
-                        <svg
-                          width="16"
-                          height="16"
-                          viewBox="0 0 20 20"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2.1"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden="true"
-                        >
-                          <path d="M10 15V5M5.8 9.2L10 5l4.2 4.2" />
-                        </svg>
-                        <span className="sr-only">{draftLaunchLabel}</span>
+                        <RefreshCw size={14} className={recheckingAgents ? 'herdr-install-spin' : undefined} aria-hidden="true" />
+                        {recheckingAgents ? t('hostCaps.checking') : t('newAgent.recheck')}
                       </button>
                     </div>
                   </div>
-                </div>
+                ) : (
+                  <div className="new-agent-draft-composer">
+                    <textarea
+                      ref={draftInputRef}
+                      id="new-agent-first-input"
+                      className="new-agent-draft-input"
+                      rows={3}
+                      value={first}
+                      aria-label={t('newAgent.first')}
+                      placeholder={t(isDevinNew ? 'newAgent.firstPlaceholderDevin' : 'newAgent.firstHint')}
+                      onChange={(e) => {
+                        cancelPendingStart()
+                        setFirst(normalizeSendText(e.target.value))
+                      }}
+                    />
+                    <div className="new-agent-draft-toolbar">
+                      <div className="new-agent-draft-triggers">
+                        <NewAgentHarnessModelPicker
+                          kind={kind}
+                          modelChoice={modelChoice}
+                          customModel={customModel}
+                          disabled={busy}
+                          inSession={inSession}
+                          parent={Boolean(parent)}
+                          effectiveHostAgents={effectiveHostAgents}
+                          unknownKindSet={unknownKindSet}
+                          launchInfo={launchInfo}
+                          catalogs={hmCatalogsByKind}
+                          agyTransport={agyTransport}
+                          acpAvailability={acpAvailability}
+                          otherHostHasAcp={otherHostHasAcp}
+                          acpSetupAction={acpSetupAction}
+                          canOpenCorraldSetup={Boolean(acpSetupHost)}
+                          recheckingAgents={recheckingAgents}
+                          recheckErr={recheckErr}
+                          activeHostId={activeHostId}
+                          copiedGuide={copiedGuide}
+                          triggerTitle={modelTriggerTitle}
+                          closedModelText={closedDraftModelText}
+                          iconModelStr={closedDraftIconModelStr}
+                          iconDescStr={closedDraftIconDescStr}
+                          fetchingCurrentModels={fetchingModels && modelChoice === '' && cachedModels.length === 0}
+                          onCopyGuide={(k, cmd) => void copyGuideCmd(k, cmd)}
+                          onRecheckAgents={() => void recheckHostAgents()}
+                          onPreviewKind={(k) => loadHarnessCatalog(k)}
+                          onSearchAllHarnesses={() => {
+                            for (const k of STARTABLE_AGENT_KINDS) loadHarnessCatalog(k)
+                          }}
+                          onRefreshKind={(k) => loadHarnessCatalog(k, { forceRefresh: true })}
+                          onSelectAgyTransport={selectAgyTransport}
+                          onOpenCorraldSetup={() => openCorraldSetup(acpSetupHost, acpAvailability.reason)}
+                          onCommit={handlePickerCommit}
+                          onOpenChange={setHmPickerOpen}
+                        />
+                        {cliDraftCaps.effortDisplay === 'selectable' && effortState.visible && (
+                          <div className="new-agent-effort-col">
+                            <span id="new-agent-effort-label" className="sr-only">{t('newAgent.effort')}</span>
+                            <ListboxSelect
+                              id="new-agent-effort-select"
+                              label={t('newAgent.effort')}
+                              labelledBy="new-agent-effort-label"
+                              describedBy={effortDisabledReasonText ? 'new-agent-effort-hint' : undefined}
+                              title={effortTriggerTitle}
+                              value={effortChoice}
+                              options={effortListboxOptions}
+                              triggerContent={draftEffortTriggerContent}
+                              disabled={busy || effortState.disabled}
+                              className="new-agent-effort-trigger"
+                              popClassName="new-agent-effort-pop"
+                              popMinWidth={280}
+                              onChange={(v) => {
+                                cancelPendingStart()
+                                if (v !== '') markKindPickedManually(kind)
+                                setEffortChoice(v)
+                              }}
+                            />
+                            {effortDisabledReasonText && (
+                              <span id="new-agent-effort-hint" className="sr-only">{effortDisabledReasonText}</span>
+                            )}
+                          </div>
+                        )}
+                        {kind === 'agy' ? (
+                          <div className="field new-agent-perm-field">
+                            <span id="new-agent-agy-mode-label" className="sr-only">{t('newAgent.agyMode')}</span>
+                            <ListboxSelect
+                              id="new-agent-agy-mode-select"
+                              label={t('newAgent.agyMode')}
+                              labelledBy="new-agent-agy-mode-label"
+                              value={agyMode}
+                              options={agyModeOptions}
+                              triggerContent={
+                                <span className="new-agent-agy-mode-val">
+                                  <Shield size={13.5} className="new-agent-trigger-ic" aria-hidden="true" />
+                                  <span className="new-agent-chip-val">
+                                    {t(`newAgent.permPill.${agyMode || 'default'}` as I18nKey)}
+                                  </span>
+                                </span>
+                              }
+                              disabled={busy}
+                              onChange={(v) => {
+                                cancelPendingStart()
+                                const nextMode = (v === 'accept-edits' || v === 'auto' || v === 'plan' ? v : '') as AgyStartupMode
+                                setAgyMode(nextMode)
+                                setPermissionMode((nextMode || 'default') as DraftPermissionMode)
+                                setPermissionResetNotice(false)
+                              }}
+                            />
+                          </div>
+                        ) : cliDraftCaps.permissionModes.length > 1 ? (
+                          <div className="field new-agent-perm-field">
+                            <span id="new-agent-perm-mode-label" className="sr-only">{t('newAgent.permissionMode')}</span>
+                            <ListboxSelect
+                              id="new-agent-perm-mode-select"
+                              label={t('newAgent.permissionMode')}
+                              labelledBy="new-agent-perm-mode-label"
+                              value={permissionMode}
+                              disabled={busy}
+                              triggerContent={
+                                <span className="new-agent-agy-mode-val">
+                                  <Shield size={13.5} className="new-agent-trigger-ic" aria-hidden="true" />
+                                  <span className="new-agent-chip-val">
+                                    {t(`newAgent.permPill.${permissionMode || 'default'}` as I18nKey)}
+                                  </span>
+                                </span>
+                              }
+                              options={cliDraftCaps.permissionModes.map((pm) => ({
+                                value: pm,
+                                text: t(`newAgent.permission.${pm}` as 'newAgent.permission.default'),
+                              }))}
+                              onChange={(v) => {
+                                cancelPendingStart()
+                                setPermissionMode(v as DraftPermissionMode)
+                                setPermissionResetNotice(false)
+                              }}
+                            />
+                          </div>
+                        ) : null}
+                        <button
+                          type="button"
+                          className={'new-agent-more-toggle new-agent-draft-more-btn' + (label.trim() ? ' has-value' : '')}
+                          title={t('newAgent.more')}
+                          aria-label={t('newAgent.more')}
+                          aria-expanded={moreOpen}
+                          aria-controls="new-agent-more-panel"
+                          onClick={() => setMoreOpen((v) => !v)}
+                        >
+                          <MoreHorizontal size={15} aria-hidden="true" />
+                          {label.trim() && <span className="new-agent-more-dot" aria-hidden="true" />}
+                        </button>
+                      </div>
+                      <div className="new-agent-draft-actions dialog-actions">
+                        <span className="new-agent-send-hint" aria-hidden="true">
+                          {typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘↵' : 'Ctrl+↵'}
+                        </span>
+                        <button
+                          type="submit"
+                          className="new-agent-launch-circle"
+                          title={
+                            !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession
+                              ? t('newAgent.launchWithEnter', { label: draftLaunchLabel })
+                              : draftLaunchLabel
+                          }
+                          aria-label={draftLaunchLabel}
+                          aria-busy={busy || waitingPreflight || undefined}
+                          disabled={submitDisabled || intentLockResend}
+                        >
+                          <svg
+                            width="16"
+                            height="16"
+                            viewBox="0 0 20 20"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2.1"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="M10 15V5M5.8 9.2L10 5l4.2 4.2" />
+                          </svg>
+                          <span className="sr-only">{draftLaunchLabel}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
+                {/* Zone 3: Borderless Bottom Workspace Context Strip */}
+                {draftBottomStrip}
+
+                {crossHostDirSuggestNode}
+                {preflightDirWarn && (
+                  <p className="err new-agent-field-err" role="status">
+                    {preflightDirWarn}
+                  </p>
+                )}
+                {!noneInstalled && (preflightKindMissing || preflightBlockedKind) && (
+                  <p className="err new-agent-field-err" role="status">
+                    {t('newAgent.kindNotInstalled', { agent: t(`newAgent.kind.${preflightKindMissing ? kind : preflightBlockedKind!}`) })}
+                  </p>
+                )}
                 {agyAcpUnavailableNotice}
                 {launchStageBarNode}
                 {!noneInstalled && agentSupportsStartupModel(kind) && modelRefreshNoticeNode}
@@ -6862,7 +7764,7 @@ export function NewAgentDialog({
 
                 <div className="new-agent-draft-more-panel" id="new-agent-more-panel" hidden={!moreOpen}>
                   {labelField}
-                  {kind === 'agy' && (
+                  {kind === 'agy' && (Boolean(parent) || inSession) && (
                     <label className="check">
                       <input
                         type="checkbox"

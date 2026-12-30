@@ -2911,4 +2911,27 @@ export function resolveNewAgentLaunchStages(opts: {
   return stages
 }
 
+// Returns true only when the model's vendor mark is visually identical to the
+// harness brand mark (Claude Code + Claude family, Devin + Devin family), so
+// the closed split-chamber trigger avoids showing two identical logos side by side.
+export function isSameGlyphAsHarness(
+  kind: StartableAgentKind | null | undefined,
+  family: string | null | undefined,
+): boolean {
+  if (!kind || !family) return false
+  return (kind === 'claude' && family === 'claude') || (kind === 'devin' && family === 'devin')
+}
+
+// Decides whether the right chamber of the closed Harness + Model split-chamber
+// pill should render a ModelGlyph beside the model name. Only returns true when
+// a known model vendor family is resolved AND it differs from the harness mark.
+export function shouldShowDualModelGlyph(
+  kind: StartableAgentKind | null | undefined,
+  family: string | null | undefined,
+): boolean {
+  if (!kind || !family) return false
+  return !isSameGlyphAsHarness(kind, family)
+}
+
+
 

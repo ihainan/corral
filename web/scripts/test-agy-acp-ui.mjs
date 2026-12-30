@@ -571,21 +571,32 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
   const termCss = readSrc('styles/terminal.css')
   const i18nSrc = readSrc('i18n.ts')
 
-  // Zero-jump draft composer: no segmented agyTransportControl between brands & composer
+  // 3-zone borderless draft canvas + unified Two-Level Split-Chamber Harness + Model Picker
   assert.doesNotMatch(
     newAgentSrc,
-    /new-agent-draft-brands[\s\S]{0,120}agyTransportControl/,
-    'NewAgentDraftPane must not render full-width agyTransportControl above composer',
+    /new-agent-draft-brands/,
+    'NewAgentDraftPane must not render legacy full-width 5-tab .new-agent-draft-brands bar',
   )
-  assert.match(newAgentSrc, /id="new-agent-agy-transport-trigger"/, 'Must render toolbar run-mode trigger pill')
+  assert.match(newAgentSrc, /className="new-agent-draft-top"/, 'Must render Zone 1 borderless top execution bar')
+  assert.match(newAgentSrc, /className="new-agent-draft-bottom"/, 'Must render Zone 3 borderless bottom workspace strip')
+  assert.match(newAgentSrc, /<NewAgentHarnessModelPicker/, 'Draft toolbar must mount unified NewAgentHarnessModelPicker')
+  assert.match(newAgentSrc, /id="new-agent-agy-transport-trigger"/, 'Must render top-bar run-mode trigger chip')
+  assert.match(newAgentSrc, /id="new-agent-history-btn"/, 'Must render top-right History button')
+  assert.match(newAgentSrc, /id="new-agent-back-to-new-btn"/, 'History tab in draft mode must render 1-click back button')
   assert.match(newAgentSrc, /new-agent-acp-pop/, 'Must render portaled run-mode popover')
   assert.match(newAgentSrc, /newAgent\.agySwitchToTerminal/, 'Unavailable ACP must show explicit switch action instead of silent fallback')
   assert.match(newAgentSrc, /newAgent\.targetHost/, 'ACP mode must switch top-left label to Host')
-  assert.match(newAgentSrc, /newAgent\.draftModelDefault/, 'Draft toolbar must disambiguate default model label')
-  assert.match(newAgentSrc, /newAgent\.draftEffortDefault/, 'Draft toolbar must disambiguate default effort label')
-  assert.match(newAgentSrc, /newAgent\.draftAgyModeDefault/, 'Draft toolbar must disambiguate default agy mode label')
-  assert.match(newAgentSrc, /newAgent\.draftMore/, 'Draft toolbar More trigger must use concise draftMore label')
+  assert.match(newAgentSrc, /newAgent\.runtimePrefix/, 'Runtime chip must use self-explanatory runtimePrefix label')
+  assert.match(newAgentSrc, /newAgent\.thinkingPrefix/, 'Effort pill must use self-explanatory thinkingPrefix label')
+  assert.match(newAgentSrc, /newAgent\.permPill\./, 'Permissions pill must use self-explanatory permPill labels')
+  assert.match(newAgentSrc, /newAgent\.wtInline\.mainCheckoutShort/, 'Branch chip fallback must use mainCheckoutShort instead of Local')
+  assert.match(newAgentSrc, /newAgent\.draftModelDefault/, 'Modal/fallback model default key remains wired')
+  assert.match(newAgentSrc, /newAgent\.draftEffortDefault/, 'Modal/fallback effort default key remains wired')
   assert.match(newAgentSrc, /AgyCorraldSetupDialog/, 'newAgent must lazy-load AgyCorraldSetupDialog for in-place helper daemon setup')
+  const pickerSrc = readSrc('terminal/NewAgentHarnessModelPicker.tsx')
+  assert.match(pickerSrc, /id="new-agent-model-select"/, 'Unified picker trigger must keep id="new-agent-model-select"')
+  assert.match(pickerSrc, /shouldShowDualModelGlyph/, 'Unified picker must apply smart same-brand icon dedup')
+  assert.match(pickerSrc, /new-agent-hm-sheet/, 'Unified picker must support narrow mobile two-step bottom sheet')
   assert.match(
     newAgentSrc,
     /handleCorraldSetupReady[\s\S]{0,300}setAcpHostId\(readyHostId\)[\s\S]{0,80}setAgyTransport\('acp'\)[\s\S]{0,200}await api<Host\[\]>\('GET', '\/api\/hosts'\)/,
@@ -657,6 +668,33 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
     'newAgent.draftModelDefault',
     'newAgent.draftEffortDefault',
     'newAgent.draftAgyModeDefault',
+    'newAgent.runtimePrefix',
+    'newAgent.runtimeVal.terminal',
+    'newAgent.runtimeVal.acp',
+    'newAgent.thinkingPrefix',
+    'newAgent.thinkingValDefault',
+    'newAgent.permPill.default',
+    'newAgent.permPill.accept-edits',
+    'newAgent.permPill.auto',
+    'newAgent.permPill.plan',
+    'newAgent.wtInline.mainCheckoutShort',
+    'newAgent.wtInline.newWorktreeShort',
+    'newAgent.hmSearchPlaceholder',
+    'newAgent.hmHarnessHeading',
+    'newAgent.hmModelsHeading',
+    'newAgent.hmFollowHost',
+    'newAgent.hmFollowHostSub',
+    'newAgent.hmDefaultTag',
+    'newAgent.hmCustomModel',
+    'newAgent.hmUseCustomSearch',
+    'newAgent.hmChooseHarness',
+    'newAgent.hmNotInstalled',
+    'newAgent.hmNotInstalledTag',
+    'newAgent.hmApplyCustom',
+    'newAgent.hmBackToNew',
+    'newAgent.hmPickerLabel',
+    'newAgent.hmNoResults',
+    'newAgent.hmDefaultShort',
     'newAgent.acpHostDeleted',
     'newAgent.agyAcpOtherHostsHint',
     'newAgent.agyAcpCta.enableCorrald',
@@ -708,7 +746,36 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
       const val = i18nMod.t(k)
       assert.ok(val && val !== k, `${lang} translation for ${k} must be non-empty`)
     }
+    assert.notEqual(
+      i18nMod.t('newAgent.permPill.default'),
+      'CLI default',
+      `${lang} newAgent.permPill.default must never say "CLI default"`,
+    )
+    assert.notEqual(
+      i18nMod.t('newAgent.draftAgyModeDefault'),
+      'CLI default',
+      `${lang} newAgent.draftAgyModeDefault must never say "CLI default"`,
+    )
   }
+
+  // Smart same-brand icon dedup checks in newAgentPolicy
+  assert.equal(newAgentPolicy.shouldShowDualModelGlyph('claude', 'claude'), false)
+  assert.equal(newAgentPolicy.shouldShowDualModelGlyph('devin', 'devin'), false)
+  assert.equal(newAgentPolicy.shouldShowDualModelGlyph('agy', 'gemini'), true)
+  assert.equal(newAgentPolicy.shouldShowDualModelGlyph('agy', 'claude'), true)
+  assert.equal(newAgentPolicy.shouldShowDualModelGlyph('codex', 'openai'), true)
+  assert.equal(newAgentPolicy.shouldShowDualModelGlyph('opencode', 'deepseek'), true)
+  assert.equal(newAgentPolicy.shouldShowDualModelGlyph('claude', 'zhipu'), true)
+  assert.equal(newAgentPolicy.shouldShowDualModelGlyph('claude', undefined), false)
+
+  // Official monochrome Devin symbol consistency (Devin_Symbol.svg, no fake teal or 7-hex Cognition logo)
+  const agentIconsSrc = readSrc('terminal/agentIcons.tsx')
+  const devinSvgSrc = readSrc('assets/llm-providers/devin-color.svg')
+  assert.doesNotMatch(agentIconsSrc, /#1296A4/i, 'MARKS.devin must not use fake #1296A4 teal color')
+  assert.match(agentIconsSrc, /devin:\s*\{\s*name:\s*'Devin',\s*vb:\s*'-4\.87 0 80 80'/, 'MARKS.devin must use centered monochrome Devin_Symbol.svg viewBox')
+  assert.match(devinSvgSrc, /fill="currentColor"/, 'devin-color.svg must use monochrome fill="currentColor"')
+  assert.match(devinSvgSrc, /viewBox="-4\.87 0 80 80"/, 'devin-color.svg must use centered viewBox="-4.87 0 80 80"')
+  assert.doesNotMatch(devinSvgSrc, /#3969CA|#21C19A|#0294DE/i, 'devin-color.svg must not contain 3-color 7-hex Cognition logo')
 }
 
 console.log('agy acp ui unit tests: all passed')
