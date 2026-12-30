@@ -7183,11 +7183,12 @@ front() {
   elif [ "$(head -c 16 "/proc/$pid/comm" 2>/dev/null)" = agy ]; then
     kind=agy
     [ -n "$(agy_noninter "$pid")" ] && return 1
-    agy_fds "/proc/$pid"
     if [ "$sid" = 00000000-0000-0000-0000-000000000000 ]; then
+      agy_fds "/proc/$pid"
       [ -z "$agysid" ] || return 1
     else
-      [ "$agysid" = "$sid" ] || return 1
+      agy_fds "/proc/$pid" "$sid"
+      [ "$agysid" = "$(printf '%s' "$sid" | tr 'A-F' 'a-f')" ] || return 1
     fi
   elif [ "$(head -c 16 "/proc/$pid/comm" 2>/dev/null)" = devin ]; then
     kind=devin
@@ -7542,9 +7543,15 @@ gate_enter() {
     case $st in
     waiting)
       if [ "$_agy_pp" = 1 ]; then
-        if [ "$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)" != waiting ]; then exit 27; fi
-      fi
-      exit 5 ;;
+        if [ -n "$box" ]; then exit 5; fi
+        _ag=$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)
+        case $_ag in
+        waiting) exit 5 ;;
+        dialog|dialog_working|survey) exit 27 ;;
+        esac
+      else
+        exit 5
+      fi ;;
     title-unread)
       if [ "$_agy_pp" != 1 ] || [ "${_agy_cap_ok:-0}" != 1 ] || [ -n "$ags" ]; then
         exit 5
@@ -7555,28 +7562,46 @@ gate_enter() {
   esac
   # (Antigravity CLI post-paste safety invariants: verify foreground process,
   # live PromptModel box on col-0 ">", and non-empty draft/fold/attachment
-  # before pressing Enter or Alt+M; retry briefly while still pre-paste empty
-  # or transiently blank mid-redraw.)
+  # before pressing Enter or Alt+M; retry briefly while the ">" box is still
+  # empty waiting for paste render or the screen is transiently blank /
+  # mid-redraw, failing closed immediately on approvals, pickers, surveys, or
+  # non-">" mode flips.)
   if [ "$_agy_pp" = 1 ]; then
     _app_ok=0
     if _agy_box_has_draft; then
       _app_ok=1
+    elif [ -n "$box" ] && [ "$agy_chev" != '>' ]; then
+      exit 27
     fi
-    _app_t=0
-    while [ "$_app_ok" = 0 ] && { [ "$st" = idle ] || { [ "$st" = title-unread ] && [ "${_agy_cap_ok:-0}" = 1 ] && [ -z "$ags" ]; }; } && [ "$_app_t" -lt 4 ]; do
+    _app_t=0 _app_odd=0
+    while [ "$_app_ok" = 0 ] && [ "$_app_t" -lt 20 ]; do
+      if { [ "$st" = title-unread ] && [ "${_agy_cap_ok:-0}" = 1 ] && [ -z "$ags" ]; } || [ "$st" = waiting ]; then
+        [ "$_app_odd" -lt 6 ] || break
+        _app_odd=$((_app_odd + 1))
+      elif [ -n "$box" ] && [ "$agy_chev" = '>' ]; then
+        _app_odd=0
+      else
+        break
+      fi
       _app_t=$((_app_t + 1))
       sleep 0.05 2>/dev/null || sleep 1
       front_or_exit 27
       waiting
       case $st in
       waiting)
-        if [ "$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)" != waiting ]; then exit 27; fi
-        exit 5 ;;
+        if [ -n "$box" ]; then exit 5; fi
+        _ag=$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)
+        case $_ag in
+        waiting) exit 5 ;;
+        dialog|dialog_working|survey) exit 27 ;;
+        esac ;;
       title-unread)
         if [ "${_agy_cap_ok:-0}" != 1 ] || [ -n "$ags" ]; then exit 5; fi ;;
       esac
       if _agy_box_has_draft; then
         _app_ok=1
+      elif [ -n "$box" ] && [ "$agy_chev" != '>' ]; then
+        exit 27
       fi
     done
     [ "$st" = title-unread ] && exit 5

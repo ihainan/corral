@@ -1084,3 +1084,127 @@ func TestPaneSendAgyPostPasteBlankFrameRetry(t *testing.T) {
 		}
 	})
 }
+
+// TestLocateAgyFdsNumericOrderHintAndCheckFront verifies Fix 1:
+//   - Numeric FD ordering: fd/64 (root) wins over fd/102 (subagent) even though
+//     "102" sorts before "64" in ASCII.
+//   - Cmdline --conversation hint: root lock wins even if a transient subagent
+//     lock reused a lower numeric FD (fd/12).
+//   - checkFrontOnce() uses agyHoldsSID so an interactive agy process holding
+//     multiple presence/*.lock FDs passes checkFront for r.p.SID while still
+//     failing for zeroSessionID.
+func TestLocateAgyFdsNumericOrderHintAndCheckFront(t *testing.T) {
+	uid := uint32(os.Getuid())
+	home := t.TempDir()
+	procRoot := t.TempDir()
+
+	rootSID := "513a6dde-6e11-4a02-bcd9-aec56443fd09"
+	subSID := "37b2eeaa-1111-4222-8333-444444444444"
+	otherSID := "99999999-1111-4222-8333-444444444444"
+
+	presDir := filepath.Join(home, ".gemini", "antigravity-cli", "presence")
+	if err := os.MkdirAll(presDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rootLock := filepath.Join(presDir, rootSID+".lock")
+	subLock := filepath.Join(presDir, subSID+".lock")
+	if err := os.WriteFile(rootLock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subLock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rootLogDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", rootSID, ".system_generated", "logs")
+	if err := os.MkdirAll(rootLogDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rootLog := filepath.Join(rootLogDir, "transcript_full.jsonl")
+	if err := os.WriteFile(rootLog, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Bare agy with fd/64 -> rootLock and fd/102 -> subLock ("102" < "64" in ASCII).
+	pid1Dir := filepath.Join(procRoot, "2001")
+	if err := os.MkdirAll(filepath.Join(pid1Dir, "fd"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(pid1Dir, "cmdline"), []byte("agy\x00"), 0o600)
+	if err := os.Symlink(rootLock, filepath.Join(pid1Dir, "fd", "64")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(subLock, filepath.Join(pid1Dir, "fd", "102")); err != nil {
+		t.Fatal(err)
+	}
+	if gotSID, gotLog := loc.agyFds(pid1Dir); gotSID != rootSID || gotLog != rootLog {
+		t.Fatalf("agyFds(fd/64 vs fd/102) = (%q, %q), want (%q, %q)", gotSID, gotLog, rootSID, rootLog)
+	}
+
+	// 2. Recycled lower FD fd/12 -> subLock and fd/64 -> rootLock WITH --conversation hint in cmdline.
+	pid2Dir := filepath.Join(procRoot, "2002")
+	if err := os.MkdirAll(filepath.Join(pid2Dir, "fd"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(pid2Dir, "comm"), []byte("agy\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(pid2Dir, "cmdline"), []byte("agy\x00--conversation\x00"+rootSID+"\x00"), 0o600)
+	_ = os.WriteFile(filepath.Join(pid2Dir, "stat"), []byte("2002 (agy) S 1 2002 2002 0 2002 0 0 0 0 0 0 0 0 0 20 0 1 0 123456 0 0\n"), 0o600)
+	if err := os.Symlink(subLock, filepath.Join(pid2Dir, "fd", "12")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(rootLock, filepath.Join(pid2Dir, "fd", "64")); err != nil {
+		t.Fatal(err)
+	}
+	if gotSID, gotLog := loc.agyFds(pid2Dir); gotSID != rootSID || gotLog != rootLog {
+		t.Fatalf("agyFds(cmdline hint over recycled fd/12) = (%q, %q), want (%q, %q)", gotSID, gotLog, rootSID, rootLog)
+	}
+
+	links2, err := loc.listFDLinksErr(pid2Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !agyHoldsSID(links2, rootSID) || !agyHoldsSID(links2, subSID) || agyHoldsSID(links2, otherSID) {
+		t.Fatalf("agyHoldsSID unexpected results for links=%v", links2)
+	}
+
+	// 3. checkFrontOnce passes for rootSID even when subagent holds recycled fd/12 and
+	//    even without cmdline hint, while zeroSessionID still fails (lock is open).
+	_ = os.WriteFile(filepath.Join(pid2Dir, "cmdline"), []byte("agy\x00"), 0o600)
+	val := NewPathValidator(home, uid, procRoot)
+	sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+		return map[string]any{"ok": true}, nil
+	})
+	_ = os.WriteFile(filepath.Join(pid2Dir, "environ"), []byte("HERDR_SOCKET_PATH="+sock+"\x00HERDR_PANE_ID=w1:p1\x00"), 0o600)
+	val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
+	ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+	rRoot := &gatedRun{
+		ps:       ps,
+		ctx:      context.Background(),
+		pidStr:   "2002",
+		startStr: "123456",
+		p: proto.PaneSendParams{
+			Mode:   "herdr",
+			Socket: sock,
+			Pane:   "w1:p1",
+			PID:    2002,
+			Start:  123456,
+			SID:    rootSID,
+		},
+	}
+	if fc := rRoot.checkFrontOnce(); fc.outcome != frontSame {
+		t.Fatalf("checkFrontOnce(rootSID with fd/12 subagent + fd/64 root) = %+v, want frontSame", fc)
+	}
+	rZero := *rRoot
+	rZero.p.SID = zeroSessionID
+	if fc := rZero.checkFrontOnce(); fc.outcome != frontChanged {
+		t.Fatalf("checkFrontOnce(zeroSessionID with open locks) = %+v, want frontChanged", fc)
+	}
+	rOther := *rRoot
+	rOther.p.SID = otherSID
+	if fc := rOther.checkFrontOnce(); fc.outcome != frontChanged {
+		t.Fatalf("checkFrontOnce(otherSID) = %+v, want frontChanged", fc)
+	}
+}

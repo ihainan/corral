@@ -222,9 +222,30 @@ agy_noninter() {
     /^(acp|agent|agents|agentview|changelog|conversations|help|install|login|logout|mcp|mic-serve|models|plugin|plugins|remote-control|server|update|usage)$/ { print 1; exit }
     { exit }'
 }
+agy_conv_hint() {
+  [ -r "$1/cmdline" ] || return 0
+  tr '\0' '\001' <"$1/cmdline" 2>/dev/null | awk 'BEGIN { RS = "\001" }
+    NR == 1 { next }
+    want { want = 0; v = tolower($0); if (length(v) == 36 && v ~ /^[0-9a-f-]+$/) hint = v; next }
+    skip { skip = 0; next }
+    /^--$/ { exit }
+    /^(--conversation|--resume|-r)$/ { want = 1; next }
+    /^(--conversation=|--resume=|-r=)/ {
+      sub(/^[^=]*=/, ""); v = tolower($0)
+      if (length(v) == 36 && v ~ /^[0-9a-f-]+$/) hint = v
+      next
+    }
+    /^(-i|--prompt-interactive|--add-dir|--agent|--effort|--hub-port|--input-format|--json-schema|--log-file|--mode|--model|--output-format|--print-timeout|--project|--settings)$/ { skip = 1; next }
+    END { if (hint != "") print hint }'
+}
 agy_fds() {
   agysid= agylog= agybase=
   agynl=$(printf '\nx'); agynl=${agynl%x}
+  _awant=
+  if [ -n "${2:-}" ] && [ "$2" != 00000000-0000-0000-0000-000000000000 ]; then
+    _awant=$(printf '%s' "$2" | tr 'A-F' 'a-f')
+  fi
+  _abestfd=-1 _abestid= _abestbase= _anlocks=0 _aseen=
   for fd in "$1"/fd/*; do
     l=$(readlink "$fd" 2>/dev/null) || continue
     case $l in
@@ -232,13 +253,46 @@ agy_fds() {
     */presence/????????-????-????-????-????????????.lock)
       id=${l##*/}; id=${id%.lock}
       case $id in *[!0-9a-fA-F-]*) continue;; esac
-      agysid=$(printf '%s' "$id" | tr 'A-F' 'a-f')
-      agybase=${l%/presence/*}
-      cand="$agybase/brain/$agysid/.system_generated/logs/transcript_full.jsonl"
-      [ -f "$cand" ] && agylog=$cand
-      break ;;
+      _aid=$(printf '%s' "$id" | tr 'A-F' 'a-f')
+      _abase=${l%/presence/*}
+      if [ -n "$_awant" ] && [ "$_aid" = "$_awant" ]; then
+        _abestid=$_aid _abestbase=$_abase
+        break
+      fi
+      _anlocks=$((_anlocks + 1))
+      _aseen="${_aseen}${agynl}${_aid}	${_abase}"
+      _afdn=${fd##*/}
+      case $_afdn in
+      ''|*[!0-9]*)
+        if [ -z "$_abestid" ]; then _abestid=$_aid _abestbase=$_abase; fi ;;
+      *)
+        if [ "$_abestfd" -lt 0 ] || [ "$_afdn" -lt "$_abestfd" ]; then
+          _abestfd=$_afdn _abestid=$_aid _abestbase=$_abase
+        fi ;;
+      esac ;;
     esac
   done
+  if [ -z "$_awant" ] && [ "$_anlocks" -ge 2 ]; then
+    _ahint=$(agy_conv_hint "$1")
+    if [ -n "$_ahint" ]; then
+      _arest=$_aseen
+      while [ -n "$_arest" ]; do
+        _arest=${_arest#"$agynl"}
+        _aline=${_arest%%"$agynl"*}
+        if [ "$_aline" = "$_arest" ]; then _arest=; else _arest=${_arest#*"$agynl"}; fi
+        _asid=${_aline%%	*}
+        if [ "$_asid" = "$_ahint" ]; then
+          _abestid=$_asid _abestbase=${_aline#*	}
+          break
+        fi
+      done
+    fi
+  fi
+  if [ -n "$_abestid" ]; then
+    agysid=$_abestid agybase=$_abestbase
+    cand="$agybase/brain/$agysid/.system_generated/logs/transcript_full.jsonl"
+    [ -f "$cand" ] && agylog=$cand
+  fi
 }
 `
 

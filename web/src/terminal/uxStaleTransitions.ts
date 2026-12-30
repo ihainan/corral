@@ -5,6 +5,8 @@ export interface SendErrorSnapshot {
   endSeq: number
   entryCount: number
   blockerBacked?: boolean
+  code?: string
+  stage?: string
 }
 
 export interface ModelSwitchErrorSnapshot {
@@ -80,8 +82,38 @@ export function shouldShowToolbarTerminalButton(input: {
 }
 
 /**
+ * Returns true for pre-submit typed send errors whose draft can be recovered
+ * directly by the inline SentNote recovery card ("Submit now" / "Withdraw").
+ * Post-submit `typed_check_failed` (`stage === 'after_enter'`) is excluded
+ * because the message may already have been submitted.
+ */
+export function isPreSubmitTypedSendError(code?: string, stage?: string): boolean {
+  if (code === 'typed_not_sent' || code === 'enter_not_taken') return true
+  if (code === 'typed_check_failed' && stage !== 'after_enter') return true
+  return false
+}
+
+/**
+ * Returns true when at least one pending bubble for the active binding is
+ * actively rendering the inline unsent-draft recovery card (SentNote stuck /
+ * confirmed in-input state, excluding unknownResult and subagent-routed went).
+ */
+export function hasActiveInlineRecoveryCard(
+  pending: readonly { state: string; unknownResult?: boolean; look?: unknown }[],
+): boolean {
+  return pending.some((p) => {
+    if (p.unknownResult) return false
+    const lookObj = p.look && typeof p.look === 'object' ? (p.look as { went?: unknown; inInput?: boolean }) : null
+    if (lookObj?.went) return false
+    return p.state === 'stuck' || Boolean(lookObj?.inInput)
+  })
+}
+
+/**
  * #2.1: Automatically clear a sticky send error once the conversation changes
- * binding or advances past the snapshot captured when the error happened.
+ * binding, advances past the snapshot captured when the error happened, clears
+ * its backing terminal blocker, or hands off a pre-submit typed error to an
+ * active inline recovery card.
  */
 export function shouldClearSendError(
   err: SendErrorSnapshot | null | undefined,
@@ -91,12 +123,14 @@ export function shouldClearSendError(
     entryCount: number
     hasActiveBlocker?: boolean
     sawBlockerClear?: boolean
+    hasInlineRecoveryCard?: boolean
   },
 ): boolean {
   if (!err) return false
   if (err.bind !== current.bindKey) return true
   if (current.endSeq > err.endSeq || current.entryCount > err.entryCount) return true
   if (err.blockerBacked && current.hasActiveBlocker === false && current.sawBlockerClear === true) return true
+  if (current.hasInlineRecoveryCard && isPreSubmitTypedSendError(err.code, err.stage)) return true
   return false
 }
 

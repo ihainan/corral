@@ -2804,6 +2804,41 @@ func agyStopGateState(ags string, paneCols int) string {
 	}
 }
 
+// agyPostPasteWaitState classifies a live agy screen during post-paste
+// verification when waiting() returned r.st == "waiting":
+//   - "waiting": active subagentApprovalCard / approval / question / trust /
+//     numbered-QA dialog (immediate exit 5, 0 retries, 0 Enter keys)
+//   - "survey":  ProactiveFeedbackModel survey (immediate exit 27, 0 retries)
+//   - "dialog":  explicit picker, /btw, subagent view, autocomplete, or
+//     in-file search (immediate exit 27, 0 retries)
+//   - "unknown": unrecognized / transient mid-redraw frame lacking any
+//     approval, survey, or explicit dialog (retry briefly before failing closed)
+func agyPostPasteWaitState(ags string, paneCols int) string {
+	if agyHasSubagentApprovalOrUnboundApproval([]byte(ags), paneCols) {
+		return "waiting"
+	}
+	clean := strings.TrimRight(strings.NewReplacer("\x00", "", "\r", "").Replace(ags), "\n")
+	rawLines := strings.Split(clean, "\n")
+	plainLines := make([]string, len(rawLines))
+	for i, l := range rawLines {
+		plainLines[i] = trimRightAgyASCIISpace(panelSGRRe.ReplaceAllString(l, ""))
+	}
+	if agyHasSubagentApprovalCard(plainLines) {
+		return "waiting"
+	}
+	cls := agyClassifyNonBoxed(plainLines)
+	if cls == "waiting" {
+		return "waiting"
+	}
+	if agyScreenShowsFeedbackSurvey(plainLines) {
+		return "survey"
+	}
+	if cls == "dialog" || agyHasAutocompleteOrInFileSearch(plainLines) {
+		return "dialog"
+	}
+	return "unknown"
+}
+
 // agyEscPanelSafe reports whether an agy screen is currently showing an active
 // non-input, non-working, non-approval panel where sending Esc is safe
 // (i.e. has NOT closed back to PromptModel, entered a working turn, or switched

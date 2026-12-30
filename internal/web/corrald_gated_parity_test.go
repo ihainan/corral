@@ -1842,11 +1842,12 @@ func TestConvoGatedHerdrParityAgyPhase1(t *testing.T) {
 	t.Cleanup(func() { _ = ln.Close() })
 
 	var (
-		mu       sync.Mutex
-		screen   string
-		nextScr  string
-		simMode  string
-		recorded []recordedHerdrRPC
+		mu           sync.Mutex
+		screen       string
+		nextScr      string
+		simMode      string
+		postPasteSeq []string
+		recorded     []recordedHerdrRPC
 	)
 	myPID := os.Getpid()
 	isTestPeer := func(conn net.Conn) bool {
@@ -1917,7 +1918,14 @@ func TestConvoGatedHerdrParityAgyPhase1(t *testing.T) {
 				var resp map[string]any
 				switch req.Method {
 				case "pane.read":
-					resp = map[string]any{"id": req.ID, "result": map[string]any{"read": map[string]any{"text": screen}}}
+					readScr := screen
+					if simMode == "post_paste_seq" && len(postPasteSeq) > 0 {
+						readScr = postPasteSeq[0]
+						if len(postPasteSeq) > 1 {
+							postPasteSeq = postPasteSeq[1:]
+						}
+					}
+					resp = map[string]any{"id": req.ID, "result": map[string]any{"read": map[string]any{"text": readScr}}}
 				case "pane.layout":
 					resp = map[string]any{"id": req.ID, "result": map[string]any{
 						"type": "pane_layout",
@@ -1967,6 +1975,8 @@ func TestConvoGatedHerdrParityAgyPhase1(t *testing.T) {
 					} else if simMode == "bang_flip" && strings.HasPrefix(txt, "\x1b[200~") && nextScr != "" {
 						screen = nextScr
 						nextScr = ""
+					} else if simMode == "post_paste_seq_arm" && strings.HasPrefix(txt, "\x1b[200~") {
+						simMode = "post_paste_seq"
 					} else if simMode == "recover_survey" && (txt == "0" || txt == "1" || txt == "2" || txt == "3") && nextScr != "" {
 						screen = nextScr
 						nextScr = ""
@@ -2394,7 +2404,7 @@ while True:
 
 	runPair("agy_r1_p2_2_post_paste_approval_5", func() {
 		mu.Lock()
-		screen, nextScr, simMode = emptyScr, approvalPromptScr, "bang_flip"
+		screen, nextScr, simMode, postPasteSeq = emptyScr, approvalPromptScr, "bang_flip", nil
 		mu.Unlock()
 	}, "afree:"+dEmpty, "5", nil, "hello", 5)
 	mu.Lock()
@@ -2404,6 +2414,64 @@ while True:
 			t.Fatalf("R1 P2-2 post-paste approval prompt must send 0 Enter keys, got %+v", recorded)
 		}
 	}
+	mu.Unlock()
+
+	// Fix 2 parity tests:
+	// 1) Transient mid-redraw frame (partial top rule + "> 执行完毕" without bottom
+	//    rule yet) on post-paste read 1 followed by full valid "> 执行完毕" box on
+	//    read 2 MUST recover and submit (exit 0 + Enter) on BOTH SSH and corrald.
+	midRedrawScr := r48 + "\n> 执行完毕\n"
+	renderedCjkScr := r48 + "\n> 执行完毕\n" + r48 + "\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+	runPair("agy_post_paste_mid_redraw_then_draft_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = emptyScr, "", "post_paste_seq_arm"
+		postPasteSeq = []string{midRedrawScr, renderedCjkScr}
+		mu.Unlock()
+	}, "afree:"+dEmpty, "12", nil, "执行完毕", 0)
+	mu.Lock()
+	var sawEnterMidRedraw bool
+	for _, r := range recorded {
+		if r.Method == "pane.send_keys" {
+			if ks, _ := r.Params["keys"].([]any); len(ks) == 1 && ks[0] == "enter" {
+				sawEnterMidRedraw = true
+			}
+		}
+	}
+	mu.Unlock()
+	if !sawEnterMidRedraw {
+		t.Fatalf("agy_post_paste_mid_redraw_then_draft_0 did not press enter: %+v", recorded)
+	}
+
+	// 2) Empty ">" box whose grey placeholder / digest changed from dEmpty
+	//    (r.st == "screen_changed" in corrald, st == "draft" with empty ">" box
+	//    in SSH) on read 1 followed by rendered "> 执行完毕" on read 2 MUST retry
+	//    and succeed (exit 0 + Enter) on BOTH SSH and corrald.
+	changedEmptyScr := r48 + "\n> \x1b[90mType a message...\x1b[39m\n" + r48 + "\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+	runPair("agy_post_paste_screen_changed_empty_then_draft_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = emptyScr, "", "post_paste_seq_arm"
+		postPasteSeq = []string{changedEmptyScr, renderedCjkScr}
+		mu.Unlock()
+	}, "afree:"+dEmpty, "12", nil, "执行完毕", 0)
+
+	// 3) Permanently stuck partial mid-redraw frame across all 6 transient retries
+	//    MUST fail closed with exit 27 and ZERO Enter keys on BOTH SSH and corrald.
+	runPair("agy_post_paste_stuck_mid_redraw_refuses_27", func() {
+		mu.Lock()
+		screen, nextScr, simMode = emptyScr, "", "post_paste_seq_arm"
+		postPasteSeq = []string{midRedrawScr}
+		mu.Unlock()
+	}, "afree:"+dEmpty, "12", nil, "执行完毕", exitCheckFailedTyped)
+	mu.Lock()
+	for _, r := range recorded {
+		if r.Method == "pane.send_keys" {
+			mu.Unlock()
+			t.Fatalf("stuck mid-redraw must send 0 Enter keys, got %+v", recorded)
+		}
+	}
+	mu.Unlock()
+	mu.Lock()
+	postPasteSeq = nil
 	mu.Unlock()
 
 	runPair("agy_amode_shift_tab_allowed_on_bang_0", func() {

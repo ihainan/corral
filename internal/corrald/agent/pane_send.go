@@ -1266,12 +1266,11 @@ func (r *gatedRun) checkFrontOnce() frontCheck {
 			}
 			return frontCheck{outcome: frontUnknown, lookup: "proc_fds"}
 		}
-		agysid, _ := loc.agyFdsFromLinks(links)
 		if r.p.SID == zeroSessionID {
-			if agysid != "" {
+			if agysid, _ := loc.agyFdsFromLinks(links); agysid != "" {
 				return frontCheck{outcome: frontChanged}
 			}
-		} else if agysid != r.p.SID {
+		} else if !agyHoldsSID(links, r.p.SID) {
 			return frontCheck{outcome: frontChanged}
 		}
 	case "devin":
@@ -2657,10 +2656,16 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 	switch {
 	case r.pg.gate == "free" || r.pg.gate == "enter" || strings.HasPrefix(r.pg.gate, "screen:"):
 		if r.st == "waiting" {
-			if isAgyPostPaste && agyStopGateState(r.agyRaw, r.agyCols) != "waiting" {
-				return exitCheckFailedTyped, false
+			if isAgyPostPaste {
+				switch agyPostPasteWaitState(r.agyRaw, r.agyCols) {
+				case "waiting":
+					return 5, false
+				case "dialog", "survey":
+					return exitCheckFailedTyped, false
+				}
+			} else {
+				return 5, false
 			}
-			return 5, false
 		}
 		if r.st == "title-unread" {
 			if !(isAgyPostPaste && r.agyCapOK && r.agyRaw == "") {
@@ -2679,13 +2684,32 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 	// Antigravity CLI post-paste safety invariants: before pressing Enter or
 	// Alt+M after pasting, verify only the hard safety invariants (foreground
 	// process unchanged, live PromptModel box on col-0 ">", and non-empty
-	// draft/fold/attachment content — retrying briefly while the box still
-	// matches the pre-paste empty digest or the screen is transiently blank
-	// mid-redraw). Never reverse-render wantText.
+	// draft/fold/attachment content — retrying briefly while the ">" box is
+	// still empty waiting for paste render or the screen is transiently blank /
+	// mid-redraw, while failing closed immediately on approvals, pickers,
+	// surveys, or non-">" mode flips). Never reverse-render wantText.
 	if isAgyPostPaste {
+		const (
+			agyPostPasteMaxTries = 20 // 20 * 50ms = 1.0s post-paste render window
+			agyPostPasteMaxOdd   = 6  // 6 * 50ms = 300ms transient blank/mid-redraw window
+		)
 		matched := len(r.agyBoxSlice) > 0 && r.agyChev == '>' && agyPostPasteHasDraft(r.agyBoxSlice)
-		for tries := 0; !matched && (r.st == "idle" || (r.st == "title-unread" && r.agyCapOK && r.agyRaw == "")) && tries < 4; tries++ {
-			if !r.sleep(gatedPastePause) {
+		if !matched && len(r.agyBoxSlice) > 0 && r.agyChev != '>' {
+			return exitCheckFailedTyped, false
+		}
+		odd := 0
+		for tries := 0; !matched && tries < agyPostPasteMaxTries; tries++ {
+			if (r.st == "title-unread" && r.agyCapOK && r.agyRaw == "") || r.st == "waiting" {
+				if odd >= agyPostPasteMaxOdd {
+					break
+				}
+				odd++
+			} else if len(r.agyBoxSlice) > 0 && r.agyChev == '>' {
+				odd = 0
+			} else {
+				break
+			}
+			if !r.sleep(gatedPaletteStep) {
 				return exitCheckFailedTyped, false
 			}
 			if fc := r.checkFront(); fc.outcome != frontSame {
@@ -2702,13 +2726,17 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 				return exitCheckFailedTyped, false
 			}
 			if r.st == "waiting" {
-				if agyStopGateState(r.agyRaw, r.agyCols) != "waiting" {
+				switch agyPostPasteWaitState(r.agyRaw, r.agyCols) {
+				case "waiting":
+					return 5, false
+				case "dialog", "survey":
 					return exitCheckFailedTyped, false
 				}
+			} else if r.st == "title-unread" && !(r.agyCapOK && r.agyRaw == "") {
 				return 5, false
 			}
-			if r.st == "title-unread" && !(r.agyCapOK && r.agyRaw == "") {
-				return 5, false
+			if len(r.agyBoxSlice) > 0 && r.agyChev != '>' {
+				return exitCheckFailedTyped, false
 			}
 			matched = len(r.agyBoxSlice) > 0 && r.agyChev == '>' && agyPostPasteHasDraft(r.agyBoxSlice)
 		}

@@ -21,7 +21,12 @@ const { readAgyQuotaLimitDialog } = await loadTS('../src/terminal/agyQuotaDialog
 const { formatTasksSummary } = await loadTS('../src/terminal/bgTaskFormat.ts', (s) =>
   s.replace(/^import type .*\n/gm, ''),
 )
-const { shouldClearModelSwitchError, shouldClearSendError } = await loadTS(
+const {
+  hasActiveInlineRecoveryCard,
+  isPreSubmitTypedSendError,
+  shouldClearModelSwitchError,
+  shouldClearSendError,
+} = await loadTS(
   '../src/terminal/uxStaleTransitions.ts',
   (s) => s.replace(/^import type .*\n/gm, ''),
 )
@@ -438,6 +443,77 @@ const { describeConversationRefusal } = await loadTS('../src/terminal/conversati
     false,
     'non-blocker sendErr must not clear solely on sawBlockerClear',
   )
+
+  // 4b. Pre-submit typed send error deduplication against inline SentNote recovery card
+  assert.equal(isPreSubmitTypedSendError('typed_check_failed', 'after_type'), true)
+  assert.equal(isPreSubmitTypedSendError('typed_check_failed', undefined), true)
+  assert.equal(isPreSubmitTypedSendError('typed_check_failed', 'after_enter'), false)
+  assert.equal(isPreSubmitTypedSendError('typed_not_sent'), true)
+  assert.equal(isPreSubmitTypedSendError('enter_not_taken'), true)
+  assert.equal(isPreSubmitTypedSendError('typed_other_view'), false)
+
+  assert.equal(hasActiveInlineRecoveryCard([]), false)
+  assert.equal(hasActiveInlineRecoveryCard([{ state: 'waiting' }]), false)
+  assert.equal(hasActiveInlineRecoveryCard([{ state: 'waiting', look: 'looking' }]), false)
+  assert.equal(hasActiveInlineRecoveryCard([{ state: 'waiting', look: { went: false, inInput: false } }]), false)
+  assert.equal(hasActiveInlineRecoveryCard([{ state: 'stuck', unknownResult: true }]), false)
+  assert.equal(hasActiveInlineRecoveryCard([{ state: 'stuck', look: { went: { agent: 'sub' } } }]), false)
+  assert.equal(hasActiveInlineRecoveryCard([{ state: 'stuck' }]), true)
+  assert.equal(hasActiveInlineRecoveryCard([{ state: 'waiting', look: { went: false, inInput: true } }]), true)
+
+  const preSubmitErr = { bind: 'b1', endSeq: 10, entryCount: 10, code: 'typed_check_failed', stage: 'after_type' }
+  assert.equal(
+    shouldClearSendError(preSubmitErr, {
+      bindKey: 'b1',
+      endSeq: 10,
+      entryCount: 10,
+      hasInlineRecoveryCard: hasActiveInlineRecoveryCard([{ state: 'waiting', look: 'looking' }]),
+    }),
+    false,
+    'typed_check_failed (after_type) must stay visible while sent-missing look is still unconfirmed',
+  )
+  assert.equal(
+    shouldClearSendError(preSubmitErr, {
+      bindKey: 'b1',
+      endSeq: 10,
+      entryCount: 10,
+      hasInlineRecoveryCard: hasActiveInlineRecoveryCard([{ state: 'stuck' }]),
+    }),
+    true,
+    'typed_check_failed (after_type) must auto-clear once inline recovery card (state=stuck) is active',
+  )
+  assert.equal(
+    shouldClearSendError(preSubmitErr, {
+      bindKey: 'b1',
+      endSeq: 10,
+      entryCount: 10,
+      hasInlineRecoveryCard: hasActiveInlineRecoveryCard([{ state: 'waiting', look: { went: false, inInput: true } }]),
+    }),
+    true,
+    'typed_check_failed (after_type) must auto-clear when look.inInput is confirmed true',
+  )
+
+  const postSubmitErr = { bind: 'b1', endSeq: 10, entryCount: 10, code: 'typed_check_failed', stage: 'after_enter' }
+  assert.equal(
+    shouldClearSendError(postSubmitErr, {
+      bindKey: 'b1',
+      endSeq: 10,
+      entryCount: 10,
+      hasInlineRecoveryCard: false,
+    }),
+    false,
+    'typed_check_failed (after_enter) must stay visible when inInput is not confirmed',
+  )
+  assert.equal(
+    shouldClearSendError(postSubmitErr, {
+      bindKey: 'b1',
+      endSeq: 10,
+      entryCount: 10,
+      hasInlineRecoveryCard: true,
+    }),
+    false,
+    'typed_check_failed (after_enter) must NOT be suppressed as pre-submit',
+  )
 }
 
 // ============================================================================
@@ -473,6 +549,26 @@ const { describeConversationRefusal } = await loadTS('../src/terminal/conversati
     agentsChatSrc,
     /\{blocked && !askHides && !\(showInlineLive && showBlockerTerminal\) && \(/,
     'composer-blocked-bar must hide while inline blocker PanelWindow is already visible above composer',
+  )
+  assert.match(
+    agentsChatSrc,
+    /const hasInlineRecoveryCard = hasActiveInlineRecoveryCard\(shownSent\)/,
+    'AgentsChat must compute hasInlineRecoveryCard from shownSent',
+  )
+  assert.match(
+    agentsChatSrc,
+    /reportSendError\(sentBind, msg, liveHint, \{ code: e\.code, stage \}\)/,
+    'AgentsChat must forward code & stage metadata on typed_* send errors',
+  )
+  assert.match(
+    agentsChatSrc,
+    /enterRef\.current = async[\s\S]*?sendErrMetaRef\.current = null\s*\n\s*setSendErr\(\(cur\) => \(cur && ofThis\(cur\.bind\) \? null : cur\)\)/,
+    'Submit now (sent-enter) success must clear sendErr',
+  )
+  assert.match(
+    agentsChatSrc,
+    /withdrawDraftRef\.current = async[\s\S]*?sendErrMetaRef\.current = null\s*\n\s*setSendErr\(\(cur\) => \(cur && ofThis\(cur\.bind\) \? null : cur\)\)/,
+    'Withdraw to input box success must clear sendErr',
   )
 
   const panelWinSrc = readSrc('../src/terminal/PanelWindow.tsx')

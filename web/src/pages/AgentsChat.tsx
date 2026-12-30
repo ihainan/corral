@@ -188,6 +188,7 @@ import {
   POST_ANSWER_GRACE_MS,
   shouldBuildSuggestionAskKey,
   shouldClearModelSwitchError,
+  hasActiveInlineRecoveryCard,
   shouldClearSendError,
   shouldHideClaudeCard,
   shouldShowStartingCanvas,
@@ -8742,14 +8743,14 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
     blockerBacked?: boolean
   } | null>(null)
   const [sendErr, setSendErr] = useState<{ bind: string; text: string; action?: ToastAction; endSeq: number; entryCount: number } | null>(null)
-  const sendErrBlockerRef = useRef<{ bind: string; text: string } | null>(null)
+  const sendErrMetaRef = useRef<{ bind: string; text: string; blockerBacked?: boolean; code?: string; stage?: string } | null>(null)
   const [blockerClearedBind, setBlockerClearedBind] = useState('')
   const prevBlockerPresentRef = useRef<{ bind: string; present: boolean }>({ bind: '', present: false })
   const isBlockerBackedCode = (code?: string) => !!code && (isLiveReason(code) || code === 'dialog_open' || code === 'opencode_picker_open')
   const metaNowRef = useRef({ model: convo.meta?.model ?? '', effort: convo.meta?.effort ?? '' })
   metaNowRef.current = { model: convo.meta?.model ?? '', effort: convo.meta?.effort ?? '' }
   if (sendErr && sendErr.bind !== bindKey) {
-    sendErrBlockerRef.current = null
+    sendErrMetaRef.current = null
     setSendErr(null)
   }
   const bindKeyNow = useRef(bindKey)
@@ -8771,12 +8772,20 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
     for (const tm of firstMsgSessionTimersRef.current) clearTimeout(tm)
     firstMsgSessionTimersRef.current = []
   }, [procBindKey, sid])
-  const reportSendError = (sentBind: string, msg: string, action?: ToastAction, blockerBacked = false) => {
+  const reportSendError = (
+    sentBind: string,
+    msg: string,
+    action?: ToastAction,
+    meta?: { blockerBacked?: boolean; code?: string; stage?: string },
+  ) => {
     if (shouldToastSendError({ sameBind: bindKeyNow.current === sentBind, active: activeNow.current })) {
       toast(msg, true, action)
     } else {
       setBlockerClearedBind('')
-      sendErrBlockerRef.current = blockerBacked ? { bind: sentBind, text: msg } : null
+      sendErrMetaRef.current =
+        meta && (meta.blockerBacked || meta.code)
+          ? { bind: sentBind, text: msg, blockerBacked: meta.blockerBacked, code: meta.code, stage: meta.stage }
+          : null
       setSendErr({
         bind: sentBind,
         text: msg,
@@ -9749,18 +9758,24 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
     }
   }, [bindKey, hasActiveBlocker])
   const sawBlockerClear = blockerClearedBind === bindKey
+  const hasInlineRecoveryCard = hasActiveInlineRecoveryCard(shownSent)
+  const sendErrMeta =
+    sendErr && sendErrMetaRef.current?.bind === sendErr.bind && sendErrMetaRef.current?.text === sendErr.text
+      ? sendErrMetaRef.current
+      : null
   if (
     sendErr &&
     shouldClearSendError(
       {
         ...sendErr,
-        blockerBacked:
-          sendErrBlockerRef.current?.bind === sendErr.bind && sendErrBlockerRef.current?.text === sendErr.text,
+        blockerBacked: sendErrMeta?.blockerBacked,
+        code: sendErrMeta?.code,
+        stage: sendErrMeta?.stage,
       },
-      { bindKey, endSeq, entryCount: convo.entries.length, hasActiveBlocker, sawBlockerClear },
+      { bindKey, endSeq, entryCount: convo.entries.length, hasActiveBlocker, sawBlockerClear, hasInlineRecoveryCard },
     )
   ) {
-    sendErrBlockerRef.current = null
+    sendErrMetaRef.current = null
     setSendErr(null)
   }
   if (
@@ -10602,7 +10617,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
         )
       }
     }
-    sendErrBlockerRef.current = null
+    sendErrMetaRef.current = null
     setSendErr(null)
     setModelSwitchErr((cur) => (cur && cur.bind === sentBind && cur.blockerBacked ? null : cur))
     setSending(true)
@@ -10960,7 +10975,8 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
                   : e.code === 'typed_check_failed'
                     ? t(e.extra.stage === 'after_enter' ? 'error.typed_check_failed_after_enter' : 'error.typed_check_failed')
                     : t('convo.err.typedOtherView')
-            reportSendError(sentBind, msg, liveHint)
+            const stage = typeof e.extra?.stage === 'string' ? e.extra.stage : undefined
+            reportSendError(sentBind, msg, liveHint, { code: e.code, stage })
             mark({ state: isStuckSendErrorCode(e.code) ? 'stuck' : 'waiting', was })
             return { ok: false, status: 'rejected', error: msg, errorCode: errCode, uncertain: true }
           }
@@ -11024,7 +11040,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
             convo.refresh()
           }
           const msg = refusal(e, false)
-          reportSendError(sentBind, msg, liveHint, isBlockerBackedCode(errCode))
+          reportSendError(sentBind, msg, liveHint, { blockerBacked: isBlockerBackedCode(errCode), code: errCode })
           return { ok: false, status: 'rejected', error: msg, errorCode: errCode }
         })
 
@@ -12366,6 +12382,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       )
       // (Read now and a little later, as a send is: an answer quick enough
       // may come and go between two of herdr's words, none to wake a read.)
+      sendErrMetaRef.current = null
       setSendErr((cur) => (cur && ofThis(cur.bind) ? null : cur))
       setBlocker((cur) =>
         cur &&
@@ -12406,6 +12423,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
     }
     if (authGen() !== account) return 'failed'
     setSent((ps) => ps.filter((q) => q.id !== id))
+    sendErrMetaRef.current = null
     setSendErr((cur) => (cur && ofThis(cur.bind) ? null : cur))
     setBlocker((cur) =>
       cur &&
@@ -12917,7 +12935,10 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       reviving={curReviving}
       sendError={sendErr?.bind === bindKey ? sendErr.text : undefined}
       sendErrorAction={sendErr?.bind === bindKey ? sendErr.action : undefined}
-      onClearSendError={() => setSendErr(null)}
+      onClearSendError={() => {
+        sendErrMetaRef.current = null
+        setSendErr(null)
+      }}
       onSendNow={!pi && canPress && (!notClaude || agy) ? () => press('now') : undefined}
       sendNow={said?.what === 'now' && said.bind === bindKey ? said.text : undefined}
       sendNowKey={!isTouch ? (!notClaude ? sendNowKey : agy && working ? 'Alt+M' : undefined) : undefined}

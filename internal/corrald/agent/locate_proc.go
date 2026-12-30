@@ -157,8 +157,8 @@ func isAncCommByte(b byte) bool {
 		b == '.' || b == '_' || b == '+' || b == '-'
 }
 
-func (l *Locator) readCmdlineArgsErr(pid string) ([]string, error) {
-	raw, err := l.rd.readFile(proto.ReadProc, filepath.Join(l.procRoot, pid, "cmdline"))
+func (l *Locator) readCmdlineArgsDirErr(pidDir string) ([]string, error) {
+	raw, err := l.rd.readFile(proto.ReadProc, filepath.Join(pidDir, "cmdline"))
 	if err != nil {
 		return nil, err
 	}
@@ -177,6 +177,15 @@ func (l *Locator) readCmdlineArgsErr(pid string) ([]string, error) {
 		args[i] = string(p)
 	}
 	return args, nil
+}
+
+func (l *Locator) readCmdlineArgsDir(pidDir string) []string {
+	args, _ := l.readCmdlineArgsDirErr(pidDir)
+	return args
+}
+
+func (l *Locator) readCmdlineArgsErr(pid string) ([]string, error) {
+	return l.readCmdlineArgsDirErr(filepath.Join(l.procRoot, pid))
 }
 
 func (l *Locator) readCmdlineArgs(pid string) []string {
