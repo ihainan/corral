@@ -25,6 +25,15 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-30",
+		Zh: []string{
+			"新增 Antigravity 原生协议（ACP）托管与会话管理能力，支持在后台直接收发消息、同步实时进度、处理结构化授权与表单确认，并与终端模式双向切换。",
+		},
+		En: []string{
+			"Added Antigravity native ACP session management, supporting background prompt delivery, live progress updates, structured permission and form approvals, and two-way switching with terminal mode.",
+		},
+	},
+	{
 		Version: "2026-12-29",
 		Zh: []string{
 			"在持续观测模式下读取 JSONL 会话日志的最后一条记录时间，避免 Claude Code 定期刷新空闲日志文件时间戳时将历史闲置会话误标为刚活跃。",

@@ -497,7 +497,7 @@ func writeFieldError(w http.ResponseWriter, err error) bool {
 
 type hostAPIView struct {
 	*store.Host
-	AgyACPAvailable bool   `json:"agy_acp_available,omitempty"`
+	AgyACPAvailable bool   `json:"agy_acp_available"`
 	AgyACPReason    string `json:"agy_acp_reason,omitempty"`
 }
 
@@ -532,7 +532,7 @@ func (s *Server) apiGetHost(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, struct {
 		*store.Host
 		SharedAccount   bool   `json:"shared_account,omitempty"`
-		AgyACPAvailable bool   `json:"agy_acp_available,omitempty"`
+		AgyACPAvailable bool   `json:"agy_acp_available"`
 		AgyACPReason    string `json:"agy_acp_reason,omitempty"`
 	}{
 		Host:            h,

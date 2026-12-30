@@ -28,6 +28,9 @@ export function AgyAcpConvertDialog({
     details.targetMode === 'terminal' ? 'convo.acp.convertToTerminalTitle' : 'convo.acp.convertToAcpTitle',
   )
   const extras: string[] = []
+  if (details.turnActive) {
+    extras.push(t('convo.acp.busyTurnActive'))
+  }
   if (details.activeSubagents && details.activeSubagents > 0) {
     extras.push(t('convo.acp.busySubagents', { n: details.activeSubagents }))
   }

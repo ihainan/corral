@@ -3,7 +3,6 @@ package web
 import (
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
 
@@ -21,7 +21,6 @@ import (
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/herdr"
-	"github.com/ihainan/corral/internal/sftplite"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
@@ -29,7 +28,8 @@ import (
 
 const (
 	persistACP               = "acp"
-	acpMaxImageAttachmentB   = 20 << 20 // 20 MiB cap for inline ACP image blocks
+	acpMaxImageAttachmentB   = 20 << 20 // 20 MiB cap enforced on host worker
+	acpMaxPromptTextBytes    = 1 << 20  // 1 MiB text cap well below corrald 4 MiB frame limit
 	acpWorkerLaunchTimeout   = 35 * time.Second
 	acpReconcileGetRetries   = 4
 	acpReconcileGetRetryStep = 150 * time.Millisecond
@@ -137,6 +137,23 @@ func (s *Server) agyACPReadinessForHostID(ctx context.Context, ownerID, hostID i
 	return s.agyACPReadinessForHost(ownerID, h)
 }
 
+func classifyACPLastError(msg string) (failedTag, troubleKind string) {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if low == "" {
+		return "", ""
+	}
+	switch {
+	case strings.Contains(low, "rate limit") || strings.Contains(low, "429") || strings.Contains(low, "quota") || strings.Contains(low, "resource_exhausted"):
+		return "rate_limit", "limit"
+	case strings.Contains(low, "safety") || strings.Contains(low, "refus") || strings.Contains(low, "blocked"):
+		return "refused", "refused"
+	case strings.Contains(low, "500") || strings.Contains(low, "502") || strings.Contains(low, "503") || strings.Contains(low, "504") || strings.Contains(low, "internal") || strings.Contains(low, "unavailable"):
+		return "server_error", "api"
+	default:
+		return "error", "api"
+	}
+}
+
 // buildACPHerdrSummary formats an ACP worker snapshot as a HerdrSummary JSON
 // payload so sidebar, Focus Inbox, unread counters, and project grouping work
 // uniformly alongside herdr and tmux sessions.
@@ -144,6 +161,7 @@ func buildACPHerdrSummary(snap proto.AgyACPSessionSnap, hasPendingPerm bool, sin
 	agentStatus := herdr.StatusIdle
 	waitKind := ""
 	waitingCount := 0
+	failedTag := ""
 	if hasPendingPerm || len(snap.PendingPermissions) > 0 {
 		agentStatus = herdr.StatusBlocked
 		waitKind = "approve"
@@ -157,6 +175,8 @@ func buildACPHerdrSummary(snap proto.AgyACPSessionSnap, hasPendingPerm bool, sin
 		waitingCount = 1
 	} else if snap.Phase == proto.AgyACPPhaseStreaming || snap.Phase == proto.AgyACPPhaseDraining {
 		agentStatus = herdr.StatusWorking
+	} else if snap.LastError != "" {
+		failedTag, _ = classifyACPLastError(snap.LastError)
 	}
 
 	wsLabel := strings.TrimSpace(snap.Label)
@@ -187,6 +207,7 @@ func buildACPHerdrSummary(snap proto.AgyACPSessionSnap, hasPendingPerm bool, sin
 				AgyTransport: persistACP,
 				Status:       agentStatus,
 				WaitKind:     waitKind,
+				Failed:       failedTag,
 				Title:        title,
 				ThreadTitle:  truncate(title, 120),
 				Cwd:          snap.CWD,
@@ -259,9 +280,10 @@ func (m *hostObserverManager) UpsertACPSession(ownerID, hostID int64, hostName s
 	}
 	ent := hostMap[sid]
 	if ent != nil && ent.snap.WorkerInstanceID == snap.WorkerInstanceID && snap.Revision < ent.snap.Revision {
-		// Stale out-of-order snapshot for same worker instance; keep newer state.
+		// Stale out-of-order snapshot for same worker instance; keep newer state
+		// while still refreshing any newer live SSH client (P1-12).
 		sess = ent.sess
-		if sshClient != nil && sess != nil && sess.Client() == nil {
+		if sshClient != nil && sess != nil && sess.Client() != sshClient {
 			sess.SetClient(sshClient)
 		}
 		m.mu.Unlock()
@@ -305,7 +327,7 @@ func (m *hostObserverManager) UpsertACPSession(ownerID, hostID int64, hostName s
 		m.sessOwner[sess.ID] = ownerID
 	} else {
 		sess = ent.sess
-		if sshClient != nil && sess.Client() == nil {
+		if sshClient != nil && sess.Client() != sshClient {
 			sess.SetClient(sshClient)
 		}
 		ent.snap = snap
@@ -595,78 +617,115 @@ func (s *Server) acquireSSHClientForHost(ctx context.Context, ownerID, hostID in
 	return dialed.Client, func() { _ = dialed.Client.Close() }, h, nil
 }
 
-// ensureACPSessionClient guarantees sess has a usable SSH client attached (for
-// reading transcript_full.jsonl, files, git, turns, subagents, images).
+// invalidateACPSessionClient clears a dead/broken *ssh.Client from sess and
+// from observer.acpClients so the next ensureACPSessionClient call redials cleanly.
+func (s *Server) invalidateACPSessionClient(sess *term.Session, dead *ssh.Client) {
+	if s == nil || sess == nil || dead == nil {
+		return
+	}
+	if sess.Client() == dead {
+		sess.SetClient(nil)
+	}
+	if s.observer != nil {
+		key := hostObserverKey{ownerID: sess.OwnerID, hostID: sess.HostID}
+		var toClose *ssh.Client
+		s.observer.mu.Lock()
+		for _, ent := range s.observer.acpByHost[key] {
+			if ent != nil && ent.sess != nil && ent.sess.Client() == dead {
+				ent.sess.SetClient(nil)
+			}
+		}
+		if s.observer.acpClients[key] == dead {
+			delete(s.observer.acpClients, key)
+			toClose = dead
+		}
+		s.observer.mu.Unlock()
+		if toClose != nil {
+			_ = toClose.Close()
+		}
+	}
+}
+
+// ensureACPSessionClient guarantees sess has a live SSH client attached (for
+// reading transcript_full.jsonl, conversations/<sid>.db, files, git, turns,
+// subagents, images). Always prefers a live running term or observer client
+// over a potentially stale client cached on sess (P1-12).
 func (s *Server) ensureACPSessionClient(ctx context.Context, sess *term.Session) *ssh.Client {
 	if s == nil || sess == nil {
 		return nil
 	}
-	if c := sess.Client(); c != nil {
-		return c
-	}
-	h, err := s.store.Host(ctx, sess.OwnerID, sess.HostID)
-	if err != nil {
-		return nil
-	}
-	cfg := hostConfig(h)
-	if s.terms != nil {
-		for _, rs := range s.terms.Running(sess.OwnerID, sess.HostID) {
-			if baseHostConfig(rs.HostConfig) == cfg && rs.Client() != nil {
-				sess.SetClient(rs.Client())
-				return rs.Client()
+	if s.store != nil {
+		if h, err := s.store.Host(ctx, sess.OwnerID, sess.HostID); err == nil && h != nil {
+			cfg := hostConfig(h)
+			if s.terms != nil {
+				for _, rs := range s.terms.Running(sess.OwnerID, sess.HostID) {
+					if baseHostConfig(rs.HostConfig) == cfg && rs.Client() != nil {
+						if sess.Client() != rs.Client() {
+							sess.SetClient(rs.Client())
+						}
+						return rs.Client()
+					}
+				}
+			}
+			if s.observer != nil {
+				key := hostObserverKey{ownerID: sess.OwnerID, hostID: sess.HostID}
+				s.observer.mu.Lock()
+				ob := s.observer.hosts[key]
+				cached := s.observer.acpClients[key]
+				s.observer.mu.Unlock()
+				if ob != nil {
+					ob.mu.Lock()
+					c := ob.ownClient
+					ob.mu.Unlock()
+					if c != nil {
+						if sess.Client() != c {
+							sess.SetClient(c)
+						}
+						return c
+					}
+				}
+				if cached != nil {
+					if sess.Client() != cached {
+						sess.SetClient(cached)
+					}
+					return cached
+				}
+				if cur := sess.Client(); cur != nil {
+					return cur
+				}
+				t, err := s.storedTarget(ctx, h)
+				if err != nil {
+					return nil
+				}
+				dctx, cancel := context.WithTimeout(ctx, observerDialTimeout)
+				dialed, derr := sshx.Dial(dctx, s.guard, *t)
+				cancel()
+				if derr != nil || dialed == nil || dialed.Client == nil {
+					return nil
+				}
+				s.observer.mu.Lock()
+				if s.observer.closed {
+					s.observer.mu.Unlock()
+					_ = dialed.Client.Close()
+					return nil
+				}
+				if s.observer.acpClients == nil {
+					s.observer.acpClients = make(map[hostObserverKey]*ssh.Client)
+				}
+				if prev := s.observer.acpClients[key]; prev != nil {
+					s.observer.mu.Unlock()
+					_ = dialed.Client.Close()
+					sess.SetClient(prev)
+					return prev
+				}
+				s.observer.acpClients[key] = dialed.Client
+				s.observer.mu.Unlock()
+				sess.SetClient(dialed.Client)
+				return dialed.Client
 			}
 		}
 	}
-	if s.observer != nil {
-		key := hostObserverKey{ownerID: sess.OwnerID, hostID: sess.HostID}
-		s.observer.mu.Lock()
-		ob := s.observer.hosts[key]
-		cached := s.observer.acpClients[key]
-		s.observer.mu.Unlock()
-		if ob != nil {
-			ob.mu.Lock()
-			c := ob.ownClient
-			ob.mu.Unlock()
-			if c != nil {
-				sess.SetClient(c)
-				return c
-			}
-		}
-		if cached != nil {
-			sess.SetClient(cached)
-			return cached
-		}
-		t, err := s.storedTarget(ctx, h)
-		if err != nil {
-			return nil
-		}
-		dctx, cancel := context.WithTimeout(ctx, observerDialTimeout)
-		dialed, derr := sshx.Dial(dctx, s.guard, *t)
-		cancel()
-		if derr != nil || dialed == nil || dialed.Client == nil {
-			return nil
-		}
-		s.observer.mu.Lock()
-		if s.observer.closed {
-			s.observer.mu.Unlock()
-			_ = dialed.Client.Close()
-			return nil
-		}
-		if s.observer.acpClients == nil {
-			s.observer.acpClients = make(map[hostObserverKey]*ssh.Client)
-		}
-		if prev := s.observer.acpClients[key]; prev != nil {
-			s.observer.mu.Unlock()
-			_ = dialed.Client.Close()
-			sess.SetClient(prev)
-			return prev
-		}
-		s.observer.acpClients[key] = dialed.Client
-		s.observer.mu.Unlock()
-		sess.SetClient(dialed.Client)
-		return dialed.Client
-	}
-	return nil
+	return sess.Client()
 }
 
 type spawnACPResult struct {
@@ -867,57 +926,337 @@ func (s *Server) spawnAgyACPWorkerRemote(
 }
 
 func writeSpawnACPError(w http.ResponseWriter, err error) {
+	writeSpawnACPErrorExtra(w, err, nil)
+}
+
+func writeSpawnACPErrorExtra(w http.ResponseWriter, err error, extra map[string]any) {
+	mergeExtra := func(base map[string]any) map[string]any {
+		if len(extra) == 0 {
+			return base
+		}
+		out := make(map[string]any, len(base)+len(extra))
+		for k, v := range base {
+			out[k] = v
+		}
+		for k, v := range extra {
+			out[k] = v
+		}
+		return out
+	}
 	switch {
 	case errors.Is(err, errAgyACPAuthRequired):
+		if len(extra) > 0 {
+			writeErrorExtra(w, http.StatusConflict, "agy_auth_required", "Antigravity CLI requires sign-in on this host", extra)
+			return
+		}
 		writeError(w, http.StatusConflict, "agy_auth_required", "Antigravity CLI requires sign-in on this host")
 	case errors.Is(err, errAgyACPPresenceLocked):
+		if len(extra) > 0 {
+			writeErrorExtra(w, http.StatusConflict, "presence_locked", "this Antigravity session is currently active in another process", extra)
+			return
+		}
 		writeError(w, http.StatusConflict, "presence_locked", "this Antigravity session is currently active in another process")
 	case errors.Is(err, errAgyACPAlreadyActive):
+		if len(extra) > 0 {
+			writeErrorExtra(w, http.StatusConflict, "already_active", "this Antigravity session is already running in ACP mode", extra)
+			return
+		}
 		writeError(w, http.StatusConflict, "already_active", "this Antigravity session is already running in ACP mode")
 	case errors.Is(err, errAgyACPSessionNotFound):
+		if len(extra) > 0 {
+			writeErrorExtra(w, http.StatusNotFound, "session_not_found", "Antigravity session not found on host", extra)
+			return
+		}
 		writeError(w, http.StatusNotFound, "session_not_found", "Antigravity session not found on host")
 	default:
 		var werr *agyACPWorkerErr
 		if errors.As(err, &werr) {
 			if werr.Code == "corrald_not_running" || werr.Code == "corrald_outdated" || werr.Code == "corrald_needs_consent" {
-				writeErrorExtra(w, http.StatusConflict, werr.Code, werr.Detail, map[string]any{"reason": werr.Code})
+				writeErrorExtra(w, http.StatusConflict, werr.Code, werr.Detail, mergeExtra(map[string]any{"reason": werr.Code}))
 				return
 			}
-			writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", "could not start Antigravity ACP session", map[string]any{"reason": werr.Code})
+			writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", "could not start Antigravity ACP session", mergeExtra(map[string]any{"reason": werr.Code}))
+			return
+		}
+		if len(extra) > 0 {
+			writeErrorExtra(w, http.StatusBadGateway, "host_error", "could not connect to host to start Antigravity ACP session", extra)
 			return
 		}
 		writeError(w, http.StatusBadGateway, "host_error", "could not connect to host to start Antigravity ACP session")
 	}
 }
 
+func (s *Server) replayAgyACPNewAgentRun(w http.ResponseWriter, r *http.Request, ownerID, hostID int64, runKey string, existing *newAgentRun) {
+	select {
+	case <-existing.done:
+	default:
+		writeError(w, http.StatusConflict, "in_progress", "this agent is still being started")
+		return
+	}
+	if existing.status == http.StatusOK {
+		var parsed struct {
+			ACPSID string `json:"acp_sid"`
+		}
+		_ = json.Unmarshal(existing.body, &parsed)
+		if parsed.ACPSID != "" {
+			alive := false
+			if s.observer != nil {
+				if _, ok := s.observer.GetACPSnap(ownerID, hostID, parsed.ACPSID); ok {
+					alive = true
+				}
+			}
+			if !alive && s.corrald != nil {
+				gctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+				snap, err := s.corrald.AgyACPGet(gctx, ownerID, hostID, parsed.ACPSID)
+				cancel()
+				if err == nil && snap != nil {
+					alive = true
+				} else if isAgyACPNotFoundErr(err) {
+					s.newAgents.deleteRun(runKey, existing)
+					writeError(w, http.StatusGone, "gone", "the previously started Antigravity ACP session is no longer running")
+					return
+				}
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(existing.status)
+	_, _ = w.Write(existing.body)
+}
+
+// launchAgyACPAgentHTTP executes Antigravity ACP session creation with full
+// newAgents key-replay / single-flight serialization AND SQLite launch_intent
+// idempotency (shared by POST /api/hosts/{id}/agents and POST /api/sessions/{id}/agents).
+func (s *Server) launchAgyACPAgentHTTP(
+	w http.ResponseWriter,
+	r *http.Request,
+	u *store.User,
+	hostID int64,
+	hostName string,
+	ownerSess *term.Session,
+	dir, model, effort, mode string,
+	b *newAgentBody,
+) {
+	scopeID := fmt.Sprintf("acp-host:%d", hostID)
+	if ownerSess != nil && ownerSess.ID != "" {
+		scopeID = ownerSess.ID
+	}
+	who := scopeID + "\x00" + strconv.FormatInt(u.ID, 10)
+	reqKey := strings.TrimSpace(b.Key)
+	if reqKey != "" && !newAgentKey.MatchString(reqKey) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid launch key")
+		return
+	}
+	intentID := strings.TrimSpace(b.IntentID)
+	if intentID != "" && !launchIntentIDRE.MatchString(intentID) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid launch intent_id")
+		return
+	}
+
+	var run *newAgentRun
+	var fullKey string
+	if reqKey != "" {
+		fullKey = who + "\x00" + reqKey
+		if existing, isBusy := s.newAgents.checkReplayOrBusy(fullKey, who); existing != nil || isBusy {
+			if isBusy {
+				writeError(w, http.StatusTooManyRequests, "busy", "another agent is being started on this host")
+				return
+			}
+			s.replayAgyACPNewAgentRun(w, r, u.ID, hostID, fullKey, existing)
+			return
+		}
+	}
+
+	normDir := normalizeLaunchDir(dir, "")
+	if intentID != "" && s.store != nil {
+		outcome, existingIntent, cerr := s.store.ClaimOrInspectLaunchIntent(r.Context(), &store.AgentLaunchIntent{
+			IntentID:     intentID,
+			OwnerID:      u.ID,
+			HostID:       hostID,
+			AgentKind:    "agy",
+			Cwd:          normDir,
+			MuxKind:      persistACP,
+			MuxSession:   persistACP,
+			SessionID:    scopeID,
+			HasFirstTurn: false,
+			PromptSHA256: launchPromptDigest(intentID, ""),
+		}, "")
+		if cerr != nil {
+			writeError(w, http.StatusInternalServerError, "store_error", "failed to persist launch intent")
+			return
+		}
+		switch outcome {
+		case store.LaunchClaimConflict:
+			writeErrorExtra(w, http.StatusConflict, "intent_conflict", "launch intent_id was already used with different target parameters", map[string]any{
+				"intent": makeLaunchIntentView(existingIntent),
+			})
+			return
+		case store.LaunchClaimAlreadySucceeded:
+			writeErrorExtra(w, http.StatusConflict, "launch_already_succeeded", "agent launch intent already succeeded", map[string]any{
+				"session_id": existingIntent.SessionID,
+				"pane_id":    existingIntent.PaneID,
+				"intent":     makeLaunchIntentView(existingIntent),
+			})
+			return
+		case store.LaunchClaimUncertain:
+			writeErrorExtra(w, http.StatusConflict, "launch_intent_uncertain", "agent launch intent is in flight or has an uncertain outcome", map[string]any{
+				"intent": makeLaunchIntentView(existingIntent),
+			})
+			return
+		}
+	}
+
+	if reqKey != "" {
+		var first, busy bool
+		var dup *uncertainLaunch
+		run, first, busy, dup = s.newAgents.takeWithOpts(fullKey, who, newAgentTakeOpts{
+			sessionID:        scopeID,
+			userID:           u.ID,
+			reqKey:           reqKey,
+			kind:             "agy",
+			dir:              normDir,
+			confirmDuplicate: b.ConfirmDuplicate,
+			resume:           b.Resume,
+		})
+		switch {
+		case busy:
+			if intentID != "" {
+				s.revertClaimedNewAgentIntent(r.Context(), u.ID, intentID, "busy", false, false)
+			}
+			writeError(w, http.StatusTooManyRequests, "busy", "another agent is being started on this host")
+			return
+		case dup != nil:
+			if intentID != "" {
+				s.revertClaimedNewAgentIntent(r.Context(), u.ID, intentID, "recent_uncertain", false, false)
+			}
+			writeErrorExtra(w, http.StatusConflict, "recent_uncertain", "a recent launch for this folder and agent has an uncertain outcome", map[string]any{"key": dup.key})
+			return
+		case !first:
+			s.replayAgyACPNewAgentRun(w, r, u.ID, hostID, fullKey, run)
+			return
+		}
+	}
+
+	cleanLabel := strings.TrimSpace(b.Label)
+	if utf8.RuneCountInString(cleanLabel) > maxAgentLabel {
+		cleanLabel = string([]rune(cleanLabel)[:maxAgentLabel])
+	}
+
+	var existingClient *ssh.Client
+	if ownerSess != nil {
+		existingClient = ownerSess.Client()
+	}
+
+	sctx, scancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
+	defer scancel()
+	rec := &recorder{header: http.Header{}}
+	spawned, err := s.spawnAgyACPWorkerRemote(sctx, u.ID, hostID, dir, b.Resume, cleanLabel, model, effort, mode, b.Sandbox, b.Worktree, strings.TrimSpace(b.WorktreeBranch), existingClient)
+	sessID := ""
+	acpSID := ""
+	if err != nil {
+		if run != nil {
+			s.newAgents.mu.Lock()
+			run.definiteFail = true
+			s.newAgents.mu.Unlock()
+		}
+		writeSpawnACPError(rec, err)
+	} else {
+		acpSID = spawned.SID
+		if spawned.ObsSess != nil {
+			sessID = spawned.ObsSess.ID
+		} else {
+			sessID = term.ObservedSessionID(term.ObservedIdentity{HostID: hostID, MuxKind: persistACP, SessionID: spawned.SID})
+		}
+		writeJSON(rec, http.StatusOK, map[string]any{
+			"session_id": sessID,
+			"pane":       persistACP,
+			"workspace":  persistACP,
+			"acp_sid":    spawned.SID,
+			"transport":  persistACP,
+		})
+	}
+
+	if intentID != "" && s.store != nil {
+		if rec.status == http.StatusOK {
+			okStep := store.LaunchStepSucceeded
+			naStep := store.LaunchStepNotApplicable
+			pane := persistACP
+			_, _ = s.store.UpdateLaunchIntent(sctx, u.ID, intentID, store.LaunchIntentPatch{
+				MuxStep:    &okStep,
+				CliStep:    &okStep,
+				PromptStep: &naStep,
+				SessionID:  &sessID,
+				PaneID:     &pane,
+			})
+		} else {
+			failStep := store.LaunchStepProvenNotRun
+			naStep := store.LaunchStepNotApplicable
+			errCode := "start_failed"
+			var er struct {
+				Error string `json:"error"`
+			}
+			if json.Unmarshal(rec.body.Bytes(), &er) == nil && er.Error != "" {
+				errCode = er.Error
+			}
+			_, _ = s.store.UpdateLaunchIntent(sctx, u.ID, intentID, store.LaunchIntentPatch{
+				MuxStep:    &failStep,
+				CliStep:    &failStep,
+				PromptStep: &naStep,
+				ErrorCode:  &errCode,
+			})
+		}
+	}
+
+	clientLost := r.Context().Err() != nil
+	if run != nil {
+		s.newAgents.finishRun(fullKey, who, run, rec.status, rec.body.Bytes(), clientLost)
+	}
+
+	for k, v := range rec.header {
+		w.Header()[k] = v
+	}
+	w.WriteHeader(rec.status)
+	if _, werr := w.Write(rec.body.Bytes()); werr != nil && rec.status == http.StatusOK && run != nil {
+		s.newAgents.markUncertain(who, run)
+	}
+
+	outcome := "started"
+	if rec.status != http.StatusOK {
+		outcome = "failed"
+	}
+	actx, acancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer acancel()
+	s.audit(r.WithContext(actx), "agents.new", hostName, map[string]any{
+		"session":   sessID,
+		"kind":      "agy",
+		"transport": persistACP,
+		"acp_sid":   acpSID,
+		"resume":    b.Resume != "",
+		"worktree":  b.Worktree,
+		"outcome":   outcome,
+	})
+}
+
 // POST /api/hosts/{id}/agents
 // Starts a new Antigravity ACP session directly on a host even when zero
-// herdr/tmux sessions are open.
+// herdr/tmux sessions are open. Accepts the full newAgentBody schema so
+// shared frontend clients can submit fork:false, intent_id, key, etc. cleanly.
 func (s *Server) apiHostNewAgent(w http.ResponseWriter, r *http.Request) {
 	h, ok := s.ownedHost(w, r)
 	if !ok {
 		return
 	}
-	var b struct {
-		Dir            string `json:"dir"`
-		Kind           string `json:"kind"`
-		AgyTransport   string `json:"agy_transport"`
-		Label          string `json:"label"`
-		Resume         string `json:"resume"`
-		Model          string `json:"model"`
-		Effort         string `json:"effort"`
-		Mode           string `json:"mode"`
-		Sandbox        bool   `json:"sandbox"`
-		Worktree       bool   `json:"worktree"`
-		WorktreeBranch string `json:"worktree_branch"`
-		Key            string `json:"key"`
-	}
+	var b newAgentBody
 	if err := readJSON(r, &b); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
 		return
 	}
 	if b.Kind != "agy" || strings.TrimSpace(b.AgyTransport) != persistACP {
 		writeError(w, http.StatusConflict, "unsupported", "host-direct agent launch currently requires kind=agy with agy_transport=acp")
+		return
+	}
+	if b.Fork || b.Placement == "split" {
+		writeError(w, http.StatusBadRequest, "bad_request", "fork and split are not supported in ACP mode")
 		return
 	}
 	dir, dirOK := agentDir(b.Dir)
@@ -956,37 +1295,33 @@ func (s *Server) apiHostNewAgent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid worktree branch")
 		return
 	}
-	label := strings.TrimSpace(b.Label)
-	if len([]rune(label)) > maxAgentLabel {
-		label = string([]rune(label)[:maxAgentLabel])
-	}
 
 	u := currentUser(r)
-	spawned, err := s.spawnAgyACPWorkerRemote(r.Context(), u.ID, h.ID, dir, b.Resume, label, model, effort, mode, b.Sandbox, b.Worktree, strings.TrimSpace(b.WorktreeBranch), nil)
-	if err != nil {
-		writeSpawnACPError(w, err)
-		return
+	s.launchAgyACPAgentHTTP(w, r, u, h.ID, h.Name, nil, dir, model, effort, mode, &b)
+}
+
+func isAgyACPNotFoundErr(err error) bool {
+	if err == nil {
+		return false
 	}
-	sessID := ""
-	if spawned.ObsSess != nil {
-		sessID = spawned.ObsSess.ID
-	} else {
-		sessID = term.ObservedSessionID(term.ObservedIdentity{HostID: h.ID, MuxKind: persistACP, SessionID: spawned.SID})
+	var rpcErr *proto.RPCError
+	if errors.As(err, &rpcErr) && rpcErr.Code == proto.ErrNotFound {
+		return true
 	}
-	s.audit(r, "agents.new", h.Name, map[string]any{
-		"session":   sessID,
-		"kind":      "agy",
-		"transport": persistACP,
-		"acp_sid":   spawned.SID,
-		"outcome":   "ok",
-	})
-	writeJSON(w, http.StatusOK, map[string]any{
-		"session_id": sessID,
-		"pane":       persistACP,
-		"workspace":  persistACP,
-		"acp_sid":    spawned.SID,
-		"transport":  persistACP,
-	})
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "not_found") || strings.Contains(low, "session not found")
+}
+
+func isAgyACPBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rpcErr *proto.RPCError
+	if errors.As(err, &rpcErr) && rpcErr.Code == proto.ErrBusy {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "agent_busy") || strings.Contains(low, proto.ErrBusy+":")
 }
 
 func (s *Server) closeACPSessionHTTP(w http.ResponseWriter, r *http.Request, ownerID int64, sess *term.Session) {
@@ -1000,11 +1335,19 @@ func (s *Server) closeACPSessionHTTP(w http.ResponseWriter, r *http.Request, own
 	}
 	if s.corrald != nil {
 		cctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		_, _ = s.corrald.AgyACPClose(cctx, ownerID, sess.HostID, proto.AgyACPCloseParams{
+		_, cerr := s.corrald.AgyACPClose(cctx, ownerID, sess.HostID, proto.AgyACPCloseParams{
 			SID:         acpSID,
 			ForceCancel: true,
 		})
 		cancel()
+		if cerr != nil && !isAgyACPNotFoundErr(cerr) {
+			if isAgyACPBusyErr(cerr) {
+				writeError(w, http.StatusConflict, "agent_busy", "Antigravity ACP worker is busy; retry closing")
+				return
+			}
+			writeError(w, http.StatusBadGateway, "acp_close_failed", "could not close Antigravity ACP session on host")
+			return
+		}
 	}
 	if s.observer != nil {
 		s.observer.RemoveACPSession(ownerID, sess.HostID, acpSID)
@@ -1185,16 +1528,36 @@ func (s *Server) readConversationAgyACP(w http.ResponseWriter, r *http.Request, 
 	}
 
 	// Read durable transcript_full.jsonl incrementally when SSH client & path are available.
+	// On SSH/SFTP transport error (not ErrNotExist), invalidate the stale SSH client,
+	// reacquire a fresh client once, and retry (P1-12).
 	more := false
-	if logPath != "" && s.ensureACPSessionClient(ctx, sess) != nil {
-		if older && st.older {
-			_ = s.readOlderCtx(ctx, sess, st)
+	prevRev := st.parser.Rev()
+	if logPath != "" && s.files != nil {
+		usedClient := s.ensureACPSessionClient(ctx, sess)
+		if usedClient != nil {
+			if older && st.older {
+				_ = s.readOlderCtx(ctx, sess, st)
+			}
+			m, rerr := s.readConvoWithCtx(ctx, sess, st, true)
+			if rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+				s.invalidateACPSessionClient(sess, usedClient)
+				if freshClient := s.ensureACPSessionClient(ctx, sess); freshClient != nil && freshClient != usedClient {
+					m, rerr = s.readConvoWithCtx(ctx, sess, st, true)
+				}
+			}
+			if rerr == nil {
+				more = m
+			}
 		}
-		if m, rerr := s.readConvoWithCtx(ctx, sess, st, true); rerr == nil {
-			more = m
-		} else if !errors.Is(rerr, fs.ErrNotExist) {
-			// Non-fatal: still return live ACP snapshot & pending permissions even if transcript read fails.
-			more = false
+		grew := st.parser.Rev() != prevRev
+		if snap.Phase == proto.AgyACPPhaseStreaming || snap.Phase == proto.AgyACPPhaseDraining {
+			st.status = "busy"
+		} else {
+			st.status = "idle"
+		}
+		// Merge step_type=17 ERROR_MESSAGE rows from conversations/<sid>.db (P1-11).
+		if sess.Client() != nil {
+			s.agyMergeDBErrors(ctx, sess, st, grew)
 		}
 	}
 
@@ -1208,6 +1571,7 @@ func (s *Server) readConversationAgyACP(w http.ResponseWriter, r *http.Request, 
 		Bind:            cloneConvoBind(st.bind),
 		AcpAuthRequired: snap.AuthRequired,
 		AcpSandbox:      sandbox,
+		AcpLastError:    snap.LastError,
 		Entries:         []convo.Entry{},
 	}
 	if gen != st.gen {
@@ -1217,6 +1581,46 @@ func (s *Server) readConversationAgyACP(w http.ResponseWriter, r *http.Request, 
 	ans.Entries = st.parser.Since(rev)
 	if ans.Entries == nil {
 		ans.Entries = []convo.Entry{}
+	}
+	// If the latest ACP turn ended with a non-auth error that has not been written
+	// into conversations/<sid>.db, surface a trouble entry so it is never invisible (P1-11).
+	if snap.LastError != "" && !snap.AuthRequired && snap.Phase != proto.AgyACPPhaseStreaming && snap.Phase != proto.AgyACPPhaseDraining {
+		alreadyShown := false
+		for i := len(ans.Entries) - 1; i >= 0 && i >= len(ans.Entries)-3; i-- {
+			for _, pt := range ans.Entries[i].Parts {
+				if pt.Kind == convo.KindTrouble && pt.Trouble != nil && strings.Contains(pt.Trouble.Text, snap.LastError) {
+					alreadyShown = true
+					break
+				}
+			}
+			if alreadyShown {
+				break
+			}
+		}
+		if !alreadyShown {
+			_, tKind := classifyACPLastError(snap.LastError)
+			if tKind == "" {
+				tKind = "api"
+			}
+			nextSeq := st.parser.Rev() + 1
+			if len(ans.Entries) > 0 && ans.Entries[len(ans.Entries)-1].Seq >= nextSeq {
+				nextSeq = ans.Entries[len(ans.Entries)-1].Seq + 1
+			}
+			ans.Entries = append(ans.Entries, convo.Entry{
+				ID:   fmt.Sprintf("acp-err-%d", snap.UpdatedAtMs),
+				Seq:  nextSeq,
+				Rev:  ans.Rev,
+				Role: convo.RoleNote,
+				Parts: []convo.Part{{
+					Kind: convo.KindTrouble,
+					Trouble: &convo.Trouble{
+						Kind: tKind,
+						Text: snap.LastError,
+						Name: snap.CurrentModelID,
+					},
+				}},
+			})
+		}
 	}
 	ans.Title = st.parser.Title()
 	if ans.Title == "" {
@@ -1316,45 +1720,40 @@ func imageMimeFromExt(p string) string {
 	}
 }
 
-// buildACPPromptBlocks converts text (and any referenced uploaded image paths
-// readable via SFTP <= 20 MiB) into ACP prompt content blocks.
-func (s *Server) buildACPPromptBlocks(ctx context.Context, sess *term.Session, text string) []proto.AgyACPPromptBlock {
+// buildACPPromptBlocks converts text and referenced `@/abs/path.<ext>` images
+// into ACP prompt blocks using remote ImagePath references so large image bytes
+// are read and base64-encoded directly by the host ACP worker without crossing
+// corrald's 4 MiB control frame limit (P1-10).
+func (s *Server) buildACPPromptBlocks(text string) []proto.AgyACPPromptBlock {
 	blocks := []proto.AgyACPPromptBlock{{Type: "text", Text: text}}
 	matches := acpImageRefRE.FindAllStringSubmatch(text, 8)
-	if len(matches) == 0 || s == nil || sess == nil {
-		return blocks
-	}
-	if s.ensureACPSessionClient(ctx, sess) == nil {
+	if len(matches) == 0 {
 		return blocks
 	}
 	seen := make(map[string]struct{}, len(matches))
-	_ = s.withSFTPPriority(ctx, sess, true, 5*time.Second, func(c *sftplite.Client) error {
-		for _, m := range matches {
-			imgPath := path.Clean(m[1])
-			if _, dup := seen[imgPath]; dup {
-				continue
-			}
-			seen[imgPath] = struct{}{}
-			mime := imageMimeFromExt(imgPath)
-			if mime == "" {
-				continue
-			}
-			fi, err := c.Stat(imgPath)
-			if err != nil || fi.IsDir() || fi.Size() <= 0 || fi.Size() > acpMaxImageAttachmentB {
-				continue
-			}
-			data, err := c.ReadRange(imgPath, 0, int(fi.Size()))
-			if err != nil || len(data) == 0 {
-				continue
-			}
-			blocks = append(blocks, proto.AgyACPPromptBlock{
-				Type:     "image",
-				Data:     base64.StdEncoding.EncodeToString(data),
-				MimeType: mime,
-			})
+	for _, m := range matches {
+		rawPath := m[1]
+		if strings.ContainsAny(rawPath, "\x00\r\n") {
+			continue
 		}
-		return nil
-	})
+		imgPath := path.Clean(rawPath)
+		if !strings.HasPrefix(imgPath, "/") {
+			continue
+		}
+		if _, dup := seen[imgPath]; dup {
+			continue
+		}
+		seen[imgPath] = struct{}{}
+		mime := imageMimeFromExt(imgPath)
+		if mime == "" {
+			continue
+		}
+		blocks = append(blocks, proto.AgyACPPromptBlock{
+			Type:      "image",
+			ImagePath: imgPath,
+			MimeType:  mime,
+		})
+	}
 	return blocks
 }
 
@@ -1392,18 +1791,40 @@ func (s *Server) convoPressAgyACP(w http.ResponseWriter, r *http.Request, what s
 
 	switch what {
 	case "send", "send_now":
+		if len(b.Text) > acpMaxPromptTextBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "message exceeds 1 MiB limit")
+			return
+		}
 		text, ok := sendText(b.Text)
 		if !ok || strings.TrimSpace(text) == "" {
 			writeError(w, http.StatusBadRequest, "bad_request", "message text is required")
 			return
 		}
-		blocks := s.buildACPPromptBlocks(ctx, sess, text)
+		// Prevent starting a new prompt while a transport conversion holds the
+		// exclusive conversion lock for this (owner, host, sid) (P1-6).
+		unlockSend, acquired := s.convertAgyLocks.tryRLock(convertLockKey(sess.OwnerID, sess.HostID, acpSID))
+		if !acquired {
+			writeError(w, http.StatusConflict, "conversion_in_progress", "transport mode conversion is currently in progress for this session")
+			return
+		}
+		defer unlockSend()
+
+		blocks := s.buildACPPromptBlocks(text)
 		res, err := s.corrald.AgyACPPrompt(ctx, sess.OwnerID, sess.HostID, proto.AgyACPPromptParams{
 			SID:          acpSID,
 			OperationID:  randomUUIDv4(),
 			PromptBlocks: blocks,
 		})
 		if err != nil {
+			var rpcErr *proto.RPCError
+			if errors.As(err, &rpcErr) && rpcErr.Code == proto.ErrInvalidParams {
+				if strings.Contains(rpcErr.Message, "image_too_large") {
+					writeError(w, http.StatusRequestEntityTooLarge, "image_too_large", rpcErr.Message)
+					return
+				}
+				writeError(w, http.StatusBadRequest, "bad_request", rpcErr.Message)
+				return
+			}
 			writeError(w, http.StatusBadGateway, "host_error", "could not send message to Antigravity ACP")
 			return
 		}

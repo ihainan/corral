@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -22,26 +23,46 @@ import (
 	"github.com/ihainan/corral/internal/term"
 )
 
-// strKeyedMutex serializes concurrent operations per arbitrary string key.
+// strKeyedMutex serializes concurrent transport conversions per (owner, host, sid)
+// while allowing concurrent ACP sends via non-blocking shared read locks (tryRLock).
 type strKeyedMutex struct {
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks map[string]*sync.RWMutex
 }
 
-func (k *strKeyedMutex) lock(key string) func() {
+func (k *strKeyedMutex) get(key string) *sync.RWMutex {
 	k.mu.Lock()
 	if k.locks == nil {
-		k.locks = make(map[string]*sync.Mutex)
+		k.locks = make(map[string]*sync.RWMutex)
 	}
 	m, ok := k.locks[key]
 	if !ok {
-		m = &sync.Mutex{}
+		m = &sync.RWMutex{}
 		k.locks[key] = m
 	}
 	k.mu.Unlock()
+	return m
+}
+
+func (k *strKeyedMutex) lock(key string) func() {
+	m := k.get(key)
 	m.Lock()
 	return m.Unlock
 }
+
+func (k *strKeyedMutex) tryRLock(key string) (func(), bool) {
+	m := k.get(key)
+	if !m.TryRLock() {
+		return nil, false
+	}
+	return m.RUnlock, true
+}
+
+func convertLockKey(ownerID, hostID int64, sid string) string {
+	return fmt.Sprintf("%d:%d:%s", ownerID, hostID, strings.ToLower(strings.TrimSpace(sid)))
+}
+
+var errConvertSSHBusy = errors.New("ssh_busy")
 
 const (
 	zeroUUIDString         = "00000000-0000-0000-0000-000000000000"
@@ -188,7 +209,7 @@ func (s *Server) apiConvertAgentMode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Serialize per (ownerID, hostID, expectedSID) in-process.
-	lockKey := fmt.Sprintf("%d:%d:%s", u.ID, sess.HostID, b.ExpectedSID)
+	lockKey := convertLockKey(u.ID, sess.HostID, b.ExpectedSID)
 	unlock := s.convertAgyLocks.lock(lockKey)
 	defer unlock()
 
@@ -258,13 +279,17 @@ func (s *Server) convertTerminalToACP(
 			liveInstance = strconv.FormatInt(info.PID, 10)
 		}
 	}
-	if expectedInstance != "" && liveInstance != "" && expectedInstance != liveInstance {
+	if expectedInstance != "" && !s.matchesTerminalExpectedInstance(u.ID, sess, pane, expectedSID, expectedInstance, info, liveInstance) {
 		writeError(w, http.StatusConflict, "instance_mismatch", "terminal process instance changed; reload and try again")
 		return
 	}
+	tokenInstance := liveInstance
+	if tokenInstance == "" {
+		tokenInstance = expectedInstance
+	}
 
-	if info.Busy.isBusy() && !s.verifyConvertBusyToken(confirmBusyToken, u.ID, sess.HostID, expectedSID, liveInstance, persistACP, info.Busy) {
-		s.writeConvertBusyConfirm(w, u.ID, sess.HostID, expectedSID, liveInstance, persistACP, info.Busy)
+	if info.Busy.isBusy() && !s.verifyConvertBusyToken(confirmBusyToken, u.ID, sess.HostID, expectedSID, tokenInstance, persistACP, info.Busy) {
+		s.writeConvertBusyConfirm(w, u.ID, sess.HostID, expectedSID, tokenInstance, persistACP, info.Busy)
 		return
 	}
 
@@ -318,12 +343,20 @@ func (s *Server) convertTerminalToACP(
 	}
 	if err != nil {
 		// Rollback safety: restart `agy --conversation <sid>` in the original terminal pane!
+		var rbErr error
 		if s.convertOps != nil && s.convertOps.rollbackStart != nil {
-			_ = s.convertOps.rollbackStart(ctx, sess, pane, expectedSID, info)
+			rbErr = s.convertOps.rollbackStart(ctx, sess, pane, expectedSID, info)
 		} else {
-			_ = s.rollbackTerminalAgyStart(ctx, sess, pane, expectedSID, info, sandbox)
+			rbErr = s.rollbackTerminalAgyStart(ctx, sess, pane, expectedSID, info, sandbox)
 		}
-		writeSpawnACPError(w, err)
+		var extra map[string]any
+		if rbErr != nil {
+			if s.log != nil {
+				s.log.Warn("convert Terminal->ACP rollback failed", "session", sess.ID, "pane", pane, "sid", expectedSID, "err", rbErr)
+			}
+			extra = map[string]any{"rollback_failed": true}
+		}
+		writeSpawnACPErrorExtra(w, err, extra)
 		return
 	}
 
@@ -415,6 +448,28 @@ func (s *Server) convertACPToTerminal(
 		writeError(w, http.StatusConflict, "mux_unavailable", err.Error())
 		return
 	}
+	// Pre-verify herdr socket reachability BEFORE stopping ACP so an unreachable
+	// mux fails cleanly without tearing down the live ACP worker (P1-5).
+	if s.convertOps == nil && targetSess.CurrentPersistence() == store.PersistHerdr {
+		sock := s.herdrSocks.get(targetSess.ID)
+		if sock == "" {
+			sock, _ = targetSess.CurrentHerdrIdentity()
+		}
+		if sock == "" || targetSess.Client() == nil {
+			writeError(w, http.StatusConflict, "mux_unavailable", "herdr socket is unavailable on this host")
+			return
+		}
+		hc, derr := herdr.DialWait(ctx, targetSess.Client(), sock, 2*time.Second)
+		if derr != nil {
+			if errors.Is(derr, sshx.ErrBusy) {
+				writeError(w, http.StatusServiceUnavailable, "ssh_busy", "SSH session is busy; retry conversion in a moment")
+				return
+			}
+			writeError(w, http.StatusConflict, "mux_unavailable", "cannot reach herdr on target terminal session")
+			return
+		}
+		_ = hc.Close()
+	}
 
 	// Acquire remote convert lock when running on real SSH.
 	var remoteLockRelease func()
@@ -432,19 +487,36 @@ func (s *Server) convertACPToTerminal(
 		defer remoteLockRelease()
 	}
 
-	// Stop ACP worker cleanly & wait for lock release.
+	// Stop ACP worker cleanly & wait for lock release. When confirm_busy_token
+	// was not provided, set RequireIdle=true so any prompt/permission that arrived
+	// after our snapshot check aborts close without killing the live ACP worker (P1-6).
+	requireIdle := confirmBusyToken == ""
 	if s.convertOps != nil && s.convertOps.closeACP != nil {
 		err = s.convertOps.closeACP(ctx, u.ID, sess.HostID, expectedSID, snap.WorkerInstanceID)
 	} else if s.corrald != nil {
 		_, err = s.corrald.AgyACPClose(ctx, u.ID, sess.HostID, proto.AgyACPCloseParams{
 			SID:              expectedSID,
 			ExpectedInstance: snap.WorkerInstanceID,
-			ForceCancel:      true,
+			ForceCancel:      !requireIdle,
+			RequireIdle:      requireIdle,
 		})
 	} else {
 		err = errors.New("corrald unavailable")
 	}
 	if err != nil {
+		if isAgyACPBusyErr(err) {
+			// Worker became busy concurrently: re-read snapshot and issue confirm_busy_token!
+			latestBusy := busy
+			latestBusy.TurnActive = true
+			if s.corrald != nil {
+				if fresh, ferr := s.corrald.AgyACPGet(ctx, u.ID, sess.HostID, expectedSID); ferr == nil && fresh != nil {
+					latestBusy.TurnActive = fresh.Phase == proto.AgyACPPhaseStreaming || fresh.Phase == proto.AgyACPPhaseDraining || latestBusy.TurnActive
+					latestBusy.PendingPermissions = len(fresh.PendingPermissions)
+				}
+			}
+			s.writeConvertBusyConfirm(w, u.ID, sess.HostID, expectedSID, snap.WorkerInstanceID, "terminal", latestBusy)
+			return
+		}
 		writeError(w, http.StatusBadGateway, "acp_close_failed", "could not close ACP worker cleanly: "+err.Error())
 		return
 	}
@@ -455,7 +527,7 @@ func (s *Server) convertACPToTerminal(
 	// Verify session & presence locks are unlocked before starting TUI agy.
 	if s.convertOps != nil && s.convertOps.verifyUnlocked != nil {
 		if uerr := s.convertOps.verifyUnlocked(ctx, u.ID, sess.HostID, expectedSID); uerr != nil {
-			writeError(w, http.StatusConflict, "presence_locked", uerr.Error())
+			writeErrorExtra(w, http.StatusConflict, "presence_locked", uerr.Error(), map[string]any{"acp_closed_resume_sid": expectedSID})
 			return
 		}
 	} else if targetSess.Client() != nil {
@@ -470,7 +542,11 @@ func (s *Server) convertACPToTerminal(
 		newPane, err = s.launchConvertedTerminalAgy(ctx, targetSess, expectedSID, snap)
 	}
 	if err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "start_failed", "could not launch Antigravity CLI in terminal: "+err.Error())
+		if errors.Is(err, errConvertSSHBusy) {
+			writeErrorExtra(w, http.StatusServiceUnavailable, "ssh_busy", "SSH session was busy while starting terminal Antigravity CLI", map[string]any{"acp_closed_resume_sid": expectedSID})
+			return
+		}
+		writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", "could not launch Antigravity CLI in terminal: "+err.Error(), map[string]any{"acp_closed_resume_sid": expectedSID})
 		return
 	}
 
@@ -675,6 +751,90 @@ func parseAgyArgvForConvert(argv []string, info *convertTerminalAgyInfo) {
 	}
 }
 
+// matchesTerminalExpectedInstance validates expectedInstance sent by the browser
+// against the live terminal process, accepting:
+//   - "pid:start" or "pid",
+//   - the pane's current live inst_<hex> from sess.Info().Meta (herdr/tmux), and
+//   - deterministic exitedAgentInstanceID candidates for herdr/tmux (P1-1).
+func (s *Server) matchesTerminalExpectedInstance(ownerID int64, sess *term.Session, pane, expectedSID, expectedInstance string, info *convertTerminalAgyInfo, liveInstance string) bool {
+	if expectedInstance == "" {
+		return true
+	}
+	if liveInstance != "" && expectedInstance == liveInstance {
+		return true
+	}
+	if info != nil && info.PID > 0 && expectedInstance == strconv.FormatInt(info.PID, 10) {
+		return true
+	}
+	if sess == nil {
+		return liveInstance == ""
+	}
+	// 1. Check live Meta published by herdr/tmux watcher for this pane & session.
+	if rawMeta := sess.Info().Meta; len(rawMeta) > 0 {
+		var sum herdrSummary
+		if json.Unmarshal(rawMeta, &sum) == nil {
+			for _, ws := range sum.Workspaces {
+				for _, ag := range ws.Agents {
+					if ag.PaneID == pane && ag.InstanceID != "" && ag.InstanceID == expectedInstance {
+						if ag.Session == "" || expectedSID == "" || strings.EqualFold(ag.Session, expectedSID) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	// 2. Compute deterministic inst_<hex> candidates for herdr/tmux panes.
+	if strings.HasPrefix(expectedInstance, "inst_") && info != nil {
+		switch sess.CurrentPersistence() {
+		case store.PersistTmux:
+			srvPID, _ := sess.CurrentTmuxServerIdentity()
+			srvKeys := []string{srvPID}
+			if info.Start > 0 && srvPID != "" {
+				srvKeys = append(srvKeys, tmuxServerIdentityKey(srvPID, ""))
+			}
+			procKeys := []string{
+				tmuxProcIdentityKey(info.PID, info.Start, 0, 0),
+				tmuxProcIdentityKey(info.PID, 0, 0, 0),
+			}
+			for _, sk := range srvKeys {
+				if sk == "" {
+					continue
+				}
+				for _, pk := range procKeys {
+					if exitedAgentInstanceID(s, ownerID, sess.HostID, store.PersistTmux, sk, pane, pk) == expectedInstance {
+						return true
+					}
+				}
+			}
+		case store.PersistHerdr:
+			srvKey := sess.Info().InboxServerKey
+			if srvKey == "" {
+				srvKey = sess.ID
+			}
+			stables := []string{"pane:" + pane}
+			if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok && hp.TerminalID != "" {
+				stables = append(stables, "term:"+hp.TerminalID)
+			}
+			procKeys := []string{
+				herdrProcIdentityKey(info.PID, info.Start, "agy", expectedSID),
+				herdrProcIdentityKey(0, 0, "agy", expectedSID),
+				herdrProcIdentityKey(0, 0, "agy", ""),
+			}
+			for _, sk := range []string{srvKey, sess.ID} {
+				for _, st := range stables {
+					for _, pk := range procKeys {
+						if exitedAgentInstanceID(s, ownerID, sess.HostID, store.PersistHerdr, sk, st, pk) == expectedInstance {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return liveInstance == ""
+}
+
 func (s *Server) stopTerminalAgyForConvert(ctx context.Context, sess *term.Session, pane, sid string, info *convertTerminalAgyInfo) error {
 	if sess.Client() == nil {
 		return errors.New("ssh client unavailable")
@@ -690,12 +850,19 @@ func (s *Server) stopTerminalAgyForConvert(ctx context.Context, sess *term.Sessi
 			_, _ = sshx.Exec(ctx, sess.Client(), killPaneFgGroupCommand(info.HerdrShellPID, info.HerdrFgPGID), 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		}
 	} else if sess.CurrentPersistence() == store.PersistTmux {
-		sock := tmuxSocketOf(sess)
-		killCmd := "sh -c " + sshx.QuoteShell(tmuxCmdHelperSh+"\ntcmd send-keys -t "+sshx.QuoteShell(pane)+" C-c 2>/dev/null; sleep 0.15; tcmd send-keys -t "+sshx.QuoteShell(pane)+" C-c 2>/dev/null") + " corral " + sshx.QuoteShell(sock)
-		_, _ = sshx.Exec(ctx, sess.Client(), killCmd, 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		sock := sanitizeTmuxSocketArg(tmuxSocketOf(sess))
+		stopScript := "unset TMUX TMUX_PANE\ntsock=$1\npane=$2\npid=$3\n" + tmuxCmdHelperSh + `
+tcmd send-keys -t "$pane" C-c 2>/dev/null || true
+sleep 0.15
+tcmd send-keys -t "$pane" C-c 2>/dev/null || true
+case "$pid" in ''|*[!0-9]*) ;; *) [ "$pid" -gt 1 ] && kill -TERM "$pid" 2>/dev/null || true ;; esac
+`
+		pidStr := ""
 		if info.PID > 1 {
-			_, _ = sshx.Exec(ctx, sess.Client(), fmt.Sprintf("sh -c 'kill -TERM %d 2>/dev/null || true'", info.PID), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+			pidStr = strconv.FormatInt(info.PID, 10)
 		}
+		killCmd := "sh -c " + sshx.QuoteShell(stopScript) + " corral-convert-stop " + sshx.QuoteShell(sock) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(pidStr)
+		_, _ = sshx.Exec(ctx, sess.Client(), killCmd, 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 	}
 	return waitRemotePresenceUnlocked(ctx, sess.Client(), sid, convertStopWaitTimeout)
 }
@@ -801,22 +968,21 @@ func (s *Server) rollbackTerminalAgyStart(ctx context.Context, sess *term.Sessio
 		sandbox:           sandbox,
 	}
 	if sess.CurrentPersistence() == store.PersistHerdr && info.HerdrSocket != "" {
-		failed, _, _ := s.startAgent(ctx, sess, info.HerdrSocket, pane, "agy", "agy", how)
-		if failed {
-			return errors.New("rollback herdr start failed")
+		failed, busy, why := s.startAgent(ctx, sess, info.HerdrSocket, pane, "agy", "agy", how)
+		if failed || busy {
+			if why == "" {
+				why = "rollback herdr start failed"
+			}
+			return errors.New(why)
 		}
 		return nil
 	}
 	if sess.CurrentPersistence() == store.PersistTmux && sess.Client() != nil {
-		args := append([]string{"agy"}, agentArgs("agy", how)...)
-		quoted := make([]string, len(args))
-		for i, a := range args {
-			quoted[i] = sshx.QuoteShell(a)
-		}
-		line := strings.Join(quoted, " ")
-		sock := tmuxSocketOf(sess)
-		cmd := "sh -c " + sshx.QuoteShell(tmuxCmdHelperSh+"\ntcmd send-keys -t "+sshx.QuoteShell(pane)+" -l "+sshx.QuoteShell(line)+" && tcmd send-keys -t "+sshx.QuoteShell(pane)+" Enter") + " corral " + sshx.QuoteShell(sock)
-		_, err := sshx.Exec(ctx, sess.Client(), cmd, 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		// Reuse tmuxRestartPaneCommand which sets tsock properly and handles
+		// interactive shells (send-keys) as well as dead/wrapper panes (respawn-pane -k) (P1-3, P1-4).
+		sock := sanitizeTmuxSocketArg(tmuxSocketOf(sess))
+		cmd := tmuxRestartPaneCommand(sock, sess.CurrentTmuxSessionID(), sess.CurrentTmuxSession(), pane, info.CWD, "agy", "", how, 0, 0)
+		_, err := sshx.Exec(ctx, sess.Client(), cmd, 4<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		return err
 	}
 	return nil
@@ -861,13 +1027,16 @@ func (s *Server) launchConvertedTerminalAgy(ctx context.Context, targetSess *ter
 		}
 		c, err := herdr.DialWait(ctx, targetSess.Client(), sock, 3*time.Second)
 		if err != nil {
+			if errors.Is(err, sshx.ErrBusy) {
+				return "", errConvertSSHBusy
+			}
 			return "", err
 		}
 		label := snap.Label
 		if label == "" {
 			label = agentLabel("", dir)
 		}
-		_, paneID, err := c.CreateWorkspace(ctx, dir, label)
+		wsID, paneID, err := c.CreateWorkspace(ctx, dir, label)
 		_ = c.Close()
 		if err != nil || paneID == "" {
 			if err == nil {
@@ -875,8 +1044,23 @@ func (s *Server) launchConvertedTerminalAgy(ctx context.Context, targetSess *ter
 			}
 			return "", err
 		}
-		failed, _, why := s.startAgent(ctx, targetSess, sock, paneID, "agy", "agy", how)
-		if failed {
+		failed, busy, why := s.startAgent(ctx, targetSess, sock, paneID, "agy", "agy", how)
+		if failed || busy {
+			// Clean up the newly created empty workspace so no orphan blank tab remains (P1-5).
+			if wsID != "" {
+				cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				if c2, derr := herdr.DialWait(cctx, targetSess.Client(), sock, 2*time.Second); derr == nil {
+					_ = c2.CloseWorkspace(cctx, wsID)
+					_ = c2.Close()
+				}
+				ccancel()
+			}
+			if busy {
+				return "", errConvertSSHBusy
+			}
+			if why == "" {
+				why = "herdr agent start failed"
+			}
 			return "", errors.New(why)
 		}
 		return paneID, nil
@@ -889,14 +1073,17 @@ func (s *Server) launchConvertedTerminalAgy(ctx context.Context, targetSess *ter
 			quoted[i] = sshx.QuoteShell(a)
 		}
 		agentCmd := agentExtraPathSh + "\nexec " + strings.Join(quoted, " ")
-		sock := tmuxSocketOf(targetSess)
+		sock := sanitizeTmuxSocketArg(tmuxSocketOf(targetSess))
 		target := targetSess.CurrentTmuxSessionID()
 		if target == "" {
 			target = targetSess.CurrentTmuxSession()
 		}
-		script := tmuxCmdHelperSh + "\ntcmd new-window -P -F '#{pane_id}' -t " + sshx.QuoteShell(target) + " -c " + sshx.QuoteShell(dir) + " " + sshx.QuoteShell("sh -c "+sshx.QuoteShell(agentCmd))
-		res, err := sshx.Exec(ctx, targetSess.Client(), "sh -c "+sshx.QuoteShell(script)+" corral "+sshx.QuoteShell(sock), 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		script := "unset TMUX TMUX_PANE\ntsock=$1\ntarget=$2\ndir=$3\ncmd=$4\n" + tmuxCmdHelperSh + "\ntcmd new-window -P -F '#{pane_id}' -t \"$target\" -c \"$dir\" \"$cmd\""
+		res, err := sshx.Exec(ctx, targetSess.Client(), "sh -c "+sshx.QuoteShell(script)+" corral-convert-tmux "+sshx.QuoteShell(sock)+" "+sshx.QuoteShell(target)+" "+sshx.QuoteShell(dir)+" "+sshx.QuoteShell("sh -c "+sshx.QuoteShell(agentCmd)), 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		if err != nil {
+			if errors.Is(err, sshx.ErrBusy) {
+				return "", errConvertSSHBusy
+			}
 			return "", err
 		}
 		newPane := strings.TrimSpace(string(res.Out))

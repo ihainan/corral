@@ -869,3 +869,112 @@ func TestAgyACPWorkerResumeCancelAndMidSessionRetryAuth(t *testing.T) {
 		t.Fatalf("close: %+v %v", closeRes, rpcErr)
 	}
 }
+
+func TestAgyACPWorkerCloseRequireIdleAndImagePath(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping subprocess test in short mode")
+	}
+	bins := getTestBinaries(t)
+	if buildErr != nil {
+		t.Fatalf("build test binaries: %v", buildErr)
+	}
+
+	root := t.TempDir()
+	logPath := filepath.Join(root, "agy.log")
+	fakeAgy := writeFakeAgyScript(t, root, logPath)
+	home := filepath.Join(root, "home")
+	cwd := filepath.Join(root, "cwd")
+	stateDir := filepath.Join(root, "state")
+	sockDir, err := os.MkdirTemp("/tmp", "corral-acp-p1-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	for _, d := range []string{home, cwd, stateDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const sid = "77777777-8888-4999-8aaa-bbbbbbbbbb07"
+	cmd := exec.Command(bins.v1, "agy-acp-worker",
+		"--detach",
+		"--agy-bin", fakeAgy,
+		"--home", home,
+		"--cwd", cwd,
+		"--state-dir", stateDir,
+		"--sock-dir", sockDir,
+	)
+	cmd.Env = append(os.Environ(), "FAKE_AGY_SID="+sid)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("detach worker failed: %v\n%s", err, out)
+	}
+	kv := parseKVOutput(string(out))
+	sockPath := kv["sock"]
+	if kv["result"] != "ok" || sockPath == "" {
+		t.Fatalf("unexpected detach output: %s", out)
+	}
+
+	conn := dialWorkerForTest(t, sockPath)
+	defer conn.Close()
+
+	// 1. P1-10: ImagePath resolves local file cleanly on-host, rejects missing/symlink/oversized files.
+	goodImg := filepath.Join(cwd, "sample.png")
+	if err := os.WriteFile(goodImg, []byte("\x89PNG\r\n\x1a\nfake-png-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symImg := filepath.Join(cwd, "sym.png")
+	if err := os.Symlink(goodImg, symImg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink must be rejected cleanly with ErrInvalidParams (worker stays alive!).
+	var dummyRes proto.AgyACPPromptResult
+	if rpcErr := workerCallForTest(t, conn, 1, proto.AgyACPWorkerMethodPrompt, proto.AgyACPPromptParams{
+		SID:         sid,
+		OperationID: "op-sym",
+		PromptBlocks: []proto.AgyACPPromptBlock{
+			{Type: "text", Text: "look"},
+			{Type: "image", ImagePath: symImg, MimeType: "image/png"},
+		},
+	}, &dummyRes); rpcErr == nil || rpcErr.Code != proto.ErrInvalidParams {
+		t.Fatalf("expected ErrInvalidParams for symlink image_path, got %+v", rpcErr)
+	}
+
+	// Valid ImagePath succeeds and starts turn.
+	var pImg proto.AgyACPPromptResult
+	if rpcErr := workerCallForTest(t, conn, 2, proto.AgyACPWorkerMethodPrompt, proto.AgyACPPromptParams{
+		SID:         sid,
+		OperationID: "op-img-ok",
+		PromptBlocks: []proto.AgyACPPromptBlock{
+			{Type: "text", Text: "trigger_stream_and_wait_cancel"},
+			{Type: "image", ImagePath: goodImg, MimeType: "image/png"},
+		},
+	}, &pImg); rpcErr != nil || !pImg.OK {
+		t.Fatalf("expected valid image_path prompt to succeed, got %+v %v", pImg, rpcErr)
+	}
+
+	// 2. P1-6: Close with RequireIdle=true while streaming MUST fail with ErrBusy WITHOUT killing worker!
+	var closeBusy proto.AgyACPCloseResult
+	if rpcErr := workerCallForTest(t, conn, 3, proto.AgyACPWorkerMethodClose, proto.AgyACPCloseParams{
+		SID:         sid,
+		RequireIdle: true,
+	}, &closeBusy); rpcErr == nil || rpcErr.Code != proto.ErrBusy {
+		t.Fatalf("expected ErrBusy for RequireIdle close while streaming, got %+v", rpcErr)
+	}
+	// Worker must still be alive and streaming.
+	var stillAlive proto.AgyACPSessionSnap
+	if rpcErr := workerCallForTest(t, conn, 4, proto.AgyACPWorkerMethodGet, nil, &stillAlive); rpcErr != nil || stillAlive.Phase != proto.AgyACPPhaseStreaming {
+		t.Fatalf("worker should still be alive & streaming after rejected RequireIdle close, got %+v %v", stillAlive, rpcErr)
+	}
+
+	// 3. P1-2: Close with ForceCancel=true returns {"ok": true} reliably before socket teardown!
+	var closeOK proto.AgyACPCloseResult
+	if rpcErr := workerCallForTest(t, conn, 5, proto.AgyACPWorkerMethodClose, proto.AgyACPCloseParams{
+		SID:         sid,
+		ForceCancel: true,
+	}, &closeOK); rpcErr != nil || !closeOK.OK {
+		t.Fatalf("expected ForceCancel close to return ok=true cleanly, got %+v %v", closeOK, rpcErr)
+	}
+}

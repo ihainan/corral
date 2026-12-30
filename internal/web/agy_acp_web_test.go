@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -869,4 +870,381 @@ func TestAgyACPConvertModeBidirectional(t *testing.T) {
 	// Confirm errors package used if needed.
 	_ = errors.New
 	_ = bytes.NewReader
+}
+
+func TestAgyACPRound1P1FixesCoverage(t *testing.T) {
+	const sid = "88888888-9999-4aaa-8bbb-cccccccc0008"
+
+	// --- P1-8 & P1-9: POST /api/hosts/{id}/agents accepts fork:false, intent_id, key & deduplicates retries ---
+	t.Run("P1-8_P1-9_HostNewAgentSchemaAndIdempotency", func(t *testing.T) {
+		var spawnCount atomic.Int32
+		env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {
+			if req.Method == proto.MethodAgyACPGet {
+				resBytes, _ := json.Marshal(proto.AgyACPSessionSnap{
+					SID: sid, WorkerInstanceID: "inst-idem-1", CWD: "/work/idem", Phase: proto.AgyACPPhaseIdle, UpdatedAtMs: time.Now().UnixMilli(),
+				})
+				_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+				return
+			}
+			_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: json.RawMessage(`{}`)})
+		})
+		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+			return func(ch ssh.Channel) {
+				defer ch.Close()
+				if strings.Contains(cmd, "agy-acp-worker") {
+					spawnCount.Add(1)
+					_, _ = ch.Write([]byte("resolved_dir=/work/idem\nresult=ok\nsid=" + sid + "\ninstance=inst-idem-1\nsock=/tmp/acp-idem.sock\n"))
+					_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+					return
+				}
+				_, _ = ch.Write([]byte("/home/alice\n"))
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+			}
+		})
+		env.srv.cfg = &config.Config{}
+		env.srv.files = newSFTPPool()
+		env.srv.observer = newHostObserverManager(env.srv)
+		t.Cleanup(func() { env.srv.observer.Close() })
+		env.srv.events = newEventHub(env.srv)
+		hostRec, _ := env.srv.store.Host(context.Background(), env.userID, env.hostID)
+		env.sess.HostConfig = hostConfig(hostRec)
+		u, _ := env.srv.store.UserByID(context.Background(), env.userID)
+
+		// Include all frontend fields (fork:false, intent_id, confirm_duplicate, in_session, key).
+		payload := `{"dir":"/work/idem","kind":"agy","agy_transport":"acp","fork":false,"confirm_duplicate":false,"in_session":false,"key":"key-idem-123456","intent_id":"intent-acp-12345678"}`
+		call := func(body string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest("POST", "/api/hosts/1/agents", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.SetPathValue("id", "1")
+			req = req.WithContext(context.WithValue(req.Context(), userKey, u))
+			rec := httptest.NewRecorder()
+			env.srv.apiHostNewAgent(rec, req)
+			return rec
+		}
+
+		r1 := call(payload)
+		if r1.Code != http.StatusOK {
+			t.Fatalf("first host launch status=%d body=%s", r1.Code, r1.Body.String())
+		}
+		// Exact retry with same key replays first 200 OK without spawning a second worker!
+		r2 := call(payload)
+		if r2.Code != http.StatusOK || r2.Body.String() != r1.Body.String() {
+			t.Fatalf("duplicate key replay mismatch: status=%d body=%s vs %s", r2.Code, r2.Body.String(), r1.Body.String())
+		}
+		if spawnCount.Load() != 1 {
+			t.Fatalf("expected spawnCount=1 after duplicate key retry, got %d", spawnCount.Load())
+		}
+		// Different key with same already-succeeded intent_id returns 409 launch_already_succeeded!
+		payloadDiffKey := `{"dir":"/work/idem","kind":"agy","agy_transport":"acp","fork":false,"key":"key-idem-999999","intent_id":"intent-acp-12345678"}`
+		r3 := call(payloadDiffKey)
+		if r3.Code != http.StatusConflict || !strings.Contains(r3.Body.String(), "launch_already_succeeded") {
+			t.Fatalf("duplicate intent_id = %d %s, want 409 launch_already_succeeded", r3.Code, r3.Body.String())
+		}
+	})
+
+	// --- P1-7, P1-10, P1-11, P1-12: close error handling, ImagePath, 1MiB cap, LastError visibility, SSH client refresh ---
+	t.Run("P1-7_P1-10_P1-11_P1-12_CloseErrorImagePathLastErrorAndClientRefresh", func(t *testing.T) {
+		var (
+			closeErrCode atomic.Value
+			lastPrompt   atomic.Value
+			promptErr    atomic.Value
+		)
+		closeErrCode.Store(proto.ErrInternal)
+		curSnap := proto.AgyACPSessionSnap{
+			SID:              sid,
+			WorkerInstanceID: "inst-p1-all",
+			CWD:              "/work/demo",
+			CurrentModelID:   "gemini-3-pro",
+			Phase:            proto.AgyACPPhaseIdle,
+			LastError:        "429 rate limit exceeded on upstream model",
+			UpdatedAtMs:      time.Now().UnixMilli(),
+		}
+		env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {
+			switch req.Method {
+			case proto.MethodAgyACPGet:
+				resBytes, _ := json.Marshal(curSnap)
+				_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+			case proto.MethodAgyACPPrompt:
+				var p proto.AgyACPPromptParams
+				_ = json.Unmarshal(req.Params, &p)
+				lastPrompt.Store(p)
+				if msg, _ := promptErr.Load().(string); msg != "" {
+					_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Error: &proto.RPCError{Code: proto.ErrInvalidParams, Message: msg}})
+					return
+				}
+				resBytes, _ := json.Marshal(proto.AgyACPPromptResult{OK: true, TurnID: "t-img"})
+				_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+			case proto.MethodAgyACPClose:
+				code, _ := closeErrCode.Load().(string)
+				if code != "" {
+					_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Error: &proto.RPCError{Code: code, Message: code}})
+					return
+				}
+				resBytes, _ := json.Marshal(proto.AgyACPCloseResult{OK: true})
+				_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+			default:
+				_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: json.RawMessage(`{}`)})
+			}
+		})
+		env.srv.cfg = &config.Config{}
+		env.srv.files = newSFTPPool()
+		env.srv.observer = newHostObserverManager(env.srv)
+		t.Cleanup(func() { env.srv.observer.Close() })
+		env.srv.events = newEventHub(env.srv)
+		u, _ := env.srv.store.UserByID(context.Background(), env.userID)
+
+		// P1-12: UpsertACPSession updates stale SSH client to newer live client!
+		staleClient := &ssh.Client{}
+		obs := env.srv.observer.UpsertACPSession(env.userID, env.hostID, "box", curSnap, staleClient)
+		if obs.Client() != staleClient {
+			t.Fatal("expected initial staleClient")
+		}
+		env.srv.observer.UpsertACPSession(env.userID, env.hostID, "box", curSnap, env.sshClient)
+		if obs.Client() != env.sshClient {
+			t.Fatal("expected UpsertACPSession to refresh stale client to newer live sshClient")
+		}
+
+		// P1-11: LastError sets herdrAgent.Failed AND surfaces in GET /conversation as AcpLastError + KindTrouble entry!
+		var sum herdrSummary
+		_ = json.Unmarshal(obs.Info().Meta, &sum)
+		if len(sum.Workspaces) == 0 || len(sum.Workspaces[0].Agents) == 0 || sum.Workspaces[0].Agents[0].Failed != "rate_limit" {
+			t.Fatalf("expected Failed=rate_limit on Meta, got %+v", sum)
+		}
+		reqConv := httptest.NewRequest("GET", "/api/sessions/"+obs.ID+"/conversation?pane=acp", nil)
+		reqConv.SetPathValue("id", obs.ID)
+		reqConv = reqConv.WithContext(context.WithValue(reqConv.Context(), userKey, u))
+		recConv := httptest.NewRecorder()
+		env.srv.apiConversation(recConv, reqConv)
+		if recConv.Code != http.StatusOK {
+			t.Fatalf("apiConversation status=%d body=%s", recConv.Code, recConv.Body.String())
+		}
+		var ans convoAnswer
+		_ = json.Unmarshal(recConv.Body.Bytes(), &ans)
+		if ans.AcpLastError != curSnap.LastError {
+			t.Fatalf("AcpLastError = %q, want %q", ans.AcpLastError, curSnap.LastError)
+		}
+		if len(ans.Entries) == 0 || len(ans.Entries[0].Parts) == 0 || ans.Entries[0].Parts[0].Trouble == nil || ans.Entries[0].Parts[0].Trouble.Kind != "limit" {
+			t.Fatalf("expected synthetic trouble entry for LastError, got entries=%+v", ans.Entries)
+		}
+
+		// P1-10: Send with @/tmp/big.png passes ImagePath (never inline Data) over corrald RPC!
+		sendReq := func(text string) *httptest.ResponseRecorder {
+			bodyBytes, _ := json.Marshal(map[string]any{"pane": "acp", "text": text})
+			req := httptest.NewRequest("POST", "/send", bytes.NewReader(bodyBytes))
+			req.Header.Set("Content-Type", "application/json")
+			req.SetPathValue("id", obs.ID)
+			req = req.WithContext(context.WithValue(req.Context(), userKey, u))
+			rec := httptest.NewRecorder()
+			env.srv.apiConversationSend(rec, req)
+			return rec
+		}
+		if r := sendReq("Inspect @/work/demo/screenshot.png please"); r.Code != http.StatusOK {
+			t.Fatalf("image_path send failed: %d %s", r.Code, r.Body.String())
+		}
+		gotP := lastPrompt.Load().(proto.AgyACPPromptParams)
+		if len(gotP.PromptBlocks) != 2 || gotP.PromptBlocks[1].ImagePath != "/work/demo/screenshot.png" || gotP.PromptBlocks[1].Data != "" {
+			t.Fatalf("expected ImagePath block without inline Data, got %+v", gotP.PromptBlocks)
+		}
+		// Oversized text > 1 MiB -> 413 payload_too_large.
+		if r := sendReq(strings.Repeat("a", acpMaxPromptTextBytes+16)); r.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized text status=%d, want 413", r.Code)
+		}
+		// Worker image_too_large RPC error -> 413 image_too_large.
+		promptErr.Store("image_too_large: image exceeds 20 MiB limit")
+		if r := sendReq("Check @/work/demo/huge.png"); r.Code != http.StatusRequestEntityTooLarge || !strings.Contains(r.Body.String(), "image_too_large") {
+			t.Fatalf("worker image_too_large = %d %s, want 413 image_too_large", r.Code, r.Body.String())
+		}
+		promptErr.Store("")
+
+		// P1-6: Send while conversion holds exclusive lock -> 409 conversion_in_progress!
+		unlockConv := env.srv.convertAgyLocks.lock(convertLockKey(env.userID, env.hostID, sid))
+		rConvBusy := sendReq("hello during convert")
+		unlockConv()
+		if rConvBusy.Code != http.StatusConflict || !strings.Contains(rConvBusy.Body.String(), "conversion_in_progress") {
+			t.Fatalf("send during convert = %d %s, want 409 conversion_in_progress", rConvBusy.Code, rConvBusy.Body.String())
+		}
+
+		// P1-7: closeACPSessionHTTP fails closed (502) and keeps observed session when remote AgyACPClose fails!
+		closeCall := func() *httptest.ResponseRecorder {
+			req := httptest.NewRequest("DELETE", "/api/sessions/"+obs.ID, nil)
+			req.SetPathValue("id", obs.ID)
+			req = req.WithContext(context.WithValue(req.Context(), userKey, u))
+			rec := httptest.NewRecorder()
+			env.srv.apiCloseSession(rec, req)
+			return rec
+		}
+		if r := closeCall(); r.Code != http.StatusBadGateway || !strings.Contains(r.Body.String(), "acp_close_failed") {
+			t.Fatalf("close on internal error = %d %s, want 502 acp_close_failed", r.Code, r.Body.String())
+		}
+		if _, err := env.srv.observer.GetSession(env.userID, obs.ID); err != nil {
+			t.Fatal("observed session must NOT be removed when remote AgyACPClose fails")
+		}
+		// ErrNotFound (worker already gone) succeeds and cleans up observed session!
+		closeErrCode.Store(proto.ErrNotFound)
+		if r := closeCall(); r.Code != http.StatusOK {
+			t.Fatalf("close on ErrNotFound = %d %s, want 200 OK", r.Code, r.Body.String())
+		}
+		if _, err := env.srv.observer.GetSession(env.userID, obs.ID); err == nil {
+			t.Fatal("observed session should be removed after ErrNotFound close")
+		}
+	})
+
+	// --- P1-1, P1-4, P1-5, P1-6: inst_<hex> accepted, rollback_failed surfaced, ssh_busy & RequireIdle busy confirm ---
+	t.Run("P1-1_P1-4_P1-5_P1-6_ConvertEdgeCases", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		uid := h.userID(admin)
+		srv := h.sshServer(t.TempDir())
+		hr := admin.do("POST", "/api/hosts", map[string]any{
+			"name": "p1-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+			"username": "alice", "auth": "password", "password": "alice-pass",
+		})
+		mustStatus(t, hr, http.StatusCreated, "create host")
+		hostID := int64(hr.json()["id"].(float64))
+		sr := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+		mustStatus(t, sr, http.StatusCreated, "open session")
+		termSessID := sr.json()["id"].(string)
+		termSess, _ := h.srv.terms.Get(uid, termSessID)
+		termSess.Persistence = store.PersistHerdr
+
+		// Publish frontend inst_<hex> on termSess Meta (P1-1).
+		const frontendInst = "inst_a1b2c3d4e5f60718293a4b5c"
+		metaBytes, _ := json.Marshal(herdrSummary{
+			T: "herdr", Session: "default",
+			Workspaces: []herdrWorkspace{{
+				ID: "w1",
+				Agents: []herdrAgent{{
+					PaneID: "w1:p1", Agent: "agy", Session: sid, InstanceID: frontendInst, Status: "idle",
+				}},
+			}},
+		})
+		termSess.PublishMeta(metaBytes)
+
+		var rollbackShouldFail bool
+		var closeShouldBusy bool
+		var launchErr error
+
+		h.srv.convertOps = &convertAgyTestOps{
+			inspectTerminal: func(_ context.Context, _ *term.Session, _ string) (*convertTerminalAgyInfo, error) {
+				return &convertTerminalAgyInfo{PID: 5555, Start: 77777, SID: sid, CWD: "/work/p1"}, nil
+			},
+			stopTerminal: func(_ context.Context, _ *term.Session, _ string, _ *convertTerminalAgyInfo) error {
+				return nil
+			},
+			rollbackStart: func(_ context.Context, _ *term.Session, _ string, _ string, _ *convertTerminalAgyInfo) error {
+				if rollbackShouldFail {
+					return errors.New("pane gone")
+				}
+				return nil
+			},
+			spawnACP: func(_ context.Context, ownerID, hid int64, dir, resumeSID, _, _, _, _ string, _ bool) (*spawnACPResult, error) {
+				if rollbackShouldFail {
+					return nil, errAgyACPAuthRequired
+				}
+				obs := h.srv.observer.UpsertACPSession(ownerID, hid, "p1-box", proto.AgyACPSessionSnap{
+					SID: resumeSID, WorkerInstanceID: "inst-acp-p1", CWD: dir, Phase: proto.AgyACPPhaseIdle, UpdatedAtMs: time.Now().UnixMilli(),
+				}, nil)
+				return &spawnACPResult{ObsSess: obs, SID: resumeSID, InstanceID: "inst-acp-p1", ResolvedDir: dir}, nil
+			},
+			closeACP: func(_ context.Context, _, _ int64, _, _ string) error {
+				if closeShouldBusy {
+					return &proto.RPCError{Code: proto.ErrBusy, Message: "agent_busy"}
+				}
+				return nil
+			},
+			verifyUnlocked: func(_ context.Context, _, _ int64, _ string) error { return nil },
+			launchTerminal: func(_ context.Context, _ *term.Session, _ string, _ proto.AgyACPSessionSnap) (string, error) {
+				if launchErr != nil {
+					return "", launchErr
+				}
+				return "w1:p2", nil
+			},
+		}
+
+		// P1-4: Rollback failure surfaces rollback_failed=true in extra!
+		rollbackShouldFail = true
+		rRB := admin.do("POST", "/api/sessions/"+termSessID+"/agents/convert-mode", map[string]any{
+			"pane": "w1:p1", "target_mode": "acp", "expected_sid": sid, "expected_instance": frontendInst,
+		})
+		if rRB.Status != http.StatusConflict || rRB.code() != "agy_auth_required" {
+			t.Fatalf("rollback fail status=%d body=%s", rRB.Status, string(rRB.Body))
+		}
+		if ex, _ := rRB.json()["extra"].(map[string]any); ex == nil || ex["rollback_failed"] != true {
+			t.Fatalf("expected rollback_failed=true in extra, got %s", string(rRB.Body))
+		}
+
+		// P1-1: Real frontend inst_<hex> succeeds Terminal->ACP!
+		rollbackShouldFail = false
+		rOK := admin.do("POST", "/api/sessions/"+termSessID+"/agents/convert-mode", map[string]any{
+			"pane": "w1:p1", "target_mode": "acp", "expected_sid": sid, "expected_instance": frontendInst,
+		})
+		if rOK.Status != http.StatusOK {
+			t.Fatalf("inst_<hex> Terminal->ACP failed: %d %s", rOK.Status, string(rOK.Body))
+		}
+		obsID := rOK.json()["session_id"].(string)
+
+		// P1-6: Worker returning ErrBusy on RequireIdle close turns into 409 agent_busy_confirm without deleting ACP!
+		closeShouldBusy = true
+		rBusyClose := admin.do("POST", "/api/sessions/"+obsID+"/agents/convert-mode", map[string]any{
+			"target_mode": "terminal", "expected_sid": sid, "expected_instance": "inst-acp-p1", "target_session_id": termSessID,
+		})
+		if rBusyClose.Status != http.StatusConflict || rBusyClose.code() != "agent_busy_confirm" {
+			t.Fatalf("RequireIdle busy close = %d %s, want 409 agent_busy_confirm", rBusyClose.Status, string(rBusyClose.Body))
+		}
+		if _, err := h.srv.observer.GetSession(uid, obsID); err != nil {
+			t.Fatal("ACP session must remain active when RequireIdle close returns ErrBusy")
+		}
+
+		// P1-5: SSH busy during herdr startAgent returns 503 ssh_busy with acp_closed_resume_sid (never 200 OK)!
+		closeShouldBusy = false
+		launchErr = errConvertSSHBusy
+		rSSHBusy := admin.do("POST", "/api/sessions/"+obsID+"/agents/convert-mode", map[string]any{
+			"target_mode": "terminal", "expected_sid": sid, "expected_instance": "inst-acp-p1", "target_session_id": termSessID,
+		})
+		if rSSHBusy.Status != http.StatusServiceUnavailable || rSSHBusy.code() != "ssh_busy" {
+			t.Fatalf("SSH busy launch = %d %s, want 503 ssh_busy", rSSHBusy.Status, string(rSSHBusy.Body))
+		}
+		if ex, _ := rSSHBusy.json()["extra"].(map[string]any); ex == nil || ex["acp_closed_resume_sid"] != sid {
+			t.Fatalf("expected acp_closed_resume_sid=%s in extra, got %s", sid, string(rSSHBusy.Body))
+		}
+	})
+}
+
+func TestAgyACPAvailableFalseSerializedExplicitly(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+
+	kr := admin.do("POST", "/api/credentials", map[string]any{"name": "k-json", "mode": "generate"})
+	mustStatus(t, kr, http.StatusCreated, "create key")
+	credID := int64(kr.json()["id"].(float64))
+
+	hr := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "no-acp-box", "address": "127.0.0.1", "port": 2222, "username": "alice",
+		"auth": "key", "credential_id": credID,
+	})
+	mustStatus(t, hr, http.StatusCreated, "create host")
+	hostID := int64(hr.json()["id"].(float64))
+
+	// GET /api/hosts must explicitly include `"agy_acp_available":false` (never omitted).
+	rList := admin.do("GET", "/api/hosts", nil)
+	mustStatus(t, rList, http.StatusOK, "list hosts")
+	if !strings.Contains(string(rList.Body), `"agy_acp_available":false`) {
+		t.Fatalf("GET /api/hosts missing explicit agy_acp_available:false; body=%s", string(rList.Body))
+	}
+
+	// GET /api/hosts/{id} must explicitly include `"agy_acp_available":false`.
+	rGet := admin.do("GET", fmt.Sprintf("/api/hosts/%d", hostID), nil)
+	mustStatus(t, rGet, http.StatusOK, "get host")
+	if !strings.Contains(string(rGet.Body), `"agy_acp_available":false`) {
+		t.Fatalf("GET /api/hosts/{id} missing explicit agy_acp_available:false; body=%s", string(rGet.Body))
+	}
+
+	// AgentLaunchInfo must explicitly include `"agy_acp_available":false`.
+	rawInfo, err := json.Marshal(AgentLaunchInfo{AgyACPAvailable: false, AgyACPReason: "corrald_not_running"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawInfo), `"agy_acp_available":false`) {
+		t.Fatalf("AgentLaunchInfo missing explicit agy_acp_available:false; body=%s", string(rawInfo))
+	}
 }

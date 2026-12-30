@@ -59,7 +59,7 @@ type AgentLaunchInfo struct {
 	Preflight          AgentPreflightResult         `json:"preflight"`
 	InferredFromConfig bool                         `json:"inferred_from_config"`
 	ClaudeEnvUnknown   bool                         `json:"claude_env_unknown,omitempty"`
-	AgyACPAvailable    bool                         `json:"agy_acp_available,omitempty"`
+	AgyACPAvailable    bool                         `json:"agy_acp_available"`
 	AgyACPReason       string                       `json:"agy_acp_reason,omitempty"`
 }
 

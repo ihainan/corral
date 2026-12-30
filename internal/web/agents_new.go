@@ -252,35 +252,37 @@ type newAgents struct {
 // key under way), 429 busy (another under way); 400 bad_folder; 422
 // start_failed (herdr's own words; "closed": the workspace made for it was
 // closed again).
+type newAgentBody struct {
+	Dir    string `json:"dir"`
+	Kind   string `json:"kind"`
+	Label  string `json:"label"`
+	Resume string `json:"resume"`
+	Fork   bool   `json:"fork"` // (resume a copy: Claude Code's or Codex's; the folder, the session's own)
+	At     string `json:"at"`   // (fork: of it up to before this message the person typed; Claude Code's)
+	// (fork, Codex's: rewound in its own terminal to before the person's
+	// message back-th from the last, its words at_text — codexRewind.)
+	Back             int    `json:"back"`
+	AtText           string `json:"at_text"`
+	AtImages         *int   `json:"at_images"`
+	Clear            bool   `json:"clear"`           // (its input emptied after: the message taken to the page's own)
+	Worktree         bool   `json:"worktree"`        // (not with resume: a session taken up stays where it was)
+	WorktreeBranch   string `json:"worktree_branch"` // (optional branch name when creating a Herdr Git worktree)
+	ParentPane       string `json:"parent_pane"`     // (optional herdr parent pane to record corral_spawn lineage)
+	Placement        string `json:"placement"`       // ("workspace" (default) or "split" inside parent_pane's workspace)
+	Prompt           string `json:"prompt"`          // (initial prompt for new Devin sessions, delivered via gated pane paste after startup)
+	Model            string `json:"model"`           // (optional startup --model value for new sessions)
+	Effort           string `json:"effort"`          // (optional startup reasoning/thinking effort for claude/codex/agy)
+	Mode             string `json:"mode"`            // (optional startup --mode for agy: accept-edits|auto|plan)
+	Sandbox          bool   `json:"sandbox"`         // (optional startup --sandbox for agy)
+	AgyTransport     string `json:"agy_transport"`   // (optional "terminal" | "acp" for agy)
+	Key              string `json:"key"`
+	IntentID         string `json:"intent_id"`
+	ConfirmDuplicate bool   `json:"confirm_duplicate"` // (user confirmed starting another agent despite a recent uncertain launch)
+	InSession        bool   `json:"in_session"`        // (tmux: start the agent in a new window of this tmux session instead of creating another tmux session)
+}
+
 func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
-	var b struct {
-		Dir    string `json:"dir"`
-		Kind   string `json:"kind"`
-		Label  string `json:"label"`
-		Resume string `json:"resume"`
-		Fork   bool   `json:"fork"` // (resume a copy: Claude Code's or Codex's; the folder, the session's own)
-		At     string `json:"at"`   // (fork: of it up to before this message the person typed; Claude Code's)
-		// (fork, Codex's: rewound in its own terminal to before the person's
-		// message back-th from the last, its words at_text — codexRewind.)
-		Back             int    `json:"back"`
-		AtText           string `json:"at_text"`
-		AtImages         *int   `json:"at_images"`
-		Clear            bool   `json:"clear"`           // (its input emptied after: the message taken to the page's own)
-		Worktree         bool   `json:"worktree"`        // (not with resume: a session taken up stays where it was)
-		WorktreeBranch   string `json:"worktree_branch"` // (optional branch name when creating a Herdr Git worktree)
-		ParentPane       string `json:"parent_pane"`     // (optional herdr parent pane to record corral_spawn lineage)
-		Placement        string `json:"placement"`       // ("workspace" (default) or "split" inside parent_pane's workspace)
-		Prompt           string `json:"prompt"`          // (initial prompt for new Devin sessions, delivered via gated pane paste after startup)
-		Model            string `json:"model"`           // (optional startup --model value for new sessions)
-		Effort           string `json:"effort"`          // (optional startup reasoning/thinking effort for claude/codex/agy)
-		Mode             string `json:"mode"`            // (optional startup --mode for agy: accept-edits|auto|plan)
-		Sandbox          bool   `json:"sandbox"`         // (optional startup --sandbox for agy)
-		AgyTransport     string `json:"agy_transport"`   // (optional "terminal" | "acp" for agy)
-		Key              string `json:"key"`
-		IntentID         string `json:"intent_id"`
-		ConfirmDuplicate bool   `json:"confirm_duplicate"` // (user confirmed starting another agent despite a recent uncertain launch)
-		InSession        bool   `json:"in_session"`        // (tmux: start the agent in a new window of this tmux session instead of creating another tmux session)
-	}
+	var b newAgentBody
 	err := readJSON(r, &b)
 	if err == nil && b.Kind == "pi" {
 		writeError(w, http.StatusConflict, "read_only_agent", "pi is read-only here; start or resume it in the terminal")
@@ -368,27 +370,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_request", "split and fork are not supported in ACP mode")
 			return
 		}
-		cleanLabel := strings.TrimSpace(b.Label)
-		if utf8.RuneCountInString(cleanLabel) > maxAgentLabel {
-			cleanLabel = string([]rune(cleanLabel)[:maxAgentLabel])
-		}
-		sctx, scancel := context.WithTimeout(r.Context(), 45*time.Second)
-		defer scancel()
-		res, serr := s.spawnAgyACPWorkerRemote(sctx, u.ID, ts.HostID, dir, b.Resume, cleanLabel, model, effort, uiModeToACP(mode), b.Sandbox, b.Worktree, b.WorktreeBranch, ts.Client())
-		if serr != nil {
-			writeSpawnACPError(w, serr)
-			return
-		}
-		actx, acancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-		defer acancel()
-		s.audit(r.WithContext(actx), "agents.new", ts.HostName, map[string]any{"session": res.ObsSess.ID, "kind": "agy", "transport": "acp", "resume": b.Resume != "", "worktree": b.Worktree, "outcome": "started"})
-		writeJSON(w, http.StatusOK, map[string]any{
-			"session_id": res.ObsSess.ID,
-			"pane":       persistACP,
-			"workspace":  persistACP,
-			"acp_sid":    res.SID,
-			"transport":  persistACP,
-		})
+		s.launchAgyACPAgentHTTP(w, r, u, ts.HostID, ts.HostName, ts, dir, model, effort, uiModeToACP(mode), &b)
 		return
 	}
 	// (A tmux session's: the agent in a tmux session of its own — or in a new

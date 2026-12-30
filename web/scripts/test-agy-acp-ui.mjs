@@ -152,6 +152,12 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
     fullText: 'dev-box · Refactor · ACP',
   })
 
+  // Case-insensitive trailing mux suffix stripping
+  assert.deepEqual(sessionName.stripTrailingMuxSuffix('dev-box · ACP', 'acp'), { stripped: 'dev-box', matched: true })
+  assert.deepEqual(sessionName.stripTrailingMuxSuffix('dev-box · acp', 'acp'), { stripped: 'dev-box', matched: true })
+  assert.deepEqual(sessionName.stripTrailingMuxSuffix('dev-box · main · herdr', 'herdr'), { stripped: 'dev-box · main', matched: true })
+  assert.deepEqual(sessionName.stripTrailingMuxSuffix('dev-box · Refactor', 'acp'), { stripped: 'dev-box · Refactor', matched: false })
+
   // Distinct ACP sessions on the same host never collide in groupKey or agentKey
   assert.equal(sessionName.sessionGroupKey(acpSessA), '3|acp|obs_3_1111222233334444')
   assert.equal(sessionName.sessionGroupKey(acpSessB), '3|acp|obs_3_5555666677778888')
@@ -202,6 +208,28 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
   assert.deepEqual(
     newAgentPolicy.resolveAgyAcpAvailability({ launchInfo: null, host: null }),
     { available: true, reason: '' },
+  )
+  // Reason-only unavailability (agy_acp_available omitted/undefined) must still report unavailable
+  assert.deepEqual(
+    newAgentPolicy.resolveAgyAcpAvailability({
+      launchInfo: { agy_acp_reason: 'corrald_outdated' },
+      host: null,
+    }),
+    { available: false, reason: 'corrald_outdated' },
+  )
+  assert.deepEqual(
+    newAgentPolicy.resolveAgyAcpAvailability({
+      launchInfo: { preflight: { dir_ok: true, backend_ok: true, agy_acp_reason: 'agy_not_installed' } },
+      host: null,
+    }),
+    { available: false, reason: 'agy_not_installed' },
+  )
+  assert.deepEqual(
+    newAgentPolicy.resolveAgyAcpAvailability({
+      launchInfo: null,
+      host: { agy_acp_reason: 'corrald_needs_consent' },
+    }),
+    { available: false, reason: 'corrald_needs_consent' },
   )
 
   for (const reason of ['corrald_not_running', 'corrald_outdated', 'corrald_needs_consent', 'agy_not_installed', 'agy_acp_unsupported', '']) {
@@ -355,15 +383,43 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
   const cardSrc = readSrc('terminal/agyAcpPermCard.tsx')
   assert.doesNotMatch(cardSrc, /permission\/release/, 'ACP perm card must never call permission/release')
   assert.doesNotMatch(cardSrc, /moveToTerminal/, 'ACP perm card must never render Move to terminal')
+  assert.match(cardSrc, /f\.fieldKind !== 'boolean'/, 'Boolean checkbox fields must not duplicate title header')
+  assert.match(cardSrc, /acp-form-field-err/, 'Form card must render inline validation error hint')
+  assert.match(cardSrc, /acp-form-field-hint/, 'Form card must render inline required field hint')
 }
 
 // ============================================================================
 // 5. Bidirectional Conversion Eligibility & Atomic Tab Migration
 // ============================================================================
 {
-  // ACP -> terminal is always enabled when live
+  // ACP -> terminal requires a committed non-zero UUID sessionId
+  const acpNoSid = agyConvertLogic.evaluateAgyModeConversion({ persistence: 'acp', agent: 'agy', sessionId: '' })
+  assert.equal(acpNoSid.visible, true)
+  assert.equal(acpNoSid.enabled, false)
+  assert.equal(acpNoSid.targetMode, 'terminal')
+  assert.equal(acpNoSid.reasonKey, 'convo.acp.convertNeedsFirstTurn')
+
+  const acpZeroSid = agyConvertLogic.evaluateAgyModeConversion({
+    persistence: 'acp',
+    agent: 'agy',
+    sessionId: '00000000-0000-0000-0000-000000000000',
+  })
+  assert.equal(acpZeroSid.enabled, false)
+  assert.equal(acpZeroSid.targetMode, 'terminal')
+
+  const acpBadSid = agyConvertLogic.evaluateAgyModeConversion({
+    persistence: 'acp',
+    agent: 'agy',
+    sessionId: 'not-a-uuid',
+  })
+  assert.equal(acpBadSid.enabled, false)
+
   assert.deepEqual(
-    agyConvertLogic.evaluateAgyModeConversion({ persistence: 'acp', agent: 'agy' }),
+    agyConvertLogic.evaluateAgyModeConversion({
+      persistence: 'acp',
+      agent: 'agy',
+      sessionId: '11111111-2222-3333-4444-555566667777',
+    }),
     { visible: true, enabled: true, targetMode: 'terminal' },
   )
   // Terminal agy without Turn 1 committed UUID is disabled with tooltip
@@ -376,6 +432,17 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
   assert.equal(preTurn1.visible, true)
   assert.equal(preTurn1.enabled, false)
   assert.equal(preTurn1.reasonKey, 'convo.acp.convertNeedsFirstTurn')
+
+  // Terminal agy with reason-only host unavailability is disabled
+  const hostReasonOnly = agyConvertLogic.evaluateAgyModeConversion({
+    persistence: 'herdr',
+    agent: 'agy',
+    sessionId: '11111111-2222-3333-4444-555566667777',
+    hostAcpReason: 'corrald_outdated',
+  })
+  assert.equal(hostReasonOnly.visible, true)
+  assert.equal(hostReasonOnly.enabled, false)
+  assert.equal(hostReasonOnly.reasonKey, 'newAgent.agyAcpReason.corraldOutdated')
 
   // Terminal agy with committed UUID -> ACP enabled
   assert.deepEqual(
@@ -438,22 +505,96 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
 }
 
 // ============================================================================
-// 6. Required corrald Scope & ACP i18n Keys in both zh & en
+// 6. Desktop UI/UX Redesign, Dual-Theme & Regression Guardrails
+// ============================================================================
+{
+  const newAgentSrc = readSrc('terminal/newAgent.tsx')
+  const convoSrc = readSrc('terminal/Conversation.tsx')
+  const agentsChatSrc = readSrc('pages/AgentsChat.tsx')
+  const convertDlgSrc = readSrc('terminal/AgyAcpConvertDialog.tsx')
+  const termCss = readSrc('styles/terminal.css')
+  const i18nSrc = readSrc('i18n.ts')
+
+  // Zero-jump draft composer: no segmented agyTransportControl between brands & composer
+  assert.doesNotMatch(
+    newAgentSrc,
+    /new-agent-draft-brands[\s\S]{0,120}agyTransportControl/,
+    'NewAgentDraftPane must not render full-width agyTransportControl above composer',
+  )
+  assert.match(newAgentSrc, /id="new-agent-agy-transport-trigger"/, 'Must render toolbar run-mode trigger pill')
+  assert.match(newAgentSrc, /new-agent-acp-pop/, 'Must render portaled run-mode popover')
+  assert.match(newAgentSrc, /newAgent\.agySwitchToTerminal/, 'Unavailable ACP must show explicit switch action instead of silent fallback')
+  assert.match(newAgentSrc, /newAgent\.targetHost/, 'ACP mode must switch top-left label to Host')
+  assert.match(newAgentSrc, /newAgent\.draftModelDefault/, 'Draft toolbar must disambiguate default model label')
+  assert.match(newAgentSrc, /newAgent\.draftEffortDefault/, 'Draft toolbar must disambiguate default effort label')
+  assert.match(newAgentSrc, /newAgent\.draftAgyModeDefault/, 'Draft toolbar must disambiguate default agy mode label')
+
+  // Conversation.tsx buildq regex invariants & ACP polish
+  assert.match(convoSrc, /else if \(list\.length === 0 && !convo\.older && pending\.length === 0\)/)
+  assert.match(convoSrc, /const switchToTerminal = canTermView && !splitShown \? \(\) => showTermView\(true\) : onShowTerminal/)
+  assert.doesNotMatch(convoSrc, /convo-bar-acp-term/, 'ACP top bar must not render duplicate long terminal button')
+  assert.match(convoSrc, /convo\.acp\.generating/, 'AcpLivePreview must render generating row when streaming starts empty')
+  assert.doesNotMatch(convoSrc, /className="convo-acp-live"[^>]*aria-live="polite"/, 'Streaming markdown container must not use continuous aria-live=polite')
+  assert.match(convoSrc, /convo\.acp\.authManualHint/, 'Auth card must show ssh/agy login guidance when conversion is disabled')
+
+  // AgentsChat.tsx draft plumbing, deduplicated ACP menu, partial-failure handling
+  assert.match(agentsChatSrc, /agyTransport:\s*ask\?\.agyTransport/, 'openDraftTab must propagate ask.agyTransport')
+  assert.match(agentsChatSrc, /acp_closed_resume_sid/, 'convertAgyMode must handle partial-failure acp_closed_resume_sid')
+  assert.match(agentsChatSrc, /rollback_failed/, 'convertAgyMode must handle rollback_failed')
+
+  // AgyAcpConvertDialog displays turnActive
+  assert.match(convertDlgSrc, /details\.turnActive/, 'AgyAcpConvertDialog must display active turn status')
+  assert.match(convertDlgSrc, /convo\.acp\.busyTurnActive/)
+
+  // Dual-theme CSS bugfixes & truncation fixes
+  assert.doesNotMatch(termCss, /var\(--danger-text\)/, 'terminal.css must not use undefined --danger-text')
+  assert.match(termCss, /\.acp-convert-warn\s*\{[^}]*var\(--warn\)[^}]*var\(--surface\)/, '.acp-convert-warn must use global --warn and --surface tokens')
+  assert.doesNotMatch(termCss, /\.new-agent-send-hint\s*\{[^}]*opacity:\s*0\.78/, '.new-agent-send-hint must not dim with opacity 0.78')
+  assert.match(termCss, /\.new-agent-dir-field\s*\{[^}]*flex:\s*1 1 0%/)
+  assert.match(termCss, /\.new-agent-dir-wt-trigger\s*\{[^}]*flex:\s*0 0 auto/)
+
+  // Overclaiming copy scrubbed
+  assert.doesNotMatch(i18nSrc, /完整无截断/, 'i18n.ts must not overclaim 完整无截断')
+  assert.doesNotMatch(i18nSrc, /随时无损|无损转换/, 'i18n.ts must not overclaim lossless/随时无损 conversion')
+}
+
+// ============================================================================
+// 7. Required corrald Scope & ACP i18n Keys in both zh & en
 // ============================================================================
 {
   const requiredKeys = [
     'corrald.scope.reads:agy-acp',
     'corrald.scope.egress:agy-acp',
+    'newAgent.targetHost',
+    'newAgent.draftModelDefault',
+    'newAgent.draftEffortDefault',
+    'newAgent.draftAgyModeDefault',
+    'newAgent.agyRunModeHeading',
+    'newAgent.agyRunModePill.terminal',
+    'newAgent.agyRunModePill.acp',
+    'newAgent.agyRunModeDefaultTag',
+    'newAgent.agyRunModeDesc.terminal',
+    'newAgent.agyRunModeDesc.acp',
+    'newAgent.agySandboxSub',
+    'newAgent.agyRunModeFoot',
+    'newAgent.agyAcpNoSandboxHint',
+    'newAgent.agySwitchToTerminal',
     'newAgent.agyTransport',
     'newAgent.agyTransport.terminal',
     'newAgent.agyTransport.acp',
     'newAgent.agyAcpSandbox',
     'convo.convertToTerminalAndOpen',
+    'convo.acp.headerPillConvertTip',
     'convo.acp.convertToTerminal',
     'convo.acp.convertToAcp',
     'convo.acp.convertNeedsFirstTurn',
+    'convo.acp.convertPartialResume',
+    'convo.acp.convertRollbackFailed',
     'convo.acp.busyConvertWarning',
+    'convo.acp.busyTurnActive',
+    'convo.acp.generating',
     'convo.acp.authRequiredTitle',
+    'convo.acp.authManualHint',
     'convo.acp.convertForLogin',
     'convo.acp.retryAuth',
     'permHook.agyAcp.allowOnce',
@@ -461,6 +602,8 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
     'permHook.agyAcp.rejectOnce',
     'permHook.agyAcp.submitForm',
     'permHook.agyAcp.decline',
+    'permHook.agyAcp.requiredHint',
+    'permHook.agyAcp.numRange',
   ]
   for (const lang of ['zh-CN', 'en']) {
     i18nMod.setLang(lang)

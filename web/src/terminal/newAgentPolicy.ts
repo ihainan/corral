@@ -1820,11 +1820,23 @@ export function resolveAgyAcpAvailability(opts: {
   if (typeof li?.agy_acp_available === 'boolean') {
     return { available: li.agy_acp_available, reason: li.agy_acp_reason ?? '' }
   }
+  const liReason = (li?.agy_acp_reason ?? '').trim()
+  if (liReason) {
+    return { available: false, reason: liReason }
+  }
   if (typeof li?.preflight?.agy_acp_available === 'boolean') {
     return { available: li.preflight.agy_acp_available, reason: li.preflight.agy_acp_reason ?? '' }
   }
+  const preReason = (li?.preflight?.agy_acp_reason ?? '').trim()
+  if (preReason) {
+    return { available: false, reason: preReason }
+  }
   if (typeof opts.host?.agy_acp_available === 'boolean') {
     return { available: opts.host.agy_acp_available, reason: opts.host.agy_acp_reason ?? '' }
+  }
+  const hostReason = (opts.host?.agy_acp_reason ?? '').trim()
+  if (hostReason) {
+    return { available: false, reason: hostReason }
   }
   return { available: true, reason: '' }
 }

@@ -726,7 +726,7 @@ const tabOf = (r: AgentRow) => ((r.a.tabs ?? 0) > 1 ? (r.a.tab_label ?? '') : ''
 const hostCount = (entries: Entry[]) => new Set(entries.map((e) => e.s.host_name)).size
 const sessionGroupOf = (e: Entry, all: SessionInfo[]) => {
   const base = sessionMuxKind(e.s) ? sessionOptionLabel(e.s) : `${e.s.host_name} · ${sessionWhich(e.s, all)}`
-  if (!isObservedSession(e.s)) return base
+  if (e.s.persistence === 'acp' || !isObservedSession(e.s)) return base
   const src = observedSourceLabel(e.s)
   return src ? `${e.s.host_name} · ${src} · ${t('observer.lightweightBadge')}` : `${base} · ${t('observer.lightweightBadge')}`
 }
@@ -1445,6 +1445,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       dir: ask?.dir,
       kind: ask?.kind,
       first: ask?.initialDraft,
+      agyTransport: ask?.agyTransport,
     })
     draftMapRef.current.set(key, { snap: freshSnap, ask, originSessionId, originDir })
     hadTabs.current = true
@@ -2562,7 +2563,19 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           return
         }
       }
-      const msg = errorText(e)
+      const partialResumeSid =
+        e instanceof ApiError && typeof e.extra.acp_closed_resume_sid === 'string'
+          ? e.extra.acp_closed_resume_sid.trim()
+          : ''
+      const rollbackFailed = e instanceof ApiError && Boolean(e.extra.rollback_failed)
+      const msg = partialResumeSid
+        ? t('convo.acp.convertPartialResume', { sid: partialResumeSid })
+        : rollbackFailed
+          ? t('convo.acp.convertRollbackFailed', { why: errorText(e) })
+          : errorText(e)
+      if (partialResumeSid || rollbackFailed) {
+        readSessionsNow()
+      }
       if (opts.confirmBusyToken) {
         setAcpConvertPrompt((prev) => (prev ? { ...prev, error: msg } : prev))
       } else {
@@ -3917,11 +3930,18 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           : null,
         !e.s.standalone_exited
           ? e.s.persistence === 'acp'
-            ? {
-                label: t('convo.convertToTerminalAndOpen'),
-                icon: <SquareTerminal size={16} />,
-                onSelect: () => void convertAgyMode(e, { targetMode: 'terminal', openTerminalAfter: true }),
-              }
+            ? (() => {
+                const conv = resolveAgyConvertFor(e)
+                if (!conv.visible || !conv.targetMode) return null
+                return {
+                  label: t('convo.acp.convertToTerminal'),
+                  icon: <ArrowLeftRight size={16} />,
+                  disabled: !conv.enabled || convertingKeysRef.current.has(e.key),
+                  title: conv.reasonKey ? t(conv.reasonKey as I18nKey) : undefined,
+                  hint: !conv.enabled && conv.reasonKey ? t(conv.reasonKey as I18nKey) : undefined,
+                  onSelect: () => void convertAgyMode(e, { targetMode: 'terminal' }),
+                }
+              })()
             : {
                 label: t('convo.showTerminal'),
                 icon: <SquareTerminal size={16} />,
@@ -4045,14 +4065,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           : null,
       ],
       [
-        !isStandaloneExited
-          ? e.s.persistence === 'acp'
-            ? {
-                label: t('convo.convertToTerminalAndOpen'),
-                icon: <SquareTerminal size={16} />,
-                onSelect: () => void convertAgyMode(e, { targetMode: 'terminal', openTerminalAfter: true }),
-              }
-            : { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', isTmux: e.s.persistence === 'tmux', returnTo: chatAddress(e, exitedAgentsOn) })) }
+        !isStandaloneExited && e.s.persistence !== 'acp'
+          ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', isTmux: e.s.persistence === 'tmux', returnTo: chatAddress(e, exitedAgentsOn) })) }
           : null,
         (() => {
           const conv = resolveAgyConvertFor(e)
@@ -11255,11 +11269,26 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
           ? { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, onSelect: () => openInNewAgentWindow(chatAddress(e, exitedAgentsOn)) }
           : null,
         !e.s.standalone_exited
-          ? {
-              label: t(e.s.persistence === 'acp' ? 'convo.convertToTerminalAndOpen' : 'convo.showTerminal'),
-              icon: <SquareTerminal size={16} />,
-              onSelect: terminalOf(e),
-            }
+          ? e.s.persistence === 'acp'
+            ? (() => {
+                const provConv = resolveAgyConvertFor
+                  ? resolveAgyConvertFor(e, e.key === cur.key ? { boundAgent: convo.bind?.agent, boundSession: convo.bind?.session, bindTransport: convo.bind?.transport } : undefined)
+                  : { visible: false, enabled: false }
+                if (!provConv.visible || !provConv.targetMode) return null
+                return {
+                  label: t('convo.acp.convertToTerminal'),
+                  icon: <ArrowLeftRight size={16} />,
+                  disabled: !provConv.enabled || !!convertingKeys?.has(e.key),
+                  title: provConv.reasonKey ? t(provConv.reasonKey as I18nKey) : undefined,
+                  hint: !provConv.enabled && provConv.reasonKey ? t(provConv.reasonKey as I18nKey) : undefined,
+                  onSelect: () => void onConvertAgyMode?.(e, { targetMode: 'terminal' }),
+                }
+              })()
+            : {
+                label: t('convo.showTerminal'),
+                icon: <SquareTerminal size={16} />,
+                onSelect: terminalOf(e),
+              }
           : null,
         splitRowItem(e),
       ]
@@ -11282,9 +11311,9 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       ],
       [
         splitRowItem(e),
-        !e.s.standalone_exited
+        !e.s.standalone_exited && e.s.persistence !== 'acp'
           ? {
-              label: t(e.s.persistence === 'acp' ? 'convo.convertToTerminalAndOpen' : 'convo.showTerminal'),
+              label: t('convo.showTerminal'),
               icon: <SquareTerminal size={16} />,
               onSelect: terminalOf(e),
             }
@@ -11375,9 +11404,9 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
         ]
       : []),
     reviveItem(cur),
-    !isStandaloneExited
+    !isStandaloneExited && !isCurAcp
       ? {
-          label: t(isCurAcp ? 'convo.convertToTerminalAndOpen' : 'convo.showTerminal'),
+          label: t('convo.showTerminal'),
           icon: <SquareTerminal size={16} />,
           group: t('menu.group.agent'),
           separator: !!isInSplit && (!!onSplitSwap || !!onSplitExpand),
@@ -11388,6 +11417,8 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       ? {
           label: t(curAgyConvert.targetMode === 'terminal' ? 'convo.acp.convertToTerminal' : 'convo.acp.convertToAcp'),
           icon: <ArrowLeftRight size={16} />,
+          group: isCurAcp ? t('menu.group.agent') : undefined,
+          separator: isCurAcp ? !!isInSplit && (!!onSplitSwap || !!onSplitExpand) : undefined,
           disabled: !curAgyConvert.enabled || !!convertingKeys?.has(cur.key),
           title: curAgyConvert.reasonKey ? t(curAgyConvert.reasonKey as I18nKey) : undefined,
           hint: !curAgyConvert.enabled && curAgyConvert.reasonKey ? t(curAgyConvert.reasonKey as I18nKey) : undefined,
@@ -12285,6 +12316,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
         curAgyConvert.visible
           ? {
               isAcp: isCurAcp,
+              hostName: cur.s.host_name,
               sandbox: convo.acpSandbox ?? convo.bind?.sandbox,
               converting: !!convertingKeys?.has(cur.key),
               canConvert: curAgyConvert.enabled,

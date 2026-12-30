@@ -889,10 +889,19 @@ func (o *hostObserver) consumeExplicitWake() bool {
 }
 
 func (o *hostObserver) closeOwnedClient() {
+	o.mgr.mu.Lock()
 	o.mu.Lock()
 	c := o.ownClient
 	o.ownClient = nil
 	o.mu.Unlock()
+	if c != nil {
+		for _, ent := range o.mgr.acpByHost[o.key] {
+			if ent != nil && ent.sess != nil && ent.sess.Client() == c {
+				ent.sess.SetClient(nil)
+			}
+		}
+	}
+	o.mgr.mu.Unlock()
 	if c != nil {
 		_ = c.Close()
 	}
@@ -1045,6 +1054,11 @@ func (o *hostObserver) acquireClient(ctx context.Context, h *store.Host) (*ssh.C
 		sess.SetClient(client)
 	}
 	o.mu.Unlock()
+	for _, ent := range o.mgr.acpByHost[o.key] {
+		if ent != nil && ent.sess != nil {
+			ent.sess.SetClient(client)
+		}
+	}
 	o.mgr.mu.Unlock()
 	if oldOwned != nil && oldOwned != client {
 		_ = oldOwned.Close()

@@ -88,7 +88,8 @@ const patchedNewAgent = readSrc('../src/terminal/newAgent.tsx')
     /^import \{[^}]+\} from 'react'\r?\n/m,
     'const useEffect = (...a) => globalThis.__r6.react.useEffect(...a), useMemo = (...a) => globalThis.__r6.react.useMemo(...a), useRef = (...a) => globalThis.__r6.react.useRef(...a), useState = (...a) => globalThis.__r6.react.useState(...a);\n',
   )
-  .replace(/^import \{[^}]+\} from 'lucide-react'\r?\n/m, 'const Bot=()=>null, Check=()=>null, ChevronDown=()=>null, Copy=()=>null, Download=()=>null, Folder=()=>null, GitBranch=()=>null, GitFork=()=>null, History=()=>null, Plus=()=>null, RefreshCw=()=>null, RotateCw=()=>null, Search=()=>null, X=()=>null;\n')
+  .replace(/^import \{ createPortal \} from 'react-dom'\r?\n/m, 'const createPortal = (node) => node;\n')
+  .replace(/^import \{[^}]+\} from 'lucide-react'\r?\n/m, 'const Bot=()=>null, Check=()=>null, ChevronDown=()=>null, Copy=()=>null, Download=()=>null, Folder=()=>null, Gauge=()=>null, GitBranch=()=>null, GitFork=()=>null, History=()=>null, Plus=()=>null, RefreshCw=()=>null, RotateCw=()=>null, Search=()=>null, Shield=()=>null, X=()=>null;\n')
   .replace(
     /^import \{[^}]+\} from '\.\.\/api'\r?\n/m,
     'const api = (...a) => globalThis.__r6.api(...a), ApiError = globalThis.__r6ApiError, authGen = () => globalThis.__r6.authGeneration, errorText = (e) => e?.message || String(e);\n',
@@ -108,7 +109,7 @@ const patchedNewAgent = readSrc('../src/terminal/newAgent.tsx')
   .replace(/^import \{ AgentGlyph, ModelGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null, ModelGlyph = () => null;\n')
   .replace(/^import \{ SafeMarkdown \} from '\.\/markdown'\r?\n/m, 'const SafeMarkdown = (p) => React.createElement("div", null, p.text);\n')
   .replace(/^import \{ paneName \} from '\.\/agents'\r?\n/m, 'const paneName = () => "";\n')
-  .replace(/^import \{[^}]+\} from '\.\/muxIcons'\r?\n/m, 'const MuxBadge = () => null, SessionOptionRow = () => null;\n')
+  .replace(/^import \{[^}]+\} from '\.\/muxIcons'\r?\n/m, 'const MuxBadge = () => null, MuxIcon = () => null, SessionOptionRow = () => null;\n')
   .replace(/^import \{ sessionOptionLabel(?:,\s*sessionOptionParts)? \} from '\.\/sessionName'\r?\n/m, 'const sessionOptionParts = (s) => { const mux = s.persistence === "tmux" || s.persistence === "herdr" ? s.persistence : undefined; const host = s.host_name || ""; const name = s.display_name || s.mux_session || ""; return { mux, host, name, fullText: [host, name, mux].filter(Boolean).join(" · ") }; }; const sessionOptionLabel = (s) => sessionOptionParts(s).fullText;\n')
   .replace(/^import \{[^}]+\} from '\.\/openPickerLogic'\r?\n/m, 'const { hostMuxAvailability, resolveHostNewMuxOptions } = globalThis.__r6OpenPickerLogic;\n')
   .replace(/^import \{[^}]+\} from '\.\/sessionRenamePolicy'\r?\n/m, 'const isDuplicateMuxName = () => false, newSessionNameErrorKey = () => "", tmuxNormalizedPreview = () => null;\n')

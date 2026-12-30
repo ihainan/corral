@@ -278,24 +278,50 @@ export function AgyAcpPermissionCard({
             const val = formValues[f.key]
             const isMissing = validation.missingKeys.includes(f.key)
             const isInvalid = validation.invalidKeys.includes(f.key)
+            let fieldHint = ''
+            if (isInvalid) {
+              if (f.fieldKind === 'number' || f.fieldKind === 'integer') {
+                if (f.minimum !== undefined && f.maximum !== undefined) {
+                  fieldHint = t('permHook.agyAcp.numRange', { min: f.minimum, max: f.maximum })
+                } else if (f.minimum !== undefined) {
+                  fieldHint = t('permHook.agyAcp.numMin', { min: f.minimum })
+                } else if (f.maximum !== undefined) {
+                  fieldHint = t('permHook.agyAcp.numMax', { max: f.maximum })
+                } else {
+                  fieldHint = t(f.fieldKind === 'integer' ? 'permHook.agyAcp.invalidInteger' : 'permHook.agyAcp.invalidNumber')
+                }
+              } else if (f.fieldKind === 'multi_select') {
+                if (f.minItems !== undefined && f.maxItems !== undefined) {
+                  fieldHint = t('permHook.agyAcp.selectRange', { min: f.minItems, max: f.maxItems })
+                } else if (f.minItems !== undefined) {
+                  fieldHint = t('permHook.agyAcp.selectMin', { min: f.minItems })
+                } else if (f.maxItems !== undefined) {
+                  fieldHint = t('permHook.agyAcp.selectMax', { max: f.maxItems })
+                }
+              }
+            } else if (isMissing) {
+              fieldHint = t('permHook.agyAcp.requiredHint')
+            }
             return (
               <div key={f.key} className={'acp-form-field' + (isInvalid ? ' is-invalid' : '')}>
-                <div className="acp-form-field-head">
-                  <span className="acp-form-field-label">
-                    {f.title}
-                    {f.required && <span className="acp-form-req" aria-hidden="true"> *</span>}
-                  </span>
-                  {f.fieldKind === 'multi_select' && (f.minItems !== undefined || f.maxItems !== undefined) && (
-                    <span className="acp-form-field-range">
-                      {f.minItems !== undefined && f.maxItems !== undefined
-                        ? t('permHook.agyAcp.selectRange', { min: f.minItems, max: f.maxItems })
-                        : f.minItems !== undefined
-                          ? t('permHook.agyAcp.selectMin', { min: f.minItems })
-                          : t('permHook.agyAcp.selectMax', { max: f.maxItems ?? 0 })}
+                {f.fieldKind !== 'boolean' && (
+                  <div className="acp-form-field-head">
+                    <span className="acp-form-field-label">
+                      {f.title}
+                      {f.required && <span className="acp-form-req" aria-hidden="true"> *</span>}
                     </span>
-                  )}
-                </div>
-                {f.description && <p className="convo-ask-desc">{f.description}</p>}
+                    {f.fieldKind === 'multi_select' && (f.minItems !== undefined || f.maxItems !== undefined) && (
+                      <span className="acp-form-field-range">
+                        {f.minItems !== undefined && f.maxItems !== undefined
+                          ? t('permHook.agyAcp.selectRange', { min: f.minItems, max: f.maxItems })
+                          : f.minItems !== undefined
+                            ? t('permHook.agyAcp.selectMin', { min: f.minItems })
+                            : t('permHook.agyAcp.selectMax', { max: f.maxItems ?? 0 })}
+                      </span>
+                    )}
+                  </div>
+                )}
+                {f.fieldKind !== 'boolean' && f.description && <p className="convo-ask-desc">{f.description}</p>}
 
                 {f.fieldKind === 'single_select' && f.choices && (
                   <div className="convo-ask-opts" role="radiogroup" aria-label={f.title}>
@@ -353,15 +379,21 @@ export function AgyAcpPermissionCard({
                 )}
 
                 {f.fieldKind === 'boolean' && (
-                  <label className="check acp-form-check">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(val)}
-                      disabled={anySubmitting}
-                      onChange={(e) => setField(f.key, e.target.checked)}
-                    />
-                    <span>{f.title}</span>
-                  </label>
+                  <>
+                    <label className="check acp-form-check">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(val)}
+                        disabled={anySubmitting}
+                        onChange={(e) => setField(f.key, e.target.checked)}
+                      />
+                      <span>
+                        {f.title}
+                        {f.required && <span className="acp-form-req" aria-hidden="true"> *</span>}
+                      </span>
+                    </label>
+                    {f.description && <p className="convo-ask-desc">{f.description}</p>}
+                  </>
                 )}
 
                 {(f.fieldKind === 'number' || f.fieldKind === 'integer') && (
@@ -387,6 +419,12 @@ export function AgyAcpPermissionCard({
                     aria-invalid={(isMissing && error !== '') || undefined}
                     onChange={(e) => setField(f.key, e.target.value)}
                   />
+                )}
+
+                {fieldHint && (
+                  <p className={isInvalid ? 'acp-form-field-err' : 'acp-form-field-hint'} role={isInvalid ? 'alert' : undefined}>
+                    {fieldHint}
+                  </p>
                 )}
               </div>
             )

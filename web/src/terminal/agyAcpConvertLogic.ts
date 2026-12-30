@@ -19,9 +19,12 @@ export function isAcpSessionLike(
   return s?.persistence === 'acp' || bind?.transport === 'acp'
 }
 
+const COMMITTED_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 export function isCommittedSessionId(sid?: string | null): boolean {
   const clean = (sid ?? '').trim()
-  return Boolean(clean && clean !== ZERO_SESSION_ID && clean !== '__no_session__')
+  if (!clean || clean === ZERO_SESSION_ID || clean === '__no_session__') return false
+  return COMMITTED_UUID_RE.test(clean)
 }
 
 export function evaluateAgyModeConversion(opts: {
@@ -41,6 +44,15 @@ export function evaluateAgyModeConversion(opts: {
   }
   const inAcp = opts.persistence === 'acp' || opts.bindTransport === 'acp'
   if (inAcp) {
+    if (!isCommittedSessionId(opts.sessionId)) {
+      return {
+        visible: true,
+        enabled: false,
+        targetMode: 'terminal',
+        reasonKey: 'convo.acp.convertNeedsFirstTurn',
+        needsFirstTurn: true,
+      }
+    }
     return {
       visible: true,
       enabled: true,
@@ -52,12 +64,13 @@ export function evaluateAgyModeConversion(opts: {
   if (!isAgyProg || !isMux) {
     return { visible: false, enabled: false }
   }
-  if (opts.hostAcpAvailable === false) {
+  const hostReason = (opts.hostAcpReason ?? '').trim()
+  if (opts.hostAcpAvailable === false || (opts.hostAcpAvailable === undefined && hostReason !== '')) {
     return {
       visible: true,
       enabled: false,
       targetMode: 'acp',
-      reasonKey: agyAcpReasonI18nKey(opts.hostAcpReason),
+      reasonKey: agyAcpReasonI18nKey(hostReason),
     }
   }
   if (!isCommittedSessionId(opts.sessionId)) {

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -31,6 +32,8 @@ import (
 
 const (
 	acpMaxLineBytes          = 16 << 20 // 16 MiB max JSON-RPC line from agy acp
+	acpMaxImageFileBytes     = 20 << 20 // 20 MiB max per image attachment read on host
+	acpMaxPromptMediaBytes   = 30 << 20 // 30 MiB total decoded media per prompt
 	acpStderrRingBytes       = 8 << 10  // last 8 KiB of stderr for diagnostics
 	acpLiveTextCapBytes      = 128 << 10
 	acpLiveThoughtCapBytes   = 128 << 10
@@ -2172,22 +2175,38 @@ func (w *agyACPWorker) serve(ctx context.Context) {
 		w.removeSessionRecordIfOwned()
 		w.releaseSessionLock()
 	case <-w.stopServeCh:
-		// Close RPC already shut down child, removed session record, and released lock.
+		// Close RPC already shut down child, removed session record, released lock,
+		// and wrote its {"ok": true} response frame.
 	case <-w.childDone:
-		// Child exited unexpectedly: cancel pending requests and broadcast removal.
 		w.mu.Lock()
-		w.phase = proto.AgyACPPhaseClosed
-		for id, req := range w.pendingReqs {
-			req.state = "cancelled"
-			w.recordResolvedLocked(id, "closed")
+		closedByRPC := w.closing
+		if !closedByRPC {
+			w.phase = proto.AgyACPPhaseClosed
+			for id, req := range w.pendingReqs {
+				req.state = "cancelled"
+				w.recordResolvedLocked(id, "closed")
+			}
+			w.pendingReqs = make(map[string]*acpPendingReq)
+			w.revision++
 		}
-		w.pendingReqs = make(map[string]*acpPendingReq)
-		w.revision++
 		snap := w.snapshotLocked()
 		w.mu.Unlock()
-		w.broadcastSnapshot(snap, true)
-		w.removeSessionRecordIfOwned()
-		w.releaseSessionLock()
+		if closedByRPC {
+			// Child exited as part of handleCloseRPC: wait until handleWorkerConn
+			// has written & flushed the {"ok": true} RPC response before tearing down
+			// the Unix listener and subscriber connections (P1-2).
+			flushTimer := time.NewTimer(2 * time.Second)
+			select {
+			case <-w.stopServeCh:
+				flushTimer.Stop()
+			case <-flushTimer.C:
+			}
+		} else {
+			// Child exited unexpectedly: broadcast removal and clean up state.
+			w.broadcastSnapshot(snap, true)
+			w.removeSessionRecordIfOwned()
+			w.releaseSessionLock()
+		}
 	}
 
 	w.closeSocketServer()
@@ -2291,6 +2310,7 @@ func (w *agyACPWorker) handleWorkerConn(conn *net.UnixConn) {
 				return
 			}
 			if r.Method == proto.AgyACPWorkerMethodClose && rpcErr == nil {
+				_ = conn.CloseWrite()
 				w.requestStopServe()
 			}
 		}()
@@ -2361,6 +2381,39 @@ func (w *agyACPWorker) checkExpectedInstance(expected string) *proto.RPCError {
 	return nil
 }
 
+func readACPImageFile(imgPath string) (string, int64, *proto.RPCError) {
+	if imgPath == "" || !filepath.IsAbs(imgPath) || strings.ContainsAny(imgPath, "\x00\r\n") {
+		return "", 0, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "invalid image_path"}
+	}
+	clean := filepath.Clean(imgPath)
+	f, err := os.OpenFile(clean, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return "", 0, &proto.RPCError{Code: proto.ErrInvalidParams, Message: fmt.Sprintf("cannot open image_path: %v", err)}
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return "", 0, &proto.RPCError{Code: proto.ErrInvalidParams, Message: fmt.Sprintf("cannot stat image_path: %v", err)}
+	}
+	if !fi.Mode().IsRegular() {
+		return "", 0, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "image_path is not a regular file"}
+	}
+	if fi.Size() <= 0 {
+		return "", 0, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "image file is empty"}
+	}
+	if fi.Size() > acpMaxImageFileBytes {
+		return "", 0, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "image_too_large: image exceeds 20 MiB limit"}
+	}
+	data, err := io.ReadAll(io.LimitReader(f, acpMaxImageFileBytes+1))
+	if err != nil {
+		return "", 0, &proto.RPCError{Code: proto.ErrInvalidParams, Message: fmt.Sprintf("cannot read image_path: %v", err)}
+	}
+	if int64(len(data)) > acpMaxImageFileBytes {
+		return "", 0, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "image_too_large: image exceeds 20 MiB limit"}
+	}
+	return base64.StdEncoding.EncodeToString(data), int64(len(data)), nil
+}
+
 func (w *agyACPWorker) handlePromptRPC(p proto.AgyACPPromptParams) (*proto.AgyACPPromptResult, *proto.RPCError) {
 	if rpcErr := w.checkExpectedInstance(p.ExpectedInstance); rpcErr != nil {
 		return nil, rpcErr
@@ -2369,6 +2422,7 @@ func (w *agyACPWorker) handlePromptRPC(p proto.AgyACPPromptParams) (*proto.AgyAC
 		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "prompt_blocks must not be empty"}
 	}
 	acpBlocks := make([]map[string]any, 0, len(p.PromptBlocks))
+	var totalMediaBytes int64
 	for _, blk := range p.PromptBlocks {
 		switch blk.Type {
 		case "text":
@@ -2377,12 +2431,32 @@ func (w *agyACPWorker) handlePromptRPC(p proto.AgyACPPromptParams) (*proto.AgyAC
 				"text": blk.Text,
 			})
 		case "image":
-			if blk.Data == "" || blk.MimeType == "" {
-				return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "image block requires data and mime_type"}
+			if blk.MimeType == "" {
+				return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "image block requires mime_type"}
+			}
+			b64 := blk.Data
+			var decodedLen int64
+			if blk.ImagePath != "" {
+				var rerr *proto.RPCError
+				b64, decodedLen, rerr = readACPImageFile(blk.ImagePath)
+				if rerr != nil {
+					return nil, rerr
+				}
+			} else if b64 != "" {
+				decodedLen = int64(base64.StdEncoding.DecodedLen(len(b64)))
+				if decodedLen > acpMaxImageFileBytes {
+					return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "image_too_large: inline image exceeds 20 MiB limit"}
+				}
+			} else {
+				return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "image block requires image_path or data"}
+			}
+			totalMediaBytes += decodedLen
+			if totalMediaBytes > acpMaxPromptMediaBytes {
+				return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "image_too_large: total prompt media exceeds 30 MiB limit"}
 			}
 			acpBlocks = append(acpBlocks, map[string]any{
 				"type":     "image",
-				"data":     blk.Data,
+				"data":     b64,
 				"mimeType": blk.MimeType,
 			})
 		default:
@@ -2426,6 +2500,7 @@ func (w *agyACPWorker) handlePromptRPC(p proto.AgyACPPromptParams) (*proto.AgyAC
 	}
 	w.phase = proto.AgyACPPhaseStreaming
 	w.authRequired = false
+	w.lastError = ""
 	w.activePrompts++
 	w.revision++
 	w.updatedAtMs = nowMs
@@ -2796,6 +2871,10 @@ func (w *agyACPWorker) handleCloseRPC(p proto.AgyACPCloseParams) (*proto.AgyACPC
 		return nil, rpcErr
 	}
 	w.mu.Lock()
+	if p.RequireIdle && (w.activePrompts > 0 || w.phase == proto.AgyACPPhaseStreaming || w.phase == proto.AgyACPPhaseDraining || len(w.pendingReqs) > 0) {
+		w.mu.Unlock()
+		return nil, &proto.RPCError{Code: proto.ErrBusy, Message: "agent_busy"}
+	}
 	w.closing = true
 	w.phase = proto.AgyACPPhaseClosed
 	for id, req := range w.pendingReqs {

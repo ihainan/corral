@@ -47,11 +47,25 @@ export function sessionOptionParts(
 ): SessionOptionParts {
   const mux = sessionMuxKind(s)
   const host = s.host_name
-  const isDefaultAcpName = s.persistence === 'acp' && !s.display_name && (!s.mux_session || s.mux_session === 'acp')
+  const isDefaultAcpName =
+    s.persistence === 'acp' &&
+    !s.display_name &&
+    (!s.mux_session || s.mux_session.trim().toLowerCase() === 'acp')
   const name = opts?.hostOnly || isDefaultAcpName ? '' : sessionShortName(s)
   const muxLabel = mux === 'acp' ? 'ACP' : mux
   const fullText = [host, name, muxLabel].filter(Boolean).join(' · ')
   return { mux, host, name, fullText }
+}
+
+// Strips a trailing " · herdr" / " · tmux" / " · ACP" suffix matching the
+// structured MuxKind (case-insensitively) so callers never duplicate the badge.
+export function stripTrailingMuxSuffix(label: string, mux?: MuxKind): { stripped: string; matched: boolean } {
+  if (!mux) return { stripped: label, matched: false }
+  const suffix = ` · ${mux}`
+  if (label.toLowerCase().endsWith(suffix.toLowerCase())) {
+    return { stripped: label.slice(0, -suffix.length), matched: true }
+  }
+  return { stripped: label, matched: false }
 }
 
 export function sessionOptionLabel(s: SessionLabelInput, opts?: { hostOnly?: boolean }): string {

@@ -139,11 +139,15 @@ type AgyACPSessionSnap struct {
 }
 
 // AgyACPPromptBlock is one content block in an `agy_acp.prompt` request.
+// For image blocks sent from the gateway, prefer ImagePath so large image bytes
+// are read and base64-encoded locally by the host ACP worker instead of crossing
+// corrald's 4 MiB control frame limit.
 type AgyACPPromptBlock struct {
-	Type     string `json:"type"` // "text" | "image"
-	Text     string `json:"text,omitempty"`
-	Data     string `json:"data,omitempty"`
-	MimeType string `json:"mime_type,omitempty"`
+	Type      string `json:"type"` // "text" | "image"
+	Text      string `json:"text,omitempty"`
+	Data      string `json:"data,omitempty"`
+	ImagePath string `json:"image_path,omitempty"`
+	MimeType  string `json:"mime_type,omitempty"`
 }
 
 // AgyACPListResult is returned by `agy_acp.list`.
@@ -235,6 +239,7 @@ type AgyACPCloseParams struct {
 	SID              string `json:"sid"`
 	ExpectedInstance string `json:"expected_instance,omitempty"`
 	ForceCancel      bool   `json:"force_cancel,omitempty"`
+	RequireIdle      bool   `json:"require_idle,omitempty"`
 }
 
 // AgyACPCloseResult is returned by `agy_acp.close`.

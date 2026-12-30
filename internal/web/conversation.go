@@ -3706,6 +3706,7 @@ type convoAnswer struct {
 	AcpLive            *proto.AgyACPLiveTurn     `json:"acp_live,omitempty"`
 	AcpAuthRequired    bool                      `json:"acp_auth_required,omitempty"`
 	AcpSandbox         string                    `json:"acp_sandbox,omitempty"`
+	AcpLastError       string                    `json:"acp_last_error,omitempty"`
 	Entries            []convo.Entry             `json:"entries"`
 }
 
