@@ -9237,11 +9237,11 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding: clamp(20px, calc(42vh - 174px), 320px) 24px 32px;
+  padding: clamp(20px, calc(49vh - 164px), 480px) 24px 32px;
 }
 @media (max-width: 900px) {
   .new-agent-draft-body {
-    padding: clamp(16px, calc(38vh - 160px), 240px) 16px 24px;
+    padding: clamp(16px, calc(48vh - 164px), 420px) 16px 24px;
   }
 }
 @media (max-width: 560px) {

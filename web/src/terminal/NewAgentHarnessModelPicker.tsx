@@ -290,19 +290,19 @@ export function NewAgentHarnessModelPicker({
       const left = Math.max(12, Math.min(rect.left, vw - width - 12))
       const spaceAbove = Math.max(160, rect.top - 12)
       const spaceBelow = Math.max(160, vh - rect.bottom - 12)
-      if (spaceAbove >= 420 || spaceAbove >= spaceBelow) {
-        setPopPos({
-          left,
-          bottom: Math.max(12, vh - rect.top + 6),
-          width,
-          maxHeight: Math.min(480, spaceAbove - 6),
-        })
-      } else {
+      if (spaceBelow >= 360 || spaceBelow >= spaceAbove) {
         setPopPos({
           left,
           top: Math.min(vh - 120, rect.bottom + 6),
           width,
           maxHeight: Math.min(480, spaceBelow - 6),
+        })
+      } else {
+        setPopPos({
+          left,
+          bottom: Math.max(12, vh - rect.top + 6),
+          width,
+          maxHeight: Math.min(480, spaceAbove - 6),
         })
       }
     }
