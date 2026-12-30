@@ -9237,11 +9237,11 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding: clamp(20px, calc(49vh - 190px), 460px) 24px 32px;
+  padding: clamp(20px, calc(49vh - 214px), 440px) 24px 32px;
 }
 @media (max-width: 900px) {
   .new-agent-draft-body {
-    padding: clamp(16px, calc(48vh - 186px), 400px) 16px 24px;
+    padding: clamp(16px, calc(48vh - 208px), 380px) 16px 24px;
   }
 }
 @media (max-width: 560px) {
@@ -9265,8 +9265,18 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   display: flex;
   justify-content: center;
   align-items: center;
-  margin-bottom: 12px;
+  margin-bottom: 16px;
   flex: none;
+}
+@media (max-height: 700px) {
+  .new-agent-draft-mascot-row {
+    display: none;
+  }
+}
+@media (max-height: 700px) and (min-width: 560.02px) {
+  .new-agent-draft-body {
+    padding-top: clamp(16px, calc(49vh - 164px), 240px);
+  }
 }
 .new-agent-draft-mascot-stage {
   position: relative;
@@ -9283,11 +9293,11 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 }
 .new-agent-draft-mascot-shadow {
   display: block;
-  width: 32px;
-  height: 4px;
-  margin-top: -2px;
+  width: 64px;
+  height: 8px;
+  margin-top: -6px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--term-fg) 9%, transparent);
+  background: radial-gradient(50% 50% at 50% 50%, color-mix(in srgb, var(--term-fg) 13%, transparent) 0%, transparent 100%);
   pointer-events: none;
 }
 @keyframes cm-draft-shadow-breathe {
@@ -9328,11 +9338,6 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   }
   .new-agent-draft-mascot-shadow {
     animation: cm-draft-shadow-breathe 4.6s ease-in-out infinite;
-  }
-}
-@media (max-height: 680px) {
-  .new-agent-draft-mascot-row {
-    display: none;
   }
 }
 @media (prefers-reduced-motion: reduce) {

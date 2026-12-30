@@ -7604,7 +7604,7 @@ export function NewAgentDialog({
                         <CorralMascot
                           variant="chibi"
                           mood={draftMascotPetted || busy || waitingPreflight ? 'petted' : 'alert'}
-                          height={50}
+                          height={98}
                         />
                       </span>
                       <span className="new-agent-draft-mascot-shadow" aria-hidden="true" />

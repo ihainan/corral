@@ -320,8 +320,8 @@ assert.ok(i18nSrc.includes("'settings.about.pettedHint': 'Happy to watch over yo
 assert.ok(newAgentSrc.includes('new-agent-draft-mascot-row'), 'newAgent.tsx must render .new-agent-draft-mascot-row in draft tab')
 assert.match(
   newAgentSrc,
-  /<CorralMascot[\s\S]*?variant="chibi"[\s\S]*?height=\{50\}/,
-  'newAgent.tsx must mount <CorralMascot variant="chibi" ... height={50} />',
+  /<CorralMascot[\s\S]*?variant="chibi"[\s\S]*?height=\{98\}/,
+  'newAgent.tsx must mount <CorralMascot variant="chibi" ... height={98} />',
 )
 const draftTabStart = newAgentSrc.indexOf("mode === 'tab' && !parent ? (\n            <div className=\"new-agent-draft-body\">")
 const modalBranchStart = newAgentSrc.indexOf(') : parent ? (', draftTabStart)
@@ -334,8 +334,8 @@ assert.ok(!modalSection.includes('<CorralMascot'), 'modal/subagent NewAgentDialo
 assert.ok(termCss.includes('.new-agent-draft-mascot-row'), 'terminal.css must style .new-agent-draft-mascot-row')
 assert.match(
   termCss,
-  /@media \(max-height: 680px\)[\s\S]*?\.new-agent-draft-mascot-row\s*\{\s*display:\s*none;/,
-  'terminal.css must hide .new-agent-draft-mascot-row under max-height: 680px',
+  /@media \(max-height: 700px\)[\s\S]*?\.new-agent-draft-mascot-row\s*\{\s*display:\s*none;/,
+  'terminal.css must hide .new-agent-draft-mascot-row under max-height: 700px',
 )
 
 // Cleaned-up & high-frequency no-go zones (no CorralMascot allowed!).
