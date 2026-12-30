@@ -19,17 +19,38 @@ export function isDraftTabKey(key: string | null | undefined): boolean {
   return typeof key === 'string' && key.startsWith(DRAFT_TAB_KEY_PREFIX)
 }
 
-export function hasUnsavedDraftContent(snap: Partial<DraftTabSnapshot> | null | undefined): boolean {
-  return Boolean(
-    snap &&
-      (snap.first?.trim() ||
-        snap.label?.trim() ||
-        snap.worktreeBranch?.trim() ||
-        snap.newSessionName?.trim() ||
-        snap.activeIntentId ||
-        snap.pendingReqKey ||
-        snap.launchRecovery),
-  )
+export function hasUnsavedDraftContent(
+  snap: Partial<DraftTabSnapshot> | null | undefined,
+  fallbackDefaultDir?: string,
+): boolean {
+  if (!snap) return false
+  if (
+    snap.first?.trim() ||
+    snap.label?.trim() ||
+    snap.newSessionName?.trim() ||
+    snap.worktree ||
+    snap.worktreeBranch?.trim() ||
+    snap.activeIntentId ||
+    snap.pendingReqKey ||
+    snap.launchRecovery
+  ) {
+    return true
+  }
+  const baseDir = snap.defaultDir ?? fallbackDefaultDir
+  if (baseDir !== undefined && (snap.dir ?? '').trim() !== baseDir.trim()) return true
+  const mc = (snap.modelChoice ?? '').trim()
+  if (mc !== '' && (mc !== '__custom__' || Boolean(snap.customModel?.trim()))) return true
+  if ((snap.effortChoice ?? '').trim() !== '') return true
+  if (
+    snap.kind === 'agy' &&
+    ((snap.permissionMode !== undefined && snap.permissionMode !== 'default') ||
+      Boolean(snap.agySandbox) ||
+      snap.agyTransport === 'acp' ||
+      snap.agyAcpSandbox === false)
+  ) {
+    return true
+  }
+  return false
 }
 
 export function isLaunchableAgentKind(kind: string): kind is DraftAgentKind {
@@ -202,6 +223,7 @@ export interface DraftTabSnapshot {
   inSessionTargetIds?: string[]
   createdSessions?: SessionInfo[]
   dir: string
+  defaultDir?: string
   kind?: DraftAgentKind
   modelChoice: string
   customModel: string
@@ -239,6 +261,7 @@ export function createFreshDraftState(seed?: Partial<DraftTabSnapshot>): DraftTa
     inSessionTargetIds: seed?.inSessionTargetIds ? [...seed.inSessionTargetIds] : undefined,
     createdSessions: seed?.createdSessions ? [...seed.createdSessions] : undefined,
     dir: seed?.dir ?? '',
+    ...(seed?.defaultDir !== undefined ? { defaultDir: seed.defaultDir } : {}),
     kind,
     modelChoice: seed?.modelChoice ?? '',
     customModel: seed?.customModel ?? '',

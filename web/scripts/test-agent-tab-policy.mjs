@@ -549,18 +549,19 @@ const tabs3 = [
     { id: 'u7', key: '1||p9', status: 'idle', ended: true, active: true }, // active ended tab -> protected in 'ended'
     { id: 'd1', key: 'draft:1', status: 'idle' }, // untouched empty draft -> closable in others/left/right
     { id: 'd2', key: 'draft:2', status: 'idle', hasUnsavedDraft: true }, // unsaved draft -> protected in ALL modes
+    { id: 'u8', key: '1||p10', status: 'working' },
   ]
 
   // others: excludes anchor, all pinned tabs, and unsaved drafts
-  assert.deepEqual(selectBatchClosableTabIds(descriptors, 'others', 'u3'), ['u1', 'u2', 'u4', 'u5', 'u6', 'u7', 'd1'])
+  assert.deepEqual(selectBatchClosableTabIds(descriptors, 'others', 'u3'), ['u1', 'u2', 'u4', 'u5', 'u6', 'u7', 'd1', 'u8'])
   assert.deepEqual(selectBatchClosableTabIds(descriptors, 'others', null), [])
   // right: tabs after anchor, excluding pinned & unsaved drafts
-  assert.deepEqual(selectBatchClosableTabIds(descriptors, 'right', 'u2'), ['u3', 'u4', 'u5', 'u6', 'u7', 'd1'])
-  assert.deepEqual(selectBatchClosableTabIds(descriptors, 'right', 'p1'), ['u1', 'u2', 'u3', 'u4', 'u5', 'u6', 'u7', 'd1'])
+  assert.deepEqual(selectBatchClosableTabIds(descriptors, 'right', 'u2'), ['u3', 'u4', 'u5', 'u6', 'u7', 'd1', 'u8'])
+  assert.deepEqual(selectBatchClosableTabIds(descriptors, 'right', 'p1'), ['u1', 'u2', 'u3', 'u4', 'u5', 'u6', 'u7', 'd1', 'u8'])
   assert.deepEqual(selectBatchClosableTabIds(descriptors, 'right', 'missing'), [])
-  // left: tabs before anchor, excluding pinned & unsaved drafts
+  // left: tabs before anchor, excluding pinned & unsaved drafts (d2 is before u8 and MUST be excluded)
   assert.deepEqual(selectBatchClosableTabIds(descriptors, 'left', 'u4'), ['u1', 'u2', 'u3'])
-  assert.deepEqual(selectBatchClosableTabIds(descriptors, 'left', 'd1'), ['u1', 'u2', 'u3', 'u4', 'u5', 'u6', 'u7'])
+  assert.deepEqual(selectBatchClosableTabIds(descriptors, 'left', 'u8'), ['u1', 'u2', 'u3', 'u4', 'u5', 'u6', 'u7', 'd1'])
   assert.deepEqual(selectBatchClosableTabIds(descriptors, 'left', 'p2'), [])
   assert.deepEqual(selectBatchClosableTabIds(descriptors, 'left', 'p1'), [])
   // ended: only non-pinned, non-draft, non-active ended tabs

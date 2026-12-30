@@ -60,7 +60,7 @@ import {
 } from '../terminal/draftTabPolicy'
 import { shouldShowMobileNewAgentFab } from '../terminal/mobileRoundTripPolicy'
 import { local } from '../storage'
-import { CLOSE_MENUS, Confirm, copyText, Dialog, Menu, MenuLayer, useFocusTrap, useToast, type MenuItem, type ToastAction } from '../components/ui'
+import { CLOSE_MENUS, Confirm, copyText, Dialog, isModalBackdropOpen, Menu, MenuLayer, useFocusTrap, useToast, type MenuItem, type ToastAction } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { CorraldSideBannerContext, useCorraldHintController } from '../components/CorraldHintBanner'
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
@@ -854,6 +854,9 @@ const MISSING_MS = 15000
 
 const openInNewAgentWindow = (address: string) => openInNewTab(location.origin + appendNewWindowParams(address))
 
+const hasOpenModalLayer = (): boolean =>
+  isModalBackdropOpen() || (typeof document !== 'undefined' && Boolean(document.querySelector('[aria-modal="true"]')))
+
 function RecentTabSwitcherDialog({
   ids,
   index,
@@ -876,6 +879,17 @@ function RecentTabSwitcherDialog({
     })
     return () => cancelAnimationFrame(raf)
   }, [index, trapRef])
+  useEffect(() => {
+    const onFocusIn = (e: FocusEvent) => {
+      const root = trapRef.current
+      if (!root) return
+      if (e.target instanceof Node && !root.contains(e.target)) {
+        ;(root.querySelector<HTMLElement>('.agent-recent-row.is-selected') ?? root).focus()
+      }
+    }
+    document.addEventListener('focusin', onFocusIn, true)
+    return () => document.removeEventListener('focusin', onFocusIn, true)
+  }, [trapRef])
   return createPortal(
     <div
       className="agent-recent-switcher-backdrop"
@@ -885,6 +899,7 @@ function RecentTabSwitcherDialog({
     >
       <div
         ref={trapRef}
+        tabIndex={-1}
         className="agent-recent-switcher"
         role="dialog"
         aria-modal="true"
@@ -1021,6 +1036,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
   }
   const [workspace, setWorkspace] = useState<AgentWorkspaceState<AgentTab>>(init.current.workspace)
+  const [, setDraftDirtyEpoch] = useState(0)
   const workspaceRef = useRef(workspace)
   workspaceRef.current = workspace
   const migratedUrlPending = useRef<Pick | null>(init.current.pendingMigratedUrl)
@@ -1840,6 +1856,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
     proceed()
   }
+  const isLiveUnsavedDraftTab = (tab: AgentTab): boolean =>
+    isDraftTabKey(tab.key) && hasUnsavedDraftContent(draftMapRef.current.get(tab.key)?.snap)
+
   const closeTabsNow = (ids: ReadonlySet<string>) => {
     const ws = workspaceRef.current
     const closedKeys = new Set(flattenWorkspaceTabs(ws).filter((x) => ids.has(x.id)).map((x) => x.key))
@@ -2119,12 +2138,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     else if (a.type === 'close-other-tabs') {
       const others = new Set(
         flattenWorkspaceTabs(ws)
-          .filter(
-            (x) =>
-              x.id !== targetId &&
-              !x.pinned &&
-              !(isDraftTabKey(x.key) && hasUnsavedDraftContent(draftMapRef.current.get(x.key)?.snap)),
-          )
+          .filter((x) => x.id !== targetId && !x.pinned && !isLiveUnsavedDraftTab(x))
           .map((x) => x.id),
       )
       if (others.size) closeTabs(others)
@@ -5568,8 +5582,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             initialDraft={draftEntry.snap}
             onDraftChange={(nextSnap) => {
               const curRec = draftMapRef.current.get(tabKey)
+              const prevDirty = hasUnsavedDraftContent(curRec?.snap)
+              const nextDirty = hasUnsavedDraftContent(nextSnap)
               if (curRec) curRec.snap = nextSnap
               else draftMapRef.current.set(tabKey, { snap: nextSnap })
+              if (prevDirty !== nextDirty) setDraftDirtyEpoch((n) => n + 1)
               writeCurrentWindowDraftTabs(user, workspaceRef.current, collectDraftTabForms(workspaceRef.current))
             }}
             sessions={sessions ?? []}
@@ -6382,7 +6399,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onRename={(tab, customTitle) => renameTab(tab.id, customTitle)}
           onSetColor={(tab, color) => setTabColor(tab.id, color)}
           onClose={(tab) => closeTabs(new Set([tab.id]))}
-          onCloseMany={(list) => closeTabs(new Set(list.map((x) => x.id)))}
+          onCloseMany={(list) => {
+            const safe = list.filter((x) => !isLiveUnsavedDraftTab(x))
+            if (safe.length) closeTabs(new Set(safe.map((x) => x.id)))
+          }}
           onReopenClosed={reopenClosedTab}
           canReopenClosed={closedTabs.length > 0}
           onMove={(id, to) => moveTab(g.id, id, to)}
@@ -13878,13 +13898,13 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
       },
       getHistoryPos: () => histPos.current,
       focus: (opts?: FocusOptions) => {
-        if (composerHiddenNow.current) return
+        if (composerHiddenNow.current || hasOpenModalLayer()) return
         field.current?.focus(opts)
       },
       focusAt: (pos: number, expectedKey?: string) => {
         requestAnimationFrame(() => {
           const el = field.current
-          if (!el || composerHiddenNow.current || (expectedKey !== undefined && draftKeyNow.current !== expectedKey)) return
+          if (!el || composerHiddenNow.current || hasOpenModalLayer() || (expectedKey !== undefined && draftKeyNow.current !== expectedKey)) return
           el.focus()
           el.selectionStart = el.selectionEnd = pos
         })
@@ -13892,13 +13912,13 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
       focusAtEnd: () => {
         requestAnimationFrame(() => {
           const f = field.current
-          if (!f || composerHiddenNow.current) return
+          if (!f || composerHiddenNow.current || hasOpenModalLayer()) return
           f.focus()
           f.setSelectionRange(f.value.length, f.value.length)
         })
       },
       focusIfUnfocused: () => {
-        if (composerHiddenNow.current) return
+        if (composerHiddenNow.current || hasOpenModalLayer()) return
         const at = document.activeElement
         if (!at || at === document.body || at === field.current) field.current?.focus()
       },

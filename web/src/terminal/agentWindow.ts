@@ -52,6 +52,7 @@ export interface PersistedDraftTabForm {
   inSessionTargetIds?: string[]
   cwd?: string
   dir?: string
+  defaultDir?: string
   program?: DraftAgentKind
   kind?: DraftAgentKind
   model?: string
@@ -226,6 +227,7 @@ export function sanitizeDraftTabForm(raw: unknown, opts?: { forDuplicate?: boole
   }
   const cwd = pickStr(s.cwd, s.dir)
   if (cwd) out.cwd = cwd
+  if (typeof s.defaultDir === 'string') out.defaultDir = s.defaultDir.trim()
   const prog = pickStr(s.program, s.kind)
   if (prog && isLaunchableAgentKind(prog)) out.program = prog
   const model = pickStr(s.model, s.modelChoice)
@@ -287,6 +289,7 @@ export function draftFormToSnapshot(form: PersistedDraftTabForm, opts?: { forDup
     discoveredShellTarget: s.discoveredShellTarget ?? null,
     inSessionTargetIds: s.inSessionTargetIds,
     dir: s.cwd,
+    ...(s.defaultDir !== undefined ? { defaultDir: s.defaultDir } : {}),
     kind: s.program,
     modelChoice: s.model,
     customModel: s.customModel,

@@ -225,19 +225,25 @@ const i18nSrc = readSrc('../src/i18n.ts')
   assert.match(agentsChatSrc, /onRename=\{\(tab, customTitle\) => renameTab\(tab\.id, customTitle\)\}/)
   assert.match(agentsChatSrc, /onSetColor=\{\(tab, color\) => setTabColor\(tab\.id, color\)\}/)
 
-  // MRU Recent Tab Switcher (Alt+Q everywhere, Ctrl+Tab in standalone PWA, Palette command, focus trap)
+  // MRU Recent Tab Switcher (Alt+Q everywhere, Ctrl+Tab in standalone PWA, Palette command, focus trap + focusin + modal focus guards)
   assert.match(agentsChatSrc, /updateMruTabOrder\(/)
   assert.match(agentsChatSrc, /function RecentTabSwitcherDialog\(/)
   assert.match(agentsChatSrc, /useFocusTrap<HTMLDivElement>\(onClose, undefined, undefined, undefined, '\.agent-recent-row\.is-selected'\)/)
+  assert.match(agentsChatSrc, /document\.addEventListener\('focusin', onFocusIn, true\)/)
+  assert.match(agentsChatSrc, /const hasOpenModalLayer = \(\): boolean =>/)
+  assert.match(agentsChatSrc, /if \(!el \|\| composerHiddenNow\.current \|\| hasOpenModalLayer\(\)/)
   assert.match(agentsChatSrc, /className="agent-recent-switcher-backdrop"/)
   assert.match(agentsChatSrc, /e\.code === 'KeyQ'/)
   assert.match(agentsChatSrc, /openRecentSwitcherRef\.current\('ctrl-tab'/)
   assert.match(agentsChatSrc, /openRecentSwitcherRef\.current\('alt-q'/)
   assert.match(agentsChatSrc, /if \(a\.type === 'recent-tabs'\)/)
-  assert.match(agentsChatSrc, /x\.id !== targetId &&[\s\S]{0,120}!x\.pinned &&[\s\S]{0,120}hasUnsavedDraftContent/)
+  assert.match(agentsChatSrc, /const isLiveUnsavedDraftTab = \(tab: AgentTab\): boolean =>/)
+  assert.match(agentsChatSrc, /x\.id !== targetId && !x\.pinned && !isLiveUnsavedDraftTab\(x\)/)
+  assert.match(agentsChatSrc, /const safe = list\.filter\(\(x\) => !isLiveUnsavedDraftTab\(x\)\)/)
+  assert.match(agentsChatSrc, /if \(prevDirty !== nextDirty\) setDraftDirtyEpoch\(\(n\) => n \+ 1\)/)
 
   // P1 #1/#3/#4/#5/#6 regression checks
-  // P1 #1: hasUnsavedDraftContent pure policy & wiring
+  // P1 #1: hasUnsavedDraftContent unified with NewAgentDialog hasUnsavedInput
   const draftPolicySrc = readSrc('../src/terminal/draftTabPolicy.ts')
   const draftPolicyJs = ts.transpileModule(draftPolicySrc, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
@@ -245,6 +251,32 @@ const i18nSrc = readSrc('../src/i18n.ts')
   const draftPolicy = await import(`data:text/javascript;base64,${Buffer.from(draftPolicyJs).toString('base64')}`)
   assert.equal(draftPolicy.hasUnsavedDraftContent(null), false)
   assert.equal(draftPolicy.hasUnsavedDraftContent({ first: '   ', label: '', worktreeBranch: '' }), false)
+  assert.equal(
+    draftPolicy.hasUnsavedDraftContent(draftPolicy.createFreshDraftState({ dir: '/repo', defaultDir: '/repo' })),
+    false,
+    'fresh draft matching defaultDir must NOT be flagged unsaved',
+  )
+  assert.equal(
+    draftPolicy.hasUnsavedDraftContent({ dir: '/repo/custom', defaultDir: '/repo' }),
+    true,
+    'modified dir differing from defaultDir must be flagged unsaved',
+  )
+  assert.equal(
+    draftPolicy.hasUnsavedDraftContent({ dir: '/repo/custom' }),
+    false,
+    'legacy snapshot without defaultDir must not be falsely flagged on dir alone',
+  )
+  assert.equal(draftPolicy.hasUnsavedDraftContent({ dir: '/repo/custom' }, '/repo'), true)
+  assert.equal(draftPolicy.hasUnsavedDraftContent({ worktree: true }), true)
+  assert.equal(draftPolicy.hasUnsavedDraftContent({ modelChoice: '__custom__', customModel: '   ' }), false)
+  assert.equal(draftPolicy.hasUnsavedDraftContent({ modelChoice: '__custom__', customModel: 'claude-sonnet' }), true)
+  assert.equal(draftPolicy.hasUnsavedDraftContent({ modelChoice: 'gpt-5' }), true)
+  assert.equal(draftPolicy.hasUnsavedDraftContent({ effortChoice: 'high' }), true)
+  assert.equal(draftPolicy.hasUnsavedDraftContent({ kind: 'agy', permissionMode: 'default', agyTransport: 'terminal', agyAcpSandbox: true }), false)
+  assert.equal(draftPolicy.hasUnsavedDraftContent({ kind: 'agy', permissionMode: 'plan' }), true)
+  assert.equal(draftPolicy.hasUnsavedDraftContent({ kind: 'agy', agyTransport: 'acp' }), true)
+  assert.equal(draftPolicy.hasUnsavedDraftContent({ kind: 'agy', agySandbox: true }), true)
+  assert.equal(draftPolicy.hasUnsavedDraftContent({ kind: 'agy', agyAcpSandbox: false }), true)
   assert.equal(draftPolicy.hasUnsavedDraftContent({ first: 'Hello world' }), true)
   assert.equal(draftPolicy.hasUnsavedDraftContent({ label: 'Feature X' }), true)
   assert.equal(draftPolicy.hasUnsavedDraftContent({ worktreeBranch: 'feat/tabs' }), true)
