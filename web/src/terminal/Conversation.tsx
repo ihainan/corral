@@ -4895,7 +4895,7 @@ export function ConversationView({
           if (hasPane && onOpenSubagentPane) {
             onOpenSubagentPane(first.session_id!, first.pane!)
           } else {
-            effectiveSwitchToTerminal()
+            switchToTerminal()
           }
         }
         return (

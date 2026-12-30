@@ -5281,7 +5281,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         <LazyDialogSlot
           reset={NewAgentDraftPane.reset}
           fallback={
-            <div className="new-agent-draft-pane is-loading" role="status" aria-live="polite">
+            <div className="new-agent-draft-loading" role="status" aria-live="polite">
               <p className="hint">{t('common.loading')}</p>
             </div>
           }

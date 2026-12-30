@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, ApiError, errorText } from '../api'
 import { relTime, t } from '../i18n'
-import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
+import { AgyAcpPermissionCard } from './agyAcpPermCard'
 import { isAgyAcpPermissionRequest } from './agyAcpPermLogic'
 import { formatReceiptText, receiptMatchesStructuredRequest } from './approvalReceiptLogic'
 import { choiceText } from './askText'
@@ -48,10 +48,6 @@ import {
   updateQuestionCustomDraft,
   type QuestionAnswerDraft,
 } from './structuredPermLogic'
-
-const LazyAgyAcpPermissionCard = lazyRetry(() =>
-  import('./agyAcpPermCard').then((m) => ({ default: m.AgyAcpPermissionCard })),
-)
 
 interface PermissionDecideResponse {
   ok: boolean
@@ -168,50 +164,19 @@ export function StructuredPermissionCard({
   onDone,
 }: StructuredPermissionCardProps) {
   if (isAgyAcpPermissionRequest(request)) {
-    const cancelFallback = () => {
-      void api('POST', `/api/sessions/${encodeURIComponent(sessionId)}/conversation/permission`, {
-        request_id: request.id,
-        ...(pane ? { pane } : {}),
-        behavior: 'cancel',
-      })
-        .then(() => onDone?.('corral'))
-        .catch(() => {})
-    }
     return (
-      <LazyDialogSlot
-        reset={LazyAgyAcpPermissionCard.reset}
-        fallback={
-          <div className="convo-ask is-new" role="status" aria-live="polite">
-            <p className="hint">{t('common.loading')}</p>
-          </div>
-        }
-        errorFallback={
-          <div className="convo-ask is-new" role="alert">
-            <p className="err">{t('permHook.agyAcp.loadFailed')}</p>
-            <div className="convo-ask-more">
-              <button type="button" className="btn btn-sm" onClick={() => window.location.reload()}>
-                {t('common.retry')}
-              </button>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={cancelFallback}>
-                {t('common.cancel')}
-              </button>
-            </div>
-          </div>
-        }
-      >
-        <LazyAgyAcpPermissionCard
-          sessionId={sessionId}
-          pane={pane}
-          agentSession={agentSession}
-          request={request}
-          externalReceipt={externalReceipt}
-          latestEntryMs={latestEntryMs}
-          agentRunning={agentRunning}
-          onReceiptConfirmed={onReceiptConfirmed}
-          onAct={onAct}
-          onDone={onDone}
-        />
-      </LazyDialogSlot>
+      <AgyAcpPermissionCard
+        sessionId={sessionId}
+        pane={pane}
+        agentSession={agentSession}
+        request={request}
+        externalReceipt={externalReceipt}
+        latestEntryMs={latestEntryMs}
+        agentRunning={agentRunning}
+        onReceiptConfirmed={onReceiptConfirmed}
+        onAct={onAct}
+        onDone={onDone}
+      />
     )
   }
   if (isOpenCodePermissionRequest(request)) {

@@ -987,3 +987,90 @@ func TestAgyACPWorkerCloseRequireIdleAndImagePath(t *testing.T) {
 		t.Fatalf("expected ForceCancel close to return ok=true cleanly, got %+v %v", closeOK, rpcErr)
 	}
 }
+
+func TestUninstallAfterACPSessionRemovesOwnedACPStateAndTombstone(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping subprocess test in short mode")
+	}
+	bins := getTestBinaries(t)
+	if buildErr != nil {
+		t.Fatalf("build test binaries: %v", buildErr)
+	}
+
+	home := t.TempDir()
+	const mid = "ddeeff445566"
+	env := []string{"CORRALD_TEST_MACHINE_ID=" + mid}
+
+	// 1. Install and start corrald cleanly.
+	stage := stageBinary(t, home, mid, "840cc9f0738a7ba3", bins.v1)
+	if out, code := runCLI(t, filepath.Join(stage, "corrald"), home, env,
+		"install", "--stage", stage, "--op", "840cc9f0738a7ba3", "--gateway", "gw.acp", "--by", "alice"); code != 0 {
+		t.Fatalf("install failed: %s", out)
+	}
+	installedBin := filepath.Join(home, ".local", "lib", "corral", "corrald")
+	if out, code := runCLI(t, installedBin, home, env, "serve", "--gateway", "gw.acp"); code != 0 {
+		t.Fatalf("serve failed: %s", out)
+	}
+
+	stateDir := filepath.Join(home, ".local", "state", "corral", "corrald", mid)
+	sockDir := stateDir
+	cwd := filepath.Join(home, "work")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(home, "agy.log")
+	fakeAgy := writeFakeAgyScript(t, home, logPath)
+	const sid = "99999999-aaaa-4bbb-8ccc-dddddddd9999"
+
+	// 2. Spawn a real detached agy-acp-worker AND leave a convert.lock + atomic temp file under stateDir/acp/.
+	wcmd := exec.Command(installedBin, "agy-acp-worker",
+		"--detach",
+		"--agy-bin", fakeAgy,
+		"--home", home,
+		"--cwd", cwd,
+		"--state-dir", stateDir,
+		"--sock-dir", sockDir,
+	)
+	wcmd.Env = append(os.Environ(), "HOME="+home, "FAKE_AGY_SID="+sid)
+	wout, err := wcmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("detach agy-acp-worker failed: %v\n%s", err, wout)
+	}
+	wkv := parseKVOutput(string(wout))
+	if wkv["result"] != "ok" || wkv["sock"] == "" {
+		t.Fatalf("unexpected worker output: %s", wout)
+	}
+	// Also simulate a leftover convert lock from an earlier conversion.
+	convLock := filepath.Join(stateDir, "acp", "locks", sid+".convert.lock")
+	if err := os.WriteFile(convLock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Uninstall corrald: must gracefully stop the ACP worker, remove acp/ + sockets + removing tombstone!
+	out, code := runCLI(t, installedBin, home, env, "uninstall", "--op", "26e01e033d43b3d5")
+	if code != 0 || parseKV(out)["result"] != "removed" {
+		t.Fatalf("uninstall failed: code=%d\n%s", code, out)
+	}
+	for _, mustBeGone := range []string{
+		filepath.Join(stateDir, "removing"),
+		filepath.Join(stateDir, "acp"),
+		stateDir,
+		wkv["sock"],
+	} {
+		if _, serr := os.Lstat(mustBeGone); !os.IsNotExist(serr) {
+			t.Fatalf("expected %s to be completely removed after uninstall, lstat err=%v", mustBeGone, serr)
+		}
+	}
+
+	// 4. Subsequent re-install and serve MUST succeed (never blocked by ErrRemoving)!
+	stage2 := stageBinary(t, home, mid, "940cc9f0738a7ba4", bins.v1)
+	if out2, code2 := runCLI(t, filepath.Join(stage2, "corrald"), home, env,
+		"install", "--stage", stage2, "--op", "940cc9f0738a7ba4", "--gateway", "gw.acp", "--by", "alice"); code2 != 0 {
+		t.Fatalf("re-install after ACP uninstall failed: %s", out2)
+	}
+	if out3, code3 := runCLI(t, installedBin, home, env, "serve", "--gateway", "gw.acp"); code3 != 0 {
+		t.Fatalf("re-serve after ACP uninstall failed: %s", out3)
+	}
+	// Cleanly uninstall at end so background daemon stops before t.TempDir cleanup.
+	_, _ = runCLI(t, installedBin, home, env, "uninstall", "--op", "36e01e033d43b3d6")
+}

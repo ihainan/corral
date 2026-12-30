@@ -2162,6 +2162,12 @@ func cmdUninstall(args []string, stdout io.Writer) int {
 		}
 	}
 
+	// Stop any detached Antigravity ACP workers belonging to this machine's
+	// StateDir before cleaning sockets and owned ACP state entries.
+	if stateDirExists {
+		stopOwnedACPWorkersForUninstall(layout)
+	}
+
 	type leftover struct {
 		path   string
 		reason string

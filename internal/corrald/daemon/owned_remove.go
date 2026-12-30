@@ -39,6 +39,9 @@ const (
 	// OwnedRemoveRunDir removes owned pane lock files inside layout.RunDir and
 	// rmdirs it if empty.
 	OwnedRemoveRunDir
+	// OwnedRemoveACPDir removes owned ACP locks, session records, and worker
+	// sockets inside <StateDir>/acp and rmdirs locks/, sessions/, and acp/ if empty.
+	OwnedRemoveACPDir
 )
 
 // IsOwnedOpID reports whether id matches corrald's exact generated operation ID
@@ -153,10 +156,70 @@ func isOwnedRebindSock(name string) bool {
 	return isDigits(mid[:dash]) && isHexLen(mid[dash+1:], 6)
 }
 
+// isOwnedACPWorkerSock matches agy-acp-worker's "acp-<16hex>.sock".
+func isOwnedACPWorkerSock(name string) bool {
+	if !strings.HasPrefix(name, "acp-") || !strings.HasSuffix(name, ".sock") {
+		return false
+	}
+	mid := strings.TrimSuffix(strings.TrimPrefix(name, "acp-"), ".sock")
+	return isHexLen(mid, 16)
+}
+
+// isOwnedLowerUUID matches a canonical lowercase RFC-4122 UUID string.
+func isOwnedLowerUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// isOwnedACPLockFileName matches "<uuid>.lock" and "<uuid>.convert.lock" under
+// <StateDir>/acp/locks.
+func isOwnedACPLockFileName(name string) bool {
+	if strings.HasSuffix(name, ".convert.lock") {
+		return isOwnedLowerUUID(strings.TrimSuffix(name, ".convert.lock"))
+	}
+	if strings.HasSuffix(name, ".lock") {
+		return isOwnedLowerUUID(strings.TrimSuffix(name, ".lock"))
+	}
+	return false
+}
+
+// isOwnedACPSessionFileName matches "<uuid>.json" and atomic temp files
+// (".<uuid>.json.tmp.*") under <StateDir>/acp/sessions.
+func isOwnedACPSessionFileName(name string) bool {
+	if strings.HasSuffix(name, ".json") {
+		return isOwnedLowerUUID(strings.TrimSuffix(name, ".json"))
+	}
+	if strings.HasPrefix(name, ".") {
+		idx := strings.Index(name[1:], ".tmp.")
+		if idx > 0 {
+			base := name[1 : 1+idx]
+			if strings.HasSuffix(base, ".json") && isOwnedLowerUUID(strings.TrimSuffix(base, ".json")) && isOwnedTempForBase(name, base) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // isOwnedSocketFileName matches exact Unix socket filenames corrald creates in
-// layout.SocketDir (corrald.sock, .selftest-<pid>.sock, .rebind-<pid>-<6hex>.sock).
+// layout.SocketDir (corrald.sock, .selftest-<pid>.sock, .rebind-<pid>-<6hex>.sock,
+// acp-<16hex>.sock).
 func isOwnedSocketFileName(name string) bool {
-	return name == "corrald.sock" || isOwnedSelftestSock(name) || isOwnedRebindSock(name)
+	return name == "corrald.sock" || isOwnedSelftestSock(name) || isOwnedRebindSock(name) || isOwnedACPWorkerSock(name)
 }
 
 // isOwnedRunFileName matches exact per-pane flock filenames created in
@@ -455,6 +518,56 @@ func RemoveOwned(layout *Layout, kind OwnedRemoveKind, target string, manifestFi
 			return true
 		}, "unexpected file in run dir preserved")
 
+	case OwnedRemoveACPDir:
+		cleanState := filepath.Clean(layout.StateDir)
+		cleanACP := filepath.Clean(target)
+		if cleanACP != filepath.Join(cleanState, "acp") {
+			return nil
+		}
+		ainfo, err := os.Lstat(cleanACP)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				add(cleanACP, err.Error())
+			}
+			return left
+		}
+		if ainfo.Mode()&os.ModeSymlink != 0 {
+			add(cleanACP, "symlinked acp dir not traversed")
+			return left
+		}
+		if !ainfo.IsDir() {
+			add(cleanACP, "expected directory, found non-directory")
+			return left
+		}
+		entries, rerr := os.ReadDir(cleanACP)
+		if rerr != nil {
+			add(cleanACP, rerr.Error())
+			return left
+		}
+		hadUnexpected := false
+		for _, e := range entries {
+			name := e.Name()
+			child := filepath.Join(cleanACP, name)
+			switch {
+			case name == "locks":
+				removeOwnedDir(child, isOwnedACPLockFileName, "unexpected file in acp locks dir preserved")
+			case name == "sessions":
+				removeOwnedDir(child, isOwnedACPSessionFileName, "unexpected file in acp sessions dir preserved")
+			case isOwnedACPWorkerSock(name):
+				if serr := removeOwnedSocket(child); serr != nil {
+					add(child, serr.Error())
+				}
+			default:
+				hadUnexpected = true
+				add(child, "unexpected entry in acp dir preserved")
+			}
+		}
+		if err := os.Remove(cleanACP); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if !hadUnexpected && len(left) == 0 {
+				add(cleanACP, err.Error())
+			}
+		}
+
 	case OwnedRemoveStateEntries:
 		cleanState := filepath.Clean(layout.StateDir)
 		sinfo, err := os.Lstat(cleanState)
@@ -492,6 +605,10 @@ func RemoveOwned(layout *Layout, kind OwnedRemoveKind, target string, manifestFi
 				removeOwnedFile(p)
 			case name == "ops":
 				for _, l := range RemoveOwned(layout, OwnedRemoveOpsDir, p, manifestFiles) {
+					add(l.Path, l.Reason)
+				}
+			case name == "acp":
+				for _, l := range RemoveOwned(layout, OwnedRemoveACPDir, p, manifestFiles) {
 					add(l.Path, l.Reason)
 				}
 			case IsOwnedStageDirName(name):

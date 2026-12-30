@@ -12386,7 +12386,7 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 }
 
 /* Antigravity ACP Dual-Mode UI --------------------------------------------- */
-.new-agent-draft-pane.is-loading {
+.new-agent-draft-loading {
   display: flex;
   align-items: center;
   justify-content: center;

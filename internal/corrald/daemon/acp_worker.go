@@ -2957,3 +2957,164 @@ func (w *agyACPWorker) shutdownChild(forceCancel bool) {
 		<-w.childDone
 	})
 }
+
+func isOwnedTmpFallbackSockDir(dir string, uid uint32) bool {
+	prefix := fmt.Sprintf("/tmp/corrald-%d-", uid)
+	if !strings.HasPrefix(dir, prefix) {
+		return false
+	}
+	rest := strings.TrimPrefix(dir, prefix)
+	return isHexLen(rest, 8)
+}
+
+func closeACPWorkerViaSocket(sockPath string, uid uint32, sid, instanceID string) bool {
+	if sockPath == "" || !filepath.IsAbs(sockPath) || !isOwnedACPWorkerSock(filepath.Base(sockPath)) {
+		return false
+	}
+	info, err := os.Lstat(sockPath)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return false
+	}
+	rawConn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
+	if err != nil {
+		return false
+	}
+	uconn, ok := rawConn.(*net.UnixConn)
+	if !ok {
+		_ = rawConn.Close()
+		return false
+	}
+	defer uconn.Close()
+	if _, _, credErr := CheckPeerCred(uconn, uid); credErr != nil {
+		return false
+	}
+	_ = uconn.SetDeadline(time.Now().Add(2 * time.Second))
+	paramsRaw, err := json.Marshal(proto.AgyACPCloseParams{
+		SID:              sid,
+		ExpectedInstance: instanceID,
+		ForceCancel:      true,
+	})
+	if err != nil {
+		return false
+	}
+	if err := proto.WriteJSON(uconn, proto.Request{
+		ID:     1,
+		Method: proto.AgyACPWorkerMethodClose,
+		Params: paramsRaw,
+	}); err != nil {
+		return false
+	}
+	var resp proto.Response
+	if err := proto.ReadJSON(uconn, &resp); err != nil {
+		return false
+	}
+	return resp.Error == nil
+}
+
+func isPIDOwnedAgyACPWorker(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	for _, arg := range bytes.Split(raw, []byte{0}) {
+		if string(arg) == "agy-acp-worker" {
+			return true
+		}
+	}
+	return false
+}
+
+func isACPLockHeld(lockPath string) bool {
+	f, err := os.OpenFile(lockPath, os.O_RDWR|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return false
+}
+
+// stopOwnedACPWorkersForUninstall gracefully shuts down any detached
+// agy-acp-worker processes recorded under <layout.StateDir>/acp/sessions/*.json
+// and cleans any owned fallback /tmp/corrald-<uid>-<8hex>/acp-*.sock sockets
+// before RemoveOwned removes owned ACP state entries. Never follows symlinks.
+func stopOwnedACPWorkersForUninstall(layout *Layout) {
+	if layout == nil || layout.StateDir == "" {
+		return
+	}
+	acpDir := filepath.Join(layout.StateDir, "acp")
+	if info, err := os.Lstat(acpDir); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return
+	}
+	sessDir := filepath.Join(acpDir, "sessions")
+	if info, err := os.Lstat(sessDir); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return
+	}
+	locksDir := filepath.Join(acpDir, "locks")
+	entries, err := os.ReadDir(sessDir)
+	if err != nil {
+		return
+	}
+	fallbackDirs := make(map[string]struct{})
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".json") || !isOwnedACPSessionFileName(name) {
+			continue
+		}
+		recPath := filepath.Join(sessDir, name)
+		fi, lerr := os.Lstat(recPath)
+		if lerr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			continue
+		}
+		raw, rerr := os.ReadFile(recPath)
+		if rerr != nil {
+			continue
+		}
+		var rec proto.AgyACPWorkerRecord
+		if json.Unmarshal(raw, &rec) != nil || !isOwnedLowerUUID(rec.SID) {
+			continue
+		}
+		closed := closeACPWorkerViaSocket(rec.SockPath, layout.UID, rec.SID, rec.WorkerInstanceID)
+		lockPath := filepath.Join(locksDir, rec.SID+".lock")
+		if !closed && rec.PID > 1 && isPIDOwnedAgyACPWorker(rec.PID) {
+			// Only send SIGTERM if start ticks match (when recorded) AND our StateDir's session lock is actively held.
+			gotStart, _, _ := ProcStartTime(rec.PID)
+			startOK := rec.StartTicks == "" || gotStart == rec.StartTicks
+			if startOK && isACPLockHeld(lockPath) {
+				_ = syscall.Kill(rec.PID, syscall.SIGTERM)
+				deadline := time.Now().Add(1500 * time.Millisecond)
+				for time.Now().Before(deadline) {
+					if !isACPLockHeld(lockPath) {
+						break
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+			}
+		} else if closed {
+			// Wait briefly for serve() to remove its socket after flushing the close reply.
+			deadline := time.Now().Add(500 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				if _, serr := os.Lstat(rec.SockPath); errors.Is(serr, os.ErrNotExist) {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+		if rec.SockPath != "" && filepath.IsAbs(rec.SockPath) && isOwnedACPWorkerSock(filepath.Base(rec.SockPath)) {
+			sockDir := filepath.Dir(filepath.Clean(rec.SockPath))
+			if isOwnedTmpFallbackSockDir(sockDir, layout.UID) {
+				_ = removeOwnedSocket(rec.SockPath)
+				fallbackDirs[sockDir] = struct{}{}
+			}
+		}
+	}
+	for dir := range fallbackDirs {
+		_ = os.Remove(dir)
+	}
+}
