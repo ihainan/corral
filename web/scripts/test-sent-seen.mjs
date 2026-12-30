@@ -649,6 +649,89 @@ assert.equal(squeezed('!  echo   hi '), '! echo hi')
     [343, 344],
     'state=stuck leading item sits unsubmitted in composer, so [2, 3] cleanly reconciles against 2-tray AGY turn',
   )
+
+  // R4 P1-A (1): [A (unknownResult: true, 1 pic), B (1 pic)] vs 1-tray AGY turn -> 0 matches (B must NOT bypass A!)
+  assert.equal(
+    pairSent(
+      [
+        { id: 345, text: up1, at: now, after: 30, unknownResult: true },
+        { id: 346, text: up2, at: now + 100, after: 30 },
+      ],
+      [subPureImg1Empty],
+      new Set(),
+    ).length,
+    0,
+    '1-to-1 pure-image AGY tray match must NOT bypass leading unknownResult pure-image item',
+  )
+
+  // R4 P1-A (2): [A (1 pic), B (1 pic), C (2 pics)] vs 2-tray AGY turn -> reconciles [A, B], leaving C pending!
+  const pFifoOrder = pairSent(
+    [
+      { id: 347, text: up1, at: now, after: 30 },
+      { id: 348, text: up2, at: now + 100, after: 30 },
+      { id: 349, text: `${up3} ${up1}`, at: now + 200, after: 30 },
+    ],
+    [subPureImg2],
+    new Set(),
+  )
+  assert.equal(pFifoOrder.length, 1)
+  assert.deepEqual(
+    (pFifoOrder[0].mergedGroup ?? [pFifoOrder[0].p]).map((x) => x.id),
+    [347, 348],
+    '2-tray AGY turn must reconcile FIFO head [A, B] instead of jumping ahead to 2-pic item C',
+  )
+
+  // R4 P1-B: Post-reload fromSending: true items must NEVER reconcile or merge via AGY tray count
+  assert.equal(
+    pairSent([{ id: 350, text: up1, at: now, after: 30, fromSending: true }], [subPureImg1Empty], new Set()).length,
+    0,
+    'fromSending pure-image item must NOT reconcile via AGY tray count',
+  )
+  assert.equal(
+    pairSent([{ id: 351, text: `${up1} compare`, at: now, after: 30, fromSending: true }], [agyCaptionOnly], new Set()).length,
+    0,
+    'fromSending text+image item must NOT reconcile via AGY tray wildcard',
+  )
+  assert.equal(
+    pairSent(
+      [
+        { id: 352, text: up1, at: now, after: 30, fromSending: true },
+        { id: 353, text: up2, at: now + 100, after: 30 },
+      ],
+      [subPureImg2],
+      new Set(),
+    ).length,
+    0,
+    'fromSending item must NOT participate in merged pure-image AGY tray group',
+  )
+
+  // R4 P1-A (3): [A (unknownResult: true, 1 pic), B (1 pic), C ("caption")] vs "caption" + [tray0] ->
+  // pairs ONLY C and does NOT absorb B while uncertain pure-image A sits ahead of B!
+  const subCaptionWithTray = {
+    key: 43,
+    seq: 43,
+    ts: laterTs,
+    text: `caption\n${agyTray0}`,
+    imagePaths: [agyTray0],
+    inlineImagePaths: [],
+    structuredImagePaths: [agyTray0],
+    hasMixedImageSources: true,
+  }
+  const pNoAbsorbBehindUncertain = pairSent(
+    [
+      { id: 354, text: up1, at: now, after: 30, unknownResult: true },
+      { id: 355, text: up2, at: now + 100, after: 30 },
+      { id: 356, text: 'caption', at: now + 200, after: 30 },
+    ],
+    [subCaptionWithTray],
+    new Set(),
+  )
+  assert.equal(pNoAbsorbBehindUncertain.length, 1)
+  assert.deepEqual(
+    (pNoAbsorbBehindUncertain[0].mergedGroup ?? [pNoAbsorbBehindUncertain[0].p]).map((x) => x.id),
+    [356],
+    'caption+tray0 must pair ONLY C and must NOT absorb B while uncertain pure-image A sits ahead of B',
+  )
 }
 
 console.log('sentSeen: all tests passed')
