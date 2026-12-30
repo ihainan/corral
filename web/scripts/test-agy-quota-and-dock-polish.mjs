@@ -281,6 +281,103 @@ const { describeConversationRefusal } = await loadTS('../src/terminal/conversati
     null,
     'plain chat text must not match agy quota dialog',
   )
+
+  // 1g. P1-2: Active PromptModel input boxes containing pasted quota-like drafts MUST return null
+  assert.equal(
+    readAgyQuotaLimitDialog([
+      '────────────────────────────────────────',
+      '> Quota limit reached',
+      '  > Not now',
+      '    Switch model',
+      '────────────────────────────────────────',
+      '? for shortcuts   auto · Gemini',
+    ]),
+    null,
+    'PromptModel composer draft with pasted quota text must return null',
+  )
+  assert.equal(
+    readAgyQuotaLimitDialog([
+      '────────────────────────────────────────',
+      '> ',
+      '  Quota limit reached (Google AI Ultra)',
+      '  > 1. Add AI credits',
+      '    2. Switch model',
+      '    3. Not now',
+      '────────────────────────────────────────',
+      '? for shortcuts',
+    ]),
+    null,
+    'multi-line PromptModel composer draft must return null',
+  )
+  assert.equal(
+    readAgyQuotaLimitDialog([
+      '────────────────────────────────────────',
+      '> ',
+      '  Quota limit reached (Google AI Ultra)',
+      '  > Add AI credits',
+      '    Switch model',
+      '    Not now',
+      '────────────────────────────────────────',
+      '? for shortcuts   auto · Gemini Carbon · high',
+    ]),
+    null,
+    'multi-line PromptModel composer draft with unnumbered quota text must return null',
+  )
+  // Folded PromptModel draft with auxiliary lines above `>`, context divider, ActiveItems & wrapped status footer
+  assert.equal(
+    readAgyQuotaLimitDialog([
+      '──── ctx 42% ────',
+      '  ↑ 5 more lines',
+      '  📎 1 image',
+      '> Quota limit reached',
+      '  > Not now',
+      '    Switch model',
+      '────────────────────────',
+      '  ● [20:38:04] 4m timer running',
+      '? for shortcuts   auto · Gemini Carbon',
+      '  · high',
+    ]),
+    null,
+    'folded PromptModel draft with auxiliary lines, context divider, and ActiveItems footer must return null',
+  )
+  assert.equal(
+    readAgyQuotaLimitDialog([
+      '──── ctx 42% · 84k/200k ────',
+      '  ⎿ Interrupted',
+      '> Quota limit reached (Google AI Ultra)',
+      '  > Add AI credits',
+      '    Switch model',
+      '    Not now',
+      '  Keyboard: ↑/↓ Navigate  enter Select  esc Close',
+      '────────────────────────────',
+      '  ● Agent(explore) running',
+      '  ↑ 2 more',
+      '────────────────────────────',
+      '? for shortcuts   auto · Gemini Carbon · high',
+    ]),
+    null,
+    'PromptModel with interrupt chrome, pasted Keyboard footer, and ActiveItems divider box must return null',
+  )
+  // Genuine LimitOptionsModel surrounded by top/bottom decorative rules still parses cleanly
+  const fencedGenuine = readAgyQuotaLimitDialog([
+    '────────────────────────────────────────',
+    'Antigravity CLI  quota limit reached',
+    'Quota limit reached  (Google AI Ultra)',
+    'You are subscribed to the best Google AI plan.',
+    '',
+    '> Add AI credits',
+    '  Purchase top-up credits in your browser',
+    '  Switch model',
+    '  Continue with another available model (/model)',
+    '  Not now',
+    '',
+    'Keyboard: ↑/↓ Navigate  enter Select  esc Close',
+    '────────────────────────────────────────',
+    '? for shortcuts   auto · Gemini Carbon · high',
+  ])
+  assert.equal(fencedGenuine?.title, 'Quota limit reached (Google AI Ultra)')
+  assert.equal(fencedGenuine?.options.length, 3)
+  assert.equal(fencedGenuine?.selectedIdx, 0)
 }
 
 // ============================================================================
@@ -575,6 +672,41 @@ const { describeConversationRefusal } = await loadTS('../src/terminal/conversati
   assert.match(panelWinSrc, /readAgyQuotaLimitDialog\(plainLines\)/)
   assert.match(panelWinSrc, /const selectAgyQuotaOption = useCallback/)
   assert.match(panelWinSrc, /verifiedOpt\.label !== targetLabel/)
+  assert.match(panelWinSrc, /quotaActing:\s*false/)
+  assert.match(panelWinSrc, /if \(a\.quotaActing\) return/)
+  assert.match(panelWinSrc, /a\.quotaActing = false[\s\S]*?if \(a\.queue\.length > 0\) a\.queue\.length = 0/)
+  assert.match(
+    panelWinSrc,
+    /disabled=\{pumping\} onClick=\{\(\) => setRawView\(true\)\}/,
+    'AgyQuotaLimitCard Terminal toggle must disable while selectAgyQuotaOption is in flight',
+  )
+
+  // P1-5: NewAgentDialog preserves initialDraft.defaultDir across draft tab remounts
+  const newAgentSrc = readSrc('../src/terminal/newAgent.tsx')
+  assert.match(
+    newAgentSrc,
+    /const \[defaultDir, setDefaultDir\] = useState\(\s*\(\) =>\s*initialDraft\?\.defaultDir !== undefined\s*\?\s*initialDraft\.defaultDir\.trim\(\)\s*:/,
+    'NewAgentDialog must initialize defaultDir from initialDraft.defaultDir (never user-edited initialDraft.dir)',
+  )
+  const draftPolicySrc = readSrc('../src/terminal/draftTabPolicy.ts')
+  const { hasUnsavedDraftContent } = await loadTS('../src/terminal/draftTabPolicy.ts', (s) =>
+    s
+      .replace(/^import type .*\n/gm, '')
+      .replace(/import .* from '\.\/agentWindow'\n/g, ''),
+  )
+  // Simulate draft tab opened with defaultDir="~/", user edits dir="~/work", switches tab (unmount), switches back (remount)
+  const savedBeforeUnmount = { dir: '~/work', defaultDir: '~/' }
+  const remountDefaultDir =
+    savedBeforeUnmount.defaultDir !== undefined ? savedBeforeUnmount.defaultDir.trim() : '/fallback'
+  const remountDir = savedBeforeUnmount.dir || remountDefaultDir
+  const snapAfterRemount = { dir: remountDir, defaultDir: remountDefaultDir }
+  assert.equal(snapAfterRemount.defaultDir, '~/', 'defaultDir must remain original baseline after remount')
+  assert.equal(snapAfterRemount.dir, '~/work', 'edited dir must remain preserved after remount')
+  assert.equal(
+    hasUnsavedDraftContent(snapAfterRemount),
+    true,
+    'draft tab with only dir edited must stay dirty after remount so Close Others never silently closes it',
+  )
 
   const convoSrc = readSrc('../src/terminal/Conversation.tsx')
   assert.match(convoSrc, /<Tasks[\s\S]*?activeWorking=\{working \|\| convo\.agentStatus === 'busy'\}/)

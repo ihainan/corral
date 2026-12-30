@@ -7547,7 +7547,7 @@ gate_enter() {
         _ag=$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)
         case $_ag in
         waiting) exit 5 ;;
-        dialog|dialog_working|survey) exit 27 ;;
+        dialog|dialog_working|survey|autocomplete) exit 27 ;;
         esac
       else
         exit 5
@@ -7593,7 +7593,7 @@ gate_enter() {
         _ag=$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)
         case $_ag in
         waiting) exit 5 ;;
-        dialog|dialog_working|survey) exit 27 ;;
+        dialog|dialog_working|survey|autocomplete) exit 27 ;;
         esac ;;
       title-unread)
         if [ "${_agy_cap_ok:-0}" != 1 ] || [ -n "$ags" ]; then exit 5; fi ;;
@@ -8796,10 +8796,13 @@ reply_check_same() {
 		if !needAgyGuard {
 			subAgyGuard = "return 1"
 		}
-		if strings.HasPrefix(gate, "areplyv2:") || strings.HasPrefix(gate, "areply:") {
+		if strings.HasPrefix(gate, "areplyv2:") || strings.HasPrefix(gate, "areply:") || isAgyTrustGate {
 			subAgyBox, subAgyHasText, subAgyMeta = "return 1", "return 1", "return 1"
 		} else if isAgyGuardGate {
 			subAgyHasText = "return 1"
+			if isAgySurveyGate {
+				subAgyMeta = "return 1"
+			}
 		}
 	}
 	if gate == "" || isAgyGate || isLookGate {

@@ -1170,10 +1170,11 @@ export function NewAgentDialog({
     (!initialHostId || currentSessObj.host_id === initialHostId)
   const [defaultDir, setDefaultDir] = useState(
     () =>
-      initialDraft?.dir?.trim() ||
-      (initialDirMatchesHost ? initialDir?.trim() : '') ||
-      (canUseCurrentDir ? currentDir!.trim() : '') ||
-      computeHostDefaultDir(dirHostRef, local, parent?.dir),
+      initialDraft?.defaultDir !== undefined
+        ? initialDraft.defaultDir.trim()
+        : (initialDirMatchesHost ? initialDir?.trim() : '') ||
+          (canUseCurrentDir ? currentDir!.trim() : '') ||
+          computeHostDefaultDir(dirHostRef, local, parent?.dir),
   )
   const [dir, setDir] = useState(() => initialDraft?.dir || defaultDir)
   const [dirFocused, setDirFocused] = useState(false)
@@ -1188,10 +1189,22 @@ export function NewAgentDialog({
   }
   useEffect(() => () => clearLaunchPhaseTimer(), [])
   const lastDirHostId = useRef<number | null>(
-    activeHostId > 0 ? activeHostId : initialHostId && initialHostId > 0 ? initialHostId : null,
+    activeHostId > 0
+      ? activeHostId
+      : initialDraft?.hostId && initialDraft.hostId > 0
+        ? initialDraft.hostId
+        : initialHostId && initialHostId > 0
+          ? initialHostId
+          : null,
   )
   const hostPickedRef = useRef(false) // (the next host change comes from the user)
-  const dirTouchedRef = useRef(false) // (a folder the user chose, "~/" too, is not replaced by the host's default)
+  const dirTouchedRef = useRef(
+    Boolean(
+      initialDraft?.dir?.trim() &&
+        initialDraft?.defaultDir !== undefined &&
+        initialDraft.dir.trim() !== initialDraft.defaultDir.trim(),
+    ),
+  ) // (a folder the user chose, "~/" too, is not replaced by the host's default)
   const pickDir = (d: string) => {
     cancelPendingStart()
     dirTouchedRef.current = true

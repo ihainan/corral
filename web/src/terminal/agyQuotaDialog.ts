@@ -30,9 +30,13 @@ export interface AgyQuotaLimitDialog {
 
 const BOX_SIDE_RE = /^[ \t]*[│┃](.*)[│┃][ \t]*$/
 const RULE_OR_BOX_RE = /^[ \t]*[─━╌┄┈▔═│┃╭╮╰╯┌┐└┘├┤┣┫\-=]{4,}[ \t]*$/
+const FULL_RULE_RE = /^[ \t]*[─━]{12,}[ \t]*$/
 const PURE_BOX_LINE_RE = /^[ \t]*[│┃╭╮╰╯┌┐└┘├┤┣┫─━╌┄┈▔][ \t│┃╭╮╰╯┌┐└┘├┤┣┫─━╌┄┈▔]*$/
+const PROMPT_PREFIX_RE = /^[>!:](?:[ \t]|$)/
 const STATUS_BAR_RE =
-  /^[ \t]*(?:\? for shortcuts\b|(?:auto|plan|accept edits|ask|default)\s*[·•]\s*\S|shift\+tab\b|ctrl\+[a-z]\b|⏵|⏸)/i
+  /^[ \t]*(?:\? for shortcuts\b|(?:auto|plan|accept edits|ask|default)\s*[·•]\s*\S|shift\+tab\b|ctrl\+[a-z]\b|⏵|⏸|[·•][ \t]+\S)/i
+const PROMPT_FOOTER_EXTRA_RE =
+  /^[ \t]*(?:[●◉◦○◌⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏][ \t]+\S|\d+\s+background\s+(?:task|agent|shell)s?\b|[↑↓]\s+\d+\s+more\b)/i
 const FOOTER_KEYBOARD_RE = /^keyboard\s*:/i
 const FOOTER_NAV_RE = /(?:↑\/↓|↑\s*\/\s*↓|up\/down|arrow\s+keys?).*navigate/i
 const FOOTER_SELECT_RE = /\b(?:enter|return)\b.*\bselect\b/i
@@ -116,8 +120,71 @@ function joinWrappedProse(lines: string[]): string {
   return out
 }
 
+function isDividerRule(line: string): boolean {
+  const s = line.trim()
+  if (s.length < 12) return false
+  if (FULL_RULE_RE.test(s)) return true
+  if (/[>❯›]/.test(s)) return false
+  return /^[─━]{3,}.*[─━]{3,}$/.test(s)
+}
+
+function isPromptFooterLine(line: string): boolean {
+  return !line.trim() || STATUS_BAR_RE.test(line) || PROMPT_FOOTER_EXTRA_RE.test(line)
+}
+
+function hasActivePromptModelBox(lines: readonly string[]): boolean {
+  let end = lines.length - 1
+  while (end >= 0 && isPromptFooterLine(lines[end])) {
+    end--
+  }
+  if (end < 2 || !isDividerRule(lines[end])) return false
+
+  // Allow up to 2 shifts upward in case an ActiveItems section sits between
+  // its own bottom divider and the PromptModel bottom divider.
+  let botRule = end
+  for (let shift = 0; shift < 3 && botRule >= 2; shift++) {
+    const floor = Math.max(0, botRule - 28)
+    let topRule = -1
+    for (let i = botRule - 1; i >= floor; i--) {
+      if (isDividerRule(lines[i])) {
+        topRule = i
+        break
+      }
+    }
+    if (topRule < 0) return false
+
+    const inside = lines.slice(topRule + 1, botRule)
+    const promptIdx = inside.findIndex((l) => PROMPT_PREFIX_RE.test(l))
+    if (promptIdx >= 0) {
+      // In PromptModel, only blank lines or auxiliary chrome (e.g. "↑ 5 more lines",
+      // "📎 1 image", "⎿ Interrupted") can appear above the column-0 prompt chevron;
+      // a genuine fenced LimitOptionsModel always places its quota header above `>`.
+      const abovePrompt = inside.slice(0, promptIdx)
+      const hasQuotaHeaderAbove = abovePrompt.some((l) => {
+        const t = normalizeSpaces(l)
+        return !!t && (QUOTA_HEADER_RE.test(t) || EYEBROW_RE.test(t))
+      })
+      if (!hasQuotaHeaderAbove) return true
+    }
+
+    // Only continue shifting upward if the enclosed block looked like ActiveItems/footer chrome.
+    if (inside.every(isPromptFooterLine)) {
+      botRule = topRule
+      continue
+    }
+    return false
+  }
+  return false
+}
+
 export function readAgyQuotaLimitDialog(rawLines: string[]): AgyQuotaLimitDialog | null {
   const lines = rawLines.map(unwrapLine)
+
+  // 0. Reject active Antigravity PromptModel input boxes (horizontal rules
+  //    enclosing a column-0 prompt prefix like `> ...`, `! ...`, `: ...`)
+  //    BEFORE stripping trailing rules, so pasted quota-like drafts inside
+  //    the composer are never mistaken for LimitOptionsModel.
+  if (hasActivePromptModelBox(lines)) return null
 
   // 1. Strip trailing blanks, box/rule borders, and Antigravity status bars.
   while (lines.length > 0) {
@@ -219,6 +286,16 @@ export function readAgyQuotaLimitDialog(rawLines: string[]): AgyQuotaLimitDialog
   const headerLines = lines.slice(firstHeaderIdx, optStart).filter((l) => !isDecorLine(l))
   const optLines = lines.slice(optStart)
   if (headerLines.length === 0 || optLines.length < 2) return null
+
+  // LimitOptionsModel headers are never prefixed at column 0 by a PromptModel
+  // prompt chevron (`>`, `!`, `:`), nor nested directly under a column-0 prompt line.
+  if (headerLines.some((l) => PROMPT_PREFIX_RE.test(l))) return null
+  for (let i = firstHeaderIdx - 1; i >= Math.max(0, firstHeaderIdx - 4); i--) {
+    if (!lines[i].trim()) continue
+    if (isDecorLine(lines[i])) break
+    if (PROMPT_PREFIX_RE.test(lines[i])) return null
+    break
+  }
 
   // Reject blank lines, rule lines, numbered menus, or status bars inside the option block.
   let cursorCount = 0

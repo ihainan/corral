@@ -2470,7 +2470,24 @@ while True:
 		}
 	}
 	mu.Unlock()
+
+	// 4) Subagent read-only trajectory view on post-paste frame 1 MUST fail closed
+	//    immediately with exit 27 and ZERO Enter keys on BOTH SSH and corrald (even
+	//    if frame 2 would have been a valid draft box).
+	subagentViewScr := "Viewing subagent · Read-only trajectory view\nUse /bots to return\n"
+	runPair("agy_post_paste_subagent_view_27", func() {
+		mu.Lock()
+		screen, nextScr, simMode = emptyScr, "", "post_paste_seq_arm"
+		postPasteSeq = []string{subagentViewScr, renderedCjkScr}
+		mu.Unlock()
+	}, "afree:"+dEmpty, "12", nil, "执行完毕", exitCheckFailedTyped)
 	mu.Lock()
+	for _, r := range recorded {
+		if r.Method == "pane.send_keys" {
+			mu.Unlock()
+			t.Fatalf("post-paste subagent view must send 0 Enter keys, got %+v", recorded)
+		}
+	}
 	postPasteSeq = nil
 	mu.Unlock()
 

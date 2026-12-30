@@ -223,7 +223,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   const [taking, setTaking] = useState(false)
   const box = useRef<HTMLPreElement>(null)
   const screenId = useId()
-  const at = useRef({ shown: '', shownLook: '', stale: true, reading: false, pumping: false, queue: [] as Pressed[], fails: 0, escDone: 0, escGoing: false, alive: true, looks: 0, look: null as AbortController | null, readAt: 0 }) // (looks: which run of the looking is the current)
+  const at = useRef({ shown: '', shownLook: '', stale: true, reading: false, pumping: false, quotaActing: false, queue: [] as Pressed[], fails: 0, escDone: 0, escGoing: false, alive: true, looks: 0, look: null as AbortController | null, readAt: 0 }) // (looks: which run of the looking is the current)
   const isLive = useRef(!!live)
   const kept = useWhenGone()
   const letters = useRef(!!live?.letters)
@@ -414,6 +414,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   const send = useCallback(
     (k: string) => {
       const a = at.current
+      if (a.quotaActing) return
       if (k === 'esc' && (a.escGoing || a.queue.some((x) => x.k === 'esc'))) return
       const keyDigest = agyEscNeedsDigest(k) ? a.shownLook : a.shown
       if ((settlesHere(k) || agyEscNeedsDigest(k)) && !keyDigest) return // (nothing on show yet)
@@ -429,13 +430,14 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   const selectAgyQuotaOption = useCallback(
     async (targetIdx: number, targetLabel: string) => {
       const a = at.current
-      if (a.pumping || a.queue.length > 0) return
+      if (a.pumping || a.quotaActing || a.queue.length > 0) return
       let curText = screenNow.current.text
       let curDigest = (isLive.current ? screenNow.current.look : screenNow.current.digest) || screenNow.current.digest
       if (!curDigest) return
       const startDialog = readAgyQuotaLimitDialog(plainLinesOf(curText))
       if (!startDialog) return
 
+      a.quotaActing = true
       a.pumping = true
       setPumping(true)
       a.look?.abort()
@@ -568,7 +570,9 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
           if (!isLive.current) toastNow.current(why, true)
         }
       } finally {
+        a.quotaActing = false
         a.pumping = false
+        if (a.queue.length > 0) a.queue.length = 0
         setPumping(false)
       }
     },
@@ -774,7 +778,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
         <div className="convo-notice-head">
           <span className="convo-notice-tag">{t('agyQuota.tag')}</span>
           <div className="convo-notice-links">
-            <button type="button" className="link-btn convo-notice-link" onClick={() => setRawView(true)}>
+            <button type="button" className="link-btn convo-notice-link" disabled={pumping} onClick={() => setRawView(true)}>
               {t('notice.showTerminal')}
             </button>
             {fullAction && (
@@ -832,7 +836,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
         <div className="convo-notice-head">
           <span className="convo-notice-tag">{t('notice.tag')}</span>
           <div className="convo-notice-links">
-            <button type="button" className="link-btn convo-notice-link" onClick={() => setRawView(true)}>
+            <button type="button" className="link-btn convo-notice-link" disabled={pumping} onClick={() => setRawView(true)}>
               {t('notice.showTerminal')}
             </button>
             {fullAction && (

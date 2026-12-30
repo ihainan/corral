@@ -659,29 +659,31 @@ func cleanAgyLLMTitle(raw string) string {
 // bare panes' herdrAgent.ThreadTitle with a concise cached title and all AGY
 // panes' herdrAgent.Model with the latest model from their transcript.
 type agyTitler struct {
-	mu         sync.Mutex
-	want       map[string]bool
-	wantModel  map[string]bool              // all live AGY panes (including custom-titled) for model hover
-	termIDs    map[string]string            // pane -> sanitized terminal_id for proc freshness
-	procs      map[string]herdrPaneProcInfo // pane -> /proc (pid, start, termID) from latest scan
-	found      map[string]string            // pane -> resolved subtitle
-	models     map[string]string            // pane -> latest model id
-	paneSID    map[string]string            // pane -> last seen conversation UUID
-	digest     map[string]string            // pane -> last resolved topic digest
-	pendingLLM map[string]bool              // pane -> last resolve requested LLM generation
-	inFlight   map[string]bool              // pane -> async LLM summarization running for digest
-	failAt     map[string]time.Time
-	soon       bool
-	nudged     bool
-	retryWait  time.Duration
-	wake       chan struct{}
-	poke       func()
-	scan       func(ctx context.Context) (map[string]agyPaneTitleInfo, error)
-	resolve    func(ctx context.Context, pane string, info agyPaneTitleInfo) (title string, needLLM bool)
-	genLLM     func(ctx context.Context, pane string, info agyPaneTitleInfo) (string, error)
-	seedBySID  func(ctx context.Context, sids []string) map[string]string
-	saveBySID  func(ctx context.Context, sid, title string)
-	every      time.Duration
+	mu           sync.Mutex
+	want         map[string]bool
+	wantModel    map[string]bool              // all live AGY panes (including custom-titled) for model hover
+	nextModelGen uint64                       // monotonic generation to discard stale in-flight scans across restarts
+	modelGen     map[string]uint64            // pane -> current live-instance generation
+	termIDs      map[string]string            // pane -> sanitized terminal_id for proc freshness
+	procs        map[string]herdrPaneProcInfo // pane -> /proc (pid, start, termID) from latest scan
+	found        map[string]string            // pane -> resolved subtitle
+	models       map[string]string            // pane -> latest model id
+	paneSID      map[string]string            // pane -> last seen conversation UUID
+	digest       map[string]string            // pane -> last resolved topic digest
+	pendingLLM   map[string]bool              // pane -> last resolve requested LLM generation
+	inFlight     map[string]bool              // pane -> async LLM summarization running for digest
+	failAt       map[string]time.Time
+	soon         bool
+	nudged       bool
+	retryWait    time.Duration
+	wake         chan struct{}
+	poke         func()
+	scan         func(ctx context.Context) (map[string]agyPaneTitleInfo, error)
+	resolve      func(ctx context.Context, pane string, info agyPaneTitleInfo) (title string, needLLM bool)
+	genLLM       func(ctx context.Context, pane string, info agyPaneTitleInfo) (string, error)
+	seedBySID    func(ctx context.Context, sids []string) map[string]string
+	saveBySID    func(ctx context.Context, sid, title string)
+	every        time.Duration
 }
 
 func newAgyTitler(
@@ -692,6 +694,7 @@ func newAgyTitler(
 	return &agyTitler{
 		want:       map[string]bool{},
 		wantModel:  map[string]bool{},
+		modelGen:   map[string]uint64{},
 		termIDs:    map[string]string{},
 		procs:      map[string]herdrPaneProcInfo{},
 		found:      map[string]string{},
@@ -872,8 +875,12 @@ func (a *agyTitler) track(sum *herdrSummary) {
 			tid := sanitizeTermID(ag.TerminalID)
 			termIDs[ag.PaneID] = tid
 			if !a.wantModel[ag.PaneID] {
+				a.nextModelGen++
+				a.modelGen[ag.PaneID] = a.nextModelGen
 				a.soon = true
-			} else if tid != "" && a.termIDs[ag.PaneID] != "" && a.termIDs[ag.PaneID] != tid {
+			} else if a.termIDs[ag.PaneID] != tid {
+				a.nextModelGen++
+				a.modelGen[ag.PaneID] = a.nextModelGen
 				delete(a.procs, ag.PaneID)
 				a.soon = true
 			}
@@ -905,6 +912,11 @@ func (a *agyTitler) track(sum *herdrSummary) {
 	for p := range a.procs {
 		if !wantModel[p] {
 			delete(a.procs, p)
+		}
+	}
+	for p := range a.modelGen {
+		if !wantModel[p] {
+			delete(a.modelGen, p)
 		}
 	}
 	a.want = want
@@ -1041,9 +1053,9 @@ func (a *agyTitler) run(ctx context.Context) {
 		due := len(a.want) > 0 || len(a.wantModel) > 0
 		a.soon = false
 		a.nudged = false
-		scanTermIDs := make(map[string]string, len(a.termIDs))
-		for k, v := range a.termIDs {
-			scanTermIDs[k] = v
+		scanGens := make(map[string]uint64, len(a.modelGen))
+		for k, v := range a.modelGen {
+			scanGens[k] = v
 		}
 		a.mu.Unlock()
 		if !due {
@@ -1070,6 +1082,7 @@ func (a *agyTitler) run(ctx context.Context) {
 			pane   string
 			digest string
 			info   agyPaneTitleInfo
+			gen    uint64
 		}
 		var jobs []llmJob
 		var panes []string
@@ -1087,6 +1100,9 @@ func (a *agyTitler) run(ctx context.Context) {
 		// Update latest model and /proc (pid, start) for all live AGY panes (including custom-titled panes).
 		a.mu.Lock()
 		for _, p := range modelPanes {
+			if !a.wantModel[p] || scanGens[p] == 0 || a.modelGen[p] != scanGens[p] {
+				continue
+			}
 			info, ok := got[p]
 			if !ok {
 				if a.models[p] != "" {
@@ -1097,13 +1113,10 @@ func (a *agyTitler) run(ctx context.Context) {
 				continue
 			}
 			if info.PID > 0 && info.Start > 0 {
-				curTID := a.termIDs[p]
-				if curTID == "" || curTID == scanTermIDs[p] {
-					a.procs[p] = herdrPaneProcInfo{
-						pid:    info.PID,
-						start:  info.Start,
-						termID: curTID,
-					}
+				a.procs[p] = herdrPaneProcInfo{
+					pid:    info.PID,
+					start:  info.Start,
+					termID: a.termIDs[p],
 				}
 			} else {
 				delete(a.procs, p)
@@ -1118,10 +1131,11 @@ func (a *agyTitler) run(ctx context.Context) {
 
 		now := time.Now()
 		for _, p := range panes {
+			gen := scanGens[p]
 			info, ok := got[p]
 			if !ok {
 				a.mu.Lock()
-				if a.found[p] != "" {
+				if gen != 0 && a.modelGen[p] == gen && a.found[p] != "" {
 					delete(a.found, p)
 					delete(a.paneSID, p)
 					delete(a.digest, p)
@@ -1133,6 +1147,10 @@ func (a *agyTitler) run(ctx context.Context) {
 			}
 			dig := agyTitleDigest(info)
 			a.mu.Lock()
+			if !a.want[p] || gen == 0 || a.modelGen[p] != gen {
+				a.mu.Unlock()
+				continue
+			}
 			prevDig := a.digest[p]
 			prevSID := a.paneSID[p]
 			prevTitle := a.found[p]
@@ -1153,7 +1171,7 @@ func (a *agyTitler) run(ctx context.Context) {
 			rcancel()
 
 			a.mu.Lock()
-			if !a.want[p] {
+			if !a.want[p] || gen == 0 || a.modelGen[p] != gen {
 				a.mu.Unlock()
 				continue
 			}
@@ -1188,7 +1206,7 @@ func (a *agyTitler) run(ctx context.Context) {
 				a.pendingLLM[p] = true
 				if !a.inFlight[p] && !failedRecently && a.genLLM != nil {
 					a.inFlight[p] = true
-					jobs = append(jobs, llmJob{pane: p, digest: dig, info: info})
+					jobs = append(jobs, llmJob{pane: p, digest: dig, info: info, gen: gen})
 				}
 			}
 			saveFn := a.saveBySID
@@ -1211,7 +1229,10 @@ func (a *agyTitler) run(ctx context.Context) {
 			go func(j llmJob) {
 				title, err := a.genLLM(ctx, j.pane, j.info)
 				a.mu.Lock()
-				delete(a.inFlight, j.pane)
+				sameGen := j.gen != 0 && a.modelGen[j.pane] == j.gen
+				if sameGen {
+					delete(a.inFlight, j.pane)
+				}
 				poke := a.poke
 				saveFn := a.saveBySID
 				updated := false
@@ -1220,7 +1241,7 @@ func (a *agyTitler) run(ctx context.Context) {
 					if len(a.failAt) > 200 {
 						a.failAt = map[string]time.Time{j.digest: time.Now()}
 					}
-				} else if title != "" && a.want[j.pane] && a.paneSID[j.pane] == j.info.SID {
+				} else if title != "" && sameGen && a.want[j.pane] && a.paneSID[j.pane] == j.info.SID {
 					if a.found[j.pane] != title {
 						a.found[j.pane] = title
 						updated = true

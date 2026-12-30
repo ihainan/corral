@@ -797,10 +797,11 @@ func TestAgyTitleExtractPinnedConversation(t *testing.T) {
 }
 
 // TestHerdrAgyPinnedConversationNoPhantomExit reproduces Bug 2 production cases:
-//  - Pane w5Q:p1 ("agy --conversation 244d8c47-...") briefly reports subagent
-//    37b2eeaa's .lock FD session then reverts.
-//  - Pane w1C:p1 ("agy --conversation 513a6dde-...") briefly reports child
-//    codex-review session 01a2a366-... then reverts.
+//   - Pane w5Q:p1 ("agy --conversation 244d8c47-...") briefly reports subagent
+//     37b2eeaa's .lock FD session then reverts.
+//   - Pane w1C:p1 ("agy --conversation 513a6dde-...") briefly reports child
+//     codex-review session 01a2a366-... then reverts.
+//
 // Both agentSession() / summarize() and decorateExitsWithServer() must keep the
 // live pane stably bound to its pinned --conversation UUID and emit ZERO
 // phantom herdr:inferred exited records.
@@ -1015,5 +1016,149 @@ func TestExitedAgentsAgyBareProcFromTitler(t *testing.T) {
 	h.srv.herdrSocks.mu.Unlock()
 	if actClaude == nil || actClaude.procPID != 0 {
 		t.Fatalf("non-agy pane must not inherit agyTitler PID; got %+v", actClaude)
+	}
+}
+
+// TestAgyTitleStaleScanDiscardedAcrossRestartSameTerm verifies P1-4:
+// when an in-flight agyTitler scan for process A in pane p (term_1) is running
+// while process A exits to shell and process B starts in the SAME pane/terminal
+// (term_1 unchanged), the stale scan result for process A MUST be discarded so
+// A's (PID, Start, Model) never pollutes process B.
+func TestAgyTitleStaleScanDiscardedAcrossRestartSameTerm(t *testing.T) {
+	scan1Started := make(chan struct{})
+	releaseScan1 := make(chan struct{})
+	scan2Done := make(chan struct{})
+	var scanCalls atomic.Int32
+
+	at := newAgyTitler(
+		func(ctx context.Context) (map[string]agyPaneTitleInfo, error) {
+			n := scanCalls.Add(1)
+			if n == 1 {
+				close(scan1Started)
+				<-releaseScan1
+				return map[string]agyPaneTitleInfo{
+					"w5Q:p1": {
+						Pane:         "w5Q:p1",
+						SID:          "11111111-1111-4111-8111-111111111111",
+						PID:          10001,
+						Start:        50001,
+						SummaryTitle: "Stale Title A",
+						Model:        "stale-model-A",
+					},
+				}, nil
+			}
+			defer func() {
+				if n == 2 {
+					close(scan2Done)
+				}
+			}()
+			return map[string]agyPaneTitleInfo{
+				"w5Q:p1": {
+					Pane:         "w5Q:p1",
+					SID:          "22222222-2222-4222-8222-222222222222",
+					PID:          20002,
+					Start:        60002,
+					SummaryTitle: "Fresh Title B",
+					Model:        "fresh-model-B",
+				},
+			}, nil
+		},
+		func(_ context.Context, _ string, info agyPaneTitleInfo) (string, bool) {
+			return agyFallbackTitle(info), false
+		},
+		nil,
+	)
+	at.every = time.Hour
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		at.run(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	makeLive := func(sid string) herdrSummary {
+		return herdrSummary{
+			Workspaces: []herdrWorkspace{{
+				ID: "w5Q",
+				Agents: []herdrAgent{{
+					PaneID:     "w5Q:p1",
+					TerminalID: "term_1",
+					Agent:      "agy",
+					Title:      "agy",
+					BareTitle:  true,
+					Session:    sid,
+				}},
+			}},
+		}
+	}
+	emptyShell := herdrSummary{
+		Workspaces: []herdrWorkspace{{ID: "w5Q"}},
+	}
+
+	// 1. Track process A on w5Q:p1 (term_1) and wait until scan #1 is in flight.
+	sA := makeLive("11111111-1111-4111-8111-111111111111")
+	at.track(&sA)
+	select {
+	case <-scan1Started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for scan #1 to start")
+	}
+
+	// 2. While scan #1 is blocked: process A exits to shell, then process B starts
+	//    in the exact SAME pane and terminal_id ("term_1").
+	at.track(&emptyShell)
+	sB := makeLive("22222222-2222-4222-8222-222222222222")
+	at.track(&sB)
+
+	// 3. Release stale scan #1: its (PID 10001, Start 50001, stale-model-A, Stale Title A) MUST be discarded.
+	close(releaseScan1)
+
+	// Wait briefly for scan #1 post-processing (before scan #2's 2s soon throttle fires).
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if procs := at.snapshotProcs(); len(procs) > 0 && procs["w5Q:p1"].pid == 10001 {
+			t.Fatalf("stale process A PID 10001 leaked into process B: %+v", procs)
+		}
+		at.mu.Lock()
+		m := at.models["w5Q:p1"]
+		at.mu.Unlock()
+		if m == "stale-model-A" {
+			t.Fatalf("stale process A model leaked into process B: %q", m)
+		}
+		if title := at.titleOf("w5Q:p1"); title == "Stale Title A" {
+			t.Fatalf("stale process A title leaked into process B: %q", title)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 4. Scan #2 completes for process B and populates fresh (PID 20002, Start 60002, fresh-model-B, Fresh Title B).
+	select {
+	case <-scan2Done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for scan #2 for process B")
+	}
+	// Give run() a moment to store scan #2 results under lock.
+	var gotProc herdrPaneProcInfo
+	var gotModel, gotTitle string
+	deadline2 := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline2) {
+		procs := at.snapshotProcs()
+		at.mu.Lock()
+		gotModel = at.models["w5Q:p1"]
+		at.mu.Unlock()
+		gotTitle = at.titleOf("w5Q:p1")
+		if p, ok := procs["w5Q:p1"]; ok && p.pid == 20002 && gotModel == "fresh-model-B" && gotTitle == "Fresh Title B" {
+			gotProc = p
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if gotProc.pid != 20002 || gotProc.start != 60002 || gotProc.termID != "term_1" || gotModel != "fresh-model-B" || gotTitle != "Fresh Title B" {
+		t.Fatalf("process B scan #2 state = (proc=%+v, model=%q, title=%q), want PID=20002 Start=60002 term_1 fresh-model-B 'Fresh Title B'", gotProc, gotModel, gotTitle)
 	}
 }

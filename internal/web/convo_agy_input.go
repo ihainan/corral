@@ -4183,8 +4183,9 @@ END {
   }
   if (is_p || (has_nav && has_esc)) { print (has_wc ? "dialog_working" : "dialog"); exit }
   if (index(lf, "enter confirm") > 0 || index(lf, "\342\206\221/\342\206\223 navigate") > 0 || has_choice) { print "waiting"; exit }
+  if (has_search_or_ac(NR)) { print "autocomplete"; exit }
   if (has_wc) {
-    if (!has_search_or_ac(NR) && has_pos_run(NR)) { print "running"; exit }
+    if (has_pos_run(NR)) { print "running"; exit }
     print "working_unverified"; exit
   }
   print "unknown"

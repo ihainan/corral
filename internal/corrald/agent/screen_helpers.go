@@ -2833,7 +2833,7 @@ func agyPostPasteWaitState(ags string, paneCols int) string {
 	if agyScreenShowsFeedbackSurvey(plainLines) {
 		return "survey"
 	}
-	if cls == "dialog" || agyHasAutocompleteOrInFileSearch(plainLines) {
+	if cls == "dialog" || cls == "dialog_working" || cls == "subagent" || cls == "subagent_working" || agyHasAutocompleteOrInFileSearch(plainLines) {
 		return "dialog"
 	}
 	return "unknown"
