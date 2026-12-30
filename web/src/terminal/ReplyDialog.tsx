@@ -23,7 +23,7 @@ import { isPaneOwnershipErrorCode } from './busyCode'
 import { keepShown, steadily } from './steadyReply'
 import { normalizeInlineText } from './sendText'
 import { codexAnswerWith, MaybeAnswered, NotAsShown as CodexNotAsShown } from './codexAnswer'
-import { formatScreenSubagentHeading, formatToolApprovalView, isLocalResolvedStatusActive, PERM_OUTCOME_TTL_MS } from './structuredPermLogic'
+import { formatScreenSubagentHeading, formatToolApprovalView, isLocalResolvedStatusActive, PERM_OUTCOME_TTL_MS, resolveAgyActiveAsk, resolveEffectiveAgyToolInput } from './structuredPermLogic'
 import { ApprovalStatusRow } from './structuredPermCard'
 import { trimPlainLines } from './ansi'
 import { foldCommandLines, formatReceiptText, receiptMatchesActivePrompt, resolveAuthoritativeCommand } from './approvalReceiptLogic'
@@ -192,6 +192,8 @@ interface Screen {
   log_tool_input?: Record<string, unknown>
   log_tool_input_truncated?: boolean
   log_asks?: ConvoAsk[]
+  log_question_cur?: number
+  log_question_total?: number
   content_mismatch?: boolean
   own_draft_corrald_outdated?: boolean
   own_draft_corrald_sem_outdated?: boolean
@@ -747,32 +749,48 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
     if (pre.current) pre.current.scrollTop = whole ? 0 : pre.current.scrollHeight
   }, [screen, screenOpen])
 
+  const asked = screen && agent.agent === 'codex' ? codexAsk(screen.text) : null
+  const askedMenu = screen && agent.agent === 'codex' ? codexMenu(screen.text) : null
+  const codexPartial = !!(asked?.scrolled || askedMenu?.scrolled)
+  // (Only a question of Claude Code's is all its choices: anything else, what
+  // it asks to be allowed shows first, as read, else the screen.)
+  const block = screen ? promptBlock(screen.text) : null
+  // (What is asked not read off it, all of it: a long patch's start is above its last lines.)
+  const whole = !!screen && !block && !asked && !folds(screen)
+  // (Only the prompt as the terminal draws it, without the input box and status bar under it.)
+  // (The whole prompt, however long: the box scrolls. Only a screen with no
+  // prompt found on it is cut to its last lines.)
+  const region = screen ? promptRegion(screen.text) : { lines: [], found: false }
+  const dialogLines = trimPlainLines(whole || region.found ? region.lines : region.lines.slice(-shownLines))
   const agyBound = agent.agent === 'agy' && Boolean(screen?.instance_id)
   const agyLogAsks = agyBound && Array.isArray(screen?.log_asks) && screen.log_asks.length > 0 ? screen.log_asks : null
-  const agyAskInfo = (() => {
-    if (!agyLogAsks || !screen) return null
-    let qIdx = 0
-    const m = /Question\s+(\d+)\s*\/\s*(\d+)/i.exec(screen.text)
-    if (m) {
-      const idx = Number(m[1]) - 1
-      if (idx >= 0 && idx < agyLogAsks.length) qIdx = idx
-    }
-    return { ask: agyLogAsks[qIdx], index: qIdx, total: agyLogAsks.length }
-  })()
+  const agyAskInfo =
+    agyLogAsks && screen && typeof resolveAgyActiveAsk === 'function'
+      ? resolveAgyActiveAsk(screen, region.lines)
+      : null
   const agyHasToolPayload =
     agyBound &&
     !agyLogAsks &&
     ((!!screen?.log_tool_input && typeof screen.log_tool_input === 'object' && !Array.isArray(screen.log_tool_input)) ||
       screen?.log_tool_input_truncated === true)
-  const agyToolInput = (() => {
-    if (!agyHasToolPayload || !screen?.log_tool_input) return null
-    const raw = screen.log_tool_input
-    return screen.log_cwd && !Object.prototype.hasOwnProperty.call(raw, 'cwd') ? { ...raw, cwd: screen.log_cwd } : raw
-  })()
+  const agyToolInput =
+    agyHasToolPayload && screen && typeof resolveEffectiveAgyToolInput === 'function'
+      ? resolveEffectiveAgyToolInput(screen)
+      : null
   const agyToolView =
     agyToolInput && typeof formatToolApprovalView === 'function'
       ? formatToolApprovalView(screen?.log_tool_name || 'tool', agyToolInput, (k) => t(k))
       : null
+  const agyVisibleFields = agyToolView
+    ? agyToolView.fields.filter((f) => !(screen?.log_bypass_sandbox && f.key === 'bypass_sandbox'))
+    : []
+  const agyTruncatedTargetless =
+    agyBound &&
+    !agyLogAsks &&
+    screen?.log_tool_input_truncated === true &&
+    !(agyToolView && agyToolView.fields.length > 0) &&
+    !screen?.log_command?.trim() &&
+    !(block && block.lines.length > 0)
   const hasAgyStructured = Boolean(agyHasToolPayload || agyAskInfo)
   const dialogOpts = (() => {
     if (!agyAskInfo || !agyAskInfo.ask.options?.length) return activeOpts
@@ -796,17 +814,6 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
       return o
     })
   })()
-
-  const asked = screen && agent.agent === 'codex' ? codexAsk(screen.text) : null
-  const askedMenu = screen && agent.agent === 'codex' ? codexMenu(screen.text) : null
-  const codexPartial = !!(asked?.scrolled || askedMenu?.scrolled)
-  // (What is asked not read off it, all of it: a long patch's start is above its last lines.)
-  const whole = !!screen && !promptBlock(screen.text) && !asked && !folds(screen)
-  // (Only the prompt as the terminal draws it, without the input box and status bar under it.)
-  // (The whole prompt, however long: the box scrolls. Only a screen with no
-  // prompt found on it is cut to its last lines.)
-  const region = screen ? promptRegion(screen.text) : { lines: [], found: false }
-  const dialogLines = trimPlainLines(whole || region.found ? region.lines : region.lines.slice(-shownLines))
   const title = agent.agent || t('reply.terminal')
   const agyProactiveSurvey =
     agent.agent === 'agy' &&
@@ -843,6 +850,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
     (forcedReadonly ||
       refusalCode === 'approval_terminal_only' ||
       agySpecialReadonlyReason !== null ||
+      agyTruncatedTargetless ||
       shouldShowReadonlyApproval(agent.agent, screen))
   const serverScreenNotReady =
     !agyProactiveSurvey &&
@@ -886,9 +894,6 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   const securityWarning =
     (typeof screen?.security_warning === 'string' && screen.security_warning.trim()) ||
     (agent.agent === 'agy' ? extractAgySecurityWarning(screen?.text) : '')
-  // (Only a question of Claude Code's is all its choices: anything else, what
-  // it asks to be allowed shows first, as read, else the screen.)
-  const block = screen ? promptBlock(screen.text) : null
   const q = asked ? asked.question : dv ? dv.title : (screen ? question(screen.text) : '') || block?.question || ''
   const nonToolStartup = !!screen && isNonToolStartupMenu(screen.text, agent.agent)
   const termOnlyReason = !!screen && opts.length === 0 ? terminalOnlyStartupReason(screen.text) : null
@@ -1089,17 +1094,26 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
           )}
           {agyHasToolPayload ? (
             <div className="convo-ask-asked convo-ask-agy-structured" data-agy-structured="tool">
-              {screen?.log_bypass_sandbox && (
-                <span className="convo-ask-bypass-badge" role="note" data-bypass-sandbox="true">
-                  {t('permHook.field.bypass_sandbox')}
-                </span>
+              {(screen?.log_tool_name || screen?.log_bypass_sandbox) && (
+                <div className="convo-ask-agy-head">
+                  {screen?.log_tool_name && (
+                    <code className="convo-ask-ro-code convo-ask-agy-tool" data-agy-tool-name={screen.log_tool_name}>
+                      {screen.log_tool_name}
+                    </code>
+                  )}
+                  {screen?.log_bypass_sandbox && (
+                    <span className="convo-ask-bypass-badge" role="note" data-bypass-sandbox="true">
+                      {t('permHook.field.bypass_sandbox')}
+                    </span>
+                  )}
+                </div>
               )}
               {(agyToolView?.description || screen?.log_description) && (
                 <p className="convo-ask-desc">{agyToolView?.description || screen?.log_description}</p>
               )}
-              {agyToolView && agyToolView.fields.length > 0 && (
+              {agyVisibleFields.length > 0 && (
                 <div className="convo-ask-fields">
-                  {agyToolView.fields.map((field, idx) => {
+                  {agyVisibleFields.map((field, idx) => {
                     const fieldKey = `${screen?.instance_id ?? screen?.digest ?? ''}:${idx}`
                     const expanded = agyExpandedFields.has(fieldKey)
                     const shownText = field.collapsible && !expanded ? field.preview : field.value
@@ -1134,6 +1148,9 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
                     )
                   })}
                 </div>
+              )}
+              {screen?.log_tool_input_truncated && block && block.lines.length > 0 && (
+                <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={openTerminal} />
               )}
               {screen?.log_tool_input_truncated && (
                 <p className="convo-ask-note" role="note" data-tool-input-truncated="true">
@@ -2091,6 +2108,38 @@ export function InlineReply({
     !screen.approval_readonly &&
     typeof screen.update_digest === 'string' &&
     screen.update_digest.trim().length > 0
+  const block = screen ? promptBlock(screen.text) : null
+  const screenRegion = screen ? promptRegion(screen.text) : { lines: [], found: false }
+  const agyBound = target.agent === 'agy' && Boolean(screen?.instance_id)
+  const agyLogAsks = agyBound && Array.isArray(screen?.log_asks) && screen.log_asks.length > 0 ? screen.log_asks : null
+  const agyAskInfo =
+    agyLogAsks && screen && typeof resolveAgyActiveAsk === 'function'
+      ? resolveAgyActiveAsk(screen, screenRegion.lines)
+      : null
+  const agyHasToolPayload =
+    agyBound &&
+    !agyLogAsks &&
+    ((!!screen?.log_tool_input && typeof screen.log_tool_input === 'object' && !Array.isArray(screen.log_tool_input)) ||
+      screen?.log_tool_input_truncated === true)
+  const agyToolInput =
+    agyHasToolPayload && screen && typeof resolveEffectiveAgyToolInput === 'function'
+      ? resolveEffectiveAgyToolInput(screen)
+      : null
+  const agyToolView =
+    agyToolInput && typeof formatToolApprovalView === 'function'
+      ? formatToolApprovalView(screen?.log_tool_name || 'tool', agyToolInput, (k) => t(k))
+      : null
+  const agyVisibleFields = agyToolView
+    ? agyToolView.fields.filter((f) => !(screen?.log_bypass_sandbox && f.key === 'bypass_sandbox'))
+    : []
+  const agyTruncatedTargetless =
+    agyBound &&
+    !agyLogAsks &&
+    screen?.log_tool_input_truncated === true &&
+    !(agyToolView && agyToolView.fields.length > 0) &&
+    !screen?.log_command?.trim() &&
+    !(block && block.lines.length > 0)
+  const hasAgyStructured = Boolean(agyHasToolPayload || agyAskInfo)
   const inlineReadonlyReason = screen?.approval_readonly_reason
   const inlineAgySpecialReadonlyReason =
     inlineReadonlyReason === 'subagent_view' || inlineReadonlyReason === 'workspace_trust'
@@ -2106,6 +2155,7 @@ export function InlineReply({
       sendRefusalCode === 'approval_terminal_only' ||
       driven.refusalCode === 'approval_terminal_only' ||
       inlineAgySpecialReadonlyReason !== null ||
+      agyTruncatedTargetless ||
       shouldShowReadonlyApproval(target.agent, screen))
   const serverScreenNotReady =
     !agyProactiveSurvey &&
@@ -2279,7 +2329,6 @@ export function InlineReply({
     !agyWriteInOpen &&
     isAgyMovedOnText(screen.text)
   const pre = useRef<HTMLPreElement>(null)
-  const block = screen ? promptBlock(screen.text) : null
   // (Codex's: its approval's words, or its question, as its screen draws them.)
   const cx = screen && target.agent === 'codex' ? codexAsk(screen.text) : null
   const cxMenu = screen && target.agent === 'codex' ? codexMenu(screen.text) : null
@@ -2354,37 +2403,9 @@ export function InlineReply({
       })
     : { lines: null, fromLog: false }
   const [agyExpandedFields, setAgyExpandedFields] = useState<Set<string>>(() => new Set())
-  const agyBound = target.agent === 'agy' && Boolean(screen?.instance_id)
-  const agyLogAsks = agyBound && Array.isArray(screen?.log_asks) && screen.log_asks.length > 0 ? screen.log_asks : null
-  const agyAskInfo = (() => {
-    if (!agyLogAsks || !screen) return null
-    let qIdx = 0
-    const m = /Question\s+(\d+)\s*\/\s*(\d+)/i.exec(screen.text)
-    if (m) {
-      const idx = Number(m[1]) - 1
-      if (idx >= 0 && idx < agyLogAsks.length) qIdx = idx
-    }
-    return { ask: agyLogAsks[qIdx], index: qIdx, total: agyLogAsks.length }
-  })()
-  const agyHasToolPayload =
-    agyBound &&
-    !agyLogAsks &&
-    ((!!screen?.log_tool_input && typeof screen.log_tool_input === 'object' && !Array.isArray(screen.log_tool_input)) ||
-      screen?.log_tool_input_truncated === true)
-  const agyToolInput = (() => {
-    if (!agyHasToolPayload || !screen?.log_tool_input) return null
-    const raw = screen.log_tool_input
-    return screen.log_cwd && !Object.prototype.hasOwnProperty.call(raw, 'cwd') ? { ...raw, cwd: screen.log_cwd } : raw
-  })()
-  const agyToolView =
-    agyToolInput && typeof formatToolApprovalView === 'function'
-      ? formatToolApprovalView(screen?.log_tool_name || 'tool', agyToolInput, (k) => t(k))
-      : null
-  const hasAgyStructured = Boolean(agyHasToolPayload || agyAskInfo)
   const needScreen = !!screen && (ocLiveOnly || (!hasAgyStructured && !authCmd.lines && !block && !cx && !dv && !folds(screen)))
   // (Not told apart, the whole screen, before the choices; else behind its button.)
   // (Only the prompt, as the terminal draws it: not the conversation above it, nor the input box and status bar.)
-  const screenRegion = screen ? promptRegion(screen.text) : { lines: [], found: false }
   const linesShown = trimPlainLines(needScreen || screenRegion.found ? screenRegion.lines : screenRegion.lines.slice(-shownLines))
   // (Its widest line, rules drawn as lines not counted: the text is sized to fit it where it can, else it scrolls sideways.)
   const screenCols = screenColsOf(linesShown)
@@ -2905,17 +2926,26 @@ export function InlineReply({
         if (agyHasToolPayload) {
           return (
             <div className="convo-ask-asked convo-ask-agy-structured" data-agy-structured="tool">
-              {screen?.log_bypass_sandbox && (
-                <span className="convo-ask-bypass-badge" role="note" data-bypass-sandbox="true">
-                  {t('permHook.field.bypass_sandbox')}
-                </span>
+              {(screen?.log_tool_name || screen?.log_bypass_sandbox) && (
+                <div className="convo-ask-agy-head">
+                  {screen?.log_tool_name && (
+                    <code className="convo-ask-ro-code convo-ask-agy-tool" data-agy-tool-name={screen.log_tool_name}>
+                      {screen.log_tool_name}
+                    </code>
+                  )}
+                  {screen?.log_bypass_sandbox && (
+                    <span className="convo-ask-bypass-badge" role="note" data-bypass-sandbox="true">
+                      {t('permHook.field.bypass_sandbox')}
+                    </span>
+                  )}
+                </div>
               )}
               {(agyToolView?.description || screen?.log_description) && (
                 <p className="convo-ask-desc">{agyToolView?.description || screen?.log_description}</p>
               )}
-              {agyToolView && agyToolView.fields.length > 0 && (
+              {agyVisibleFields.length > 0 && (
                 <div className="convo-ask-fields">
-                  {agyToolView.fields.map((field, idx) => {
+                  {agyVisibleFields.map((field, idx) => {
                     const fieldKey = `${screen?.instance_id ?? screen?.digest ?? ''}:${idx}`
                     const expanded = agyExpandedFields.has(fieldKey)
                     const shownText = field.collapsible && !expanded ? field.preview : field.value
@@ -2950,6 +2980,9 @@ export function InlineReply({
                     )
                   })}
                 </div>
+              )}
+              {screen?.log_tool_input_truncated && block && block.lines.length > 0 && (
+                <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={showTerminal} />
               )}
               {screen?.log_tool_input_truncated && (
                 <p className="convo-ask-note" role="note" data-tool-input-truncated="true">

@@ -111,7 +111,8 @@ func TestAgyFullPathAScreenStructuredFieldsAndReadonlySummary(t *testing.T) {
 		t.Fatalf("unexpected log_tool_input_truncated on small payload")
 	}
 
-	// Verify >64 KiB tool input sets log_tool_input_truncated=true and omits log_tool_input.
+	// Verify >64 KiB tool input sets log_tool_input_truncated=true and preserves
+	// compact identity fields (file_path, description) without oversized content.
 	writeScr := strings.Join([]string{
 		"────────────────────────────────────────────────────────────",
 		"Allow creation of this file?",
@@ -125,6 +126,7 @@ func TestAgyFullPathAScreenStructuredFieldsAndReadonlySummary(t *testing.T) {
 	hugeArgs, _ := json.Marshal(map[string]any{
 		"Path":        "/repo/huge.txt",
 		"Content":     strings.Repeat("A", 70000),
+		"Overwrite":   true,
 		"Description": "Huge payload",
 	})
 	hugeLog := append([]byte(`{"step_index":14,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"write_file","args":`), hugeArgs...)
@@ -136,8 +138,15 @@ func TestAgyFullPathAScreenStructuredFieldsAndReadonlySummary(t *testing.T) {
 	if bj["log_tool_input_truncated"] != true || bj["log_description"] != "Huge payload" {
 		t.Fatalf("expected log_tool_input_truncated=true and description, got %v", bj)
 	}
-	if _, hasTI := bj["log_tool_input"]; hasTI {
-		t.Fatalf("truncated tool input must omit log_tool_input: %v", bj)
+	bti, ok := bj["log_tool_input"].(map[string]any)
+	if !ok {
+		t.Fatalf("truncated write_file must keep compact log_tool_input object, got %T (%v)", bj["log_tool_input"], bj["log_tool_input"])
+	}
+	if bti["file_path"] != "/repo/huge.txt" || bti["edit_mode"] != "overwrite" || bti["description"] != "Huge payload" {
+		t.Fatalf("unexpected compact log_tool_input: %v", bti)
+	}
+	if _, hasContent := bti["content"]; hasContent {
+		t.Fatalf("compact log_tool_input must omit oversized content: %v", bti)
 	}
 
 	// Verify readonly approval summary surfaces the exact same fields.
@@ -153,18 +162,22 @@ func TestAgyFullPathAScreenStructuredFieldsAndReadonlySummary(t *testing.T) {
 		t.Fatalf("unexpected multi readonlyApprovalSummary: %+v", roMulti)
 	}
 
-	// AskUserQuestion emits log_asks and omits log_command.
+	// AskUserQuestion emits log_asks, log_question_cur, log_question_total and omits log_command.
+	// Scrollback mentions Question 1/2 while active dialog is Question 2/2.
 	askScr := strings.Join([]string{
+		"Question 1/2",
+		"Pick environment?",
+		"Selected: Staging",
 		"────────────────────────────────────────────────────────────",
-		"Question 1/1",
+		"Question 2/2",
 		"Deploy now?",
 		"",
 		"› 1. Yes",
 		"  2. No",
 		"",
-		"Enter confirm · Esc cancel",
+		"Enter confirm · ← Back · Esc cancel",
 	}, "\n")
-	askLog := []byte(`{"step_index":9,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question","args":{"Questions":[{"Question":"Deploy now?","Options":[{"Label":"Yes"},{"Label":"No"}]}]}}]}` + "\n")
+	askLog := []byte(`{"step_index":9,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question","args":{"Questions":[{"Question":"Pick environment?","Options":[{"Label":"Staging"},{"Label":"Prod"}]},{"Question":"Deploy now?","Options":[{"Label":"Yes"},{"Label":"No"}]}]}}]}` + "\n")
 	_, admin2, _, base2, _ := setupHerdrAgyEnv(t, askScr, func() []byte { return askLog })
 	askResp := admin2.do("GET", base2+"screen", nil)
 	mustStatus(t, askResp, 200, "GET agy ask screen")
@@ -175,8 +188,11 @@ func TestAgyFullPathAScreenStructuredFieldsAndReadonlySummary(t *testing.T) {
 	if _, hasCmd := aj["log_command"]; hasCmd {
 		t.Fatalf("AskUserQuestion must not emit log_command: %v", aj)
 	}
-	if asks, ok := aj["log_asks"].([]any); !ok || len(asks) != 1 {
-		t.Fatalf("expected log_asks with 1 question, got %v", aj["log_asks"])
+	if asks, ok := aj["log_asks"].([]any); !ok || len(asks) != 2 {
+		t.Fatalf("expected log_asks with 2 questions, got %v", aj["log_asks"])
+	}
+	if aj["log_question_cur"] != float64(2) || aj["log_question_total"] != float64(2) {
+		t.Fatalf("expected log_question_cur=2 log_question_total=2, got cur=%v total=%v", aj["log_question_cur"], aj["log_question_total"])
 	}
 }
 

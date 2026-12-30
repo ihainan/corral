@@ -11313,6 +11313,17 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
   // Stabilize callbacks passed to <ConversationView> so typing in composer does
   // not allocate new closures that break ForkAtOf/RewindAtOf/ShowTerminal context
   // memoization and pierce ListItem's React.memo boundary.
+  const waitingSubagentKeys = useMemo(() => {
+    const subs = shownConvo.waitingSubagents
+    if (!subs || subs.length === 0) return undefined
+    const keys = new Set<string>()
+    for (const sub of subs) {
+      if (!sub.session_id || !sub.pane) continue
+      const target = resolveAgentDeepLink(entries, all, { s: sub.session_id, pane: sub.pane }, { exitedAgentsOn: true, tmuxKey })
+      if (target?.key) keys.add(target.key)
+    }
+    return keys.size > 0 ? keys : undefined
+  }, [shownConvo.waitingSubagents, entries, all, tmuxKey])
   const openTerminalRef = useRef(openTerminal)
   openTerminalRef.current = openTerminal
   const stableShowTerminal = useCallback(() => openTerminalRef.current(), [])
@@ -11880,6 +11891,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       peerTitles={peerTitles}
       onOpenPeer={openPeer}
       onOpenSubagentPane={openSubagentPane}
+      waitingSubagentKeys={waitingSubagentKeys}
       active={active}
       keysActive={kActive}
       lineageBar={lineageBar}

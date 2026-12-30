@@ -240,28 +240,97 @@ func TestAgyStructuredToolInputNormalizationAndCap(t *testing.T) {
 		t.Fatalf("unexpected Write ToolInput: %+v", writeIn)
 	}
 
-	// 5. call_mcp_tool Arguments JSON and empty fallback {}.
+	// 5. call_mcp_tool preserves server_name, tool_name, and arguments (or {}).
 	gotMCP := ExtractAgyPendingApproval([]byte(`{"step_index":5,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"call_mcp_tool","args":{"ServerName":"playwright","ToolName":"browser_click","Arguments":{"ref":"btn-1"}}}]}` + "\n"))
-	if string(gotMCP.ToolInput) != `{"ref":"btn-1"}` {
-		t.Fatalf("MCP ToolInput = %s, want {\"ref\":\"btn-1\"}", gotMCP.ToolInput)
+	var mcpIn map[string]any
+	if err := json.Unmarshal(gotMCP.ToolInput, &mcpIn); err != nil {
+		t.Fatalf("unmarshal MCP ToolInput: %v", err)
+	}
+	mcpArgs, _ := mcpIn["arguments"].(map[string]any)
+	if mcpIn["server_name"] != "playwright" || mcpIn["tool_name"] != "browser_click" || mcpArgs["ref"] != "btn-1" {
+		t.Fatalf("unexpected MCP ToolInput: %s", gotMCP.ToolInput)
 	}
 	gotMCPEmpty := ExtractAgyPendingApproval([]byte(`{"step_index":5,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"call_mcp_tool","args":{"ServerName":"playwright","ToolName":"browser_snapshot"}}]}` + "\n"))
-	if string(gotMCPEmpty.ToolInput) != `{}` {
-		t.Fatalf("empty MCP ToolInput = %s, want {}", gotMCPEmpty.ToolInput)
+	var mcpEmptyIn map[string]any
+	if err := json.Unmarshal(gotMCPEmpty.ToolInput, &mcpEmptyIn); err != nil {
+		t.Fatalf("unmarshal empty MCP ToolInput: %v", err)
+	}
+	if mcpEmptyIn["server_name"] != "playwright" || mcpEmptyIn["tool_name"] != "browser_snapshot" {
+		t.Fatalf("unexpected empty MCP ToolInput: %s", gotMCPEmpty.ToolInput)
+	}
+	if emptyArgs, ok := mcpEmptyIn["arguments"].(map[string]any); !ok || len(emptyArgs) != 0 {
+		t.Fatalf("empty MCP arguments must be {}, got %s", gotMCPEmpty.ToolInput)
 	}
 
-	// 6. 64 KiB cap truncates ToolInput cleanly while preserving BypassSandbox & Description.
+	// 6. 64 KiB cap sets ToolInputTruncated=true AND retains compact identity fields.
 	bigContent := strings.Repeat("x", 70000)
 	bigArgs, _ := json.Marshal(map[string]any{
 		"Path":        "/repo/big.txt",
 		"Content":     bigContent,
+		"Overwrite":   true,
 		"Description": "Write large file",
 	})
 	bigLog := append([]byte(`{"step_index":6,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"write_file","args":`), bigArgs...)
 	bigLog = append(bigLog, []byte(`}]}`+"\n")...)
 	gotBig := ExtractAgyPendingApproval(bigLog)
-	if !gotBig.Complete || len(gotBig.ToolInput) != 0 || !gotBig.ToolInputTruncated || gotBig.Description != "Write large file" {
-		t.Fatalf("expected truncated ToolInput with metadata retained, got complete=%v len=%d truncated=%v desc=%q", gotBig.Complete, len(gotBig.ToolInput), gotBig.ToolInputTruncated, gotBig.Description)
+	if !gotBig.Complete || !gotBig.ToolInputTruncated || gotBig.Description != "Write large file" {
+		t.Fatalf("expected truncated ToolInput with metadata retained, got complete=%v truncated=%v desc=%q", gotBig.Complete, gotBig.ToolInputTruncated, gotBig.Description)
+	}
+	var bigCompact map[string]any
+	if err := json.Unmarshal(gotBig.ToolInput, &bigCompact); err != nil {
+		t.Fatalf("expected compact identity JSON on >64KiB write_file, got %q (err=%v)", string(gotBig.ToolInput), err)
+	}
+	if bigCompact["file_path"] != "/repo/big.txt" || bigCompact["edit_mode"] != "overwrite" || bigCompact["description"] != "Write large file" {
+		t.Fatalf("unexpected compact identity fields: %+v", bigCompact)
+	}
+	if _, hasContent := bigCompact["content"]; hasContent {
+		t.Fatalf("oversized content must be omitted from compact fallback: %+v", bigCompact)
+	}
+
+	// 7. Adjacent large 64-bit integers (2^53 vs 2^53+1): distinct CallIDs, distinct
+	// Command strings, and lossless browser-safe stringification in ToolInput while
+	// safe integers remain numeric.
+	mcpLarge1 := []byte(`{"step_index":14,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"call_mcp_tool","args":{"ServerName":"notion","ToolName":"notion-delete-pages","Arguments":{"page_id":9007199254740992,"timeout":5000}}}]}` + "\n")
+	mcpLarge2 := []byte(`{"step_index":14,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"call_mcp_tool","args":{"ServerName":"notion","ToolName":"notion-delete-pages","Arguments":{"page_id":9007199254740993,"timeout":5000}}}]}` + "\n")
+	mcpScr := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"Allow calling this tool?",
+		"  Server: notion",
+		"  Tool: notion-delete-pages",
+		"",
+		"› 1. Yes, allow",
+		"  2. No",
+		"",
+		"Enter confirm · Esc cancel",
+	}, "\n")
+	mL1, _ := ResolveAgyCallV2Scoped(mcpLarge1, "sess-num", mcpScr)
+	mL2, _ := ResolveAgyCallV2Scoped(mcpLarge2, "sess-num", mcpScr)
+	if mL1.Status != InstanceOK || mL2.Status != InstanceOK {
+		t.Fatalf("expected InstanceOK for large-int MCP calls, got %+v vs %+v", mL1, mL2)
+	}
+	if mL1.CallID == mL2.CallID {
+		t.Fatalf("adjacent large integers 9007199254740992 vs 9007199254740993 collided on CallID %q", mL1.CallID)
+	}
+	if mL1.Command == mL2.Command || !strings.Contains(mL1.Command, "9007199254740992") || !strings.Contains(mL2.Command, "9007199254740993") {
+		t.Fatalf("Command must preserve exact large integers: %q vs %q", mL1.Command, mL2.Command)
+	}
+	var tiL1, tiL2 map[string]any
+	if err := json.Unmarshal(mL1.ToolInput, &tiL1); err != nil {
+		t.Fatalf("unmarshal mL1.ToolInput: %v", err)
+	}
+	if err := json.Unmarshal(mL2.ToolInput, &tiL2); err != nil {
+		t.Fatalf("unmarshal mL2.ToolInput: %v", err)
+	}
+	argsL1 := tiL1["arguments"].(map[string]any)
+	argsL2 := tiL2["arguments"].(map[string]any)
+	if s1, ok := argsL1["page_id"].(string); !ok || s1 != "9007199254740992" {
+		t.Fatalf("unsafe JS int in ToolInput must be exact string, got %T %v", argsL1["page_id"], argsL1["page_id"])
+	}
+	if s2, ok := argsL2["page_id"].(string); !ok || s2 != "9007199254740993" {
+		t.Fatalf("unsafe JS int in ToolInput must be exact string, got %T %v", argsL2["page_id"], argsL2["page_id"])
+	}
+	if t1, ok := argsL1["timeout"].(float64); !ok || t1 != 5000 {
+		t.Fatalf("safe JS int timeout=5000 must stay numeric, got %T %v", argsL1["timeout"], argsL1["timeout"])
 	}
 }
 
@@ -300,8 +369,8 @@ func TestAgyDBTurnStepsDisambiguation(t *testing.T) {
 	if idx, cnt := LatestAgyPlannerStepIndex(logOOO); idx != 40 || cnt != 2 {
 		t.Fatalf("LatestAgyPlannerStepIndex = (%d, %d), want (40, 2)", idx, cnt)
 	}
-	if mOnly, _ := ResolveAgyCallV2Scoped(logOOO, "sess-ooo", cmdScrA); mOnly.Status != InstanceNotFound {
-		t.Fatalf("transcript-only FIFO should fail on out-of-order completion, got %+v", mOnly)
+	if mOnly, _ := ResolveAgyCallV2Scoped(logOOO, "sess-ooo", cmdScrA); mOnly.Status == InstanceOK {
+		t.Fatalf("transcript-only FIFO must fail closed on out-of-order completion, got %+v", mOnly)
 	}
 
 	// Decode DB rows using native call_id matching (step_type=15 + step_type=132).
@@ -415,5 +484,77 @@ func TestAgyDBTurnStepsDisambiguation(t *testing.T) {
 		if vm, _ := VerifyAgyCallPendingV2WithDB(logBothPending, "sess-term", wantID0, cmdScrA, dbPartial); vm.Status != InstanceAnswered {
 			t.Fatalf("terminal status %d must yield InstanceAnswered, got %+v", termStatus, vm)
 		}
+	}
+
+	// Scenario 6 (P1-1A): Partial SQLite match where Call A is WAITING (9) and
+	// Call B is missing from DB ToolExecs (unknown status), with identical screen
+	// command and distinct Cwd -> MUST fail closed as InstanceAmbiguous (never mis-bind Call A).
+	argsSameCwd1 := `{"CommandLine":"git status","Cwd":"/repo/a"}`
+	argsSameCwd2 := `{"CommandLine":"git status","Cwd":"/repo/b"}`
+	gitScr := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"Run this command?",
+		"  git status",
+		"",
+		"› 1. Yes, run command",
+		"  2. No, and tell Antigravity CLI what to do differently",
+		"",
+		"Enter confirm · Tab amend · Esc cancel",
+	}, "\n")
+	logPartialPair := []byte(`{"step_index":80,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":` + argsSameCwd1 + `},{"name":"run_command","args":` + argsSameCwd2 + `}]}` + "\n")
+	dbPartialMissingB := DecodeAgyDBTurnSteps([]AgyRawDBStep{
+		{Idx: 81, StepType: 132, Status: AgyStepStatusWaiting, Payload: encodeTestAgyToolExecStep(AgyStepStatusWaiting, "p0", "run_command", argsSameCwd1)},
+	}, 80)
+	if mPart, _ := ResolveAgyCallV2WithDB(logPartialPair, "sess-partial", gitScr, dbPartialMissingB); mPart.Status != InstanceAmbiguous {
+		t.Fatalf("partial SQLite match with missing sibling must fail closed as InstanceAmbiguous, got %+v", mPart)
+	}
+
+	// Scenario 7 (P1-1B): DB unavailable (dbSteps == nil) after unnamed GENERIC
+	// on 2 identical-command calls with distinct Cwd -> MUST fail closed as InstanceAmbiguous.
+	logUnnamedGenSame := []byte(
+		`{"step_index":82,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":` + argsSameCwd1 + `},{"name":"run_command","args":` + argsSameCwd2 + `}]}` + "\n" +
+			`{"step_index":83,"type":"GENERIC","content":"On branch main"}` + "\n",
+	)
+	if mAmbGen, _ := ResolveAgyCallV2WithDB(logUnnamedGenSame, "sess-nodb", gitScr, nil); mAmbGen.Status != InstanceAmbiguous {
+		t.Fatalf("unnamed multi-call GENERIC without DB on identical command must fail closed as InstanceAmbiguous, got %+v", mAmbGen)
+	}
+
+	// Scenario 8 (P1-1B): Heterogeneous [read_file, run_command] + 1 unnamed GENERIC
+	// with dbSteps == nil -> nonTermTurnCompat has only run_command (== pending[0]), so still binds InstanceOK!
+	logHetero := []byte(
+		`{"step_index":84,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file","args":{"Path":"/repo/a.go"}},{"name":"run_command","args":{"CommandLine":"git status","Cwd":"/repo/a"}}]}` + "\n" +
+			`{"step_index":85,"type":"GENERIC","content":"package main"}` + "\n",
+	)
+	if mHet, _ := ResolveAgyCallV2WithDB(logHetero, "sess-hetero", gitScr, nil); mHet.Status != InstanceOK || !strings.HasPrefix(mHet.CallID, "agy:84:1:Bash:") {
+		t.Fatalf("heterogeneous [read_file, run_command] + GENERIC without DB must bind InstanceOK, got %+v", mHet)
+	}
+
+	// Scenario 9 (P1-2): Multi-question AskQuestionModel where scrollback mentions
+	// Question 1/2 while active dialog is Question 2/2 -> QuestionCur=2, QuestionTotal=2
+	// and preview strictly validates against asks[1].Question!
+	askScrollScr := strings.Join([]string{
+		"Question 1/2",
+		"Pick environment?",
+		"1. Staging",
+		"2. Prod",
+		"Selected: Staging",
+		"────────────────────────────────────────────────────────────",
+		"Question 2/2",
+		"Run database migrations?",
+		"",
+		"› 1. Yes, migrate",
+		"  2. Skip migrations",
+		"",
+		"Enter confirm · ← Back · Esc cancel",
+	}, "\n")
+	ask2Log := []byte(`{"step_index":90,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question","args":{"Questions":[{"Question":"Pick environment?","Options":[{"Label":"Staging"},{"Label":"Prod"}]},{"Question":"Run database migrations?","Options":[{"Label":"Yes, migrate"},{"Label":"Skip migrations"}]}]}}]}` + "\n")
+	mAsk2, _ := ResolveAgyCallV2Scoped(ask2Log, "sess-ask2", askScrollScr)
+	if mAsk2.Status != InstanceOK || mAsk2.QuestionCur != 2 || mAsk2.QuestionTotal != 2 {
+		t.Fatalf("expected InstanceOK with QuestionCur=2 QuestionTotal=2, got %+v", mAsk2)
+	}
+	// Mismatched qTotal (screen says 2/2, log only has 1 question) must fail closed.
+	ask1Log := []byte(`{"step_index":91,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question","args":{"Questions":[{"Question":"Run database migrations?","Options":[{"Label":"Yes, migrate"},{"Label":"Skip migrations"}]}]}}]}` + "\n")
+	if mWrongTot, _ := ResolveAgyCallV2Scoped(ask1Log, "sess-ask2", askScrollScr); mWrongTot.Status != InstanceNotFound {
+		t.Fatalf("qTotal mismatch must fail closed as InstanceNotFound, got %+v", mWrongTot)
 	}
 }

@@ -247,10 +247,27 @@ assert.equal(nbEdit.fields.find((f) => f.key === 'cell_type')?.value, 'code')
 assert.equal(nbEdit.fields.find((f) => f.key === 'edit_mode')?.value, 'replace')
 assert.equal(nbEdit.fields.find((f) => f.key === 'new_source')?.value, 'print("hello")')
 
-// Unknown tool with huge deeply nested input shows complete collapsible raw JSON.
-const deepUnknown = formatToolApprovalView({
+// MCP tool with deeply nested input surfaces server/tool identity and keeps complete collapsible JSON args.
+const deepMcp = formatToolApprovalView({
   id: 'r6',
   tool_name: 'mcp__custom__deploy',
+  tool_input: {
+    env: { prod: { region: { cluster: { payload: 'Z'.repeat(5000) + '_END_DEEP' } } } },
+  },
+  created_at_ms: 1,
+  expires_at_ms: 2,
+})
+assert.equal(deepMcp.isRawJson, false)
+assert.equal(deepMcp.fields.find((f) => f.key === 'mcp_server')?.value, 'custom')
+assert.equal(deepMcp.fields.find((f) => f.key === 'mcp_tool')?.value, 'deploy')
+const deepEnvField = deepMcp.fields.find((f) => f.key === 'env')
+assert.equal(deepEnvField?.collapsible, true)
+assert.ok(deepEnvField?.value.includes('_END_DEEP'), 'MCP tool nested field must not truncate')
+
+// Non-MCP unknown tool with huge deeply nested input shows complete collapsible raw JSON.
+const deepUnknown = formatToolApprovalView({
+  id: 'r6b',
+  tool_name: 'custom_unknown_deploy',
   tool_input: {
     env: { prod: { region: { cluster: { payload: 'Z'.repeat(5000) + '_END_DEEP' } } } },
   },
@@ -603,11 +620,29 @@ for (const key of [
     assert.equal(grepV.fields.find((f) => f.key === 'multiline')?.label, 'multiline')
     assert.equal(grepV.fields.find((f) => f.key === 'multiline')?.value, expected.yes)
 
-    // Unknown tool keeps raw JSON and raw keys.
+    // MCP tool surfaces server & tool identity while keeping raw argument keys.
+    const mcpV = formatToolApprovalView(
+      {
+        id: `tr-mcp-${lang}`,
+        tool_name: 'mcp__foo__bar',
+        tool_input: { command: 'not-bash', enabled: true },
+        created_at_ms: 1,
+        expires_at_ms: 2,
+      },
+      i18n.t,
+    )
+    assert.equal(mcpV.isRawJson, false)
+    assert.equal(mcpV.fields.find((f) => f.key === 'mcp_server')?.value, 'foo')
+    assert.equal(mcpV.fields.find((f) => f.key === 'mcp_tool')?.value, 'bar')
+    assert.equal(mcpV.fields.find((f) => f.key === 'command')?.isRawLabel, true)
+    assert.equal(mcpV.fields.find((f) => f.key === 'command')?.value, 'not-bash')
+    assert.equal(mcpV.fields.find((f) => f.key === 'enabled')?.value, expected.yes)
+
+    // Truly unknown non-MCP tool keeps raw JSON and raw keys.
     const unknownV = formatToolApprovalView(
       {
         id: `tr-unknown-${lang}`,
-        tool_name: 'mcp__foo__bar',
+        tool_name: 'custom_unknown_tool',
         tool_input: { command: 'not-bash', enabled: true },
         created_at_ms: 1,
         expires_at_ms: 2,

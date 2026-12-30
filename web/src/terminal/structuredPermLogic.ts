@@ -1,4 +1,4 @@
-import type { ConvoPermissionOutcome, ConvoPermissionRequest } from './conversation'
+import type { ConvoAsk, ConvoPermissionOutcome, ConvoPermissionRequest } from './conversation'
 
 // Pure helpers for structured Claude Code PermissionRequest cards (phase 2a).
 
@@ -44,6 +44,9 @@ export type PermFieldI18nKey =
   | 'permHook.field.path'
   | 'permHook.field.cwd'
   | 'permHook.field.bypass_sandbox'
+  | 'permHook.field.mcp_server'
+  | 'permHook.field.mcp_tool'
+  | 'permHook.field.arguments'
 
 export type PermApprovalI18nKey = PermFieldI18nKey | 'permHook.yes' | 'permHook.no'
 export type PermApprovalTranslate = (key: PermApprovalI18nKey) => string
@@ -72,6 +75,9 @@ const DEFAULT_APPROVAL_TEXT: Record<PermApprovalI18nKey, string> = {
   'permHook.field.path': 'Path',
   'permHook.field.cwd': 'Working directory',
   'permHook.field.bypass_sandbox': 'Bypass sandbox',
+  'permHook.field.mcp_server': 'MCP server',
+  'permHook.field.mcp_tool': 'MCP tool',
+  'permHook.field.arguments': 'Arguments',
 }
 
 const defaultTranslate: PermApprovalTranslate = (key) => DEFAULT_APPROVAL_TEXT[key]
@@ -533,6 +539,64 @@ export function formatToolApprovalView(
       ? (typeof maybeTr === 'function' ? maybeTr : defaultTranslate)
       : (typeof inputOrTr === 'function' ? (inputOrTr as PermApprovalTranslate) : defaultTranslate)
   const rawJson = safeJSON(toolInput)
+  const isMcpTool = toolName === 'call_mcp_tool' || toolName.startsWith('mcp__')
+  if (isMcpTool && (isPlainObject(toolInput) || toolInput == null)) {
+    const inputObj: Record<string, unknown> = isPlainObject(toolInput) ? toolInput : {}
+    let parsedServer = ''
+    let parsedTool = ''
+    if (toolName.startsWith('mcp__')) {
+      const rest = toolName.slice(5)
+      const sep = rest.indexOf('__')
+      parsedServer = sep > 0 ? rest.slice(0, sep) : ''
+      parsedTool = sep > 0 ? rest.slice(sep + 2) : rest
+    }
+    const serverVal =
+      typeof inputObj.server_name === 'string' && inputObj.server_name.trim()
+        ? inputObj.server_name.trim()
+        : parsedServer
+    const toolVal =
+      typeof inputObj.tool_name === 'string' && inputObj.tool_name.trim()
+        ? inputObj.tool_name.trim()
+        : parsedTool
+    const mcpFields: ToolApprovalField[] = []
+    const mcpConsumed = new Set<string>(['server_name', 'tool_name'])
+    const description = extractSubtitle(inputObj, mcpConsumed)
+    if (serverVal) {
+      mcpFields.push(buildApprovalField('mcp_server', tr('permHook.field.mcp_server'), serverVal, true))
+    }
+    if (toolVal) {
+      mcpFields.push(buildApprovalField('mcp_tool', tr('permHook.field.mcp_tool'), toolVal, true))
+    }
+    if (hasOwn(inputObj, 'arguments')) {
+      mcpConsumed.add('arguments')
+      const args = inputObj.arguments
+      if (isPlainObject(args)) {
+        const argKeys = Object.keys(args)
+        if (argKeys.length === 0) {
+          mcpFields.push(buildApprovalField('arguments', tr('permHook.field.arguments'), '{}', true))
+        } else if (!exceedsDepth(args, MAX_STRUCTURED_DEPTH)) {
+          pushRemainingFields(args, mcpFields, new Set<string>(), tr)
+        } else {
+          mcpFields.push(buildApprovalField('arguments', tr('permHook.field.arguments'), safeJSON(args), true))
+        }
+      } else {
+        const fmt = formatFieldValue(args, tr)
+        mcpFields.push(
+          buildApprovalField('arguments', tr('permHook.field.arguments'), fmt.text, true, {
+            isBoolean: fmt.isBoolean,
+          }),
+        )
+      }
+      pushRemainingFields(inputObj, mcpFields, mcpConsumed, tr)
+    } else {
+      const before = mcpFields.length
+      pushRemainingFields(inputObj, mcpFields, mcpConsumed, tr)
+      if (mcpFields.length === before && Object.keys(inputObj).length === 0) {
+        mcpFields.push(buildApprovalField('arguments', tr('permHook.field.arguments'), '{}', true))
+      }
+    }
+    return finalizeToolView(toolName, toolName, description, mcpFields, rawJson)
+  }
   if (!isPlainObject(toolInput)) {
     return rawJsonFallback(toolName, rawJson)
   }
@@ -791,6 +855,103 @@ export function formatToolApprovalView(
       return rawJsonFallback(toolName, rawJson)
     }
   }
+}
+
+export interface AgyActiveAskResult {
+  ask: ConvoAsk
+  index: number
+  total: number
+}
+
+// Resolve the active question from AGY log_asks strictly from the active prompt
+// region (never full terminal scrollback) and/or server-verified question index.
+// Fails closed (returns null) when multi-question log_asks cannot be matched
+// unambiguously to the active prompt on screen.
+export function resolveAgyActiveAsk(
+  screen: {
+    text?: string
+    log_asks?: ConvoAsk[]
+    log_question_cur?: number
+    log_question_total?: number
+  } | null | undefined,
+  activePromptLines: readonly string[],
+): AgyActiveAskResult | null {
+  const asks = screen?.log_asks
+  if (!Array.isArray(asks) || asks.length === 0) return null
+
+  let parsedCur = 0
+  let parsedTotal = 0
+  const promptText = activePromptLines.join('\n')
+  for (const m of promptText.matchAll(/Question\s+(\d+)\s*\/\s*(\d+)/gi)) {
+    const c = Number(m[1])
+    const tot = Number(m[2])
+    if (Number.isInteger(c) && Number.isInteger(tot) && c > 0 && tot > 0) {
+      parsedCur = c
+      parsedTotal = tot
+    }
+  }
+
+  const hasBackend =
+    typeof screen?.log_question_cur === 'number' &&
+    Number.isInteger(screen.log_question_cur) &&
+    screen.log_question_cur > 0 &&
+    typeof screen?.log_question_total === 'number' &&
+    Number.isInteger(screen.log_question_total) &&
+    screen.log_question_total > 0
+
+  const cur = hasBackend ? screen!.log_question_cur! : parsedCur
+  const total = hasBackend ? screen!.log_question_total! : parsedTotal
+
+  if (asks.length === 1) {
+    if (total > 1 || cur > 1) return null
+    return { ask: asks[0], index: 0, total: 1 }
+  }
+
+  if (total !== asks.length || cur < 1 || cur > asks.length) return null
+  if (hasBackend && parsedTotal > 0 && (parsedTotal !== total || parsedCur !== cur)) return null
+  return { ask: asks[cur - 1], index: cur - 1, total: asks.length }
+}
+
+const AGY_FILE_TOOLS =
+  /^(?:Write|Edit|MultiEdit|Read|NotebookEdit|write_file|edit_file|multi_edit|read_file|replace_file_content|multi_replace_file_content)$/i
+
+// Resolve effective structured tool input for an AGY prompt: merges top-level
+// log_cwd into log_tool_input when absent, and synthesizes target path/command
+// fields from log_command/log_cwd when log_tool_input was omitted due to >64 KiB
+// truncation so the target identity is never hidden.
+export function resolveEffectiveAgyToolInput(
+  screen: {
+    log_tool_name?: string
+    log_command?: string
+    log_command_kind?: string
+    log_cwd?: string
+    log_tool_input?: Record<string, unknown>
+    log_tool_input_truncated?: boolean
+  } | null | undefined,
+): Record<string, unknown> | null {
+  if (!screen) return null
+  const cwd = typeof screen.log_cwd === 'string' && screen.log_cwd.trim() ? screen.log_cwd.trim() : ''
+  if (isPlainObject(screen.log_tool_input)) {
+    const raw = screen.log_tool_input
+    if (cwd && !hasOwn(raw, 'cwd')) return { ...raw, cwd }
+    return raw
+  }
+  if (screen.log_tool_input_truncated === true) {
+    const synthesized: Record<string, unknown> = {}
+    const cmd = typeof screen.log_command === 'string' ? screen.log_command.trim() : ''
+    if (cmd) {
+      const isFile =
+        screen.log_command_kind === 'file' ||
+        screen.log_command_kind === 'edit' ||
+        screen.log_command_kind === 'write' ||
+        (typeof screen.log_tool_name === 'string' && AGY_FILE_TOOLS.test(screen.log_tool_name.trim()))
+      if (isFile) synthesized.file_path = cmd
+      else synthesized.command = cmd
+    }
+    if (cwd) synthesized.cwd = cwd
+    if (Object.keys(synthesized).length > 0) return synthesized
+  }
+  return null
 }
 
 export function createQuestionDrafts(): Map<number, QuestionAnswerDraft> {

@@ -797,6 +797,7 @@ export function ConversationView({
   peerTitles,
   onOpenPeer,
   onOpenSubagentPane,
+  waitingSubagentKeys,
   active = true,
   keysActive,
   splitPane,
@@ -878,6 +879,7 @@ export function ConversationView({
   peerTitles?: ReadonlyMap<string, string> // sidebar-computed titles keyed by peerTargetKey(sessionId, pane)
   onOpenPeer?: (sessionId: string, pane: string | undefined, how?: PeerPickHow, href?: string) => void // open a backend-verified live Corral peer session/pane
   onOpenSubagentPane?: (sessionId: string, pane: string) => void // jump to a waiting subagent's own pane/tab
+  waitingSubagentKeys?: ReadonlySet<string> // entry keys already announced by .convo-subagent-waiting (deduped from .convo-other-waiting)
   active?: boolean // (its tab is the one shown: polling & live updates run)
   keysActive?: boolean // (defaults to active: per-pane keyboard shortcuts such as Ctrl+O, [, ], ?)
   splitPane?: ConvoSplitPane // (optional secondary conversation shown side by side)
@@ -4021,8 +4023,14 @@ export function ConversationView({
     .filter(Boolean)
     .filter((v, i, arr) => arr.indexOf(v) === i)
     .join('\n')
-  const splitKeys = lineageBar?.splitKey ? new Set([lineageBar.splitKey]) : undefined
-  const waitingOthers = otherWaitingAgents(rows, selfKey ?? null, splitKeys)
+  const excludeWaitingKeys = (() => {
+    if (!lineageBar?.splitKey && !waitingSubagentKeys?.size) return undefined
+    const set = new Set<string>()
+    if (lineageBar?.splitKey) set.add(lineageBar.splitKey)
+    if (waitingSubagentKeys) for (const k of waitingSubagentKeys) set.add(k)
+    return set
+  })()
+  const waitingOthers = otherWaitingAgents(rows, selfKey ?? null, excludeWaitingKeys)
   const label = (
     <>
       {(agent || paneHeader.program) && <AgentIcon program={paneHeader.program} size={18} bare />}

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"regexp"
 	"sort"
@@ -2930,6 +2931,22 @@ func agyBoolArg(args map[string]any, keys ...string) bool {
 	return false
 }
 
+func agyUnmarshalUseNumber(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("unexpected trailing JSON token")
+		}
+		return err
+	}
+	return nil
+}
+
 func agyParseJSONSlice(args map[string]any, keys ...string) ([]any, bool) {
 	for _, k := range keys {
 		raw, ok := args[k]
@@ -2945,11 +2962,11 @@ func agyParseJSONSlice(args map[string]any, keys ...string) ([]any, bool) {
 				continue
 			}
 			var arr []any
-			if json.Unmarshal([]byte(s), &arr) == nil {
+			if agyUnmarshalUseNumber([]byte(s), &arr) == nil {
 				return arr, true
 			}
 			u := strings.TrimSpace(agyUnquoteArg(s))
-			if u != "" && u != s && json.Unmarshal([]byte(u), &arr) == nil {
+			if u != "" && u != s && agyUnmarshalUseNumber([]byte(u), &arr) == nil {
 				return arr, true
 			}
 		}
@@ -2972,11 +2989,11 @@ func agyParseJSONObject(args map[string]any, keys ...string) map[string]any {
 				continue
 			}
 			var obj map[string]any
-			if json.Unmarshal([]byte(s), &obj) == nil && obj != nil {
+			if agyUnmarshalUseNumber([]byte(s), &obj) == nil && obj != nil {
 				return obj
 			}
 			u := strings.TrimSpace(agyUnquoteArg(s))
-			if u != "" && u != s && json.Unmarshal([]byte(u), &obj) == nil && obj != nil {
+			if u != "" && u != s && agyUnmarshalUseNumber([]byte(u), &obj) == nil && obj != nil {
 				return obj
 			}
 		}
@@ -3459,6 +3476,13 @@ type agyEditChunk struct {
 func agyIntArg(m map[string]any, keys ...string) int {
 	for _, k := range keys {
 		switch v := m[k].(type) {
+		case json.Number:
+			if n, err := v.Int64(); err == nil && n > 0 {
+				return int(n)
+			}
+			if f, err := v.Float64(); err == nil && f > 0 {
+				return int(f)
+			}
 		case float64:
 			if v > 0 {
 				return int(v)
@@ -4329,13 +4353,75 @@ func agyArgRawString(args map[string]any, keys ...string) (string, bool) {
 	return "", false
 }
 
+const maxSafeJSInt int64 = 9007199254740991 // 2^53 - 1
+
+func agyIsUnsafeJSNumber(num json.Number) bool {
+	s := strings.TrimSpace(string(num))
+	if s == "" {
+		return false
+	}
+	if !strings.ContainsAny(s, ".eE") {
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return true
+		}
+		return n > maxSafeJSInt || n < -maxSafeJSInt
+	}
+	mantissa := s
+	if idx := strings.IndexAny(mantissa, "eE"); idx >= 0 {
+		mantissa = mantissa[:idx]
+	}
+	mantissa = strings.TrimPrefix(mantissa, "-")
+	mantissa = strings.TrimPrefix(mantissa, "+")
+	intPart, fracPart, hasDot := strings.Cut(mantissa, ".")
+	if hasDot {
+		fracPart = strings.TrimRight(fracPart, "0")
+	}
+	digits := strings.TrimLeft(intPart+fracPart, "0")
+	return len(digits) > 15
+}
+
+func agyStringifyUnsafeJSNumbers(v any) any {
+	switch x := v.(type) {
+	case json.Number:
+		if agyIsUnsafeJSNumber(x) {
+			return string(x)
+		}
+		return x
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = agyStringifyUnsafeJSNumbers(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = agyStringifyUnsafeJSNumbers(val)
+		}
+		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(x))
+		for i, item := range x {
+			m := make(map[string]any, len(item))
+			for k, val := range item {
+				m[k] = agyStringifyUnsafeJSNumbers(val)
+			}
+			out[i] = m
+		}
+		return out
+	default:
+		return v
+	}
+}
+
 func agyCanonicalArgsDigest(raw json.RawMessage) string {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return ""
 	}
 	var v any
-	if json.Unmarshal(trimmed, &v) == nil {
+	if agyUnmarshalUseNumber(trimmed, &v) == nil {
 		if canon, err := json.Marshal(v); err == nil {
 			sum := sha256.Sum256(canon)
 			return hex.EncodeToString(sum[:])
@@ -4347,7 +4433,7 @@ func agyCanonicalArgsDigest(raw json.RawMessage) string {
 
 func agyNormalizeStructuredToolInput(tc agyToolCall, mappedToolName, cmd, cwd string) (toolInput json.RawMessage, truncated bool, bypassSandbox bool, description string) {
 	var args map[string]any
-	if len(tc.Args) == 0 || json.Unmarshal(tc.Args, &args) != nil || args == nil {
+	if len(tc.Args) == 0 || agyUnmarshalUseNumber(tc.Args, &args) != nil || args == nil {
 		return nil, false, false, ""
 	}
 	str := func(keys ...string) string {
@@ -4358,12 +4444,24 @@ func agyNormalizeStructuredToolInput(tc agyToolCall, mappedToolName, cmd, cwd st
 		description = clip(clean(desc), 512)
 	}
 
-	var marshaled []byte
-	var err error
+	const maxCompactFieldLen = 4096
+	compact := map[string]any{}
+	if description != "" {
+		compact["description"] = description
+	}
+	if bypassSandbox {
+		compact["bypass_sandbox"] = true
+	}
+
+	var payload any
 	switch {
 	case tc.Name == "run_command" || mappedToolName == "Bash":
+		command := firstNonEmpty(str("CommandLine", "command"), cmd)
 		m := map[string]any{
-			"command": firstNonEmpty(str("CommandLine", "command"), cmd),
+			"command": command,
+		}
+		if len(command) > 0 && len(command) <= maxCompactFieldLen {
+			compact["command"] = command
 		}
 		if description != "" {
 			m["description"] = description
@@ -4374,16 +4472,23 @@ func agyNormalizeStructuredToolInput(tc agyToolCall, mappedToolName, cmd, cwd st
 		}
 		if c != "" {
 			m["cwd"] = c
+			if len(c) <= maxCompactFieldLen {
+				compact["cwd"] = c
+			}
 		}
 		if bypassSandbox {
 			m["bypass_sandbox"] = true
 		}
 		if agyBoolArg(args, "IsDaemon", "is_daemon", "run_in_background") {
 			m["run_in_background"] = true
+			compact["run_in_background"] = true
 		}
-		marshaled, err = json.Marshal(m)
+		payload = m
 	case tc.Name == "edit_file" || tc.Name == "replace_file_content" || tc.Name == "multi_replace_file_content":
 		filePath := firstNonEmpty(str("Path", "TargetFile", "FilePath", "AbsolutePath", "file_path", "path"), cmd)
+		if len(filePath) > 0 && len(filePath) <= maxCompactFieldLen {
+			compact["file_path"] = filePath
+		}
 		editsRaw, hasEdits := agyParseJSONSlice(args, "Edits", "edits", "ReplacementChunks", "replacement_chunks")
 		if hasEdits && len(editsRaw) > 0 {
 			edits := make([]map[string]any, 0, len(editsRaw))
@@ -4399,11 +4504,10 @@ func agyNormalizeStructuredToolInput(tc agyToolCall, mappedToolName, cmd, cwd st
 					"new_string": newStr,
 				})
 			}
-			m := map[string]any{
+			payload = map[string]any{
 				"file_path": filePath,
 				"edits":     edits,
 			}
-			marshaled, err = json.Marshal(m)
 		} else {
 			m := map[string]any{
 				"file_path": filePath,
@@ -4414,10 +4518,13 @@ func agyNormalizeStructuredToolInput(tc agyToolCall, mappedToolName, cmd, cwd st
 			if newStr, ok := agyArgRawString(args, "Replacement", "replacement", "ReplacementContent", "replacement_content", "new_string", "NewString"); ok {
 				m["new_string"] = newStr
 			}
-			marshaled, err = json.Marshal(m)
+			payload = m
 		}
 	case tc.Name == "write_file" || tc.Name == "write_to_file":
 		filePath := firstNonEmpty(str("Path", "TargetFile", "FilePath", "AbsolutePath", "file_path", "path"), cmd)
+		if len(filePath) > 0 && len(filePath) <= maxCompactFieldLen {
+			compact["file_path"] = filePath
+		}
 		m := map[string]any{
 			"file_path": filePath,
 		}
@@ -4426,25 +4533,67 @@ func agyNormalizeStructuredToolInput(tc agyToolCall, mappedToolName, cmd, cwd st
 		}
 		if agyBoolArg(args, "Append", "append") {
 			m["edit_mode"] = "append"
+			compact["edit_mode"] = "append"
 		} else if agyBoolArg(args, "Overwrite", "overwrite") {
 			m["edit_mode"] = "overwrite"
+			compact["edit_mode"] = "overwrite"
 		}
-		marshaled, err = json.Marshal(m)
+		payload = m
 	case tc.Name == "call_mcp_tool":
-		if argObj := agyParseJSONObject(args, "Arguments", "arguments"); argObj != nil {
-			marshaled, err = json.Marshal(argObj)
-		} else {
-			marshaled = []byte("{}")
+		m := map[string]any{}
+		if srv := strings.TrimSpace(str("ServerName", "server_name")); srv != "" {
+			m["server_name"] = srv
+			if len(srv) <= maxCompactFieldLen {
+				compact["server_name"] = srv
+			}
 		}
+		if tn := strings.TrimSpace(str("ToolName", "tool_name")); tn != "" {
+			m["tool_name"] = tn
+			if len(tn) <= maxCompactFieldLen {
+				compact["tool_name"] = tn
+			}
+		}
+		if argObj := agyParseJSONObject(args, "Arguments", "arguments"); argObj != nil {
+			m["arguments"] = argObj
+		} else if rawArg, ok := args["Arguments"]; ok && rawArg != nil {
+			m["arguments"] = rawArg
+		} else if rawArg, ok := args["arguments"]; ok && rawArg != nil {
+			m["arguments"] = rawArg
+		} else {
+			m["arguments"] = map[string]any{}
+		}
+		payload = m
 	case tc.Name == "ask_question":
-		marshaled, err = json.Marshal(args)
+		payload = args
 	default:
-		marshaled, err = json.Marshal(args)
+		payload = args
+		if fp := strings.TrimSpace(str("Path", "TargetFile", "FilePath", "AbsolutePath", "file_path", "path")); fp != "" && len(fp) <= maxCompactFieldLen {
+			compact["file_path"] = fp
+		}
+		if c := strings.TrimSpace(firstNonEmpty(str("Cwd", "cwd", "WorkingDirectory", "working_directory"), cwd)); c != "" && len(c) <= maxCompactFieldLen {
+			compact["cwd"] = c
+		}
+		if srv := strings.TrimSpace(str("ServerName", "server_name")); srv != "" && len(srv) <= maxCompactFieldLen {
+			compact["server_name"] = srv
+		}
+		if tn := strings.TrimSpace(str("ToolName", "tool_name")); tn != "" && len(tn) <= maxCompactFieldLen {
+			compact["tool_name"] = tn
+		}
+		if cl := str("CommandLine", "command"); cl != "" && len(cl) <= maxCompactFieldLen {
+			compact["command"] = cl
+		}
 	}
+
+	marshaled, err := json.Marshal(agyStringifyUnsafeJSNumbers(payload))
 	if err != nil || len(marshaled) == 0 {
 		return nil, false, bypassSandbox, description
 	}
 	if len(marshaled) > maxAgyStructuredToolInput {
+		if len(compact) > 0 {
+			if compactBytes, cerr := json.Marshal(agyStringifyUnsafeJSNumbers(compact)); cerr == nil && len(compactBytes) > 0 && len(compactBytes) <= maxAgyStructuredToolInput {
+				return json.RawMessage(compactBytes), true, bypassSandbox, description
+			}
+		}
 		return nil, true, bypassSandbox, description
 	}
 	return json.RawMessage(marshaled), false, bypassSandbox, description
@@ -4452,7 +4601,7 @@ func agyNormalizeStructuredToolInput(tc agyToolCall, mappedToolName, cmd, cwd st
 
 func agyExtractPendingCall(tc agyToolCall) (toolName, cmd, cwd string, asks []Ask, complete bool) {
 	var args map[string]any
-	if len(tc.Args) == 0 || json.Unmarshal(tc.Args, &args) != nil || args == nil {
+	if len(tc.Args) == 0 || agyUnmarshalUseNumber(tc.Args, &args) != nil || args == nil {
 		return "", "", "", nil, false
 	}
 	str := func(keys ...string) string {

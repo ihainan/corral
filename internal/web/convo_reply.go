@@ -1125,16 +1125,15 @@ func (s *Server) resolveAgyCallV2WithFlushRetry(ctx context.Context, sess *term.
 	lastDBPlannerIdx := 0
 	var cachedDBSteps *convo.AgyDBTurnSteps
 	resolveWithOptionalDB := func(raw []byte) convo.AgyInstanceMatch {
-		match, _ := convo.ResolveAgyCallV2Scoped(raw, scope, rawScreen)
 		if plannerIdx, callCount := convo.LatestAgyPlannerStepIndex(raw); plannerIdx > 0 && callCount > 1 {
 			if plannerIdx != lastDBPlannerIdx {
 				cachedDBSteps = s.readAgyDBTurnSteps(ctx, sess, logPath, sid, plannerIdx)
 				lastDBPlannerIdx = plannerIdx
 			}
-			if cachedDBSteps != nil {
-				match, _ = convo.ResolveAgyCallV2WithDB(raw, scope, rawScreen, cachedDBSteps)
-			}
+			match, _ := convo.ResolveAgyCallV2WithDB(raw, scope, rawScreen, cachedDBSteps)
+			return match
 		}
+		match, _ := convo.ResolveAgyCallV2Scoped(raw, scope, rawScreen)
 		return match
 	}
 
@@ -1211,6 +1210,12 @@ func setAgyLogCommandFields(resp map[string]any, match convo.AgyInstanceMatch) {
 	}
 	if len(match.Asks) > 0 {
 		resp["log_asks"] = match.Asks
+	}
+	if match.QuestionCur > 0 {
+		resp["log_question_cur"] = match.QuestionCur
+	}
+	if match.QuestionTotal > 0 {
+		resp["log_question_total"] = match.QuestionTotal
 	}
 	if isQuestionToolName(match.ToolName) {
 		return

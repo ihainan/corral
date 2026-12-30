@@ -190,15 +190,35 @@ const { ReadonlyApprovalCard } = await import(readonlyCardUrl)
     const contentField = writeView.fields.find((f) => f.key === 'content')
     assert.equal(contentField?.collapsible, true, '20-line content must be collapsible')
 
-    // MCP tool keeps raw JSON
+    // MCP tool surfaces MCP server & tool identity + lossless arguments
     const mcpView = structuredLogic.formatToolApprovalView(
-      'mcp__notion__search',
-      { query: 'design doc', limit: 10 },
+      'mcp__notion__notion-delete-pages',
+      { server_name: 'notion', tool_name: 'notion-delete-pages', arguments: { page_id: '9007199254740993' } },
       (k) => i18n.t(k),
     )
-    assert.equal(mcpView.isRawJson, true)
-    assert.equal(mcpView.fields[0].label, 'JSON')
-    assert.ok(mcpView.fields[0].value.includes('"query": "design doc"'))
+    assert.equal(mcpView.isRawJson, false)
+    assert.equal(mcpView.fields.find((f) => f.key === 'mcp_server')?.value, 'notion')
+    assert.equal(mcpView.fields.find((f) => f.key === 'mcp_tool')?.value, 'notion-delete-pages')
+    assert.equal(mcpView.fields.find((f) => f.key === 'page_id')?.value, '9007199254740993')
+
+    // MCP tool without server_name/tool_name in input still parses identity from toolName (even with empty {})
+    const mcpFlatView = structuredLogic.formatToolApprovalView(
+      'mcp__notion__notion-delete-pages',
+      { page_id: 'p1' },
+      (k) => i18n.t(k),
+    )
+    assert.equal(mcpFlatView.fields.find((f) => f.key === 'mcp_server')?.value, 'notion')
+    assert.equal(mcpFlatView.fields.find((f) => f.key === 'mcp_tool')?.value, 'notion-delete-pages')
+    assert.equal(mcpFlatView.fields.find((f) => f.key === 'page_id')?.value, 'p1')
+
+    const mcpEmptyView = structuredLogic.formatToolApprovalView(
+      'mcp__notion__notion-delete-pages',
+      {},
+      (k) => i18n.t(k),
+    )
+    assert.equal(mcpEmptyView.fields.find((f) => f.key === 'mcp_server')?.value, 'notion')
+    assert.equal(mcpEmptyView.fields.find((f) => f.key === 'mcp_tool')?.value, 'notion-delete-pages')
+    assert.equal(mcpEmptyView.fields.find((f) => f.key === 'arguments')?.value, '{}')
   }
 
   console.log('PASS 2A: structuredPermLogic & i18n (cwd, bypass_sandbox, Edit/MultiEdit/Write/MCP)')
@@ -246,8 +266,9 @@ const { ReadonlyApprovalCard } = await import(readonlyCardUrl)
     }
   }
 
-  function mountInlineReply(screenObj, opts, { agent = 'agy' } = {}) {
+  function mountInlineReply(screenObj, opts, { agent = 'agy', promptBlockFn = () => null, promptRegionFn = (t) => ({ lines: t.split('\n'), found: false }), questionFn = () => '' } = {}) {
     const sentBodies = []
+    const AskedStub = (p) => React.createElement('AskedStub', p)
     const hooks = makeHooks(screenObj)
     const env = {
       React,
@@ -270,7 +291,7 @@ const { ReadonlyApprovalCard } = await import(readonlyCardUrl)
       screenCall: () => undefined,
       reviewAsDrawn: () => false,
       askLead: () => undefined,
-      promptBlock: () => null,
+      promptBlock: promptBlockFn,
       codexAsk: () => null,
       codexMenu: () => null,
       devinAsk: () => null,
@@ -280,7 +301,7 @@ const { ReadonlyApprovalCard } = await import(readonlyCardUrl)
       escActionLabel: (_a, fb) => i18n.t(fb || 'convo.pressEsc'),
       codexQuestionKey: () => null,
       codexOptions: (l) => l.map((label) => ({ label })),
-      question: () => '',
+      question: questionFn,
       questionText: (q) => q,
       choiceText: (l) => ({ text: l }),
       lasting: () => '',
@@ -290,6 +311,8 @@ const { ReadonlyApprovalCard } = await import(readonlyCardUrl)
       formatReceiptText: () => '',
       formatScreenSubagentHeading: () => '',
       formatToolApprovalView: structuredLogic.formatToolApprovalView,
+      resolveAgyActiveAsk: structuredLogic.resolveAgyActiveAsk,
+      resolveEffectiveAgyToolInput: structuredLogic.resolveEffectiveAgyToolInput,
       isLocalResolvedStatusActive: () => true,
       PERM_OUTCOME_TTL_MS: 8000,
       ApprovalStatusRow: () => null,
@@ -306,7 +329,7 @@ const { ReadonlyApprovalCard } = await import(readonlyCardUrl)
       PanelWindow: () => null,
       trimPlainLines: (ls) => ls,
       LoadError: () => null,
-      Asked: (p) => React.createElement('AskedStub', p),
+      Asked: AskedStub,
       ScreenText: ({ lines }) => React.createElement('span', null, lines.join('\n')),
       RotateCw: () => null,
       ShieldAlert: () => null,
@@ -337,7 +360,7 @@ const { ReadonlyApprovalCard } = await import(readonlyCardUrl)
       isAgySteerChoice: () => false,
       isAgyWriteInOpen: () => false,
       keepShown: (s) => s,
-      promptRegion: (t) => ({ lines: t.split('\n'), found: false }),
+      promptRegion: promptRegionFn,
       screenColsOf: () => 80,
       textCols: (t) => [...t].length,
       isSolidPureRule: () => false,
@@ -361,7 +384,7 @@ const { ReadonlyApprovalCard } = await import(readonlyCardUrl)
       hooks.reset()
       return InlineReply({ target, onAnswered: () => {} })
     }
-    return { render, sentBodies }
+    return { render, sentBodies, AskedStub }
   }
 
   // Case (i): AGY tool permission with log_tool_input, log_bypass_sandbox, log_tool_input_truncated, collapsible field
@@ -374,7 +397,7 @@ const { ReadonlyApprovalCard } = await import(readonlyCardUrl)
     log_tool_name: 'Bash',
     log_cwd: '/workspace/app',
     log_bypass_sandbox: true,
-    log_tool_input: { command: longCmd, description: 'Run multi-line deploy check' },
+    log_tool_input: { command: longCmd, bypass_sandbox: true, description: 'Run multi-line deploy check' },
     log_tool_input_truncated: true,
   }
   const toolOpts = [
@@ -387,12 +410,15 @@ const { ReadonlyApprovalCard } = await import(readonlyCardUrl)
   // Structured block rendered; raw terminal screen suppressed by default; no duplicate <Asked>
   const structNodes = findAll(tree0, (el) => el.props?.['data-agy-structured'] === 'tool')
   assert.equal(structNodes.length, 1, 'AGY tool approval must render structured detail block')
-  assert.equal(findAll(tree0, (el) => el.type === 'AskedStub').length, 0, 'must not duplicate raw Asked block when structured block is active')
+  assert.equal(findAll(tree0, (el) => el.type === toolMount.AskedStub).length, 0, 'must not duplicate raw Asked block when structured block is active without block lines')
   assert.equal(findAll(tree0, (el) => el.type === 'pre' && el.props?.className === 'reply-screen').length, 0, 'raw terminal screen must be suppressed by default')
 
-  // Bypass sandbox badge + cwd + truncation note present
+  // Tool pill + bypass sandbox badge (deduplicated: bypass_sandbox row NOT rendered a second time) + cwd + truncation note
+  assert.equal(findAll(tree0, (el) => el.props?.['data-agy-tool-name'] === 'Bash').length, 1, 'must render bound tool name pill')
   assert.equal(findAll(tree0, (el) => el.props?.['data-bypass-sandbox'] === 'true').length, 1, 'must render bypass_sandbox badge')
   assert.equal(findAll(tree0, (el) => el.props?.['data-tool-input-truncated'] === 'true').length, 1, 'must render truncation notice')
+  const fieldLabels0 = findAll(structNodes[0], (el) => typeof el.props?.className === 'string' && el.props.className.includes('convo-ask-field-label')).map(textOf)
+  assert.ok(!fieldLabels0.includes('绕过沙箱'), 'must deduplicate bypass_sandbox field row when bypass badge is already rendered')
   const fullText0 = textOf(tree0)
   assert.ok(fullText0.includes('绕过沙箱'), 'zh bypass_sandbox badge text')
   assert.ok(fullText0.includes('/workspace/app'), 'cwd rendered in structured fields')
@@ -471,7 +497,160 @@ const { ReadonlyApprovalCard } = await import(readonlyCardUrl)
   assert.equal(askMount.sentBodies[0].choice, '[ ] Staging', 'must preserve exact backend rawLabel target for areplyv2')
   assert.deepEqual(askMount.sentBodies[0].keys, ['1'])
 
-  console.log('PASS 2B: InlineReply AGY structured log_tool_input & log_asks rendering')
+  // Case (iii) P1-2: Historical scrollback mentioning "Question 1/2" MUST NOT override active bottom "Question 2/2"
+  {
+    const scrollbackText = [
+      'Previously: Question 1/2 was about staging.',
+      '────────────────────',
+      'Question 2/2: Deploy to production?',
+      '› 1. Yes',
+      '  2. No',
+    ].join('\n')
+    const twoAsks = [
+      { header: 'Stage', question: 'Deploy to staging?', options: [{ label: 'Yes', description: 'Stage' }] },
+      { header: 'Prod', question: 'Deploy to production?', options: [{ label: 'Yes', description: 'Production rollout' }] },
+    ]
+    const resolved = structuredLogic.resolveAgyActiveAsk(
+      { text: scrollbackText, log_asks: twoAsks },
+      scrollbackText.split('\n').slice(2),
+    )
+    assert.ok(resolved, 'active prompt region with Question 2/2 must resolve')
+    assert.equal(resolved.index, 1, 'must select Question 2 (index 1), never historical Question 1')
+    assert.equal(resolved.ask.question, 'Deploy to production?')
+
+    // Even when full lines include scrollback, taking LAST match picks Question 2/2
+    const resolvedLast = structuredLogic.resolveAgyActiveAsk(
+      { text: scrollbackText, log_asks: twoAsks },
+      scrollbackText.split('\n'),
+    )
+    assert.equal(resolvedLast?.index, 1, 'LAST match must pick Question 2/2 over earlier scrollback Question 1/2')
+
+    // Rendered InlineReply with scrollback Question 1/2 + active Question 2/2 renders Question 2 (never Question 1)
+    const p12Mount = mountInlineReply(
+      { text: scrollbackText, digest: 'dig-p12', instance_id: 'call_p12', log_asks: twoAsks },
+      [{ key: '1', label: 'Yes', rawLabel: 'Yes', keys: ['1'] }],
+      { promptRegionFn: (t) => ({ lines: t.split('\n').slice(2), found: true }) },
+    )
+    const p12Tree = p12Mount.render()
+    const p12Heading = findAll(p12Tree, (el) => el.props?.className === 'convo-ask-q')[0]
+    assert.equal(textOf(p12Heading), 'Deploy to production?', 'InlineReply must render Question 2, never scrollback Question 1')
+    assert.ok(textOf(p12Tree).includes('2 / 2') || textOf(p12Tree).includes('2/2'), 'must display 2/2 counter')
+
+    // Multi-question log_asks with NO question fraction or mismatched total MUST return null (never default to qIdx=0!)
+    assert.equal(
+      structuredLogic.resolveAgyActiveAsk(
+        { text: 'Deploy now?\n1. Yes', log_asks: twoAsks },
+        ['Deploy now?', '1. Yes'],
+      ),
+      null,
+      'multi-question without Question i/N must fail closed to null',
+    )
+    assert.equal(
+      structuredLogic.resolveAgyActiveAsk(
+        { text: 'Question 2/3', log_asks: twoAsks, log_question_cur: 2, log_question_total: 3 },
+        ['Question 2/3'],
+      ),
+      null,
+      'mismatched total must fail closed to null',
+    )
+    assert.equal(
+      structuredLogic.resolveAgyActiveAsk(
+        { text: 'Question 1/2', log_asks: twoAsks, log_question_cur: 2, log_question_total: 2 },
+        ['Question 1/2'],
+      ),
+      null,
+      'conflicting backend cur vs screen cur must fail closed to null',
+    )
+    assert.equal(
+      structuredLogic.resolveAgyActiveAsk(
+        { text: 'Question 2/2', log_asks: [twoAsks[0]] },
+        ['Question 2/2'],
+      ),
+      null,
+      'single log_ask with screen Question 2/2 must fail closed to null',
+    )
+    // InlineReply with ambiguous multi-question log_asks falls back to live screen question instead of Question 1
+    const ambigMount = mountInlineReply(
+      { text: 'Live screen question?\n1. Yes', digest: 'dig-ambig', instance_id: 'call_ambig', log_asks: twoAsks },
+      [{ key: '1', label: 'Yes', rawLabel: 'Yes', keys: ['1'] }],
+      { questionFn: () => 'Live screen question?' },
+    )
+    const ambigTree = ambigMount.render()
+    const ambigHeading = findAll(ambigTree, (el) => el.props?.className === 'convo-ask-q')[0]
+    assert.equal(textOf(ambigHeading), 'Live screen question?', 'ambiguous multi-question must fall back to live screen question, not asks[0]')
+  }
+
+  // Case (iv) P1-3: MCP tool surfaces server, destructive tool name, tool pill, and lossless bigint string arg
+  {
+    const mcpScreen = {
+      text: 'Allow calling this tool?\n› 1. Yes\n  2. No',
+      digest: 'dig-mcp-1',
+      instance_id: 'call_mcp_del_1',
+      log_tool_name: 'mcp__notion__notion-delete-pages',
+      log_tool_input: {
+        server_name: 'notion',
+        tool_name: 'notion-delete-pages',
+        arguments: { page_id: '9007199254740993' },
+      },
+    }
+    const mcpMount = mountInlineReply(
+      mcpScreen,
+      [{ key: '1', label: 'Yes', rawLabel: 'Yes', keys: ['1'] }],
+      { questionFn: () => 'Allow calling this tool?' },
+    )
+    const mcpTree = mcpMount.render()
+    const mcpText = textOf(mcpTree)
+    assert.equal(findAll(mcpTree, (el) => el.props?.['data-agy-tool-name'] === 'mcp__notion__notion-delete-pages').length, 1, 'MCP tool name pill rendered')
+    assert.ok(mcpText.includes('notion'), 'MCP server identity rendered')
+    assert.ok(mcpText.includes('notion-delete-pages'), 'MCP destructive tool name rendered')
+    assert.ok(mcpText.includes('9007199254740993'), 'lossless integer string argument rendered')
+  }
+
+  // Case (v) P1-4: >64 KiB truncated payload keeps target path/preview and fails closed to ReadonlyApprovalCard if targetless
+  {
+    const truncWithPath = {
+      text: 'Accept this file edit?\n› 1. Yes\n  2. No',
+      digest: 'dig-trunc-1',
+      instance_id: 'call_trunc_1',
+      log_tool_name: 'Write',
+      log_command: '/repo/big.txt',
+      log_command_kind: 'file',
+      log_tool_input_truncated: true,
+    }
+    const truncMount = mountInlineReply(
+      truncWithPath,
+      [{ key: '1', label: 'Yes', rawLabel: 'Yes', keys: ['1'] }],
+      { promptBlockFn: () => ({ head: 'Write file', lines: ['+ big line 1', '+ big line 2'], question: 'Accept this file edit?' }) },
+    )
+    const truncTree = truncMount.render()
+    assert.equal(findAll(truncTree, (el) => el.props?.['data-agy-structured'] === 'tool').length, 1, 'truncated Write with log_command stays structured')
+    assert.ok(textOf(truncTree).includes('/repo/big.txt'), 'truncated Write MUST render synthesized /repo/big.txt target path')
+    assert.equal(findAll(truncTree, (el) => el.props?.['data-tool-input-truncated'] === 'true').length, 1, 'truncated Write renders truncation notice')
+    const askedEls = findAll(truncTree, (el) => el.type === truncMount.AskedStub)
+    assert.equal(askedEls.length, 1, 'truncated Write preserves terminal diff/content preview block')
+    assert.deepEqual(askedEls[0].props.lines, ['+ big line 1', '+ big line 2'], 'Asked preview receives block.lines')
+
+    // Targetless truncated payload degrades fail-closed to ReadonlyApprovalCard (no approve buttons!)
+    const truncBlank = {
+      text: 'Allow calling this tool?\n› 1. Yes\n  2. No\nEnter confirm',
+      digest: 'dig-trunc-blank',
+      instance_id: 'call_trunc_blank',
+      log_tool_name: 'Write',
+      log_command: '',
+      log_tool_input_truncated: true,
+    }
+    const blankMount = mountInlineReply(
+      truncBlank,
+      [
+        { key: '1', label: 'Yes', rawLabel: 'Yes', keys: ['1'] },
+        { key: '2', label: 'No', rawLabel: 'No', keys: ['2'] },
+      ],
+    )
+    const blankTree = blankMount.render()
+    assert.equal(blankTree.type, ReadonlyApprovalCard, 'targetless truncated payload must fail closed to ReadonlyApprovalCard')
+  }
+
+  console.log('PASS 2B: InlineReply AGY structured log_tool_input, log_asks (P1-2/P1-3/P1-4), and bypass_sandbox dedup')
 }
 
 // ============================================================================
@@ -505,7 +684,7 @@ const { ReadonlyApprovalCard } = await import(readonlyCardUrl)
         cwd: '/repo',
         description: 'Create config file',
         bypass_sandbox: true,
-        tool_input: { file_path: '/repo/cfg.json', content: 'line\n'.repeat(20) },
+        tool_input: { file_path: '/repo/cfg.json', bypass_sandbox: true, content: 'line\n'.repeat(20) },
         tool_input_truncated: true,
         source: 'agy_log',
       },
@@ -513,11 +692,29 @@ const { ReadonlyApprovalCard } = await import(readonlyCardUrl)
     }),
   )
   assert.match(htmlZh, /绕过沙箱/, 'ReadonlyApprovalCard shows bypass_sandbox badge')
+  assert.equal((htmlZh.match(/绕过沙箱/g) ?? []).length, 1, 'ReadonlyApprovalCard deduplicates bypass_sandbox field when badge is rendered')
   assert.match(htmlZh, /Create config file/, 'ReadonlyApprovalCard shows description')
   assert.match(htmlZh, /\/repo\/cfg\.json/, 'ReadonlyApprovalCard renders structured file_path')
   assert.match(htmlZh, /<details class="convo-ask-ro-details">/, 'ReadonlyApprovalCard uses expandable details for long fields')
   assert.match(htmlZh, /参数较大已省略，可在终端查看完整内容/, 'ReadonlyApprovalCard renders truncation note')
   assert.equal((htmlZh.match(/<button\b/g) ?? []).length, 1, 'ReadonlyApprovalCard must keep only the single Open terminal button')
+
+  // Truncated readonly summary without tool_input still renders command/path alongside truncation notice
+  const htmlTruncNoInput = renderToStaticMarkup(
+    React.createElement(ReadonlyApprovalCard, {
+      agent: 'agy',
+      summary: {
+        complete: true,
+        tool_name: 'Write',
+        command: '/repo/big.txt',
+        tool_input_truncated: true,
+        source: 'agy_log',
+      },
+      onOpenTerminal: () => {},
+    }),
+  )
+  assert.match(htmlTruncNoInput, /\/repo\/big\.txt/, 'truncated ReadonlyApprovalCard without tool_input must still show command/path')
+  assert.match(htmlTruncNoInput, /参数较大已省略，可在终端查看完整内容/, 'truncated ReadonlyApprovalCard shows truncation note')
 
   // Candidates normalize & render bypass_sandbox + description
   const normMulti = readonlyLogic.normalizeReadonlySummary({
@@ -577,17 +774,36 @@ const { ReadonlyApprovalCard } = await import(readonlyCardUrl)
   const conversationTsx = readSrc('../src/terminal/Conversation.tsx')
   const agentsChatTsx = readSrc('../src/pages/AgentsChat.tsx')
   assert.match(conversationTsx, /onOpenSubagentPane\?:\s*\(sessionId:\s*string,\s*pane:\s*string\)\s*=>\s*void/, 'ConversationView declares onOpenSubagentPane prop')
+  assert.match(conversationTsx, /waitingSubagentKeys\?:\s*ReadonlySet<string>/, 'ConversationView declares waitingSubagentKeys prop')
+  assert.match(conversationTsx, /otherWaitingAgents\(rows,\s*selfKey \?\? null,\s*excludeWaitingKeys\)/, 'ConversationView deduplicates waitingSubagentKeys from otherWaitingAgents')
   assert.match(conversationTsx, /className="convo-subagent-waiting"/, 'ConversationView renders .convo-subagent-waiting banner')
   assert.match(conversationTsx, /convo\.subagentWaitingOne/, 'ConversationView uses singular waiting-subagent i18n key')
   assert.match(conversationTsx, /convo\.subagentWaiting\.openSubagent/, 'ConversationView uses Open subagent label for pane subagents')
   assert.match(conversationTsx, /convo\.subagentWaiting\.openTerminal/, 'ConversationView uses Open in terminal label for in-process subagents')
   assert.match(agentsChatTsx, /const openSubagentPane = useCallback/, 'AgentsChat defines openSubagentPane')
+  assert.match(agentsChatTsx, /const waitingSubagentKeys = useMemo/, 'AgentsChat computes waitingSubagentKeys')
   assert.match(agentsChatTsx, /onOpenSubagentPane=\{openSubagentPane\}/, 'AgentsChat passes onOpenSubagentPane to ConversationView')
+  assert.match(agentsChatTsx, /waitingSubagentKeys=\{waitingSubagentKeys\}/, 'AgentsChat passes waitingSubagentKeys to ConversationView')
+
+  // Verify waitingSubagentKeys deduplication behavior via real otherWaitingAgents
+  const agentOrderUrl = toDataUrl(readSrc('../src/terminal/agentOrder.ts'))
+  const { otherWaitingAgents } = await import(agentOrderUrl)
+  const sampleRows = [
+    { key: 'parent-1', title: 'Main', status: 'working', onPick: () => {} },
+    { key: 'sub-pane-1', title: 'db', status: 'blocked', onPick: () => {} },
+    { key: 'unrelated-1', title: 'docs', status: 'blocked', onPick: () => {} },
+  ]
+  const deduped = otherWaitingAgents(sampleRows, 'parent-1', new Set(['sub-pane-1']))
+  assert.deepEqual(
+    deduped.map((r) => r.key),
+    ['unrelated-1'],
+    'waitingSubagentKeys must exclude the subagent pane from .convo-other-waiting while preserving unrelated waiting agents',
+  )
 
   // Verify i18n strings in both zh-CN and en
   i18n.setLang('zh-CN')
-  assert.equal(i18n.t('convo.subagentWaitingOne'), '1 个子智能体等待处理')
-  assert.equal(i18n.t('convo.subagentWaiting', { n: 3 }), '3 个子智能体等待处理')
+  assert.equal(i18n.t('convo.subagentWaitingOne'), '1 个子智能体等你处理')
+  assert.equal(i18n.t('convo.subagentWaiting', { n: 3 }), '3 个子智能体等你处理')
   assert.equal(i18n.t('convo.subagentWaiting.openSubagent'), '切换到子会话')
   assert.equal(i18n.t('convo.subagentWaiting.openTerminal'), '在终端查看')
   i18n.setLang('en')
@@ -622,7 +838,7 @@ const { ReadonlyApprovalCard } = await import(readonlyCardUrl)
     },
   )
   assert.equal(paneTree.props['data-subagent-waiting-mode'], 'pane')
-  assert.ok(textOf(paneTree).includes('1 个子智能体等待处理'))
+  assert.ok(textOf(paneTree).includes('1 个子智能体等你处理'))
   assert.ok(textOf(paneTree).includes('Review PR #42'))
   const paneBtn = findAll(paneTree, (el) => el.type === 'button')[0]
   assert.equal(textOf(paneBtn), '切换到子会话')
@@ -648,7 +864,7 @@ const { ReadonlyApprovalCard } = await import(readonlyCardUrl)
     },
   )
   assert.equal(termTree.props['data-subagent-waiting-mode'], 'terminal')
-  assert.ok(textOf(termTree).includes('2 个子智能体等待处理'))
+  assert.ok(textOf(termTree).includes('2 个子智能体等你处理'))
   assert.ok(textOf(termTree).includes('12345678'), 'falls back to id.slice(0, 8) when title and agent_name missing')
   const termBtn = findAll(termTree, (el) => el.type === 'button')[0]
   assert.equal(textOf(termBtn), '在终端查看')

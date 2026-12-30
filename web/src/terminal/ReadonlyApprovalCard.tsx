@@ -63,9 +63,12 @@ export function ReadonlyApprovalCard({
     structuredInput && typeof formatToolApprovalView === 'function'
       ? formatToolApprovalView(details.toolName, structuredInput, (k) => t(k))
       : null
+  const visibleStructuredFields = structuredView
+    ? structuredView.fields.filter((f) => !(details.bypassSandbox && f.key === 'bypass_sandbox'))
+    : []
   const hasStructuredToolBody = Boolean(structuredView || (details.complete && details.toolInputTruncated))
   const structuredDesc = structuredView?.description || details.description
-  const structuredHasCwd = Boolean(structuredView?.fields.some((f) => f.key === 'cwd'))
+  const structuredHasCwd = Boolean(visibleStructuredFields.some((f) => f.key === 'cwd'))
 
   const inner = (
     <>
@@ -129,7 +132,7 @@ export function ReadonlyApprovalCard({
           {hasStructuredToolBody ? (
             <div className="convo-ask-fields" data-readonly-structured="true">
               {structuredDesc && <p className="convo-ask-desc">{structuredDesc}</p>}
-              {structuredView?.fields.map((field, idx) => (
+              {visibleStructuredFields.map((field, idx) => (
                 <div key={idx} className="convo-ask-field">
                   <div className="convo-ask-field-head">
                     <span className={'convo-ask-field-label' + (field.isRawLabel ? ' is-raw' : '')}>{field.label}</span>
@@ -162,6 +165,12 @@ export function ReadonlyApprovalCard({
                   )}
                 </div>
               ))}
+              {!structuredView && details.command && (
+                <div className="convo-ask-ro-cmd-wrap">
+                  <div className="convo-ask-ro-cmd-label">{t('approval.readonlyCommand')}</div>
+                  <pre className="convo-pre convo-ask-block convo-ask-ro-cmd">{details.command}</pre>
+                </div>
+              )}
               {details.toolInputTruncated && (
                 <p className="convo-ask-note" role="note" data-tool-input-truncated="true">
                   {t('convo.agyToolInputTruncated')}

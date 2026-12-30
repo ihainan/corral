@@ -141,6 +141,48 @@ export interface ConvoWaitingSubagent {
   session_id?: string
 }
 
+export interface ConvoScreen {
+  text: string
+  ansi_text?: string
+  digest: string
+  cut?: boolean
+  waiting?: boolean
+  pid?: number
+  start?: number
+  session?: string
+  instance_id?: string
+  instance_status?: string
+  prompt_kind?: string
+  workspace_path?: string
+  trust_digest?: string
+  update_title?: string
+  update_digest?: string
+  proactive_feedback?: boolean
+  survey_digest?: string
+  screen_digest?: string
+  log_tool_name?: string
+  log_command_kind?: string
+  log_command?: string
+  log_description?: string
+  log_cwd?: string
+  log_bypass_sandbox?: boolean
+  log_tool_input?: Record<string, unknown>
+  log_tool_input_truncated?: boolean
+  log_asks?: ConvoAsk[]
+  log_question_cur?: number
+  log_question_total?: number
+  content_mismatch?: boolean
+  own_draft_corrald_outdated?: boolean
+  own_draft_corrald_sem_outdated?: boolean
+  focused_choice?: string
+  approval_readonly?: boolean
+  approval_readonly_reason?: string
+  approval_summary?: ConvoReadonlyApprovalSummary | null
+  security_warning?: string
+  screen_not_ready?: boolean
+  screen_not_ready_reason?: string
+}
+
 // One file a call changed.
 export interface ConvoToolFile {
   path: string

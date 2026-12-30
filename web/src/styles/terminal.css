@@ -3232,6 +3232,8 @@ button.gch-ut:hover { background: var(--term-hover); }
 .convo-ask-agy-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .convo-ask-agy-pill { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: var(--r-xs); border: 1px solid var(--term-line, var(--line)); background: var(--term-hover, var(--bg-subtle)); color: var(--term-fg-2, var(--fg-2)); font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; }
 .convo-ask-agy-structured { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.convo-ask-agy-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.convo-ask-agy-tool { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: var(--r-xs); border: 1px solid var(--term-line, var(--line)); background: var(--term-hover, var(--bg-subtle)); color: var(--term-fg, var(--fg)); font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; max-width: 100%; }
 .convo-ask-ro-ask-list { display: flex; flex-direction: column; gap: 10px; margin: 0; padding-left: 20px; min-width: 0; }
 .convo-ask-ro-ask-item { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-sub); line-height: var(--lh-sub); min-width: 0; }
 .convo-ask-ro-ask-head { font-weight: 600; color: var(--term-fg-2, var(--fg-2)); }

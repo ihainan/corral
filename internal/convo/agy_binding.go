@@ -28,6 +28,8 @@ type AgyInstanceMatch struct {
 	BypassSandbox      bool
 	ToolInput          json.RawMessage
 	ToolInputTruncated bool
+	QuestionCur        int
+	QuestionTotal      int
 	Asks               []Ask
 	Candidates         []AgyPendingCandidate
 }
@@ -1680,11 +1682,12 @@ func agySynthesizeCallID(scope string, stepIdx, callIdx int, rawName, toolName, 
 }
 
 type agyTranscriptPendingState struct {
-	pending     []agyTrackedCall
-	answered    map[string]bool
-	turnStepIdx int
-	turnCalls   []agyTrackedCall
-	sawMalBad   bool
+	pending                  []agyTrackedCall
+	answered                 map[string]bool
+	turnStepIdx              int
+	turnCalls                []agyTrackedCall
+	hadAmbiguousMultiGeneric bool
+	sawMalBad                bool
 }
 
 // LatestAgyPlannerStepIndex returns the latest active PLANNER_RESPONSE
@@ -1766,6 +1769,7 @@ func parseAgyTranscriptPending(raw []byte, scope string) agyTranscriptPendingSta
 			st.pending = nil
 			st.turnStepIdx = 0
 			st.turnCalls = nil
+			st.hadAmbiguousMultiGeneric = false
 		case "ERROR_MESSAGE":
 			for _, p := range st.pending {
 				st.answered[p.synthID] = true
@@ -1773,6 +1777,7 @@ func parseAgyTranscriptPending(raw []byte, scope string) agyTranscriptPendingSta
 			st.pending = nil
 			st.turnStepIdx = 0
 			st.turnCalls = nil
+			st.hadAmbiguousMultiGeneric = false
 		case "PLANNER_RESPONSE":
 			sawPlanner = true
 			plannerOrdinal++
@@ -1783,6 +1788,7 @@ func parseAgyTranscriptPending(raw []byte, scope string) agyTranscriptPendingSta
 			st.pending = nil
 			st.turnStepIdx = 0
 			st.turnCalls = nil
+			st.hadAmbiguousMultiGeneric = false
 			if len(r.ToolCalls) > 0 {
 				st.pending = make([]agyTrackedCall, 0, len(r.ToolCalls))
 				for idx, tc := range r.ToolCalls {
@@ -1823,20 +1829,22 @@ func parseAgyTranscriptPending(raw []byte, scope string) agyTranscriptPendingSta
 		case "GENERIC":
 			if len(st.pending) > 1 {
 				body := agyStripTimestamps(r.Content)
-				if named := agyErrorNamedTool(r, body); named != "" && st.pending[0].rawName != named {
-					matched := false
-					for idx := 1; idx < len(st.pending); idx++ {
+				if named := agyErrorNamedTool(r, body); named != "" {
+					matchIdx := -1
+					matchCount := 0
+					for idx := range st.pending {
 						if st.pending[idx].rawName == named {
-							st.answered[st.pending[idx].synthID] = true
-							st.pending = append(st.pending[:idx], st.pending[idx+1:]...)
-							matched = true
-							break
+							matchIdx = idx
+							matchCount++
 						}
 					}
-					if matched {
+					if matchCount == 1 && matchIdx >= 0 {
+						st.answered[st.pending[matchIdx].synthID] = true
+						st.pending = append(st.pending[:matchIdx], st.pending[matchIdx+1:]...)
 						continue
 					}
 				}
+				st.hadAmbiguousMultiGeneric = true
 			}
 			if len(st.pending) > 0 {
 				st.answered[st.pending[0].synthID] = true
@@ -1916,6 +1924,7 @@ func applyAgyDBTurnSteps(st *agyTranscriptPendingState, dbSteps *AgyDBTurnSteps)
 	if matchedCount == len(st.turnCalls) {
 		// All tool calls in the turn matched a DB step_type=132 row: DB step
 		// status is authoritative over blind FIFO GENERIC consumption.
+		st.hadAmbiguousMultiGeneric = false
 		newPending := make([]agyTrackedCall, 0, len(st.turnCalls))
 		for _, tc := range st.turnCalls {
 			delete(st.answered, tc.synthID)
@@ -3134,7 +3143,7 @@ func agyCallMatchesScreenPreview(cand agyTrackedCall, rd DialogReadiness, strict
 		return false
 	}
 	subj := agyMenuRawSubject(rd.Menu)
-	_, permCat, _, _, _ := agyClassifySubject(subj, rd.Menu.Footer, rd.Menu, rd.AgyWriteInActive)
+	_, permCat, _, qCur, qTotal := agyClassifySubject(subj, rd.Menu.Footer, rd.Menu, rd.AgyWriteInActive)
 	switch permCat {
 	case "conflict":
 		return false
@@ -3148,6 +3157,30 @@ func agyCallMatchesScreenPreview(cand agyTrackedCall, rd DialogReadiness, strict
 	cmdLines, explicitPaths, loosePaths, qLines, hasCmdLabel := agySubjectPreviewLines(subj)
 	switch {
 	case isAgyQuestionToolName(cand.toolName):
+		if len(cand.asks) > 0 {
+			if qTotal > 0 && qTotal != len(cand.asks) {
+				return false
+			}
+			if qCur > len(cand.asks) {
+				return false
+			}
+			if qCur >= 1 && qCur <= len(cand.asks) {
+				qPreview := strings.Join(qLines, " ")
+				if strings.TrimSpace(qPreview) == "" {
+					return !strict
+				}
+				targetQ := cand.asks[qCur-1].Question
+				if agyTextMatchesCandidatePreview(qPreview, targetQ, strict) {
+					return true
+				}
+				for _, ql := range qLines {
+					if len([]rune(strings.TrimSpace(ql))) >= 4 && agyTextMatchesCandidatePreview(ql, targetQ, strict) {
+						return true
+					}
+				}
+				return false
+			}
+		}
 		qPreview := strings.Join(qLines, " ")
 		if strings.TrimSpace(qPreview) == "" {
 			return !strict
@@ -3238,8 +3271,8 @@ func ResolveAgyCallV2(raw []byte, rawScreen string) (AgyInstanceMatch, DialogRea
 	return ResolveAgyCallV2Scoped(raw, "", rawScreen)
 }
 
-func agyMatchFromTrackedCall(cand agyTrackedCall, candidates []AgyPendingCandidate) AgyInstanceMatch {
-	return AgyInstanceMatch{
+func agyMatchFromTrackedCall(cand agyTrackedCall, candidates []AgyPendingCandidate, isAsk bool, qCur, qTotal int) AgyInstanceMatch {
+	m := AgyInstanceMatch{
 		Status:             InstanceOK,
 		CallID:             cand.synthID,
 		ToolName:           cand.toolName,
@@ -3252,6 +3285,14 @@ func agyMatchFromTrackedCall(cand agyTrackedCall, candidates []AgyPendingCandida
 		Asks:               cand.asks,
 		Candidates:         candidates,
 	}
+	if isAsk || isAgyQuestionToolName(cand.toolName) {
+		if len(cand.asks) == 1 && qCur == 0 && qTotal == 0 {
+			qCur, qTotal = 1, 1
+		}
+		m.QuestionCur = qCur
+		m.QuestionTotal = qTotal
+	}
+	return m
 }
 
 // ResolveAgyCallV2Scoped resolves a deterministic session-scoped synthetic V2
@@ -3271,13 +3312,16 @@ func ResolveAgyCallV2Scoped(raw []byte, scope, rawScreen string) (AgyInstanceMat
 //   - Single pending call: must be complete, compatible with dialog kind/category,
 //     and non-contradicting with any visible screen preview (and for url_access /
 //     tool_call / remote_debugging, or whenever explicit paths are extracted,
-//     MUST have positive preview evidence) -> InstanceOK.
+//     MUST have positive preview evidence) -> InstanceOK. If an earlier unnamed
+//     multi-call GENERIC completion was not reconciled by full DB matches, also
+//     fail closed whenever >1 non-DB-terminal compatible turn calls exist unless
+//     strictly st.pending[0] uniquely passes strict preview matching.
 //   - Multiple pending calls: when dbSteps identifies WAITING (status=9)
-//     compatible candidates, narrows strictly to those WAITING calls; binds ONLY
-//     when strictly 1 compatible complete candidate uniquely matches (with single
-//     WAITING candidate using strictSingle evidence, or multiple candidates
-//     requiring strict positive screen-preview uniqueness); otherwise fails
-//     closed with InstanceAmbiguous and returns Candidates.
+//     compatible candidates, only excludes candidates with a KNOWN non-WAITING
+//     DB status (unknown DB status stays eligible); binds via DB status alone
+//     ONLY when knownWaitingCount == 1 && len(eligible) == 1; otherwise requires
+//     strictly 1 compatible complete candidate uniquely matching the concrete
+//     screen preview; else fails closed with InstanceAmbiguous and Candidates.
 func ResolveAgyCallV2WithDB(raw []byte, scope, rawScreen string, dbSteps *AgyDBTurnSteps) (AgyInstanceMatch, DialogReadiness) {
 	rd := CheckDialogReady("agy", rawScreen)
 	if !rd.Ready {
@@ -3299,20 +3343,51 @@ func ResolveAgyCallV2WithDB(raw []byte, scope, rawScreen string, dbSteps *AgyDBT
 	if len(st.pending) == 0 {
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
 	}
-	_, permCat, _, _, _ := agyClassifySubject(agyMenuRawSubject(rd.Menu), rd.Menu.Footer, rd.Menu, rd.AgyWriteInActive)
+	_, permCat, isAsk, qCur, qTotal := agyClassifySubject(agyMenuRawSubject(rd.Menu), rd.Menu.Footer, rd.Menu, rd.AgyWriteInActive)
 	if permCat == "conflict" {
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
 	}
 	strictSingle := isAgyStrictEvidenceCategory(permCat)
 	if len(st.pending) == 1 {
 		cand := st.pending[0]
+		if st.hadAmbiguousMultiGeneric {
+			var nonTermTurnCompat []agyTrackedCall
+			for _, tc := range st.turnCalls {
+				if len(dbStatus) > 0 && agyDBStepIsTerminal(dbStatus[tc.synthID]) {
+					continue
+				}
+				if AgyToolCompatibleWithDialog(tc.toolName, rd) {
+					nonTermTurnCompat = append(nonTermTurnCompat, tc)
+				}
+			}
+			if len(nonTermTurnCompat) > 1 {
+				var strictMatches []agyTrackedCall
+				for _, c := range nonTermTurnCompat {
+					if !c.complete {
+						return AgyInstanceMatch{
+							Status:     InstanceAmbiguous,
+							Candidates: agyPendingCandidates(nonTermTurnCompat),
+						}, rd
+					}
+					if agyCallMatchesScreenPreview(c, rd, true) {
+						strictMatches = append(strictMatches, c)
+					}
+				}
+				if len(strictMatches) != 1 || strictMatches[0].synthID != cand.synthID {
+					return AgyInstanceMatch{
+						Status:     InstanceAmbiguous,
+						Candidates: agyPendingCandidates(nonTermTurnCompat),
+					}, rd
+				}
+			}
+		}
 		if !cand.complete || !AgyToolCompatibleWithDialog(cand.toolName, rd) {
 			return AgyInstanceMatch{Status: InstanceNotFound}, rd
 		}
 		if !agyCallMatchesScreenPreview(cand, rd, strictSingle) {
 			return AgyInstanceMatch{Status: InstanceNotFound}, rd
 		}
-		return agyMatchFromTrackedCall(cand, nil), rd
+		return agyMatchFromTrackedCall(cand, nil, isAsk, qCur, qTotal), rd
 	}
 
 	// Multiple concurrent pending tool calls: filter by dialog compatibility.
@@ -3330,32 +3405,34 @@ func ResolveAgyCallV2WithDB(raw []byte, scope, rawScreen string, dbSteps *AgyDBT
 	}
 
 	// If DB step status shows at least one compatible candidate in WAITING (9),
-	// narrow candidates to only WAITING calls (excluding RUNNING=2 and terminal).
+	// exclude ONLY candidates with a KNOWN non-WAITING DB status (e.g. RUNNING=2
+	// or terminal); candidates whose DB status is unknown remain eligible.
 	if len(dbStatus) > 0 {
-		var waiting []agyTrackedCall
+		var eligible []agyTrackedCall
+		knownWaitingCount := 0
 		for _, c := range compat {
-			if status, ok := dbStatus[c.synthID]; ok && status == AgyStepStatusWaiting {
-				waiting = append(waiting, c)
+			status, ok := dbStatus[c.synthID]
+			if ok {
+				if status == AgyStepStatusWaiting {
+					eligible = append(eligible, c)
+					knownWaitingCount++
+				}
+			} else {
+				eligible = append(eligible, c)
 			}
 		}
-		if len(waiting) == 1 {
-			cand := waiting[0]
-			if !cand.complete {
+		if knownWaitingCount == 1 && len(eligible) == 1 {
+			cand := eligible[0]
+			if !cand.complete || !agyCallMatchesScreenPreview(cand, rd, strictSingle) {
 				return AgyInstanceMatch{
 					Status:     InstanceAmbiguous,
 					Candidates: agyPendingCandidates(st.pending),
 				}, rd
 			}
-			if !agyCallMatchesScreenPreview(cand, rd, strictSingle) {
-				return AgyInstanceMatch{
-					Status:     InstanceAmbiguous,
-					Candidates: agyPendingCandidates(st.pending),
-				}, rd
-			}
-			return agyMatchFromTrackedCall(cand, agyPendingCandidates(st.pending)), rd
+			return agyMatchFromTrackedCall(cand, agyPendingCandidates(st.pending), isAsk, qCur, qTotal), rd
 		}
-		if len(waiting) > 1 {
-			compat = waiting
+		if knownWaitingCount >= 1 {
+			compat = eligible
 		}
 	}
 
@@ -3373,7 +3450,7 @@ func ResolveAgyCallV2WithDB(raw []byte, scope, rawScreen string, dbSteps *AgyDBT
 		}
 	}
 	if len(strictMatches) == 1 {
-		return agyMatchFromTrackedCall(strictMatches[0], agyPendingCandidates(st.pending)), rd
+		return agyMatchFromTrackedCall(strictMatches[0], agyPendingCandidates(st.pending), isAsk, qCur, qTotal), rd
 	}
 	return AgyInstanceMatch{
 		Status:     InstanceAmbiguous,
