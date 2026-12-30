@@ -595,8 +595,17 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
   assert.match(newAgentSrc, /AgyCorraldSetupDialog/, 'newAgent must lazy-load AgyCorraldSetupDialog for in-place helper daemon setup')
   const pickerSrc = readSrc('terminal/NewAgentHarnessModelPicker.tsx')
   assert.match(pickerSrc, /id="new-agent-model-select"/, 'Unified picker trigger must keep id="new-agent-model-select"')
+  assert.match(pickerSrc, /data-harness=\{kind\}/, 'Unified picker trigger must expose data-harness')
+  assert.match(pickerSrc, /data-installed-count=\{installedCount\}/, 'Unified picker trigger must expose data-installed-count')
+  assert.match(pickerSrc, /searchGroups\.find\(\(g\) => !g\.missing\)\?\.hits\[0\]/, 'P1-03: Search Enter must skip missing harnesses')
   assert.match(pickerSrc, /shouldShowDualModelGlyph/, 'Unified picker must apply smart same-brand icon dedup')
   assert.match(pickerSrc, /new-agent-hm-sheet/, 'Unified picker must support narrow mobile two-step bottom sheet')
+  assert.match(newAgentSrc, /\{effortState\.visible && \(\s*<div className="new-agent-effort-col">/, 'P1-01: Effort pill must render whenever effortState.visible is true (including Devin)')
+  assert.match(newAgentSrc, /pendingCommit\.hostId > 0 && sessHostId > 0 \? pendingCommit\.hostId === sessHostId/, 'P1-02: preserveModelOnKindCommitRef must match by hostId across ACP aux session switch')
+  assert.match(newAgentSrc, /const isStillMounted = \(\) => mountedRef\.current && authGen\(\) === startAuthGen/, 'P1-04: model fetch must always finalize hmCatalogs[oldKey] when mounted even after harness switch')
+  assert.match(newAgentSrc, /wtResolvedData\.reason !== 'timeout' && wtResolvedData\.reason !== 'oldgit'/, 'P1-06: wtExplicitNoRepo must exclude transient timeout and oldgit')
+  assert.match(newAgentSrc, /new-agent-wt-pop is-portaled/, 'P1-07: draft worktree popover must portal with viewport clamping')
+  assert.doesNotMatch(termCss, /\.new-agent-draft-wt-wrap \.new-agent-wt-pop\s*\{\s*left:\s*auto;\s*right:\s*0;/, 'P1-07: broken mobile right:0 override must be removed')
   assert.match(
     newAgentSrc,
     /handleCorraldSetupReady[\s\S]{0,300}setAcpHostId\(readyHostId\)[\s\S]{0,80}setAgyTransport\('acp'\)[\s\S]{0,200}await api<Host\[\]>\('GET', '\/api\/hosts'\)/,

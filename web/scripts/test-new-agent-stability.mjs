@@ -489,7 +489,7 @@ try {
         const step = () => {
           const dlg = document.querySelector('.new-agent-dialog, .new-agent-draft-pane');
           const browse = dlg ? dlg.querySelector('.new-agent-dir-browse') : null;
-          const dirBox = dlg ? dlg.querySelector('.new-agent-dir-box') : null;
+          const dirBox = dlg ? dlg.querySelector('.new-agent-dir-box, .new-agent-draft-folder-chip') : null;
           const modelBtn = dlg ? dlg.querySelector('#new-agent-model-select') : null;
           const effBtn = dlg ? dlg.querySelector('#new-agent-effort-select') : null;
           const kinds = dlg ? dlg.querySelector('.new-agent-kinds') : null;
@@ -506,7 +506,7 @@ try {
               dirH: dr ? dr.height : null,
               modelH: mr ? mr.height : null,
               effortH: er ? er.height : null,
-              count: kinds ? kinds.getAttribute('data-count') : null,
+              count: kinds ? kinds.getAttribute('data-count') : (modelBtn ? modelBtn.getAttribute('data-installed-count') : null),
               modelText: modelBtn ? modelBtn.textContent.trim() : '',
             });
           }
@@ -550,6 +550,7 @@ try {
 
       // Verify Part A rendered values & zero cut text in closed field
       const closedCheck = await evalJson(`(() => {
+        const isDraft = Boolean(document.querySelector('.new-agent-draft-pane'));
         const modelBtn = document.querySelector('#new-agent-model-select');
         const effBtn = document.querySelector('#new-agent-effort-select');
         const checkCut = (sel) => [...document.querySelectorAll(sel)].filter((el) => {
@@ -557,13 +558,16 @@ try {
           return cs.display !== 'none' && el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1;
         }).map((el) => ({ cls: el.className, txt: el.textContent, sw: el.scrollWidth, cw: el.clientWidth }));
         return {
+          isDraft,
           modelText: modelBtn ? modelBtn.textContent.trim() : '',
           effortText: effBtn ? effBtn.textContent.trim() : '',
-          cuts: checkCut('.new-agent-model-val-text, .new-agent-model-origin'),
+          cuts: checkCut('.new-agent-model-val-text, .new-agent-model-origin, .new-agent-hm-harness, .new-agent-hm-model'),
         };
       })()`)
       assert.ok(closedCheck.modelText.includes('Opus 5.5'), `${tag}: expected Opus 5.5 in closed model field, got ${JSON.stringify(closedCheck.modelText)}`)
-      if (vw >= 820) {
+      if (closedCheck.isDraft) {
+        assert.ok(closedCheck.modelText.includes('Claude Code'), `${tag}: expected Claude Code in closed split-chamber pill, got ${JSON.stringify(closedCheck.modelText)}`)
+      } else if (vw >= 820) {
         const wantOrigin = lang === 'zh-CN' ? 'Claude Code 默认' : 'Claude Code default'
         assert.ok(closedCheck.modelText.includes(wantOrigin), `${tag}: expected ${wantOrigin} in closed model field, got ${JSON.stringify(closedCheck.modelText)}`)
       }
@@ -582,19 +586,25 @@ try {
       })()`)
       await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: modelPos.x, y: modelPos.y, button: 'left', clickCount: 1 })
       await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: modelPos.x, y: modelPos.y, button: 'left', clickCount: 1 })
-      await waitFor(`Boolean(document.querySelector('[role="listbox"] [role="option"]'))`, `${tag}: model list opened`)
+      await waitFor(`Boolean(document.querySelector('[role="listbox"] [role="option"], .new-agent-hm-pop .new-agent-hm-model-row, .new-agent-hm-sheet .new-agent-hm-model-row'))`, `${tag}: model list opened`)
       await new Promise((r) => setTimeout(r, 80))
 
       const openCheck = await evalJson(`(() => {
-        const firstOpt = document.querySelector('[role="listbox"] [role="option"]');
-        const cuts = [...document.querySelectorAll('.new-agent-picker-name, .new-agent-picker-meta')].filter((el) => {
+        const isHm = Boolean(document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet'));
+        const firstOpt = document.querySelector(isHm ? '.new-agent-hm-model-row' : '[role="listbox"] [role="option"]');
+        const cuts = [...document.querySelectorAll(isHm ? '.new-agent-hm-model-row-name, .new-agent-hm-model-sub' : '.new-agent-picker-name, .new-agent-picker-meta')].filter((el) => {
           const cs = getComputedStyle(el);
           return cs.display !== 'none' && el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1;
         }).map((el) => ({ cls: el.className, txt: el.textContent, sw: el.scrollWidth, cw: el.clientWidth }));
-        return { firstText: firstOpt ? firstOpt.textContent.trim() : '', cuts };
+        return { isHm, firstText: firstOpt ? firstOpt.textContent.trim() : '', cuts };
       })()`)
-      const wantOrigin = lang === 'zh-CN' ? 'Claude Code 默认' : 'Claude Code default'
-      assert.ok(openCheck.firstText.includes('Opus 5.5') && openCheck.firstText.includes(wantOrigin), `${tag}: first option mismatch: ${JSON.stringify(openCheck.firstText)}`)
+      if (openCheck.isHm) {
+        const wantFollow = lang === 'zh-CN' ? '跟随主机默认配置' : 'Follow host configuration'
+        assert.ok(openCheck.firstText.includes('Opus 5.5') && openCheck.firstText.includes(wantFollow), `${tag}: first HM option mismatch: ${JSON.stringify(openCheck.firstText)}`)
+      } else {
+        const wantOrigin = lang === 'zh-CN' ? 'Claude Code 默认' : 'Claude Code default'
+        assert.ok(openCheck.firstText.includes('Opus 5.5') && openCheck.firstText.includes(wantOrigin), `${tag}: first option mismatch: ${JSON.stringify(openCheck.firstText)}`)
+      }
       assert.deepEqual(openCheck.cuts, [], `${tag}: open model list text was cut: ${JSON.stringify(openCheck.cuts)}`)
 
       if (vw === 390 || vw === 1440) {
@@ -651,7 +661,7 @@ try {
               const browse = dlg ? dlg.querySelector('.new-agent-dir-browse') : null;
               const modelBtn = dlg ? dlg.querySelector('#new-agent-model-select') : null;
               const effBtn = dlg ? dlg.querySelector('#new-agent-effort-select') : null;
-              const checked = dlg ? dlg.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') : null;
+              const checked = dlg ? dlg.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"], #new-agent-model-select .new-agent-hm-harness') : null;
               if (browse) {
                 const br = browse.getBoundingClientRect();
                 const mr = modelBtn ? modelBtn.getBoundingClientRect() : null;
@@ -739,10 +749,10 @@ try {
     await openDialog()
     await waitFor(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`, 'differs: dialog open')
 
-    const initialCount = await evalJson(`document.querySelector('.new-agent-kinds')?.getAttribute('data-count')`)
+    const initialCount = await evalJson(`document.querySelector('.new-agent-kinds')?.getAttribute('data-count') ?? document.querySelector('#new-agent-model-select')?.getAttribute('data-installed-count')`)
     assert.equal(initialCount, '2', `differs: while pending must keep cached count 2, got ${initialCount}`)
 
-    await waitFor(`document.querySelector('.new-agent-kinds')?.getAttribute('data-count') === '4'`, 'differs: updated to 4 agents', 4000)
+    await waitFor(`(document.querySelector('.new-agent-kinds')?.getAttribute('data-count') ?? document.querySelector('#new-agent-model-select')?.getAttribute('data-installed-count')) === '4'`, 'differs: updated to 4 agents', 4000)
     await closeDialog()
     console.log('PASS differs case: 390px updated cleanly from cached 2 to live 4 after 600ms answer')
   }
@@ -768,13 +778,13 @@ try {
     await openDialog()
     await waitFor(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`, `${failMode}: dialog open`)
 
-    const initialCount = await evalJson(`document.querySelector('.new-agent-kinds')?.getAttribute('data-count')`)
+    const initialCount = await evalJson(`document.querySelector('.new-agent-kinds')?.getAttribute('data-count') ?? document.querySelector('#new-agent-model-select')?.getAttribute('data-installed-count')`)
     assert.equal(initialCount, '1', `${failMode}: while pending must keep cached count 1, got ${initialCount}`)
-    const initialChecked = await evalJson(`document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent?.trim()`)
+    const initialChecked = await evalJson(`(document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') ?? document.querySelector('#new-agent-model-select .new-agent-hm-harness'))?.textContent?.trim()`)
     assert.equal(initialChecked, 'Codex', `${failMode}: initial choice must be Codex, got ${initialChecked}`)
 
-    await waitFor(`document.querySelector('.new-agent-kinds')?.getAttribute('data-count') === '5'`, `${failMode}: opened up to all 5 agents`, 4000)
-    const afterChecked = await evalJson(`document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent?.trim()`)
+    await waitFor(`(document.querySelector('.new-agent-kinds')?.getAttribute('data-count') ?? document.querySelector('#new-agent-model-select')?.getAttribute('data-installed-count')) === '5'`, `${failMode}: opened up to all 5 agents`, 4000)
+    const afterChecked = await evalJson(`(document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') ?? document.querySelector('#new-agent-model-select .new-agent-hm-harness'))?.textContent?.trim()`)
     assert.equal(afterChecked, 'Codex', `${failMode}: choice must stay Codex after failure, got ${afterChecked}`)
     await closeDialog()
     console.log(`PASS ${failMode} case: 390px reopened all 5 agents while keeping Codex selected`)

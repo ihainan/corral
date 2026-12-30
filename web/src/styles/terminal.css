@@ -9413,7 +9413,7 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 @media (pointer: coarse) {
   .new-agent-ghost-chip,
   .new-agent-host-trigger.listbox-select-trigger {
-    min-height: 40px;
+    min-height: 44px;
     height: auto;
     padding: 4px 10px;
   }
@@ -9529,6 +9529,14 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   display: flex;
   flex-direction: column;
   overflow: clip;
+}
+.new-agent-wt-pop.is-portaled {
+  position: fixed;
+  right: auto;
+  top: auto;
+  z-index: 60;
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
 }
 .new-agent-wt-pop-sec {
   padding: 4px;
@@ -10010,8 +10018,8 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   flex: 0 1 auto;
   width: auto;
   max-width: 100%;
-  height: 28px;
-  min-height: 28px;
+  height: 30px;
+  min-height: 30px;
   min-width: 0;
   padding: 0 8px;
   gap: 6px;
@@ -10291,12 +10299,6 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 .new-agent-draft-wt-wrap .new-agent-wt-pop {
   left: 0;
   right: auto;
-}
-@media (max-width: 560px) {
-  .new-agent-draft-wt-wrap .new-agent-wt-pop {
-    left: auto;
-    right: 0;
-  }
 }
 
 /* ==========================================================================
@@ -10901,6 +10903,30 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 }
 .new-agent-hm-sheet .new-agent-hm-custom-btn {
   min-height: 44px;
+}
+@media (pointer: coarse) {
+  .new-agent.is-draft-tab .new-agent-hm-trigger.new-agent-model-trigger,
+  .new-agent.is-draft-tab .new-agent-effort-trigger,
+  .new-agent.is-draft-tab .new-agent-perm-field .listbox-select-trigger,
+  .new-agent.is-draft-tab .new-agent-draft-more-btn,
+  .new-agent-draft-folder-chip,
+  .new-agent-draft-folder-chip .new-agent-dir-browse,
+  .new-agent-draft-folder-chip .new-agent-dir-recent {
+    height: 44px;
+    min-height: 44px;
+  }
+  .new-agent-draft-folder-chip .new-agent-dir-browse,
+  .new-agent-draft-folder-chip .new-agent-dir-recent,
+  .new-agent.is-draft-tab .new-agent-draft-more-btn {
+    min-width: 44px;
+  }
+  .new-agent-launch-circle::after {
+    content: '';
+    position: absolute;
+    inset: -6px;
+    min-height: 44px;
+    min-width: 44px;
+  }
 }
 .new-agent-launch-circle:hover:not(:disabled) {
   background: var(--accent-hover);

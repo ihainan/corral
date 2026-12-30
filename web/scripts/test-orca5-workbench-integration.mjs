@@ -204,7 +204,10 @@ const termCss = readSrc('../src/styles/terminal.css')
 
   // P1-1 & Round-3 Fix 2: worktreeCache target-scoped isolation for BOTH listCache AND agentStateCache + clear on repo: false!
   const wtCacheSrc = readSrc('../src/terminal/worktreeCache.ts')
-    .replace(/^import \{ api \} from '\.\.\/api'\r?\n/m, 'const api = (...a) => globalThis.__wtIntApi(...a);\n')
+    .replace(
+      /^import \{[^}]+\} from '\.\.\/api'\r?\n/m,
+      'class ApiError extends Error { constructor(s, c, m) { super(m); this.status = s; this.code = c; } }\nconst api = (...a) => globalThis.__wtIntApi(...a);\n',
+    )
     .replace(
       /^import \{[\s\S]*?\} from '\.\/worktreeLogic'\r?\n/m,
       'const normalizeDirPath = (p) => String(p || "").replace(/\\/+$/, "") || "/";\n',
@@ -374,7 +377,7 @@ const termCss = readSrc('../src/styles/terminal.css')
   )
   assert.match(newAgentSrc, /const wtScope =\s*preferHostBrowseApi \|\| !browseSessionId[\s\S]*?const wtTargetKey = `\$\{wtScope\}\\0/)
   assert.match(newAgentSrc, /getCachedWorktreeForDir\(activeHostId, dir, browseSessionId\)/)
-  assert.match(newAgentSrc, /const wtExplicitNoRepo = Boolean\(wtResolvedData && !wtResolvedData\.repo\)/)
+  assert.match(newAgentSrc, /const wtExplicitNoRepo = Boolean\(\s*wtResolvedData && !wtResolvedData\.repo && wtResolvedData\.reason !== 'timeout' && wtResolvedData\.reason !== 'oldgit',?\s*\)/)
   assert.match(newAgentSrc, /const effectiveLinkedWtInfo = wtExplicitNoRepo \? null : linkedWtInfo/)
   assert.match(readSrc('../src/terminal/sessionCard.tsx'), /recordGitInfoWorktree\(hostId, resolved, sid\)/)
 

@@ -35,6 +35,7 @@ export interface HarnessModelCatalogEntry {
 
 export interface NewAgentHarnessModelPickerProps {
   kind: StartableAgentKind
+  installedCount?: number
   modelChoice: string
   customModel: string
   disabled?: boolean
@@ -134,6 +135,7 @@ interface SearchHit {
 
 export function NewAgentHarnessModelPicker({
   kind,
+  installedCount,
   modelChoice,
   customModel,
   disabled,
@@ -592,7 +594,7 @@ export function NewAgentHarnessModelPicker({
             e.preventDefault()
             e.stopPropagation()
             if (isSearching) {
-              const firstHit = searchGroups[0]?.hits[0]
+              const firstHit = searchGroups.find((g) => !g.missing)?.hits[0]
               if (firstHit) {
                 commitSelection(firstHit.kind, firstHit.value)
               } else if (canUseSearchAsCustom) {
@@ -644,7 +646,7 @@ export function NewAgentHarnessModelPicker({
                     onClick={() => commitSelection(hit.kind, hit.value)}
                   >
                     <span className="new-agent-hm-model-row-left">
-                      <ModelGlyph model={hit.iconArg} desc={hit.iconDesc} size={14.5} className="new-agent-hm-row-ic" />
+                      <ModelGlyph model={hit.iconArg} desc={hit.iconDesc} size={14.5} className="convo-model-ic new-agent-hm-row-ic" />
                       <span className="new-agent-hm-model-row-main">
                         <span className="new-agent-hm-model-row-name">{hit.label}</span>
                         {hit.slugHint && <span className="new-agent-hm-model-sub">{hit.slugHint}</span>}
@@ -747,17 +749,22 @@ export function NewAgentHarnessModelPicker({
       const isActive = kind === previewKind && modelChoice === m.value
       const rowIconArg = isMapped ? aliasMap!.actualModel : previewKind === 'opencode' ? m.value : display
       const rowIconDesc = isMapped ? actualDisp : previewKind === 'opencode' ? display : m.value
+      const rowTitle = isMapped
+        ? `${display} — ${t('newAgent.modelRunsActual', { model: aliasMap!.actualModel })} (${aliasMap!.envVar})`
+        : m.label && m.label !== m.value
+          ? `${display} (${m.value})`
+          : display
       return (
         <button
           key={m.value}
           type="button"
           className={'new-agent-hm-model-row' + (isActive ? ' is-active' : '')}
-          title={m.label && m.label !== m.value ? `${display} (${m.value})` : display}
+          title={rowTitle}
           onKeyDown={handleModelRowKeyDown}
           onClick={() => commitSelection(previewKind, m.value)}
         >
           <span className="new-agent-hm-model-row-left">
-            <ModelGlyph model={rowIconArg} desc={rowIconDesc} size={14.5} className="new-agent-hm-row-ic" />
+            <ModelGlyph model={rowIconArg} desc={rowIconDesc} size={14.5} className="convo-model-ic new-agent-hm-row-ic" />
             <span className="new-agent-hm-model-row-name">{display}</span>
           </span>
           <span className="new-agent-hm-model-row-trail">
@@ -838,7 +845,7 @@ export function NewAgentHarnessModelPicker({
                   model={previewHostModel.iconArg}
                   desc={previewHostModel.display}
                   size={14.5}
-                  className="new-agent-hm-row-ic"
+                  className="convo-model-ic new-agent-hm-row-ic"
                 />
               ) : (
                 <Sparkles size={14} className="new-agent-hm-sparkles" aria-hidden="true" />
@@ -1135,6 +1142,8 @@ export function NewAgentHarnessModelPicker({
         id="new-agent-model-select"
         type="button"
         className={'new-agent-hm-trigger new-agent-model-trigger' + (open ? ' is-open' : '')}
+        data-harness={kind}
+        data-installed-count={installedCount}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? popId : undefined}
@@ -1160,7 +1169,7 @@ export function NewAgentHarnessModelPicker({
                   model={iconModelStr}
                   desc={iconDescStr}
                   size={14}
-                  className="new-agent-hm-model-ic"
+                  className="convo-model-ic new-agent-hm-model-ic"
                 />
               )}
               <span className="new-agent-hm-model">{closedModelText}</span>

@@ -1340,10 +1340,11 @@ export function NewAgentDialog({
   const [hmPickerOpen, setHmPickerOpen] = useState(false)
   const [hmCatalogs, setHmCatalogs] = useState<Record<string, HarnessModelCatalogEntry>>({})
   const hmCatalogsRef = useRef<Record<string, HarnessModelCatalogEntry>>({})
-  const preserveModelOnKindCommitRef = useRef('')
+  const preserveModelOnKindCommitRef = useRef<{ hostId: number; sessId: string; kind: Kind } | null>(null)
   const [dirPickerOpen, setDirPickerOpen] = useState(false)
   const [wtPickerOpen, setWtPickerOpen] = useState(false)
   const [wtMenuOpen, setWtMenuOpen] = useState(false)
+  const [wtPopPos, setWtPopPos] = useState<{ left: number; top?: number; bottom?: number; width: number } | null>(null)
   const [wtPopRec, setWtPopRec] = useState<{ key: string; data: GitWorktreesResponse } | null>(null)
   const [wtPopLoadingKey, setWtPopLoadingKey] = useState('')
   const [wtPopErrRec, setWtPopErrRec] = useState<{ key: string; err: string } | null>(null)
@@ -1453,6 +1454,43 @@ export function NewAgentDialog({
       document.removeEventListener('mousedown', onDown, true)
     }
   }, [wtMenuOpen])
+  useEffect(() => {
+    if (mode !== 'tab' || parent || !wtMenuOpen) {
+      setWtPopPos(null)
+      return
+    }
+    const updatePos = () => {
+      const trig = wtTriggerRef.current
+      if (!trig) return
+      const rect = trig.getBoundingClientRect()
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const width = Math.min(340, Math.max(240, vw - 24))
+      const left = Math.max(12, Math.min(rect.left, vw - width - 12))
+      const spaceBelow = vh - rect.bottom - 12
+      const spaceAbove = rect.top - 12
+      if (spaceBelow >= 220 || spaceBelow >= spaceAbove) {
+        setWtPopPos({ left, top: Math.min(vh - 80, rect.bottom + 6), width })
+      } else {
+        setWtPopPos({ left, bottom: Math.max(12, vh - rect.top + 6), width })
+      }
+    }
+    updatePos()
+    const scrollParents: HTMLElement[] = []
+    let curEl: HTMLElement | null = wtTriggerRef.current?.parentElement ?? null
+    while (curEl) {
+      scrollParents.push(curEl)
+      curEl = curEl.parentElement
+    }
+    window.addEventListener('resize', updatePos)
+    window.addEventListener('scroll', updatePos)
+    for (const sp of scrollParents) sp.addEventListener('scroll', updatePos, { passive: true })
+    return () => {
+      window.removeEventListener('resize', updatePos)
+      window.removeEventListener('scroll', updatePos)
+      for (const sp of scrollParents) sp.removeEventListener('scroll', updatePos)
+    }
+  }, [mode, parent, wtMenuOpen])
   const linkedWtInfo = useMemo(
     () => (activeHostId > 0 ? getCachedWorktreeForDir(activeHostId, dir, browseSessionId) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1619,8 +1657,12 @@ export function NewAgentDialog({
   useEffect(() => {
     const seq = ++modelReqSeq.current
     const targetKey = `${sessId}|${sessHostId}|${kind}`
-    const preserveCommit = preserveModelOnKindCommitRef.current === targetKey
-    if (preserveCommit) preserveModelOnKindCommitRef.current = ''
+    const pendingCommit = preserveModelOnKindCommitRef.current
+    const preserveCommit =
+      pendingCommit !== null &&
+      pendingCommit.kind === kind &&
+      (pendingCommit.hostId > 0 && sessHostId > 0 ? pendingCommit.hostId === sessHostId : pendingCommit.sessId === sessId)
+    if (preserveCommit) preserveModelOnKindCommitRef.current = null
     if (prevModelTargetRef.current !== targetKey) {
       const [prevSess, prevHost, prevKind] = prevModelTargetRef.current.split('|')
       const loadedOnly = !prevSess && !!sessId && prevKind === kind && (!(Number(prevHost) > 0) || Number(prevHost) === sessHostId)
@@ -1632,7 +1674,13 @@ export function NewAgentDialog({
         setEffortChoice('')
       }
     }
-    const preseeded = hmCatalogsRef.current[targetKey]
+    const fallbackCommitKey =
+      preserveCommit && pendingCommit ? `${pendingCommit.sessId}|${pendingCommit.hostId}|${kind}` : ''
+    const preseeded =
+      hmCatalogsRef.current[targetKey] ?? (fallbackCommitKey ? hmCatalogsRef.current[fallbackCommitKey] : undefined)
+    if (preserveCommit && preseeded && !hmCatalogsRef.current[targetKey]) {
+      updateHmCatalog(targetKey, preseeded)
+    }
     if (preserveCommit && preseeded && preseeded.models.length > 0) {
       setCachedModels(preseeded.models)
       setModelSource(preseeded.source)
@@ -1655,41 +1703,47 @@ export function NewAgentDialog({
     }
     let alive = true
     const reqKind = kind
+    const startAuthGen = authGen()
     const flightKey = agentModelFlightKey(sessHostId, sessId, reqKind)
-    const isCurrent = () => alive && mountedRef.current && seq === modelReqSeq.current
+    const isStillMounted = () => mountedRef.current && authGen() === startAuthGen
+    const isCurrent = () => alive && isStillMounted() && seq === modelReqSeq.current
 
     const applyRefreshResult = (rr: AgentModelsResponse, preserveExistingOnFail = false) => {
-      if (!isCurrent()) return
+      if (!isStillMounted()) return
       const nextList = Array.isArray(rr.models) ? rr.models : []
       if (rr.refreshed === false) {
         const noticeText = t(modelRefreshErrorKey(reqKind, rr.refresh_error))
-        if (!preserveExistingOnFail || nextList.length > 0) {
-          if (!preserveExistingOnFail) {
-            const nextSrc = rr.source ?? (nextList.length > 0 ? 'detected' : 'none')
+        if (!preserveExistingOnFail) {
+          const nextSrc = rr.source ?? (nextList.length > 0 ? 'detected' : 'none')
+          updateHmCatalog(targetKey, { models: nextList, source: nextSrc, canRefresh: !!rr.can_refresh || true, failed: false, notice: noticeText })
+          if (isCurrent()) {
             setCachedModels(nextList)
             setModelSource(nextSrc)
-            updateHmCatalog(targetKey, { models: nextList, source: nextSrc, canRefresh: !!rr.can_refresh || true, failed: false, notice: noticeText })
-          } else {
-            updateHmCatalog(targetKey, { canRefresh: !!rr.can_refresh || true, failed: false, notice: noticeText })
           }
         } else {
           updateHmCatalog(targetKey, { canRefresh: !!rr.can_refresh || true, failed: false, notice: noticeText })
         }
-        setCanRefreshModels(!!rr.can_refresh || true)
-        setModelLoadFailed(false)
-        setRefreshNotice(noticeText)
+        if (isCurrent()) {
+          setCanRefreshModels(!!rr.can_refresh || true)
+          setModelLoadFailed(false)
+          setRefreshNotice(noticeText)
+        }
         return
       }
       const nextSrc = rr.source ?? (nextList.length > 0 ? 'detected' : 'none')
       if (!preserveExistingOnFail || nextList.length > 0) {
-        setCachedModels(nextList)
-        setModelSource(nextSrc)
         updateHmCatalog(targetKey, { models: nextList, source: nextSrc, canRefresh: !!rr.can_refresh, failed: false, notice: '' })
+        if (isCurrent()) {
+          setCachedModels(nextList)
+          setModelSource(nextSrc)
+        }
       } else {
         updateHmCatalog(targetKey, { canRefresh: !!rr.can_refresh, failed: false, notice: '' })
       }
-      setCanRefreshModels(!!rr.can_refresh)
-      setModelLoadFailed(false)
+      if (isCurrent()) {
+        setCanRefreshModels(!!rr.can_refresh)
+        setModelLoadFailed(false)
+      }
     }
 
     const attachRefresh = (
@@ -1704,30 +1758,34 @@ export function NewAgentDialog({
       void p
         .then((rr) => applyRefreshResult(rr, background))
         .catch((err) => {
-          if (!isCurrent()) return
+          if (!isStillMounted()) return
           const code = err instanceof ApiError && (err.code === 'timeout' || err.code === 'aborted') ? 'timeout' : undefined
           const noticeText = t(modelRefreshErrorKey(reqKind, code))
-          setRefreshNotice(noticeText)
           updateHmCatalog(targetKey, { notice: noticeText })
+          if (isCurrent()) setRefreshNotice(noticeText)
           if (opts?.restoreCacheOnError) {
             void api<AgentModelsResponse>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(reqKind)}`)
               .then((r) => {
-                if (!isCurrent()) return
+                if (!isStillMounted()) return
                 const list = Array.isArray(r.models) ? r.models : []
                 const nextSrc = r.source ?? (list.length > 0 ? 'detected' : 'none')
-                setCachedModels(list)
-                setModelSource(nextSrc)
-                setCanRefreshModels(!!r.can_refresh)
                 updateHmCatalog(targetKey, { models: list, source: nextSrc, canRefresh: !!r.can_refresh })
+                if (isCurrent()) {
+                  setCachedModels(list)
+                  setModelSource(nextSrc)
+                  setCanRefreshModels(!!r.can_refresh)
+                }
               })
               .catch(() => {})
           }
         })
         .finally(() => {
+          if (isStillMounted()) {
+            updateHmCatalog(targetKey, { loading: false, refreshing: false })
+          }
           if (!isCurrent()) return
           setFetchingModels(false)
           setRefreshingModels(false)
-          updateHmCatalog(targetKey, { loading: false, refreshing: false })
         })
     }
 
@@ -1737,14 +1795,16 @@ export function NewAgentDialog({
       // Read existing cache immediately so a background refresh never causes a blank flicker.
       void api<AgentModelsResponse>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(reqKind)}`)
         .then((r) => {
-          if (!isCurrent()) return
+          if (!isStillMounted()) return
           const list = Array.isArray(r.models) ? r.models : []
           if (list.length > 0) {
             const nextSrc = r.source ?? 'detected'
-            setCachedModels(list)
-            setModelSource(nextSrc)
-            setFetchingModels(false)
             updateHmCatalog(targetKey, { models: list, source: nextSrc, loading: false })
+            if (isCurrent()) {
+              setCachedModels(list)
+              setModelSource(nextSrc)
+              setFetchingModels(false)
+            }
           }
         })
         .catch(() => {})
@@ -1760,10 +1820,14 @@ export function NewAgentDialog({
     }
     void api<AgentModelsResponse>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(reqKind)}`)
       .then((r) => {
-        if (!isCurrent()) return
+        if (!isStillMounted()) return
         const list = Array.isArray(r.models) ? r.models : []
         const src: ModelListSource = r.source ?? (list.length > 0 ? 'detected' : 'none')
         const canRef = !!r.can_refresh
+        if (!isCurrent()) {
+          updateHmCatalog(targetKey, { models: list, source: src, canRefresh: canRef, failed: false, loading: false, refreshing: false, notice: '' })
+          return
+        }
         setCachedModels(list)
         setModelSource(src)
         setCanRefreshModels(canRef)
@@ -1793,17 +1857,18 @@ export function NewAgentDialog({
         }
       })
       .catch((err) => {
+        if (!isStillMounted()) return
+        const isTimeout = err instanceof ApiError && (err.code === 'timeout' || err.code === 'aborted')
+        const isBusy = err instanceof ApiError && err.code === 'ssh_channels_busy'
+        const noticeText = t(isTimeout ? 'newAgent.modelLoadTimeout' : isBusy ? 'newAgent.modelRefreshBusy' : 'newAgent.modelLoadFailed')
+        updateHmCatalog(targetKey, { models: [], source: 'none', canRefresh: false, failed: true, loading: false, refreshing: false, notice: noticeText })
         if (!isCurrent()) return
         setCachedModels([])
         setModelSource('none')
         setCanRefreshModels(false)
         setModelLoadFailed(true)
         setFetchingModels(false)
-        const isTimeout = err instanceof ApiError && (err.code === 'timeout' || err.code === 'aborted')
-        const isBusy = err instanceof ApiError && err.code === 'ssh_channels_busy'
-        const noticeText = t(isTimeout ? 'newAgent.modelLoadTimeout' : isBusy ? 'newAgent.modelRefreshBusy' : 'newAgent.modelLoadFailed')
         setRefreshNotice(noticeText)
-        updateHmCatalog(targetKey, { models: [], source: 'none', canRefresh: false, failed: true, loading: false, refreshing: false, notice: noticeText })
       })
     return () => {
       alive = false
@@ -4339,7 +4404,9 @@ export function NewAgentDialog({
   }
   const isDraftComposer = mode === 'tab' && !parent
   const wtResolvedData = activeWtPopData ?? cachedWtList
-  const wtExplicitNoRepo = Boolean(wtResolvedData && !wtResolvedData.repo)
+  const wtExplicitNoRepo = Boolean(
+    wtResolvedData && !wtResolvedData.repo && wtResolvedData.reason !== 'timeout' && wtResolvedData.reason !== 'oldgit',
+  )
   const effectiveLinkedWtInfo = wtExplicitNoRepo ? null : linkedWtInfo
   const wtListSource = wtResolvedData?.repo ? wtResolvedData : null
   const mainWtEntry = wtListSource?.worktrees?.find((w) => w.main)
@@ -4360,12 +4427,18 @@ export function NewAgentDialog({
     ? (activeWtPopData.worktrees ?? []).filter((w) => !w.main && !w.bare && !w.prunable)
     : []
   const curDirNorm = normalizeLaunchDir(dir)
-  const wtPopNode = isDraftComposer && wtMenuOpen ? (
+  const wtPopNode = isDraftComposer && wtMenuOpen && wtPopPos && typeof document !== 'undefined' ? createPortal(
     <div
       ref={wtPopRef}
-      className="new-agent-wt-pop"
+      className={'new-agent-wt-pop is-portaled term-vars ' + (isDark() ? 'dark' : 'light')}
       role="menu"
       aria-label={t('worktree.picker.title')}
+      style={{
+        left: wtPopPos.left,
+        width: wtPopPos.width,
+        ...(wtPopPos.top !== undefined ? { top: wtPopPos.top } : {}),
+        ...(wtPopPos.bottom !== undefined ? { bottom: wtPopPos.bottom } : {}),
+      }}
     >
       <div className="new-agent-wt-pop-sec">
         <button
@@ -4528,7 +4601,8 @@ export function NewAgentDialog({
           <span>{t('newAgent.wtInline.manage')}</span>
         </button>
       </div>
-    </div>
+    </div>,
+    document.body,
   ) : null
   const crossHostDirSuggestNode = crossHostDirSuggest && crossHostDirSuggest.candidates.length > 0 && !busy ? (
     <div className="new-agent-dir-suggest" role="status">
@@ -5112,7 +5186,7 @@ export function NewAgentDialog({
     const nextModels = nextKind === kind ? cachedModels : (nextEntry?.models ?? [])
     const nextHostLaunchModel = launchInfo?.models?.[nextKind]
     if (nextKind !== kind) {
-      preserveModelOnKindCommitRef.current = nextTargetKey
+      preserveModelOnKindCommitRef.current = { hostId: sessHostId, sessId, kind: nextKind }
       setKind(nextKind)
       if (nextEntry && nextEntry.models.length > 0) {
         setCachedModels(nextEntry.models)
@@ -7263,7 +7337,9 @@ export function NewAgentDialog({
       ? hostModelDisplay || t('newAgent.hmDefaultShort')
       : modelChoice === CUSTOM_MODEL
         ? customModel.trim() || t('newAgent.modelCustom')
-        : selectedModelDisplay
+        : selectedAliasMapped
+          ? `${selectedModelDisplay} · ${selectedAliasRunsLabel}`
+          : selectedModelDisplay
   const closedDraftIconModelStr =
     modelChoice === ''
       ? hostModelDisplay ? hostModelIconArg : undefined
@@ -7575,6 +7651,7 @@ export function NewAgentDialog({
                       <div className="new-agent-draft-triggers">
                         <NewAgentHarnessModelPicker
                           kind={kind}
+                          installedCount={visibleKinds.length}
                           modelChoice={modelChoice}
                           customModel={customModel}
                           disabled={busy}
@@ -7610,7 +7687,7 @@ export function NewAgentDialog({
                           onCommit={handlePickerCommit}
                           onOpenChange={setHmPickerOpen}
                         />
-                        {cliDraftCaps.effortDisplay === 'selectable' && effortState.visible && (
+                        {effortState.visible && (
                           <div className="new-agent-effort-col">
                             <span id="new-agent-effort-label" className="sr-only">{t('newAgent.effort')}</span>
                             <ListboxSelect

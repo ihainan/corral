@@ -739,7 +739,7 @@ try {
   const closeAnyMenu = async () => {
     await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
     await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-    await waitFor(`!document.querySelector('[role="menu"], [role="listbox"].listbox-select-pop, .convo-runs-pop')`, 'menu closed', 4000)
+    await waitFor(`!document.querySelector('[role="menu"], [role="listbox"].listbox-select-pop, .new-agent-hm-pop, .convo-runs-pop')`, 'menu closed', 4000)
   }
 
   const setViewport = async (width, height, opts = {}) => {
@@ -1103,9 +1103,14 @@ try {
           // so the sheet never jumps when /agent-launch-info confirms them.
           const openCheck = await evalJson(`(() => {
             const kinds = document.querySelector('.new-agent-kinds');
+            const modelBtn = document.querySelector('#new-agent-model-select');
             const browse = document.querySelector('.new-agent-dir-browse');
             const br = browse ? browse.getBoundingClientRect() : null;
-            return { count: kinds ? kinds.getAttribute('data-count') : null, top: br ? br.top : null };
+            return {
+              isDraft: Boolean(document.querySelector('.new-agent-draft-pane')),
+              count: kinds ? kinds.getAttribute('data-count') : (modelBtn ? modelBtn.getAttribute('data-installed-count') : null),
+              top: br ? br.top : null,
+            };
           })()`)
           assert.equal(openCheck.count, '2', `${tag}: expected cached 2 installed agents immediately on open, got ${openCheck.count}`)
           assert.ok(openCheck.top !== null, `${tag}: expected folder browse button immediately on open`)
@@ -1127,11 +1132,12 @@ try {
             await closeAnyMenu()
           }
 
-          // 7b. Model and thinking-level fields (ListboxSelect; a bottom sheet on <=520px, covered by test-new-agent-dialog-e2e)
+          // 7b. Model and thinking-level fields (Two-Level Picker .new-agent-hm-pop in draft pane, ListboxSelect in modal; bottom sheet on <=520px/560px)
           if (vw > 520) {
+            const modelMenuSel = openCheck.isDraft && vw >= 560 ? '.new-agent-hm-pop' : '.listbox-select-pop'
             const listSel = '.listbox-select-pop'
             const modelRect = await clickSelector('#new-agent-model-select', `${tag}: new agent model list`)
-            await assertMenuGeometry({ label: `${tag}/new-agent-model`, btnRect: modelRect, menuSel: listSel, expectSide: 'left' })
+            await assertMenuGeometry({ label: `${tag}/new-agent-model`, btnRect: modelRect, menuSel: modelMenuSel, expectSide: 'left' })
             checks++
             if (lang === 'zh-CN' && vw === 1440) {
               await captureShot(`new-agent-model-${tag}`)

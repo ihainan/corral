@@ -334,7 +334,10 @@ const toDataUrl = (code) => `data:text/javascript;base64,${Buffer.from(code).toS
   const wtLogicSrc = readSrc('../src/terminal/worktreeLogic.ts')
   const wtLogicUrl = toDataUrl(transpile(wtLogicSrc))
   const wtCacheSrc = readSrc('../src/terminal/worktreeCache.ts')
-    .replace(/^import \{ api \} from '\.\.\/api'\r?\n/m, 'const api = (...a) => globalThis.__wtApi(...a);\n')
+    .replace(
+      /^import \{[^}]+\} from '\.\.\/api'\r?\n/m,
+      'class ApiError extends Error { constructor(s, c, m) { super(m); this.status = s; this.code = c; } }\nconst api = (...a) => globalThis.__wtApi(...a);\n',
+    )
     .replace(/'\.\/worktreeLogic'/g, `'${wtLogicUrl}'`)
 
   const apiCalls = []

@@ -961,8 +961,10 @@ async function run() {
 
     // --- 4. New Agent History "Import into" target menu deduplication ---
     await cdp.evalJson(`document.querySelector('.wb-tree-new-btn, .list-new-btn').click()`)
-    await waitFor(() => cdp.evalJson(`!!document.querySelector('.new-agent [role="tab"]')`), 'NewAgent dialog tabs')
+    await waitFor(() => cdp.evalJson(`!!document.querySelector('#new-agent-history-btn, .new-agent [role="tab"]')`), 'NewAgent dialog tabs or history trigger')
     await cdp.evalJson(`(() => {
+      const histBtn = document.querySelector('#new-agent-history-btn');
+      if (histBtn) { histBtn.click(); return; }
       const tabs = [...document.querySelectorAll('.new-agent [role="tab"]')];
       const histTab = tabs.find((el) => /History|历史/.test(el.textContent || ''));
       if (!histTab) throw new Error('missing History tab');

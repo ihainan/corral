@@ -892,7 +892,11 @@ try {
     await waitFor(`document.querySelector('.agents-list, .convo-empty, .wb-rail') !== null`, 'agents page ready')
     await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
     await waitFor(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`, 'NewAgentDialog opened')
-    await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click()`)
+    await evalJson(`(() => {
+      const btn = document.querySelector('#new-agent-history-btn');
+      if (btn) { btn.click(); return; }
+      document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click();
+    })()`)
     await waitFor(`document.querySelectorAll('.hist-row').length >= 5`, 'History rows rendered')
     await pollDelay(80)
   }
@@ -950,7 +954,7 @@ try {
       const tinyTouch = [];
       if (${mobile ? 'true' : 'false'}) {
         const targets = [
-          ...dlg.querySelectorAll('.new-agent .seg [role="tab"]'),
+          ...dlg.querySelectorAll('.new-agent .seg [role="tab"], #new-agent-back-to-new-btn'),
           ...dlg.querySelectorAll('.hist-dd'),
           ...dlg.querySelectorAll('.hist-foot-acts button'),
           ...dlg.querySelectorAll('.hist-back'),
@@ -1024,18 +1028,29 @@ try {
   assert.ok(pvMdCheck.safeLinkCount >= 2, 'preview must render safe https links and image-as-link')
   await shot('1440-zh-light-list')
 
-  // Verify tab names, 5 agents (no pi), worktree formatting, running vs maybe-running pills
-  const basic = await evalJson(`({
-    tabs: [...document.querySelectorAll('.new-agent .seg [role="tab"]')].map((e) => e.textContent.trim()),
-    rowCount: document.querySelectorAll('.hist-row').length,
-    firstProj: document.querySelector('.hist-row .hist-row-proj')?.textContent?.trim(),
-    runningPills: [...document.querySelectorAll('.hist-run-pill')].map((e) => e.textContent.trim()),
-    primaryText: document.querySelector('.hist-foot-acts button[type="submit"]')?.textContent?.trim(),
-    targetText: document.querySelector('.hist-foot-target')?.textContent?.trim(),
-    autoToggle: document.querySelector('.hist-auto-btn')?.textContent?.trim(),
-    loadMoreText: document.querySelector('.hist-more-btn')?.textContent?.trim(),
-    hasCopyBtn: Boolean(document.querySelector('.hist-pv-copy')),
-  })`)
+  // Verify tab names (or draft back-to-new header), 5 agents (no pi), worktree formatting, running vs maybe-running pills
+  const basic = await evalJson(`(() => {
+    const isDraft = Boolean(document.querySelector('.new-agent-draft-pane'));
+    const segTabs = [...document.querySelectorAll('.new-agent .seg [role="tab"]')].map((e) => e.textContent.trim());
+    const draftHeader = isDraft
+      ? [
+          document.querySelector('#new-agent-back-to-new-btn')?.textContent?.trim() || '',
+          document.querySelector('.new-agent-draft-back-title')?.textContent?.trim() || '',
+        ]
+      : null;
+    return {
+      isDraft,
+      tabs: isDraft ? draftHeader : segTabs,
+      rowCount: document.querySelectorAll('.hist-row').length,
+      firstProj: document.querySelector('.hist-row .hist-row-proj')?.textContent?.trim(),
+      runningPills: [...document.querySelectorAll('.hist-run-pill')].map((e) => e.textContent.trim()),
+      primaryText: document.querySelector('.hist-foot-acts button[type="submit"]')?.textContent?.trim(),
+      targetText: document.querySelector('.hist-foot-target')?.textContent?.trim(),
+      autoToggle: document.querySelector('.hist-auto-btn')?.textContent?.trim(),
+      loadMoreText: document.querySelector('.hist-more-btn')?.textContent?.trim(),
+      hasCopyBtn: Boolean(document.querySelector('.hist-pv-copy')),
+    };
+  })()`)
   assert.deepEqual(basic.tabs, ['新建对话', '历史对话'])
   assert.equal(basic.rowCount, 5)
   assert.ok(basic.firstProj.includes('corral-monorepo-workspace') && basic.firstProj.includes('wt-historical-conversations-redesign'), `worktree label: ${basic.firstProj}`)

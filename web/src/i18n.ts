@@ -5852,7 +5852,7 @@ const zh = {
   'newAgent.hmFollowHostSub': '当前主机默认解析为 {model}',
   'newAgent.hmDefaultTag': '默认',
   'newAgent.hmCustomModel': '自定义模型名称…',
-  'newAgent.hmUseCustomSearch': '在 {agent} 上使用自定义模型 “{model}”',
+  'newAgent.hmUseCustomSearch': '在 {agent} 上使用自定义模型「{model}」',
   'newAgent.hmChooseHarness': '选择智能体',
   'newAgent.hmNotInstalled': '{agent} 未在当前主机安装',
   'newAgent.hmNotInstalledTag': '未安装',

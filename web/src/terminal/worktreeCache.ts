@@ -3,7 +3,7 @@
 // the "This folder only" history filter, and the agent list second line.
 // Never initiates background polling on its own.
 
-import { api } from '../api'
+import { ApiError, api } from '../api'
 import {
   normalizeDirPath,
   type AgentWorktreeLike,
@@ -305,6 +305,7 @@ function storeWorktreeList(
 ) {
   if (data.reason === 'timeout') return
   const now = Date.now()
+  const prevReq = listCache.get(listCacheKey(sessionId, hostId, requestedDir))
   const putList = (d: string) => {
     const k = listCacheKey(sessionId, hostId, d)
     if (listCache.size >= LIST_MAX && !listCache.has(k)) {
@@ -336,10 +337,31 @@ function storeWorktreeList(
     }
     if (changed) notifyStateChange()
   } else if (!data.repo) {
-    if (deleteAgentStateForDir(hostId, requestedDir, sessionId)) {
+    const stateCleared = deleteAgentStateForDir(hostId, requestedDir, sessionId)
+    const listChanged = !prevReq || prevReq.data.repo !== false || prevReq.data.reason !== data.reason
+    if (stateCleared || listChanged) {
       notifyStateChange()
     }
   }
+}
+
+function waitWithSignal<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return p
+  if (signal.aborted) return Promise.reject(new ApiError(0, 'aborted', 'aborted'))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new ApiError(0, 'aborted', 'aborted'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    p.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(val)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
 }
 
 export function peekCachedWorktrees(hostId: number, dir: string, sessionId?: string): GitWorktreesResponse | null {
@@ -364,30 +386,37 @@ export async function fetchHostWorktrees(
   dir: string,
   opts?: { force?: boolean; signal?: AbortSignal },
 ): Promise<GitWorktreesResponse> {
+  if (opts?.signal?.aborted) {
+    throw new ApiError(0, 'aborted', 'aborted')
+  }
   const norm = normalizeDirPath(dir) || '~'
   const k = listCacheKey(sessionId, hostId, norm)
   if (!opts?.force) {
     const cached = peekCachedWorktrees(hostId, norm, sessionId)
     if (cached) return cached
     const inflight = listInFlight.get(k)
-    if (inflight) return inflight
+    if (inflight) return waitWithSignal(inflight, opts?.signal)
   }
   const url = sessionId
     ? `/api/sessions/${sessionId}/git/worktrees?dir=${encodeURIComponent(norm)}`
     : `/api/hosts/${hostId}/git/worktrees?dir=${encodeURIComponent(norm)}`
-  const p = api<GitWorktreesResponse>(
+  const shared = api<GitWorktreesResponse>(
     'GET',
     url,
     undefined,
-    { timeoutMs: 20_000, signal: opts?.signal },
+    { timeoutMs: 20_000 },
   ).then((res) => {
     storeWorktreeList(hostId, norm, res, sessionId)
     return res
   })
-  listInFlight.set(k, p)
-  try {
-    return await p
-  } finally {
-    if (listInFlight.get(k) === p) listInFlight.delete(k)
-  }
+  listInFlight.set(k, shared)
+  void shared.then(
+    () => {
+      if (listInFlight.get(k) === shared) listInFlight.delete(k)
+    },
+    () => {
+      if (listInFlight.get(k) === shared) listInFlight.delete(k)
+    },
+  )
+  return waitWithSignal(shared, opts?.signal)
 }
