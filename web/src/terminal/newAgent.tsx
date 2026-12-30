@@ -22,6 +22,7 @@ function localRandomUUID(): string {
 }
 import { effortName, formatShortDate, t, type I18nKey } from '../i18n'
 import { Confirm, copyText, Dialog, Menu, MenuLayer, useToast, type MenuItem } from '../components/ui'
+import { CorralMascot } from '../components/CorralMascot'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { ListboxSelect, type ListboxOption } from '../components/ListboxSelect'
 import { local } from '../storage'
@@ -1338,6 +1339,48 @@ export function NewAgentDialog({
   const [refreshingModels, setRefreshingModels] = useState(false)
   const [refreshNotice, setRefreshNotice] = useState('')
   const [hmPickerOpen, setHmPickerOpen] = useState(false)
+  const [draftPromptFocused, setDraftPromptFocused] = useState(false)
+  const [draftMascotPetted, setDraftMascotPetted] = useState(false)
+  const draftMascotPettedRef = useRef(false)
+  const draftMascotPetTimerRef = useRef<number | null>(null)
+  const draftMascotPetRafRef = useRef<number | null>(null)
+  useEffect(() => {
+    return () => {
+      if (draftMascotPetTimerRef.current !== null) window.clearTimeout(draftMascotPetTimerRef.current)
+      if (draftMascotPetRafRef.current !== null) cancelAnimationFrame(draftMascotPetRafRef.current)
+    }
+  }, [])
+  const handlePetDraftMascot = () => {
+    if (draftMascotPetTimerRef.current !== null) {
+      window.clearTimeout(draftMascotPetTimerRef.current)
+      draftMascotPetTimerRef.current = null
+    }
+    if (draftMascotPetRafRef.current !== null) {
+      cancelAnimationFrame(draftMascotPetRafRef.current)
+      draftMascotPetRafRef.current = null
+    }
+    const armReset = () => {
+      draftMascotPetTimerRef.current = window.setTimeout(() => {
+        draftMascotPettedRef.current = false
+        setDraftMascotPetted(false)
+        draftMascotPetTimerRef.current = null
+      }, 1250)
+    }
+    if (draftMascotPettedRef.current) {
+      draftMascotPettedRef.current = false
+      setDraftMascotPetted(false)
+      draftMascotPetRafRef.current = requestAnimationFrame(() => {
+        draftMascotPetRafRef.current = null
+        draftMascotPettedRef.current = true
+        setDraftMascotPetted(true)
+        armReset()
+      })
+      return
+    }
+    draftMascotPettedRef.current = true
+    setDraftMascotPetted(true)
+    armReset()
+  }
   const [hmCatalogs, setHmCatalogs] = useState<Record<string, HarnessModelCatalogEntry>>({})
   const hmCatalogsRef = useRef<Record<string, HarnessModelCatalogEntry>>({})
   const preserveModelOnKindCommitRef = useRef<{ hostId: number; sessId: string; kind: Kind } | null>(null)
@@ -7542,6 +7585,32 @@ export function NewAgentDialog({
           mode === 'tab' && !parent ? (
             <div className="new-agent-draft-body">
               <div className="new-agent-draft-center">
+                {!noneInstalled && (
+                  <div className="new-agent-draft-mascot-row">
+                    <span
+                      className={
+                        'new-agent-draft-mascot-stage' +
+                        (busy || waitingPreflight
+                          ? ' is-launching'
+                          : (draftPromptFocused && first.length > 0) || hmPickerOpen || agyRunModePopOpen
+                            ? ' is-listening'
+                            : '') +
+                        (first.trim().length > 0 ? ' has-prompt' : '')
+                      }
+                      title={t('settings.about.petHint')}
+                      onClick={handlePetDraftMascot}
+                    >
+                      <span className="new-agent-draft-mascot-posture">
+                        <CorralMascot
+                          variant="chibi"
+                          mood={draftMascotPetted || busy || waitingPreflight ? 'petted' : 'alert'}
+                          height={50}
+                        />
+                      </span>
+                      <span className="new-agent-draft-mascot-shadow" aria-hidden="true" />
+                    </span>
+                  </div>
+                )}
                 {/* Zone 1: Borderless Top Execution Bar */}
                 <div className="new-agent-draft-top">
                   <div className="new-agent-draft-top-left">
@@ -7655,6 +7724,8 @@ export function NewAgentDialog({
                       value={first}
                       aria-label={t('newAgent.first')}
                       placeholder={t(isDevinNew ? 'newAgent.firstPlaceholderDevin' : 'newAgent.firstHint')}
+                      onFocus={() => setDraftPromptFocused(true)}
+                      onBlur={() => setDraftPromptFocused(false)}
                       onChange={(e) => {
                         cancelPendingStart()
                         setFirst(normalizeSendText(e.target.value))

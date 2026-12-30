@@ -765,8 +765,30 @@ html.has-corrald-banner { scroll-padding-top: var(--corrald-banner-h, 0px); }
 }
 @keyframes cm-tail-wag {
   0%, 100% { transform: rotate(0deg); }
-  25% { transform: rotate(-14deg); }
-  75% { transform: rotate(18deg); }
+  25% { transform: rotate(-11deg); }
+  75% { transform: rotate(13deg); }
+}
+@keyframes cm-chibi-breathe {
+  0%, 100% { transform: translateY(0) scale(1, 1); }
+  50% { transform: translateY(-1.2px) scale(0.992, 1.014); }
+}
+@keyframes cm-chibi-tail-idle {
+  0%, 100% { transform: rotate(-3.2deg); }
+  50% { transform: rotate(4.6deg); }
+}
+@keyframes cm-chibi-tail-listen {
+  0%, 100% { transform: rotate(-6deg); }
+  50% { transform: rotate(8.5deg); }
+}
+@keyframes cm-chibi-ear-idle {
+  0%, 82%, 96%, 100% { transform: rotate(0deg); }
+  86% { transform: rotate(-4.8deg); }
+  90% { transform: rotate(1.8deg); }
+  93% { transform: rotate(-3deg); }
+}
+@keyframes cm-eye-blink {
+  0%, 43%, 47%, 90%, 93%, 96%, 100% { transform: scaleY(1); }
+  45%, 91.5%, 94.5% { transform: scaleY(0.08); }
 }
 @keyframes cm-pet-bounce {
   0%, 100% { transform: translateY(0); }
@@ -780,6 +802,10 @@ html.has-corrald-banner { scroll-padding-top: var(--corrald-banner-h, 0px); }
   .corral-mascot.mood-peek .cm-peek-eye { transform-box: fill-box; transform-origin: center; animation: cm-peek-pop 0.2s cubic-bezier(0.22, 1.2, 0.36, 1); }
   .corral-mascot .cm-ribbon-tails { animation: cm-ribbon-sway 5.2s ease-in-out infinite; }
   .corral-mascot.mood-alert .cm-ear-up { animation: cm-ear-twitch 8.5s ease-in-out infinite; }
+  .corral-mascot.is-chibi.mood-alert { transform-origin: 50% 94%; animation: cm-chibi-breathe 4.6s ease-in-out infinite; }
+  .corral-mascot.is-chibi.mood-alert .cm-chibi-tail { animation: cm-chibi-tail-idle 3.7s ease-in-out infinite; }
+  .corral-mascot.is-chibi.mood-alert .cm-ear-up { animation: cm-chibi-ear-idle 7.9s ease-in-out infinite; }
+  .corral-mascot.mood-alert .cm-eye-open { animation: cm-eye-blink 6.6s ease-in-out infinite; }
   .corral-mascot.mood-resting { animation: cm-rest-breathe 4.6s ease-in-out infinite; }
   .corral-mascot.mood-petted { animation: cm-pet-bounce 0.48s cubic-bezier(0.22, 1.15, 0.36, 1); }
   .corral-mascot.mood-petted .cm-chibi-tail { animation: cm-tail-wag 0.32s ease-in-out 3; }

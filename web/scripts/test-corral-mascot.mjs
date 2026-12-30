@@ -151,8 +151,10 @@ function assertArticulatedRig(tree, variant, mood) {
     assert.equal(collectElements(tree, (n) => n.type === 'g' && hasClass(n, 'cm-paw-down')).length, 1, 'perch: must render .cm-paw-down group')
     assert.equal(rimGroups[0].props.children.length, 4, 'perch: rim layer must contain ear, ribbon, body, and paw-down silhouettes')
   } else {
+    assert.ok(collectElements(tree, (n) => hasClass(n, 'cm-ear-up')).length >= 2, 'chibi: must render ear rim + fill (.cm-ear-up)')
+    assert.ok(collectElements(tree, (n) => hasClass(n, 'cm-ribbon-tails')).length >= 2, 'chibi: must render ribbon rim + group (.cm-ribbon-tails)')
     assert.equal(collectElements(tree, (n) => n.type === 'g' && hasClass(n, 'cm-chibi-tail')).length, 1, 'chibi: must render .cm-chibi-tail group')
-    assert.equal(rimGroups[0].props.children.length, 2, 'chibi: rim layer must contain tail and body silhouettes')
+    assert.equal(rimGroups[0].props.children.length, 4, 'chibi: rim layer must contain ear, tail, ribbon, and body silhouettes')
   }
 }
 
@@ -314,13 +316,34 @@ assert.ok(i18nSrc.includes("'settings.about.petHint': 'Click the sheepdog to pet
 assert.ok(i18nSrc.includes("'settings.about.pettedHint': '收到，正在看护你的智能体'"), 'i18n.ts must define zh-CN pettedHint')
 assert.ok(i18nSrc.includes("'settings.about.pettedHint': 'Happy to watch over your agents'"), 'i18n.ts must define en pettedHint')
 
+// Touchpoint 5: NewAgentDraftPane (tab mode, non-subagent only) centered chibi mascot above Zone 1.
+assert.ok(newAgentSrc.includes('new-agent-draft-mascot-row'), 'newAgent.tsx must render .new-agent-draft-mascot-row in draft tab')
+assert.match(
+  newAgentSrc,
+  /<CorralMascot[\s\S]*?variant="chibi"[\s\S]*?height=\{50\}/,
+  'newAgent.tsx must mount <CorralMascot variant="chibi" ... height={50} />',
+)
+const draftTabStart = newAgentSrc.indexOf("mode === 'tab' && !parent ? (\n            <div className=\"new-agent-draft-body\">")
+const modalBranchStart = newAgentSrc.indexOf(') : parent ? (', draftTabStart)
+assert.ok(draftTabStart !== -1 && modalBranchStart > draftTabStart, 'could not locate draft tab vs modal branches in newAgent.tsx')
+const draftTabSection = newAgentSrc.slice(draftTabStart, modalBranchStart)
+const modalSection = newAgentSrc.slice(modalBranchStart)
+assert.equal((draftTabSection.match(/<CorralMascot\b/g) ?? []).length, 1, 'newAgent.tsx draft tab must mount exactly 1 CorralMascot')
+assert.ok(!modalSection.includes('new-agent-draft-mascot-row'), 'modal/subagent NewAgentDialog must NOT render .new-agent-draft-mascot-row')
+assert.ok(!modalSection.includes('<CorralMascot'), 'modal/subagent NewAgentDialog must NOT mount CorralMascot')
+assert.ok(termCss.includes('.new-agent-draft-mascot-row'), 'terminal.css must style .new-agent-draft-mascot-row')
+assert.match(
+  termCss,
+  /@media \(max-height: 680px\)[\s\S]*?\.new-agent-draft-mascot-row\s*\{\s*display:\s*none;/,
+  'terminal.css must hide .new-agent-draft-mascot-row under max-height: 680px',
+)
+
 // Cleaned-up & high-frequency no-go zones (no CorralMascot allowed!).
 assert.ok(!inboxSrc.includes('CorralMascot'), 'FocusInboxView.tsx must NOT mount CorralMascot')
 assert.ok(inboxSrc.includes('<Inbox size={22} strokeWidth={1.5} aria-hidden="true" className="wb-inbox-empty-ico" />'), 'FocusInboxView.tsx must restore Inbox icon')
 assert.ok(!appSrc.includes('CorralMascot'), 'app.tsx must NOT mount CorralMascot')
 assert.ok(appSrc.includes('<BrandMark />'), 'app.tsx must keep BrandMark')
 assert.ok(!convoSrc.includes('CorralMascot'), 'Conversation.tsx must never mount CorralMascot')
-assert.ok(!newAgentSrc.includes('CorralMascot'), 'newAgent.tsx must never mount CorralMascot')
 assert.ok(!uiSrc.includes('CorralMascot'), 'ui.tsx must remain untouched')
 
 console.log(`test-corral-mascot: ok (CorralMascot.tsx = ${mascotBytes} bytes)`)

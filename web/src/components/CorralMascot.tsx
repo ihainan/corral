@@ -5,36 +5,38 @@ export type MascotMood = 'alert' | 'cover' | 'peek' | 'resting' | 'petted'
 type PosesMod = typeof import('./corralMascotPoses')
 type Eye = { readonly cx: number; readonly cy: number; readonly r: number }
 
-const META = { perch: ['0 0 512 498', 512, 498], chibi: ['0 0 414 512', 414, 512] } as const
-const tok = (k: string, fb: string) => `var(--mascot-${k}, ${fb})`
-const T = { w: tok('white', '#ffffff'), r: tok('rim', 'transparent'), c: tok('coat', '#16181d'), s: tok('scarf', '#2e60bc'), d: tok('scarf-dark', '#204588') }
-const orig = (v: string) => ({ transformOrigin: v })
-const O = { ear: orig('278px 146px'), rib: orig('350px 326px'), shyRib: orig('364px 330px'), tail: orig('284px 432px') }
-const RIM = { className: 'corral-mascot-rims', fill: 'none', stroke: T.r, strokeWidth: 11, strokeLinejoin: 'round' } as const
-const eyeArc = (e: Eye) => `M${(e.cx - e.r * 1.15).toFixed(1)} ${(e.cy + 2).toFixed(1)} Q${e.cx.toFixed(1)} ${(e.cy - e.r * 1.2).toFixed(1)} ${(e.cx + e.r * 1.15).toFixed(1)} ${(e.cy + 2).toFixed(1)}`
+const M = { perch: [512, 498], chibi: [414, 512] } as const
+const T = {
+  w: 'var(--mascot-white, #fff)',
+  r: 'var(--mascot-rim, transparent)',
+  c: 'var(--mascot-coat, #16181d)',
+  s: 'var(--mascot-scarf, #2e60bc)',
+  d: 'var(--mascot-scarf-dark, #204588)',
+}
+const o = (x: number, y: number) => ({ transformOrigin: `${x}px ${y}px` })
+const O = { ear: o(278, 146), rib: o(350, 326), sRib: o(364, 330), tail: o(292, 442), cEar: o(152, 142), cRib: o(124, 292) }
+const R = { className: 'corral-mascot-rims', fill: 'none', stroke: T.r, strokeWidth: 11, strokeLinejoin: 'round' } as const
+const C = { e: 'cm-ear-up', r: 'cm-ribbon-tails', t: 'cm-chibi-tail', p: 'cm-paw-down' }
+const f = (n: number) => n.toFixed(1)
+const eyeArc = ({ cx, cy, r }: Eye) => `M${f(cx - r * 1.15)} ${f(cy + 2)} Q${f(cx)} ${f(cy - r * 1.2)} ${f(cx + r * 1.15)} ${f(cy + 2)}`
 
 let cached: PosesMod | null = null
 let pending: Promise<PosesMod> | null = null
-
-const loadPoses = () =>
-  cached
-    ? Promise.resolve(cached)
-    : (pending ??= import('./corralMascotPoses').then((m) => (cached = m), (e) => { pending = null; throw e }))
+const loadPoses = () => cached ? Promise.resolve(cached) : (pending ??= import('./corralMascotPoses').then((m) => (cached = m), (e) => { pending = null; throw e }))
 
 export function primeMascotPosesForTest(mod: PosesMod | null): void {
   cached = mod
   pending = mod ? Promise.resolve(mod) : null
 }
 
-const coatPair = (sil: string, coat: string) => <><path fill={T.w} d={sil} /><path fill={T.c} fillRule="evenodd" d={coat} /></>
-const scarfPair = (a: string, b: string) => <><path fill={T.s} fillRule="evenodd" d={a} /><path fill={T.d} fillRule="evenodd" d={b} /></>
-const renderEye = (e: Eye) => (
-  <><circle className="cm-eye-open" cx={e.cx} cy={e.cy} r={e.r} fill={T.w} /><path className="cm-eye-arc" d={eyeArc(e)} fill="none" stroke={T.w} strokeWidth={5.5} strokeLinecap="round" /></>
-)
+const ev = (fill: string, d: string) => <path fill={fill} fillRule="evenodd" d={d} />
+const coat = (a: string, b: string) => <><path fill={T.w} d={a} />{ev(T.c, b)}</>
+const scarf = (a: string, b: string) => <>{ev(T.s, a)}{ev(T.d, b)}</>
+const ribG = (st: ReturnType<typeof o>, a: string, b: string) => <g className={C.r} style={st}>{scarf(a, b)}</g>
+const eye = (e: Eye) => <><circle className="cm-eye-open" style={o(e.cx, e.cy)} cx={e.cx} cy={e.cy} r={e.r} fill={T.w} /><path className="cm-eye-arc" d={eyeArc(e)} fill="none" stroke={T.w} strokeWidth={5.5} strokeLinecap="round" /></>
 
 export function CorralMascot({ variant, mood = 'alert', height = 54, className, _poses }: { variant: MascotVariant; mood?: MascotMood; height?: number; className?: string; _poses?: PosesMod }) {
   const [poses, setPoses] = useState<PosesMod | null>(() => _poses ?? cached)
-
   useEffect(() => {
     if (_poses || cached) return
     let alive = true
@@ -42,44 +44,40 @@ export function CorralMascot({ variant, mood = 'alert', height = 54, className, 
     return () => { alive = false }
   }, [_poses])
 
-  const [viewBox, vw, vh] = META[variant]
+  const [vw, vh] = M[variant]
   const width = Math.round((height * vw) / vh)
   const cls = ['corral-mascot', `is-${variant}`, `mood-${mood}`, className].filter(Boolean).join(' ')
-  const active = _poses ?? poses ?? cached
+  const a = _poses ?? poses ?? cached
   const shy = variant === 'perch' && (mood === 'cover' || mood === 'peek')
-  const s = shy ? (mood === 'cover' ? active?.COVER_RIG : active?.PEEK_RIG) : null
-  const p = variant === 'perch' && !shy ? active?.PERCH_RIG : null
-  const c = variant === 'chibi' ? active?.CHIBI_RIG : null
+  const s = shy ? (mood === 'cover' ? a?.COVER_RIG : a?.PEEK_RIG) : null
+  const p = variant === 'perch' && !shy ? a?.PERCH_RIG : null
+  const c = variant === 'chibi' ? a?.CHIBI_RIG : null
 
   return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox={viewBox} width={width} height={height} className={cls} aria-hidden="true" focusable="false" data-mascot={variant} data-mood={mood}>
-      {s ? (
-        <>
-          <g {...RIM}><path className="cm-ribbon-tails" style={O.shyRib} d={s.tails} /><path d={s.bodySil} /></g>
-          <g className="cm-ribbon-tails" style={O.shyRib}>{scarfPair(s.tails, s.tailsDark)}</g>
-          {coatPair(s.bodySil, s.bodyCoat)}
-          {s.eye ? <circle className="cm-peek-eye" cx={s.eye.cx} cy={s.eye.cy} r={s.eye.r} fill={T.w} /> : null}
-          {scarfPair(s.collar, s.collarDark)}
-        </>
-      ) : p ? (
-        <>
-          <g {...RIM}><path className="cm-ear-up" style={O.ear} d={p.earUp} /><path className="cm-ribbon-tails" style={O.rib} d={p.tails} /><path d={p.bodySil} /><path className="cm-paw-down" d={p.pawDownSil} /></g>
-          <path className="cm-ear-up" style={O.ear} fill={T.c} d={p.earUp} />
-          <g className="cm-ribbon-tails" style={O.rib}>{scarfPair(p.tails, p.tailsDark)}</g>
-          {coatPair(p.bodySil, p.bodyCoat)}
-          {renderEye(p.eye)}
-          {scarfPair(p.collar, p.collarDark)}
-          <g className="cm-paw-down">{coatPair(p.pawDownSil, p.pawDownCoat)}</g>
-        </>
-      ) : c ? (
-        <>
-          <g {...RIM}><path className="cm-chibi-tail" style={O.tail} d={c.tailSil} /><path d={c.bodySil} /></g>
-          <g className="cm-chibi-tail" style={O.tail}>{coatPair(c.tailSil, c.tailCoat)}</g>
-          {coatPair(c.bodySil, c.bodyCoat)}
-          {renderEye(c.eye)}
-          {scarfPair(c.scarf, c.scarfDark)}
-        </>
-      ) : null}
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox={`0 0 ${vw} ${vh}`} width={width} height={height} className={cls} aria-hidden="true" focusable="false" data-mascot={variant} data-mood={mood}>
+      {s ? <>
+        <g {...R}><path className={C.r} style={O.sRib} d={s.tails} /><path d={s.bodySil} /></g>
+        {ribG(O.sRib, s.tails, s.tailsDark)}
+        {coat(s.bodySil, s.bodyCoat)}
+        {s.eye ? <circle className="cm-peek-eye" cx={s.eye.cx} cy={s.eye.cy} r={s.eye.r} fill={T.w} /> : null}
+        {scarf(s.collar, s.collarDark)}
+      </> : p ? <>
+        <g {...R}><path className={C.e} style={O.ear} d={p.earUp} /><path className={C.r} style={O.rib} d={p.tails} /><path d={p.bodySil} /><path className={C.p} d={p.pawDownSil} /></g>
+        <path className={C.e} style={O.ear} fill={T.c} d={p.earUp} />
+        {ribG(O.rib, p.tails, p.tailsDark)}
+        {coat(p.bodySil, p.bodyCoat)}
+        {eye(p.eye)}
+        {scarf(p.collar, p.collarDark)}
+        <g className={C.p}>{coat(p.pawDownSil, p.pawDownCoat)}</g>
+      </> : c ? <>
+        <g {...R}><path className={C.e} style={O.cEar} d={c.earUp} /><path className={C.t} style={O.tail} d={c.tailSil} /><path className={C.r} style={O.cRib} d={c.tails} /><path d={c.bodySil} /></g>
+        <g className={C.t} style={O.tail}>{coat(c.tailSil, c.tailCoat)}</g>
+        {coat(c.bodySil, c.bodyCoat)}
+        <path className={C.e} style={O.cEar} fill={T.c} d={c.earUp} />
+        {eye(c.eye)}
+        {ev(T.s, c.collar)}
+        {ribG(O.cRib, c.tails, c.tailsDark)}
+      </> : null}
     </svg>
   )
 }

@@ -9237,11 +9237,11 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding: clamp(20px, calc(49vh - 164px), 480px) 24px 32px;
+  padding: clamp(20px, calc(49vh - 190px), 460px) 24px 32px;
 }
 @media (max-width: 900px) {
   .new-agent-draft-body {
-    padding: clamp(16px, calc(48vh - 164px), 420px) 16px 24px;
+    padding: clamp(16px, calc(48vh - 186px), 400px) 16px 24px;
   }
 }
 @media (max-width: 560px) {
@@ -9260,6 +9260,88 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   display: flex;
   flex-direction: column;
   gap: 0;
+}
+.new-agent-draft-mascot-row {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 12px;
+  flex: none;
+}
+.new-agent-draft-mascot-stage {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.new-agent-draft-mascot-posture {
+  display: block;
+  transform-origin: 50% 92%;
+}
+.new-agent-draft-mascot-shadow {
+  display: block;
+  width: 32px;
+  height: 4px;
+  margin-top: -2px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--term-fg) 9%, transparent);
+  pointer-events: none;
+}
+@keyframes cm-draft-shadow-breathe {
+  0%, 100% { transform: scaleX(1); opacity: 1; }
+  50% { transform: scaleX(0.92); opacity: 0.72; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .new-agent-draft-mascot-stage {
+    animation: cm-term-perch-in 0.34s cubic-bezier(0.22, 1.08, 0.36, 1) backwards;
+  }
+  .new-agent-draft-mascot-posture {
+    transition: transform 0.28s cubic-bezier(0.22, 1.1, 0.36, 1);
+  }
+  .new-agent-draft-mascot-stage.is-listening .new-agent-draft-mascot-posture {
+    transform: translateY(-1.5px) rotate(2.2deg);
+  }
+  .new-agent-draft-mascot-stage:not(.is-launching):hover .new-agent-draft-mascot-posture {
+    transform: translateY(-2px) scale(1.03);
+  }
+  .new-agent-draft-mascot-stage.is-listening:not(.is-launching):hover .new-agent-draft-mascot-posture {
+    transform: translateY(-2.5px) rotate(2.2deg) scale(1.03);
+  }
+  .new-agent-draft-mascot-stage.is-listening .corral-mascot.is-chibi.mood-alert .cm-chibi-tail {
+    animation-name: cm-chibi-tail-listen;
+    animation-duration: 1.9s;
+  }
+  .new-agent-draft-mascot-stage.is-listening .corral-mascot.is-chibi.mood-alert .cm-ear-up {
+    animation-duration: 4.8s;
+  }
+  .new-agent-draft-mascot-stage.is-launching .new-agent-draft-mascot-posture {
+    transform: translateX(2px) translateY(-3px) rotate(3.6deg);
+  }
+  .new-agent-draft-mascot-stage.is-launching .corral-mascot.is-chibi .cm-chibi-tail {
+    animation: cm-tail-wag 0.3s ease-in-out infinite;
+  }
+  .new-agent-draft-mascot-stage.is-launching .corral-mascot.is-chibi .cm-ribbon-tails {
+    animation-duration: 1.6s;
+  }
+  .new-agent-draft-mascot-shadow {
+    animation: cm-draft-shadow-breathe 4.6s ease-in-out infinite;
+  }
+}
+@media (max-height: 680px) {
+  .new-agent-draft-mascot-row {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .new-agent-draft-mascot-stage,
+  .new-agent-draft-mascot-posture,
+  .new-agent-draft-mascot-shadow {
+    animation: none;
+    transition: none;
+  }
 }
 /* Zone 1: Borderless Top Execution Bar */
 .new-agent-draft-top {
