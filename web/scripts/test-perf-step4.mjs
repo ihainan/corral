@@ -1530,7 +1530,7 @@ export const watchPushHosts = () => () => {}
   assert.match(convoSrc, /export const ComposerHiddenCtx = createContext<boolean>\(false\)/, 'Conversation must export ComposerHiddenCtx')
   assert.match(
     convoSrc,
-    /<div\s+className=\{'convo-dock'[\s\S]*?hidden=\{termShown \|\| undefined\}[\s\S]*?inert=\{termShown \|\| undefined\}[\s\S]*?<ComposerHiddenCtx\.Provider value=\{termShown\}>[\s\S]*?<ComposerSlotOf\.Provider value=\{inWb && !termShown \? setModelSlot : null\}>\{composer\}<\/ComposerSlotOf\.Provider>/,
+    /<div\s+className=\{'convo-dock'[\s\S]*?hidden=\{termShown \|\| undefined\}[\s\S]*?inert=\{termShown \|\| undefined\}[\s\S]*?<ComposerHiddenCtx\.Provider value=\{termShown\}>[\s\S]*?<ComposerSlotOf\.Provider value=\{(?:inWb && )?!termShown \? setModelSlot : null\}>\{composer\}<\/ComposerSlotOf\.Provider>/,
     'Conversation must keep ComposerBox mounted inside hidden/inert .convo-dock when termShown is true',
   )
   assert.match(

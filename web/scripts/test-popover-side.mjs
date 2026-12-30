@@ -1013,12 +1013,12 @@ try {
           }
         }
 
-        // Ensure picker overlay is closed and conversation is open before testing conversation chrome
-        const hasOpenPicker = await evalJson(`Boolean(document.querySelector('.convo-picker'))`)
+        // Ensure picker overlay or workbench slide-over drawer is closed and conversation is open before testing conversation chrome
+        const hasOpenPicker = await evalJson(`Boolean(document.querySelector('.convo-picker, .convo-side.is-drawer'))`)
         if (hasOpenPicker) {
           await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
           await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-          await waitFor(`!document.querySelector('.convo-picker')`, `${tag}: picker closed`)
+          await waitFor(`!document.querySelector('.convo-picker, .convo-side.is-drawer')`, `${tag}: picker closed`)
         }
         const hasConvoBar = await evalJson(`(() => { const el = document.querySelector('.convo-bar-more'); return Boolean(el && el.getBoundingClientRect().width > 0); })()`)
         if (!hasConvoBar) {

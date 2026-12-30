@@ -104,9 +104,8 @@ export function ListboxSelect<T extends string = string>({
   const sheetDialogId = `lb-${uid}-sheet`
   const optId = (idx: number) => `lb-${uid}-opt-${idx}`
 
-  const coarse = useMedia('(pointer: coarse)')
   const narrow = useMedia('(max-width: 520px)')
-  const useSheetMode = coarse && narrow
+  const useSheetMode = narrow
 
   const triggerRef = useRef<HTMLButtonElement>(null)
   const sheetListRef = useRef<HTMLDivElement>(null)

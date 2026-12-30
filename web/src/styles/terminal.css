@@ -2391,9 +2391,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
   .convo-runs-model { max-width: 160px; }
   .convo-runs.in-composer .convo-runs-item { padding-left: 4px; padding-right: 4px; }
   .convo-runs.in-composer .convo-runs-effort { min-width: 32px; }
-  .convo-runs:not(.in-composer):not(.in-head):not(.in-status):not(.has-ctx):not(:has(.convo-runs-mode, .convo-runs-model, .convo-runs-effort, .convo-runs-via, .convo-runs-side, .convo-runs-goal, .convo-runs-ctx)) {
-    display: none;
-  }
+  .convo-dock .convo-runs:not(.in-composer):empty { display: none; }
 }
 @media (max-width: 520px) {
   .convo-runs.has-ctx .convo-runs-branch, .convo-runs.has-ctx .convo-runs-via { display: none; }

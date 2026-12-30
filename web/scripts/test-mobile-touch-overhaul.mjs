@@ -159,7 +159,7 @@ const paneTermSrc = readSrc('src/terminal/PaneTerminal.tsx')
   assert.match(uiSrc, /const\s+SHEET_QUERY\s*=\s*'\(max-width:\s*520px\)'/, 'ui.tsx must preserve SHEET_QUERY = "(max-width: 520px)"')
   assert.match(uiSrc, /export\s+const\s+isCoarseSheet\s*=\s*\(\)\s*=>\s*isCoarse\(\)\s*&&\s*isNarrowSheet\(\)/, 'ui.tsx must gate isCoarseSheet() to coarse && <= 520px')
   assert.match(uiSrc, /setSheet\(isCoarseSheet\(\)\)/, 'ui.tsx MenuLayer must initialize sheet mode with isCoarseSheet()')
-  assert.match(listboxSrc, /const\s+useSheetMode\s*=\s*coarse\s*&&\s*narrow/, 'ListboxSelect.tsx must use sheet mode only when coarse && narrow (<= 520px)')
+  assert.match(listboxSrc, /const\s+useSheetMode\s*=\s*narrow/, 'ListboxSelect.tsx must use sheet mode only when narrow (<= 520px)')
   assert.match(filesDialogSrc, /sheet:\s*isCoarseSheet\(\)/, 'FilesDialog.tsx must pass sheet: isCoarseSheet()')
 
   // Runtime check of isCoarseSheet() truth table (phone coarse=true, iPad coarse=false, desktop narrow=false)
