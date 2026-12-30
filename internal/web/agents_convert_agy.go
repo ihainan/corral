@@ -73,6 +73,7 @@ const (
 
 type convertBusyState struct {
 	TurnActive         bool
+	TurnID             string
 	PendingPermissions int
 	ActiveSubagents    int
 	BgCmds             int
@@ -83,7 +84,14 @@ func (b convertBusyState) isBusy() bool {
 }
 
 func (b convertBusyState) fingerprint() string {
-	return fmt.Sprintf("t=%t:p=%d:s=%d:c=%d", b.TurnActive, b.PendingPermissions, b.ActiveSubagents, b.BgCmds)
+	return fmt.Sprintf("t=%t:id=%s:p=%d:s=%d:c=%d", b.TurnActive, b.TurnID, b.PendingPermissions, b.ActiveSubagents, b.BgCmds)
+}
+
+func acpSnapTurnID(snap proto.AgyACPSessionSnap) string {
+	if snap.Live != nil {
+		return strings.TrimSpace(snap.Live.TurnID)
+	}
+	return ""
 }
 
 type convertTerminalAgyInfo struct {
@@ -419,9 +427,11 @@ func (s *Server) convertACPToTerminal(
 		return
 	}
 
-	// Compute busy state for ACP session.
+	// Compute busy state for ACP session (binding TurnID so a token minted for
+	// Turn A cannot be reused if Turn B starts with identical counts, R3-#1).
 	busy := convertBusyState{
 		TurnActive:         snap.Phase == proto.AgyACPPhaseStreaming || snap.Phase == proto.AgyACPPhaseDraining,
+		TurnID:             acpSnapTurnID(snap),
 		PendingPermissions: len(snap.PendingPermissions),
 	}
 	if st := s.convos.peek(convoStateKey(sess, persistACP)); st != nil {
@@ -511,6 +521,7 @@ func (s *Server) convertACPToTerminal(
 			if s.corrald != nil {
 				if fresh, ferr := s.corrald.AgyACPGet(ctx, u.ID, sess.HostID, expectedSID); ferr == nil && fresh != nil {
 					latestBusy.TurnActive = fresh.Phase == proto.AgyACPPhaseStreaming || fresh.Phase == proto.AgyACPPhaseDraining || latestBusy.TurnActive
+					latestBusy.TurnID = acpSnapTurnID(*fresh)
 					latestBusy.PendingPermissions = len(fresh.PendingPermissions)
 				}
 			}
@@ -943,7 +954,7 @@ fi
 	}
 }
 
-func (s *Server) launchConvertedTmuxWindow(ctx context.Context, targetSess *term.Session, dir string, how agentStart) (string, error) {
+func (s *Server) launchConvertedTmuxWindow(ctx context.Context, targetSess *term.Session, dir string, how agentStart, allowRecreateSession bool) (string, error) {
 	if targetSess == nil || targetSess.Client() == nil {
 		return "", errors.New("tmux ssh client unavailable")
 	}
@@ -958,10 +969,28 @@ func (s *Server) launchConvertedTmuxWindow(ctx context.Context, targetSess *term
 	agentCmd := agentExtraPathSh + "\nexec " + strings.Join(quoted, " ")
 	sock := sanitizeTmuxSocketArg(tmuxSocketOf(targetSess))
 	target := targetSess.CurrentTmuxSessionID()
+	sessName := targetSess.CurrentTmuxSession()
 	if target == "" {
-		target = targetSess.CurrentTmuxSession()
+		target = sessName
 	}
-	script := "unset TMUX TMUX_PANE\ntsock=$1\ntarget=$2\ndir=$3\ncmd=$4\n" + tmuxCmdHelperSh + "\ntcmd new-window -P -F '#{pane_id}' -t \"$target\" -c \"$dir\" \"$cmd\""
+	if !validTmuxSessionName(sessName) {
+		sessName = ""
+	}
+	script := "unset TMUX TMUX_PANE\ntsock=$1\ntarget=$2\ndir=$3\ncmd=$4\n" + tmuxCmdHelperSh + "\n"
+	if allowRecreateSession {
+		// Rollback fallback for sole-window tmux sessions: if exiting agy closed
+		// the entire tmux session, recreate the named session cleanly (R3-#2).
+		script += "sess_name=" + sshx.QuoteShell(sessName) + "\n" +
+			`if tcmd has-session -t "$target" 2>/dev/null; then
+  tcmd new-window -P -F '#{session_id}	#{pane_id}' -t "$target" -c "$dir" "$cmd"
+elif [ -n "$sess_name" ]; then
+  tcmd new-session -d -P -F '#{session_id}	#{pane_id}' -s "$sess_name" -c "$dir" "$cmd"
+else
+  tcmd new-session -d -P -F '#{session_id}	#{pane_id}' -c "$dir" "$cmd"
+fi`
+	} else {
+		script += `tcmd new-window -P -F '#{session_id}	#{pane_id}' -t "$target" -c "$dir" "$cmd"`
+	}
 	res, err := sshx.Exec(ctx, targetSess.Client(), "sh -c "+sshx.QuoteShell(script)+" corral-convert-tmux "+sshx.QuoteShell(sock)+" "+sshx.QuoteShell(target)+" "+sshx.QuoteShell(dir)+" "+sshx.QuoteShell("sh -c "+sshx.QuoteShell(agentCmd)), 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil {
 		if errors.Is(err, sshx.ErrBusy) {
@@ -969,7 +998,16 @@ func (s *Server) launchConvertedTmuxWindow(ctx context.Context, targetSess *term
 		}
 		return "", err
 	}
-	newPane := strings.TrimSpace(string(res.Out))
+	outLine := strings.TrimSpace(string(res.Out))
+	newPane := outLine
+	if gotSID, gotPane, hasTab := strings.Cut(outLine, "\t"); hasTab {
+		newPane = strings.TrimSpace(gotPane)
+		gotSID = strings.TrimSpace(gotSID)
+		if tmuxSessionIDRE.MatchString(gotSID) && gotSID != targetSess.CurrentTmuxSessionID() {
+			srvPID, sockPath := targetSess.CurrentTmuxServerIdentity()
+			targetSess.SetTmuxIdentity(gotSID, srvPID, sockPath)
+		}
+	}
 	if !tmuxPane.MatchString(newPane) {
 		return "", fmt.Errorf("unexpected tmux pane id %q", newPane)
 	}
@@ -985,7 +1023,10 @@ func (s *Server) rollbackTerminalAgyStart(ctx context.Context, sess *term.Sessio
 		effort:            info.Effort,
 		sandbox:           sandbox,
 	}
-	if sess.CurrentPersistence() == store.PersistHerdr && info.HerdrSocket != "" {
+	if sess.CurrentPersistence() == store.PersistHerdr {
+		if info.HerdrSocket == "" || sess.Client() == nil {
+			return errors.New("herdr socket or ssh client unavailable during rollback")
+		}
 		failed, busy, why := s.startAgent(ctx, sess, info.HerdrSocket, pane, "agy", "agy", how)
 		if failed || busy || strings.TrimSpace(why) != "" {
 			if why == "" {
@@ -995,17 +1036,20 @@ func (s *Server) rollbackTerminalAgyStart(ctx context.Context, sess *term.Sessio
 		}
 		return nil
 	}
-	if sess.CurrentPersistence() == store.PersistTmux && sess.Client() != nil {
+	if sess.CurrentPersistence() == store.PersistTmux {
+		if sess.Client() == nil {
+			return errors.New("tmux ssh client disconnected during rollback")
+		}
 		// Reuse tmuxRestartPaneCommand which sets tsock properly and handles
 		// interactive shells (send-keys) as well as dead/wrapper panes (respawn-pane -k) (P1-3, P1-4).
 		sock := sanitizeTmuxSocketArg(tmuxSocketOf(sess))
 		cmd := tmuxRestartPaneCommand(sock, sess.CurrentTmuxSessionID(), sess.CurrentTmuxSession(), pane, info.CWD, "agy", "", how, 0, 0)
 		_, err := sshx.Exec(ctx, sess.Client(), cmd, 4<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		if err != nil {
-			// If the original pane was closed when the direct-exec agy wrapper
-			// exited (pane_not_found), fall back to creating a new tmux window
-			// running `agy --conversation <sid>` so rollback still recovers cleanly (R2-#3).
-			if _, fbErr := s.launchConvertedTmuxWindow(ctx, sess, info.CWD, how); fbErr == nil {
+			// If the original pane (or sole-window tmux session) was closed when
+			// the direct-exec agy wrapper exited, recreate a window or session
+			// running `agy --conversation <sid>` so rollback recovers cleanly (R2-#3, R3-#2).
+			if _, fbErr := s.launchConvertedTmuxWindow(ctx, sess, info.CWD, how, true); fbErr == nil {
 				return nil
 			}
 		}
@@ -1094,7 +1138,7 @@ func (s *Server) launchConvertedTerminalAgy(ctx context.Context, targetSess *ter
 	}
 
 	if targetSess.CurrentPersistence() == store.PersistTmux && targetSess.Client() != nil {
-		return s.launchConvertedTmuxWindow(ctx, targetSess, dir, how)
+		return s.launchConvertedTmuxWindow(ctx, targetSess, dir, how, false)
 	}
 	return "", errors.New("unsupported target terminal session")
 }

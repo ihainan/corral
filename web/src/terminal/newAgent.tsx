@@ -84,6 +84,7 @@ import {
   isAgentModelCacheStale,
   isBadFolderFormatError,
   isDiscoveredShellChoice,
+  isHostAcpEntryEligible,
   isInteractiveEnterTarget,
   isPrePaneCreateStage,
   isPrePaneUnknownNewAgentError,
@@ -943,7 +944,7 @@ export function NewAgentDialog({
     return acpEligibleHosts[0] ?? null
   }, [acpHostMissing, acpEligibleHosts, acpHostId, terminalCurrentHost])
   const hasAcpEligibleHost = useMemo(
-    () => !parent && !inSession && acpEligibleHosts.some((h) => h.agy_acp_available !== false && !(h.agy_acp_reason ?? '').trim()),
+    () => !parent && !inSession && acpEligibleHosts.some((h) => isHostAcpEntryEligible(h)),
     [parent, inSession, acpEligibleHosts],
   )
   const [kind, setKind] = useState<Kind>(() => {
@@ -1819,9 +1820,15 @@ export function NewAgentDialog({
   useEffect(() => {
     if (mode !== 'tab' || !onDraftChange) return
     const pendingShell = selectedDiscoveredShell ?? (isDiscoveredShellChoice(sid) ? savedDiscoveredTarget : null)
+    const draftSavedHostId =
+      agyTransport === 'acp' && !parent && !inSession && acpHostId > 0
+        ? acpHostId
+        : activeHostId > 0
+          ? activeHostId
+          : undefined
     onDraftChange({
       tabMode: tab,
-      hostId: activeHostId > 0 ? activeHostId : undefined,
+      hostId: draftSavedHostId,
       sessionId: sid || undefined,
       newSessionName: newSessionName || undefined,
       userPickedSession: terminalUserPicked || undefined,
@@ -1861,6 +1868,9 @@ export function NewAgentDialog({
     onDraftChange,
     tab,
     activeHostId,
+    acpHostId,
+    parent,
+    inSession,
     sid,
     newSessionName,
     terminalUserPicked,
@@ -5362,22 +5372,22 @@ export function NewAgentDialog({
   }
   const handleCorraldSetupReady = async (readyHostId: number) => {
     setCorraldSetup(null)
+    acpHostPickedRef.current = true
+    acpHostRestoredRef.current = false
+    setAcpHostId(readyHostId)
+    setAgyTransport('acp')
+    setLaunchInfoRec(null)
+    setLaunchInfoRefreshTick((n) => n + 1)
     const startAuthGen = authGen()
     try {
       const list = await api<Host[]>('GET', '/api/hosts')
       if (!mountedRef.current || authGen() !== startAuthGen) return
       setAvailHosts(list)
       onHostsLoaded?.(list)
+      setLaunchInfoRefreshTick((n) => n + 1)
     } catch {
       /* keep current host list if refresh fails */
     }
-    if (!mountedRef.current || authGen() !== startAuthGen) return
-    setLaunchInfoRec(null)
-    setLaunchInfoRefreshTick((n) => n + 1)
-    acpHostPickedRef.current = true
-    acpHostRestoredRef.current = false
-    setAcpHostId(readyHostId)
-    setAgyTransport('acp')
   }
   const selectAgyTransport = (nextMode: AgyTransportMode) => {
     if (nextMode === agyTransport) return

@@ -1867,6 +1867,17 @@ export function agyCorraldSetupCtaI18nKey(action: AgyCorraldSetupActionKind): st
   }
 }
 
+export function isHostAcpEntryEligible(host: {
+  agy_acp_available?: boolean
+  agy_acp_reason?: string
+  capabilities?: { agents?: Record<string, string | undefined> } | null
+}): boolean {
+  if (resolveAgyAcpAvailability({ host }).available) return true
+  const agyCap = host.capabilities?.agents?.agy
+  if (agyCap === 'missing' || agyCap === 'broken') return false
+  return agyCorraldSetupActionForReason(host.agy_acp_reason) !== null
+}
+
 export function agyAcpReasonI18nKey(reason: string | undefined): string {
   switch ((reason ?? '').trim()) {
     case 'corrald_not_running':

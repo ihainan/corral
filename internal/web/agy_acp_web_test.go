@@ -1469,3 +1469,151 @@ func TestAgyACPRound2Fixes(t *testing.T) {
 		_ = ctx
 	})
 }
+
+func TestAgyACPRound3Fixes(t *testing.T) {
+	const sid = "bbbbbbbb-cccc-4ddd-8eee-ffffffff0013"
+
+	// 1. R3-#1: confirm_busy_token minted for Turn A ("turn-a") MUST be rejected
+	// with 409 agent_busy_confirm when Turn B ("turn-b") starts with identical counts!
+	t.Run("R3-1_TurnIDBoundInConfirmBusyToken", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		uid := h.userID(admin)
+		srv := h.sshServer(t.TempDir())
+		hr := admin.do("POST", "/api/hosts", map[string]any{
+			"name": "r3-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+			"username": "alice", "auth": "password", "password": "alice-pass",
+		})
+		mustStatus(t, hr, http.StatusCreated, "create host")
+		hostID := int64(hr.json()["id"].(float64))
+		sr := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+		mustStatus(t, sr, http.StatusCreated, "open session")
+		termSessID := sr.json()["id"].(string)
+		termSess, _ := h.srv.terms.Get(uid, termSessID)
+		termSess.Persistence = store.PersistHerdr
+
+		h.srv.convertOps = &convertAgyTestOps{
+			closeACP:       func(_ context.Context, _, _ int64, _, _ string) error { return nil },
+			verifyUnlocked: func(_ context.Context, _, _ int64, _ string) error { return nil },
+			launchTerminal: func(_ context.Context, _ *term.Session, _ string, _ proto.AgyACPSessionSnap) (string, error) {
+				return "w1:p9", nil
+			},
+		}
+
+		// Register ACP session streaming Turn A ("turn-a").
+		snapA := proto.AgyACPSessionSnap{
+			SID:              sid,
+			WorkerInstanceID: "inst-r3",
+			CWD:              "/work/r3",
+			Phase:            proto.AgyACPPhaseStreaming,
+			Revision:         1,
+			Live:             &proto.AgyACPLiveTurn{WorkerInstanceID: "inst-r3", TurnID: "turn-a", Phase: proto.AgyACPPhaseStreaming},
+			UpdatedAtMs:      time.Now().UnixMilli(),
+		}
+		obs := h.srv.observer.UpsertACPSession(uid, hostID, "r3-box", snapA, nil)
+
+		// First attempt returns 409 agent_busy_confirm with token bound to turn-a.
+		rA := admin.do("POST", "/api/sessions/"+obs.ID+"/agents/convert-mode", map[string]any{
+			"target_mode":       "terminal",
+			"expected_sid":      sid,
+			"expected_instance": "inst-r3",
+			"target_session_id": termSessID,
+		})
+		if rA.Status != http.StatusConflict || rA.code() != "agent_busy_confirm" {
+			t.Fatalf("turn-a busy = %d %s, want 409 agent_busy_confirm", rA.Status, string(rA.Body))
+		}
+		extraA, _ := rA.json()["extra"].(map[string]any)
+		tokA, _ := extraA["confirm_busy_token"].(string)
+		if tokA == "" {
+			t.Fatalf("expected confirm_busy_token for turn-a, got %s", string(rA.Body))
+		}
+
+		// Now Turn A finishes and another tab starts Turn B ("turn-b") with identical counts!
+		snapB := snapA
+		snapB.Revision = 2
+		snapB.Live = &proto.AgyACPLiveTurn{WorkerInstanceID: "inst-r3", TurnID: "turn-b", Phase: proto.AgyACPPhaseStreaming}
+		h.srv.observer.UpsertACPSession(uid, hostID, "r3-box", snapB, nil)
+
+		// Reusing tokA against turn-b MUST be rejected with a fresh 409 agent_busy_confirm!
+		rStale := admin.do("POST", "/api/sessions/"+obs.ID+"/agents/convert-mode", map[string]any{
+			"target_mode":        "terminal",
+			"expected_sid":       sid,
+			"expected_instance":  "inst-r3",
+			"target_session_id":  termSessID,
+			"confirm_busy_token": tokA,
+		})
+		if rStale.Status != http.StatusConflict || rStale.code() != "agent_busy_confirm" {
+			t.Fatalf("tokA reused on turn-b = %d %s, want 409 agent_busy_confirm", rStale.Status, string(rStale.Body))
+		}
+		extraB, _ := rStale.json()["extra"].(map[string]any)
+		tokB, _ := extraB["confirm_busy_token"].(string)
+		if tokB == "" || tokB == tokA {
+			t.Fatalf("expected fresh confirm_busy_token for turn-b distinct from tokA; got %q", tokB)
+		}
+
+		// Using tokB succeeds cleanly!
+		rOK := admin.do("POST", "/api/sessions/"+obs.ID+"/agents/convert-mode", map[string]any{
+			"target_mode":        "terminal",
+			"expected_sid":       sid,
+			"expected_instance":  "inst-r3",
+			"target_session_id":  termSessID,
+			"confirm_busy_token": tokB,
+		})
+		if rOK.Status != http.StatusOK {
+			t.Fatalf("tokB conversion failed: %d %s", rOK.Status, string(rOK.Body))
+		}
+	})
+
+	// 2. R3-#2: Disconnected tmux client returns non-nil error on rollback instead of nil,
+	// AND sole-window tmux rollback recreates the named tmux session via new-session.
+	t.Run("R3-2_TmuxRollbackDisconnectedAndSoleWindowRecreate", func(t *testing.T) {
+		srv := &Server{}
+		disconnectedTmux := &term.Session{
+			ID:          "sess-tmux-disc",
+			Persistence: store.PersistTmux,
+			TmuxSession: "agy-solo",
+		}
+		err := srv.rollbackTerminalAgyStart(context.Background(), disconnectedTmux, "%1", sid, &convertTerminalAgyInfo{CWD: "/work/r3"}, true)
+		if err == nil {
+			t.Fatal("expected non-nil error when tmux ssh client is disconnected during rollback")
+		}
+
+		// Verify sole-window tmux rollback falls back to `new-session -d ... -s agy-solo`
+		// and updates the session's bound tmux session_id.
+		env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {
+			_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: json.RawMessage(`{}`)})
+		})
+		var sawNewSession atomic.Bool
+		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+			return func(ch ssh.Channel) {
+				defer ch.Close()
+				if strings.Contains(cmd, "pane_not_found") {
+					// Simulate tmuxRestartPaneCommand failing because the sole window/session exited.
+					_, _ = ch.Write([]byte("pane_not_found\n"))
+					_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{2}))
+					return
+				}
+				if strings.Contains(cmd, "corral-convert-tmux") && strings.Contains(cmd, "new-session -d") {
+					sawNewSession.Store(true)
+					_, _ = ch.Write([]byte("$42\t%9\n"))
+					_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+					return
+				}
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+			}
+		})
+		env.sess.Persistence = store.PersistTmux
+		env.sess.SetTmuxSession("agy-solo")
+		env.sess.SetTmuxIdentity("", "1234", "/tmp/tmux-1000/default")
+
+		if rerr := env.srv.rollbackTerminalAgyStart(context.Background(), env.sess, "%1", sid, &convertTerminalAgyInfo{CWD: "/work/r3"}, true); rerr != nil {
+			t.Fatalf("sole-window tmux rollback failed: %v", rerr)
+		}
+		if !sawNewSession.Load() {
+			t.Fatal("expected rollback fallback to emit tmux new-session -d command")
+		}
+		if gotSID := env.sess.CurrentTmuxSessionID(); gotSID != "$42" {
+			t.Fatalf("expected tmux session_id $42 when previously unbound, got %q", gotSID)
+		}
+	})
+}

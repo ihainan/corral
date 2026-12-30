@@ -248,6 +248,50 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
   assert.equal(newAgentPolicy.agyCorraldSetupCtaI18nKey('update'), 'newAgent.agyAcpCta.updateCorrald')
   assert.equal(newAgentPolicy.agyCorraldSetupCtaI18nKey('consent'), 'newAgent.agyAcpCta.consentCorrald')
 
+  // R3-#7: Pure-ACP host eligibility (agy installed, no herdr/tmux, corrald not yet enabled)
+  assert.equal(
+    newAgentPolicy.isHostAcpEntryEligible({
+      agy_acp_available: true,
+      capabilities: { agents: { agy: 'installed' } },
+    }),
+    true,
+  )
+  assert.equal(
+    newAgentPolicy.isHostAcpEntryEligible({
+      agy_acp_available: false,
+      agy_acp_reason: 'corrald_not_running',
+      capabilities: { agents: { agy: 'installed' } },
+    }),
+    true,
+    'host with agy installed and corrald_not_running must be eligible to enter draft form and enable corrald',
+  )
+  assert.equal(
+    newAgentPolicy.isHostAcpEntryEligible({
+      agy_acp_available: false,
+      agy_acp_reason: 'corrald_needs_consent',
+      capabilities: { agents: {} },
+    }),
+    true,
+  )
+  assert.equal(
+    newAgentPolicy.isHostAcpEntryEligible({
+      agy_acp_available: false,
+      agy_acp_reason: 'corrald_not_running',
+      capabilities: { agents: { agy: 'missing' } },
+    }),
+    false,
+    'host with missing agy must not be treated as ACP-eligible',
+  )
+  assert.equal(
+    newAgentPolicy.isHostAcpEntryEligible({
+      agy_acp_available: false,
+      agy_acp_reason: 'corrald_admin_disabled',
+      capabilities: { agents: { agy: 'installed' } },
+    }),
+    false,
+    'host with corrald_admin_disabled must not be treated as ACP-eligible',
+  )
+
   // Running ACP session is recognized by collectRunningAgentSessions for Resume dedup
   const runningMap = newAgentPolicy.collectRunningAgentSessions([
     {
@@ -542,20 +586,31 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
   assert.match(newAgentSrc, /newAgent\.draftAgyModeDefault/, 'Draft toolbar must disambiguate default agy mode label')
   assert.match(newAgentSrc, /newAgent\.draftMore/, 'Draft toolbar More trigger must use concise draftMore label')
   assert.match(newAgentSrc, /AgyCorraldSetupDialog/, 'newAgent must lazy-load AgyCorraldSetupDialog for in-place helper daemon setup')
-  assert.match(newAgentSrc, /handleCorraldSetupReady[\s\S]{0,900}setAgyTransport\('acp'\)/, 'Completing in-place corrald setup must auto-select ACP')
+  assert.match(
+    newAgentSrc,
+    /handleCorraldSetupReady[\s\S]{0,300}setAcpHostId\(readyHostId\)[\s\S]{0,80}setAgyTransport\('acp'\)[\s\S]{0,200}await api<Host\[\]>\('GET', '\/api\/hosts'\)/,
+    'R3-#6: handleCorraldSetupReady must commit readyHostId & acp synchronously before async /api/hosts refresh',
+  )
+  assert.match(newAgentSrc, /isHostAcpEntryEligible/, 'R3-#7: hasAcpEligibleHost must use isHostAcpEntryEligible')
+  assert.match(newAgentSrc, /const draftSavedHostId =[\s\S]{0,160}acpHostId > 0\s*\?\s*acpHostId/, 'R3-#4: onDraftChange must preserve missing ACP acpHostId across multiple tab switches')
   assert.match(newAgentSrc, /if \(isAgyAcpLaunch\)\s*\{\s*if \(hostId > 0\) lastKindAutoHostRef\.current = hostId\s*return\s*\}/, 'P1-13: ACP host switch must not auto-switch kind away from agy')
   assert.match(newAgentSrc, /acpHostMissing/, 'P1-15: deleted restored ACP host must not silently fall back to another host')
   assert.match(newAgentSrc, /otherHostHasAcp/, 'P1-16: pure-ACP host must remain reachable when current terminal host lacks ACP')
   assert.match(newAgentSrc, /retrySameKey:\s*true/, 'P1-7: uncertain ACP Retry must reuse idempotency key')
 
-  // In-place AgyCorraldSetupDialog uses CorraldConsentAlert & CorraldScopeAlert
+  // In-place AgyCorraldSetupDialog uses CorraldConsentAlert, CorraldScopeAlert & safe recovery/rollback checks
   const setupDlgSrc = readSrc('terminal/AgyCorraldSetupDialog.tsx')
   assert.match(setupDlgSrc, /CorraldConsentAlert/)
   assert.match(setupDlgSrc, /CorraldScopeAlert/)
   assert.match(setupDlgSrc, /resumeHostCorrald/)
+  assert.match(setupDlgSrc, /retryHostCorrald/, 'R3-#8: must recover lost/incompatible states via retryHostCorrald')
   assert.match(setupDlgSrc, /updateHostCorrald/)
   assert.match(setupDlgSrc, /installHostCorrald/)
   assert.match(setupDlgSrc, /shouldPollCorrald/)
+  assert.match(setupDlgSrc, /model\.updateFailure/, 'R3-#9: must detect updateFailure rollback and not falsely report ready')
+  assert.match(setupDlgSrc, /next\.op\.state === 'done'/, 'R3-#9: must require op.state === done when op is present')
+  assert.match(setupDlgSrc, /s\.state === 'lost' \|\| s\.state === 'incompatible'/, 'R3-#8: must handle lost/incompatible on initial load')
+  assert.match(setupDlgSrc, /s\.state === 'stopped' && !hasScope/, 'R3-#8: must handle stopped via updateHostCorrald')
 
   // AgentsChat attaches observed sessions on ACP -> Terminal open & wires in-place corrald setup
   assert.match(agentsChatSrc, /AgyCorraldSetupDialog/, 'AgentsChat must lazy-load AgyCorraldSetupDialog')

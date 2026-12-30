@@ -11,6 +11,7 @@ import {
   installHostCorrald,
   publishHostCorrald,
   resumeHostCorrald,
+  retryHostCorrald,
   triggerCorraldNoticesCheck,
   updateHostCorrald,
   type CorraldStatus,
@@ -99,12 +100,26 @@ export function AgyCorraldSetupDialog({
         return
       }
 
-      const opDone = !next.op || (next.op.state !== 'pending' && next.op.state !== 'running')
+      const model = corraldSectionModel(next)
+      const opFailed = next.op?.state === 'failed'
+      if (model.updateFailure || (startedActionRef.current && opFailed)) {
+        setInstallFailed({
+          code: next.error?.code || next.op?.error_code || 'update_failed',
+          detail: next.error?.detail ?? next.op?.detail,
+          message: next.error?.message,
+          os: next.error?.os,
+          machineId: next.machine_id ?? next.error?.machine_id,
+        })
+        return
+      }
+
+      const opReady = !next.op || next.op.state === 'done'
       const scopeClear = !next.scope_change || next.scope_change.added.length === 0
       if (
         next.state === 'running' &&
         scopeClear &&
-        opDone &&
+        !model.updateFailure &&
+        opReady &&
         (tr?.type === 'enabled' || startedActionRef.current || request.reason !== 'corrald_outdated')
       ) {
         toast(t('corrald.acpSetupReady', { host: hostName }))
@@ -162,7 +177,35 @@ export function AgyCorraldSetupDialog({
           await refreshStatus(ctl.signal)
           return
         }
+        if (s.state === 'lost' || s.state === 'incompatible') {
+          startedActionRef.current = true
+          prevStatusRef.current = s
+          setStatus(s)
+          setLoading(false)
+          const op = await retryHostCorrald(request.hostId)
+          if (!alive) return
+          if (op) {
+            applyStatus({ ...s, state: 'installing', op, error: null })
+          }
+          await refreshStatus(ctl.signal)
+          return
+        }
         const hasScope = Boolean(s.scope_change && s.scope_change.added && s.scope_change.added.length > 0)
+        if (s.state === 'stopped' && !hasScope) {
+          startedActionRef.current = true
+          prevStatusRef.current = s
+          setStatus(s)
+          setLoading(false)
+          const op = await updateHostCorrald(request.hostId, {
+            ...(s.manifest_hash ? { manifest_hash: s.manifest_hash } : {}),
+          })
+          if (!alive) return
+          if (op) {
+            applyStatus({ ...s, state: 'updating', op, error: null })
+          }
+          await refreshStatus(ctl.signal)
+          return
+        }
         if (request.reason === 'corrald_outdated' && s.state === 'running' && !hasScope) {
           startedActionRef.current = true
           prevStatusRef.current = s
@@ -241,12 +284,26 @@ export function AgyCorraldSetupDialog({
     setInstallFailed(null)
     startedActionRef.current = true
     try {
-      const op = await installHostCorrald(request.hostId, {
-        ...(status.manifest_hash ? { manifest_hash: status.manifest_hash } : {}),
-        ...(status.state === 'rebind' ? { rebind: true } : {}),
-      })
-      if (op) {
-        applyStatus({ ...status, state: 'installing', op, error: null })
+      if (status.state === 'lost' || status.state === 'incompatible' || (status.state === 'error' && Boolean(status.version))) {
+        const op = await retryHostCorrald(request.hostId)
+        if (op) {
+          applyStatus({ ...status, state: 'installing', op, error: null })
+        }
+      } else if (status.state === 'stopped') {
+        const op = await updateHostCorrald(request.hostId, {
+          ...(status.manifest_hash ? { manifest_hash: status.manifest_hash } : {}),
+        })
+        if (op) {
+          applyStatus({ ...status, state: 'updating', op, error: null })
+        }
+      } else {
+        const op = await installHostCorrald(request.hostId, {
+          ...(status.manifest_hash ? { manifest_hash: status.manifest_hash } : {}),
+          ...(status.state === 'rebind' ? { rebind: true } : {}),
+        })
+        if (op) {
+          applyStatus({ ...status, state: 'installing', op, error: null })
+        }
       }
       await refreshStatus()
     } catch (e) {

@@ -4538,7 +4538,7 @@ export function ConversationView({
                   ? t('convo.acp.headerPillConvertTip')
                   : acpMode.convertDisabledReason || t('convo.acp.modeAcp')
               }
-              onClick={() => acpMode.onConvert?.(true)}
+              onClick={() => acpMode.onConvert?.(false)}
             >
               <span className="convo-acp-mode-badge">ACP</span>
             </button>
