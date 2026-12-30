@@ -33,8 +33,9 @@ func TestHostCodeStaticConstraints(t *testing.T) {
 	}
 
 	allowedStartProcess := map[string]bool{
-		"internal/corrald/daemon/cli.go:serveDetached":       true,
-		"internal/corrald/daemon/handoff.go:dispatchHandoff": true,
+		"internal/corrald/daemon/cli.go:serveDetached":             true,
+		"internal/corrald/daemon/handoff.go:dispatchHandoff":       true,
+		"internal/corrald/daemon/acp_worker.go:startAgyACPProcess": true,
 	}
 	allowedOSExecImport := map[string]bool{
 		"internal/corrald/agent/tmux_exec.go": true,

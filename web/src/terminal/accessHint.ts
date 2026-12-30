@@ -145,7 +145,7 @@ export function restorePlainHintHost(hostId: number, store: StorageLike = browse
 
 export interface PlainHintSession {
   host_id: number
-  persistence?: 'none' | 'tmux' | 'herdr'
+  persistence?: 'none' | 'tmux' | 'herdr' | 'acp'
   no_mux?: boolean
 }
 
@@ -236,7 +236,7 @@ export function hostExperienceLevel(h: HostTierInput | null | undefined): Experi
 // Compute the active experience tier of an opened terminal session from how
 // it was actually opened plus the host's credential and helper daemon state.
 export function sessionExperienceLevel(opts: {
-  persistence?: 'none' | 'tmux' | 'herdr'
+  persistence?: 'none' | 'tmux' | 'herdr' | 'acp'
   auth?: 'password' | 'key' | 'ask'
   credential_unreadable?: boolean
   corrald_running?: boolean
@@ -340,7 +340,7 @@ export interface TierMissingInput {
   herdr_version?: string
   corrald_running?: boolean
   corrald_admin_disabled?: boolean
-  sessionPersistence?: 'none' | 'tmux' | 'herdr'
+  sessionPersistence?: 'none' | 'tmux' | 'herdr' | 'acp'
   isPlainSession?: boolean
 }
 
@@ -546,7 +546,7 @@ export type AgentsEmptyKind = 'none' | 'plain_only' | 'mux_empty'
 
 export function classifyAgentsEmptyState(sessions: { persistence?: string }[]): AgentsEmptyKind {
   if (sessions.length === 0) return 'none'
-  if (sessions.some((s) => s.persistence === 'herdr' || s.persistence === 'tmux')) return 'mux_empty'
+  if (sessions.some((s) => s.persistence === 'herdr' || s.persistence === 'tmux' || s.persistence === 'acp')) return 'mux_empty'
   return 'plain_only'
 }
 

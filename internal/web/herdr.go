@@ -33,12 +33,13 @@ import (
 )
 
 type herdrAgent struct {
-	PaneID string `json:"pane_id"`
-	Agent  string `json:"agent"`
-	Name   string `json:"name,omitempty"` // herdr agent name (from `herdr agent start <name>`)
-	Status string `json:"status"`
-	Title  string `json:"title"`
-	Cwd    string `json:"cwd"`
+	PaneID       string `json:"pane_id"`
+	Agent        string `json:"agent"`
+	AgyTransport string `json:"agy_transport,omitempty"`
+	Name         string `json:"name,omitempty"` // herdr agent name (from `herdr agent start <name>`)
+	Status       string `json:"status"`
+	Title        string `json:"title"`
+	Cwd          string `json:"cwd"`
 	// Session is the agent's own id of what runs there (Claude Code's
 	// session id), as herdr's integration reports it, when it does.
 	Session string `json:"session,omitempty"`
@@ -3777,6 +3778,10 @@ func (s *Server) herdrSessionWait(w http.ResponseWriter, r *http.Request, wait t
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return nil, ""
 	}
+	if sess.CurrentPersistence() == persistACP {
+		writeACPNoTerminal(w)
+		return nil, ""
+	}
 	if socket := s.herdrSocks.get(sess.ID); socket != "" && sess.State() == term.StateRunning {
 		return sess, socket
 	}
@@ -3852,6 +3857,10 @@ var herdrUntargeted = map[string]bool{"unzoom": true, "zoom_toggle": true, "new_
 	"focus_left": true, "focus_right": true, "focus_up": true, "focus_down": true, "next_tab": true, "prev_tab": true, "new_workspace": true}
 
 func (s *Server) apiHerdrAction(w http.ResponseWriter, r *http.Request) {
+	if sess, err := s.resolveWorkSession(currentUser(r).ID, r.PathValue("id")); err == nil && sess.CurrentPersistence() == persistACP {
+		writeACPNoTerminal(w)
+		return
+	}
 	var b struct {
 		Action string `json:"action"`
 		Target string `json:"target"`

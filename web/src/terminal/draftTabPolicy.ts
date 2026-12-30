@@ -196,7 +196,9 @@ export interface DraftTabSnapshot {
   permissionMode: DraftPermissionMode
   worktree: boolean
   worktreeBranch: string
+  agyTransport?: 'terminal' | 'acp'
   agySandbox: boolean
+  agyAcpSandbox?: boolean
   label: string
   first: string
   historyHostScope: 'current' | 'all'
@@ -231,7 +233,9 @@ export function createFreshDraftState(seed?: Partial<DraftTabSnapshot>): DraftTa
     permissionMode: getCliDraftCapabilities(kind ?? 'claude').defaultPermissionMode,
     worktree: false,
     worktreeBranch: '',
+    agyTransport: seed?.agyTransport === 'acp' ? 'acp' : 'terminal',
     agySandbox: false,
+    agyAcpSandbox: seed?.agyAcpSandbox ?? true,
     label: seed?.label ?? '',
     first: seed?.first ?? '',
     historyHostScope: seed?.historyHostScope === 'all' ? 'all' : 'current',

@@ -158,6 +158,15 @@ func NewObservedSession(spec ObservedSessionSpec) *Session {
 		if s.HerdrSession == "" && spec.MuxSession != "" && spec.MuxSession != "default" {
 			s.HerdrSession = spec.MuxSession
 		}
+	} else if spec.Persistence == "acp" {
+		s.TmuxSession = "acp"
+		if s.SourceLabel == "" && idTuple.SessionID != "" {
+			short := idTuple.SessionID
+			if len(short) > 8 {
+				short = short[:8]
+			}
+			s.SourceLabel = "acp:" + short
+		}
 	}
 	s.lastActivity.Store(now.Unix())
 	return s
@@ -776,6 +785,15 @@ func CanonicalMuxServerKey(persistence, socketPath, muxSession, tmuxSessionID, t
 			return ""
 		}
 		return "tmux:" + sock + ":" + sid
+	case "acp":
+		sid := tmuxSessionID
+		if sid == "" {
+			sid = muxSession
+		}
+		if sid == "" {
+			return ""
+		}
+		return "acp:" + sid
 	default:
 		return ""
 	}
@@ -799,6 +817,15 @@ func (s *Session) inboxServerKeyLocked() string {
 			sid = s.IdentityTuple.SessionID
 		}
 		return CanonicalMuxServerKey("tmux", sock, s.TmuxSession, sid, s.TmuxSocket)
+	case "acp":
+		sid := ""
+		if s.IdentityTuple != nil {
+			sid = s.IdentityTuple.SessionID
+		}
+		if sid == "" {
+			sid = s.TmuxSession
+		}
+		return CanonicalMuxServerKey("acp", "", s.TmuxSession, sid, "")
 	default:
 		return ""
 	}
@@ -2273,6 +2300,8 @@ func (s *Session) muxSession() string {
 		return s.TmuxSession
 	case "herdr":
 		return s.HerdrSession
+	case "acp":
+		return "acp"
 	}
 	return ""
 }

@@ -45,7 +45,7 @@ import { canShowInlineTerminalToggle } from './mobileRoundTripPolicy'
 import { useSubConvo } from './subagent'
 import { advanceSubagentTrail, supportsSubScan, useSubScan, type SubScanAgent } from './subscan'
 import { deduplicateSubagentTools, isPureSubagentWorkGroup, isSubagentDispatchTool, isSubBatchExpanded, setSubBatchExpanded, subBatchExpandKey, summarizeDispatchedSubagents } from './subagentSummary'
-import { NEW_AGENT } from './newAgent'
+import { NEW_AGENT } from './newAgentIntent'
 import { Code } from './Code'
 import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
 const ConvoSearchPanel = lazyRetry(() => import('./convoSearchPanel').then((m) => ({ default: m.ConvoSearchPanel })))
@@ -78,7 +78,7 @@ import { shouldShowSwarmCard, SwarmCard } from './SwarmCard'
 import { deduplicateToolCalls, taskEventMeta, toolObjectIsCode, type FoldStepSummary } from './stepFormat'
 import { computeFolds } from './convoFolds'
 import type { CardActs, CardData } from './sessionCard'
-import type { Convo, ConvoAnswer, ConvoBind, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
+import type { Convo, ConvoAcpLive, ConvoAnswer, ConvoBind, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
 import { agentName } from './askText'
 import { duration, hhmm, when } from './convoTime'
 import { category, clearSharedItemsCachePool, createItemsCache, describeEditsBadge, getOrCreateSessionItemsCache, getPartKey, isDeleteWithoutLines, isNote, items, ms, partTime, sameEdits, toolName, toolRunningVerbLabel, toolVerbLabel, underWay, verbOf, VERB_SAID, type Category, type Edits, type Item } from './convoItems'
@@ -857,6 +857,7 @@ export function ConversationView({
   workerAutoCloseBanner,
   statusSlotActive,
   fallbackBranch,
+  acpMode,
 }: {
   convo: Convo
   agent: ConvoAgent | null
@@ -944,6 +945,16 @@ export function ConversationView({
   workerAutoCloseBanner?: ReactNode
   statusSlotActive?: boolean
   fallbackBranch?: string
+  acpMode?: {
+    isAcp: boolean
+    sandbox?: 'enabled' | 'disabled' | 'unknown'
+    converting?: boolean
+    canConvert: boolean
+    convertTarget?: 'acp' | 'terminal'
+    convertDisabledReason?: string
+    onConvert?: (openTerminalAfter?: boolean) => void
+    onRetryAuth?: () => Promise<void>
+  }
 }) {
   const kActive = keysActive ?? active
   const { working, waits } = resolveWorkRunningState(agent?.status, Boolean(awaitingApproval))
@@ -985,9 +996,13 @@ export function ConversationView({
     window.addEventListener(TERM_VIEWS_EVENT, again)
     return () => window.removeEventListener(TERM_VIEWS_EVENT, again)
   }, [])
+  const isAcpConvo = Boolean(acpMode?.isAcp || convo.bind?.transport === 'acp')
+  const [acpModePop, setAcpModePop] = useState<DOMRect | null>(null)
+  const acpModePillRef = useRef<HTMLButtonElement>(null)
+  const [acpAuthRetrying, setAcpAuthRetrying] = useState(false)
   const canTermView = canShowInlineTerminalToggle({
-    canDockTerminal: !!dockTerminal?.can,
-    hasViewOf: !!viewOf,
+    canDockTerminal: !!dockTerminal?.can && !isAcpConvo,
+    hasViewOf: !!viewOf && !isAcpConvo,
     hasConvoOf: !!convo.of,
     splitShown: false,
   })
@@ -3458,8 +3473,19 @@ export function ConversationView({
   })
   const stateProgram = convo.bind?.agent || agent?.program || tabProgram || selfRow?.program || undefined
   const isReadOnlyConvo = Boolean(readOnly || isPi(stateProgram))
-  const switchToTerminal = canTermView && !splitShown ? () => showTermView(true) : onShowTerminal
-  const terminalAction = { label: t('convo.switchToTerminal'), onClick: switchToTerminal }
+  const switchToTerminal = isAcpConvo
+    ? () => acpMode?.onConvert?.(true)
+    : canTermView && !splitShown
+      ? () => showTermView(true)
+      : onShowTerminal
+  const terminalAction = {
+    label: t(isAcpConvo ? 'convo.convertToTerminalAndOpen' : 'convo.switchToTerminal'),
+    onClick: switchToTerminal,
+  }
+  const acpLiveNode =
+    convo.acpLive && (convo.acpLive.phase === 'streaming' || convo.acpLive.phase === 'draining') ? (
+      <AcpLivePreview live={convo.acpLive} />
+    ) : null
   const atRest = !!forkWhole
   const lastForkUserSeq = useMemo(() => {
     if (!onForkAt) return -1
@@ -3598,7 +3624,7 @@ export function ConversationView({
         />
       )
     }
-  } else if (list.length === 0 && !convo.older && pending.length === 0) {
+  } else if (list.length === 0 && !convo.older && pending.length === 0 && !acpLiveNode) {
     // An agent whose session record exists before the first message (e.g. Devin or pi)
     // reports status === 'ready' with zero entries: show the matching empty-state copy
     // (read-only wording for pi/read-only agents) and terminal shortcut instead of a blank screen.
@@ -3671,7 +3697,8 @@ export function ConversationView({
           windowBannerRef={windowBannerRef}
         />
         {pendingList}
-        {working && (quiet || quietLong > 0 || compacting || !!retrying || !!reviewing) && !waitingOn && (
+        {acpLiveNode}
+        {working && (quiet || quietLong > 0 || compacting || !!retrying || !!reviewing) && !waitingOn && !acpLiveNode && (
           <p className="convo-working">
             {/* (Quiet with subagents it sent off still out: it waits on them, listed below, each to be opened — not "nothing new". While it goes on at work itself, it says nothing of them.) */}
             {agentsOut > 0
@@ -3689,8 +3716,8 @@ export function ConversationView({
                 : t('convo.quiet')}
             {/* (Long without a word: where to see what it shows meanwhile.) */}
             {quietLong > 0 && agentsOut === 0 && !compacting && !retrying && !reviewing && (
-              <button type="button" className="link-btn convo-working-act" onClick={onShowTerminal}>
-                {t('convo.lookTerminal')}
+              <button type="button" className="link-btn convo-working-act" onClick={switchToTerminal}>
+                {t(isAcpConvo ? 'convo.convertToTerminalAndOpen' : 'convo.lookTerminal')}
               </button>
             )}
           </p>
@@ -4488,6 +4515,57 @@ export function ConversationView({
               </button>
             )
           })()}
+          {!inWb && acpMode && (
+            <button
+              ref={acpModePillRef}
+              type="button"
+              className={'convo-acp-mode-pill' + (acpMode.isAcp ? ' is-acp' : '')}
+              aria-haspopup="menu"
+              aria-expanded={!!acpModePop}
+              title={t(acpMode.isAcp ? 'convo.acp.modeAcp' : 'convo.acp.modeTerminal')}
+              onClick={(e) => setAcpModePop(e.currentTarget.getBoundingClientRect())}
+            >
+              <span className="convo-acp-mode-badge">
+                {acpMode.isAcp ? 'ACP' : t('convo.acp.modeTerminal')}
+              </span>
+            </button>
+          )}
+          {acpModePop && acpMode && (
+            <MenuLayer
+              label={t('convo.acp.modeMenuLabel')}
+              note={
+                acpMode.isAcp
+                  ? acpMode.sandbox === 'enabled'
+                    ? `${t('convo.acp.modeAcp')} · ${t('convo.acp.sandboxOn')}`
+                    : acpMode.sandbox === 'disabled'
+                      ? `${t('convo.acp.modeAcp')} · ${t('convo.acp.sandboxOff')}`
+                      : t('convo.acp.modeAcp')
+                  : t('convo.acp.modeTerminal')
+              }
+              anchor={new DOMRect(acpModePop.left, acpModePop.bottom + 4, 0, 0)}
+              at="point"
+              sheet={false}
+              trigger={() => acpModePillRef.current}
+              items={[
+                ...(acpMode.convertTarget
+                  ? [
+                      {
+                        label: t(
+                          acpMode.convertTarget === 'terminal'
+                            ? 'convo.acp.convertToTerminal'
+                            : 'convo.acp.convertToAcp',
+                        ),
+                        disabled: !acpMode.canConvert || !!acpMode.converting,
+                        title: acpMode.convertDisabledReason,
+                        hint: !acpMode.canConvert ? acpMode.convertDisabledReason : undefined,
+                        onSelect: () => acpMode.onConvert?.(false),
+                      },
+                    ]
+                  : []),
+              ]}
+              onClose={() => setAcpModePop(null)}
+            />
+          )}
           {agent?.hostId && agent.hostId > 0 && <HostPortForwardChip hostId={agent.hostId} active={active} />}
           {canTermView && !splitShown && (
             <div className="convo-viewseg" role="radiogroup" aria-label={t('convo.view.label')}>
@@ -4508,7 +4586,19 @@ export function ConversationView({
               ))}
             </div>
           )}
-          {(!canTermView || splitShown) && dockTerminal?.onFull && (
+          {isAcpConvo && acpMode?.onConvert && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm convo-bar-acp-term"
+              disabled={!!acpMode.converting}
+              onClick={() => acpMode.onConvert?.(true)}
+              title={t('convo.convertToTerminalAndOpen')}
+            >
+              <SquareTerminal size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>{t('convo.convertToTerminalAndOpen')}</span>
+            </button>
+          )}
+          {!isAcpConvo && (!canTermView || splitShown) && dockTerminal?.onFull && (
             <button
               type="button"
               className="icon-btn convo-bar-term"
@@ -5143,12 +5233,47 @@ export function ConversationView({
             )}
           </section>
         )}
+        {!termShown && convo.acpAuthRequired && (
+          <div className="convo-acp-auth-card" role="alert">
+            <div className="convo-acp-auth-head">
+              <TriangleAlert size={16} aria-hidden="true" />
+              <strong>{t('convo.acp.authRequiredTitle')}</strong>
+            </div>
+            <p className="convo-acp-auth-body">{t('convo.acp.authRequiredBody')}</p>
+            <div className="convo-acp-auth-acts">
+              {acpMode?.onConvert && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={!!acpMode.converting || acpAuthRetrying}
+                  onClick={() => acpMode.onConvert?.(true)}
+                >
+                  {t('convo.acp.convertForLogin')}
+                </button>
+              )}
+              {acpMode?.onRetryAuth && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={acpAuthRetrying || !!acpMode.converting}
+                  aria-busy={acpAuthRetrying || undefined}
+                  onClick={() => {
+                    setAcpAuthRetrying(true)
+                    void acpMode.onRetryAuth?.().finally(() => setAcpAuthRetrying(false))
+                  }}
+                >
+                  {acpAuthRetrying ? t('common.loading') : t('convo.acp.retryAuth')}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
         {/* Urgent strips needing user action stay pinned directly above the composer (highest priority). */}
         {showWaiting && (
           // (Where it cannot be answered here: in its terminal.)
           <div className="convo-waiting" role="status">
             <span>{t('convo.waiting', { agent: agentName(convo.bind?.agent ?? agent?.program) })}</span>
-            <button type="button" className="btn btn-primary" onClick={onReply ?? onShowTerminal}>{t(onReply ? 'convo.answer' : 'convo.answerThere')}</button>
+            <button type="button" className="btn btn-primary" onClick={onReply ?? switchToTerminal}>{t(onReply ? 'convo.answer' : isAcpConvo ? 'convo.convertToTerminalAndOpen' : 'convo.answerThere')}</button>
           </div>
         )}
         {showWaitingChildren && (
@@ -16118,6 +16243,59 @@ function Diff({ old, new: nw }: { old: string; new: string }) {
       ))}
       {rows.length > shown.length && <span className="convo-more">{t('convo.moreLines', { n: rows.length - shown.length })}</span>}
     </pre>
+  )
+}
+
+function AcpLivePreview({ live }: { live: ConvoAcpLive }) {
+  const [thoughtOpen, setThoughtOpen] = useState(false)
+  const hasThought = Boolean(live.thought && live.thought.trim())
+  const hasText = Boolean(live.text && live.text.trim())
+  const tools = live.tools ?? []
+  if (!hasThought && !hasText && tools.length === 0) return null
+  return (
+    <div className="convo-acp-live" data-phase={live.phase} role="status" aria-live="polite">
+      {hasThought && (
+        <div className="convo-acp-live-thought">
+          <button
+            type="button"
+            className="link-btn convo-acp-live-thought-toggle"
+            aria-expanded={thoughtOpen}
+            onClick={() => setThoughtOpen((v) => !v)}
+          >
+            <ChevronRight size={13} className={'convo-acp-live-chev' + (thoughtOpen ? ' is-open' : '')} aria-hidden="true" />
+            <span>{t('convo.acp.liveThinking')}</span>
+          </button>
+          {thoughtOpen && <pre className="convo-pre convo-acp-live-thought-body">{live.thought}</pre>}
+        </div>
+      )}
+      {tools.length > 0 && (
+        <div className="convo-acp-live-tools">
+          {tools.map((tl) => {
+            const done = tl.status === 'completed' || tl.status === 'done'
+            const failed = tl.status === 'failed' || tl.status === 'error'
+            return (
+              <div
+                key={tl.tool_call_id}
+                className={'convo-acp-live-tool' + (done ? ' is-done' : failed ? ' is-failed' : ' is-running')}
+              >
+                <span className="convo-acp-live-tool-ic" aria-hidden="true">
+                  {done ? <Check size={12} /> : failed ? <TriangleAlert size={12} /> : <span className="convo-spin" />}
+                </span>
+                <span className="convo-acp-live-tool-name">{tl.title || tl.name}</span>
+                {tl.locations && tl.locations.length > 0 && (
+                  <code className="convo-acp-live-tool-loc">{tl.locations[0]}</code>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
+      {hasText && (
+        <div className="convo-acp-live-text convo-md">
+          <Markdown text={live.text!} />
+        </div>
+      )}
+    </div>
   )
 }
 

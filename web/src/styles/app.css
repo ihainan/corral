@@ -1604,6 +1604,21 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
 }
 .mux-badge-ic { flex: none; color: currentColor; }
 .mux-badge-text { white-space: nowrap; }
+.mux-badge[data-mux="acp"],
+.wb-status-session-kind[data-mux="acp"],
+.session-opt-kind[data-mux="acp"] {
+  background: color-mix(in srgb, var(--accent-text) 11%, transparent);
+  color: var(--accent-text);
+}
+.wb-status-session-wrap {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: min(320px, 38vw);
+}
+.wb-status-session-wrap > .wb-status-session {
+  max-width: 100%;
+}
 @media (forced-colors: active) { .mux-badge { border: 1px solid CanvasText; } }
 
 .session-opt {

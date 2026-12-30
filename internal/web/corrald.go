@@ -169,6 +169,7 @@ func (s *Server) wireCorraldEvents() {
 	s.corrald.SetAgentStatusCallbacks(s.onCorraldAgentStatus, s.onCorraldHostDisconnected, s.hasCorraldNotifyDemand)
 	s.corrald.SetPermissionCallbacks(s.onCorraldPermissionRequest, s.onCorraldPermissionResolved, s.permHooks.currentSeq, s.onCorraldPermissionSync)
 	s.corrald.SetDevinPermissionCallbacks(s.onCorraldPermissionDelivered, s.onCorraldPermissionPostToolUse, s.onCorraldDevinCircuitBreak)
+	s.corrald.SetAgyACPCallback(s.onCorraldAgyACPUpdated)
 	s.corrald.SetScopeCallbacks(s.onCorraldScopeAutoExtended, s.onCorraldScopeConsentNeeded)
 }
 
@@ -751,6 +752,8 @@ func formatCorraldScopeItem(item string, zh bool) string {
 		"egress:codex-app-server":                   {"在网页上回答 Codex 的确认和提问", "answer Codex's approvals and questions from the web"},
 		"reads:opencode-service":                    {"查看 OpenCode 正在等你确认的操作和提问（并核对它的本机端口确实属于 OpenCode）", "see what OpenCode is waiting for you to approve or answer (and check its local port really belongs to OpenCode)"},
 		"egress:opencode-local":                     {"在网页上回答 OpenCode 的确认和提问", "answer OpenCode's approvals and questions from the web"},
+		"reads:agy-acp":                             {"查看 Antigravity ACP 会话状态与待确认请求", "see Antigravity ACP session status and pending requests"},
+		"egress:agy-acp":                            {"通过原生协议向 Antigravity ACP 发送消息和审批决定", "send messages and decisions to Antigravity ACP over native protocol"},
 		"budget:rss_mb":                             {"提高内存占用上限", "higher memory budget"},
 		"budget:disk_mb":                            {"提高磁盘占用上限", "higher disk budget"},
 		"budget:log_mb":                             {"提高日志大小上限", "higher log budget"},

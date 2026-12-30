@@ -495,6 +495,12 @@ func writeFieldError(w http.ResponseWriter, err error) bool {
 	return false
 }
 
+type hostAPIView struct {
+	*store.Host
+	AgyACPAvailable bool   `json:"agy_acp_available,omitempty"`
+	AgyACPReason    string `json:"agy_acp_reason,omitempty"`
+}
+
 func (s *Server) apiListHosts(w http.ResponseWriter, r *http.Request) {
 	uid := currentUser(r).ID
 	hosts, err := s.store.ListHosts(r.Context(), uid)
@@ -503,7 +509,16 @@ func (s *Server) apiListHosts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.enrichHosts(r.Context(), uid, hosts...)
-	writeJSON(w, http.StatusOK, hosts)
+	out := make([]hostAPIView, len(hosts))
+	for i, h := range hosts {
+		avail, reason := s.agyACPReadinessForHost(uid, h)
+		out[i] = hostAPIView{
+			Host:            h,
+			AgyACPAvailable: avail,
+			AgyACPReason:    reason,
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) apiGetHost(w http.ResponseWriter, r *http.Request) {
@@ -513,12 +528,17 @@ func (s *Server) apiGetHost(w http.ResponseWriter, r *http.Request) {
 	}
 	s.enrichHosts(r.Context(), h.OwnerID, h)
 	shared, _ := s.store.HasSharedHostAccount(r.Context(), h.OwnerID, h.ID)
+	avail, reason := s.agyACPReadinessForHost(h.OwnerID, h)
 	writeJSON(w, http.StatusOK, struct {
 		*store.Host
-		SharedAccount bool `json:"shared_account,omitempty"`
+		SharedAccount   bool   `json:"shared_account,omitempty"`
+		AgyACPAvailable bool   `json:"agy_acp_available,omitempty"`
+		AgyACPReason    string `json:"agy_acp_reason,omitempty"`
 	}{
-		Host:          h,
-		SharedAccount: shared,
+		Host:            h,
+		SharedAccount:   shared,
+		AgyACPAvailable: avail,
+		AgyACPReason:    reason,
 	})
 }
 

@@ -76,6 +76,9 @@ func isCanonicalOrSocketInboxServerKey(want string) bool {
 	if rest, ok := strings.CutPrefix(want, "tmux:"); ok && strings.Contains(rest, ":") {
 		return true
 	}
+	if strings.HasPrefix(want, "acp:") {
+		return true
+	}
 	return false
 }
 
@@ -194,7 +197,7 @@ func (s *Server) countHostMuxSessions(ownerID, hostID int64) int {
 		if info.HostID != hostID || info.Ephemeral {
 			continue
 		}
-		if info.Persistence == store.PersistHerdr || info.Persistence == store.PersistTmux {
+		if info.Persistence == store.PersistHerdr || info.Persistence == store.PersistTmux || info.Persistence == persistACP {
 			count++
 		}
 	}

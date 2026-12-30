@@ -282,6 +282,8 @@ func validSessionPane(persistence, pane string) bool {
 		return herdrPane.MatchString(pane)
 	case "tmux":
 		return tmuxPane.MatchString(pane)
+	case persistACP:
+		return pane == "" || pane == persistACP
 	default:
 		return herdrPane.MatchString(pane)
 	}
@@ -289,6 +291,9 @@ func validSessionPane(persistence, pane string) bool {
 
 func convoStateKey(sess *term.Session, pane string) string {
 	p := sess.CurrentPersistence()
+	if p == persistACP {
+		return sess.ID + "\x00" + persistACP
+	}
 	if p == "herdr" || (p == "tmux" && pane != "") {
 		return sess.ID + "\x00" + pane
 	}
@@ -3633,9 +3638,12 @@ type convoBind struct {
 	// for an agent whose endpoint is not read (OpenCode's). Auth: how it
 	// signs in (convoAuths). The host of the address only: a token, and a
 	// key an address may carry, stay on the host.
-	Via  string `json:"via,omitempty"`
-	Auth string `json:"auth,omitempty"`
-	ac   string
+	Via              string `json:"via,omitempty"`
+	Auth             string `json:"auth,omitempty"`
+	Transport        string `json:"transport,omitempty"`          // "acp" for Antigravity native ACP sessions
+	WorkerInstanceID string `json:"worker_instance_id,omitempty"` // ACP worker instance ID
+	Sandbox          string `json:"sandbox,omitempty"`            // "enabled" | "disabled" | "unknown"
+	ac               string
 	// started is when the process started (unix milliseconds; 0 when not
 	// known): what was queued before was another process's.
 	started int64
@@ -3695,6 +3703,9 @@ type convoAnswer struct {
 	PermissionRequest  *convoPermissionRequest   `json:"permission_request,omitempty"`
 	PermissionRequests []convoPermissionRequest  `json:"permission_requests,omitempty"`
 	PermissionOutcome  *convoPermissionOutcome   `json:"permission_outcome,omitempty"`
+	AcpLive            *proto.AgyACPLiveTurn     `json:"acp_live,omitempty"`
+	AcpAuthRequired    bool                      `json:"acp_auth_required,omitempty"`
+	AcpSandbox         string                    `json:"acp_sandbox,omitempty"`
 	Entries            []convo.Entry             `json:"entries"`
 }
 
@@ -3771,6 +3782,9 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 		return nil, false
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	if sess.CurrentPersistence() == persistACP {
+		return s.readConversationAgyACP(w, r, sess, pane, gen, rev, older, look)
+	}
 	if sess.CurrentPersistence() != "herdr" && sess.CurrentPersistence() != "tmux" {
 		perfOutcome = convoUnsupported
 		return &convoAnswer{Reason: convoUnsupported, Entries: []convo.Entry{}}, true
@@ -9260,6 +9274,10 @@ const (
 // len(sendInitialNoInputRetryDelays) times so locate and screen blockers are
 // freshly re-evaluated.
 func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what string, sess *term.Session, b convoPressBody, err error) {
+	if sess != nil && sess.CurrentPersistence() == persistACP {
+		s.convoPressAgyACP(w, r, what, sess, b, err)
+		return
+	}
 	deadline := sendCheckFailedNow().Add(sendCheckFailedRetryWindow)
 	tries := sendCheckFailedMaxRetries
 	screenTries := sendScreenChangedMaxRetries

@@ -275,6 +275,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		Effort           string `json:"effort"`          // (optional startup reasoning/thinking effort for claude/codex/agy)
 		Mode             string `json:"mode"`            // (optional startup --mode for agy: accept-edits|auto|plan)
 		Sandbox          bool   `json:"sandbox"`         // (optional startup --sandbox for agy)
+		AgyTransport     string `json:"agy_transport"`   // (optional "terminal" | "acp" for agy)
 		Key              string `json:"key"`
 		IntentID         string `json:"intent_id"`
 		ConfirmDuplicate bool   `json:"confirm_duplicate"` // (user confirmed starting another agent despite a recent uncertain launch)
@@ -296,6 +297,18 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mode := strings.TrimSpace(b.Mode)
+	agyTransport := strings.TrimSpace(b.AgyTransport)
+	if agyTransport != "" && agyTransport != "terminal" && agyTransport != persistACP {
+		writeError(w, http.StatusBadRequest, "bad_request", "agy_transport must be terminal or acp")
+		return
+	}
+	if agyTransport == persistACP && b.Kind != "agy" {
+		writeError(w, http.StatusBadRequest, "bad_request", "agy_transport=acp is only supported for Antigravity")
+		return
+	}
+	if agyTransport == persistACP && mode != "" {
+		mode = uiModeToACP(mode)
+	}
 	if err == nil && mode != "" && (!agentModeOK(b.Kind, mode) || b.Resume != "") {
 		writeError(w, http.StatusBadRequest, "invalid_mode", "execution mode is invalid or not supported for this agent")
 		return
@@ -342,6 +355,40 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	dir, ok := agentDir(b.Dir)
 	if !ok && !b.Fork {
 		writeErrorExtra(w, http.StatusBadRequest, "bad_folder", "a folder's full path (or one under ~/) is required", map[string]any{"reason": "format"})
+		return
+	}
+	if b.Kind == "agy" && agyTransport == persistACP {
+		u := currentUser(r)
+		ts, rerr := s.resolveWorkSession(u.ID, r.PathValue("id"))
+		if rerr != nil {
+			writeError(w, http.StatusNotFound, "not_found", "no such session")
+			return
+		}
+		if b.Placement == "split" || b.Fork {
+			writeError(w, http.StatusBadRequest, "bad_request", "split and fork are not supported in ACP mode")
+			return
+		}
+		cleanLabel := strings.TrimSpace(b.Label)
+		if utf8.RuneCountInString(cleanLabel) > maxAgentLabel {
+			cleanLabel = string([]rune(cleanLabel)[:maxAgentLabel])
+		}
+		sctx, scancel := context.WithTimeout(r.Context(), 45*time.Second)
+		defer scancel()
+		res, serr := s.spawnAgyACPWorkerRemote(sctx, u.ID, ts.HostID, dir, b.Resume, cleanLabel, model, effort, uiModeToACP(mode), b.Sandbox, b.Worktree, b.WorktreeBranch, ts.Client())
+		if serr != nil {
+			writeSpawnACPError(w, serr)
+			return
+		}
+		actx, acancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer acancel()
+		s.audit(r.WithContext(actx), "agents.new", ts.HostName, map[string]any{"session": res.ObsSess.ID, "kind": "agy", "transport": "acp", "resume": b.Resume != "", "worktree": b.Worktree, "outcome": "started"})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"session_id": res.ObsSess.ID,
+			"pane":       persistACP,
+			"workspace":  persistACP,
+			"acp_sid":    res.SID,
+			"transport":  persistACP,
+		})
 		return
 	}
 	// (A tmux session's: the agent in a tmux session of its own — or in a new
@@ -542,6 +589,7 @@ type agentStart struct {
 	effort               string   // (optional validated startup effort for claude/codex/agy)
 	mode                 string   // (optional validated startup --mode for agy)
 	sandbox              bool     // (optional startup --sandbox for agy)
+	allowResumeConfig    bool     // (internal: allow model/effort/mode/sandbox with resume during ACP->Terminal conversion)
 	key                  string   // (idempotency key, reused as spawn evidence_key)
 	intentID             string   // (optional persistent write-ahead launch_intent id)
 	noExitRecord         bool     // (when CORRAL_EXITED_AGENTS=off, launch with bare exec without exit-code capture)
@@ -1643,12 +1691,12 @@ func agentArgs(kind string, how agentStart) []string {
 	case how.resume != "":
 		args = append(args, "--resume", how.resume)
 	}
-	if how.model != "" && how.resume == "" && agentModelOK(kind, how.model) {
+	if how.model != "" && (how.resume == "" || how.allowResumeConfig) && agentModelOK(kind, how.model) {
 		if flag := modelFlag[kind]; flag != "" {
 			args = append(args, flag, how.model)
 		}
 	}
-	if how.effort != "" && how.resume == "" && agentEffortOK(kind, how.effort) {
+	if how.effort != "" && (how.resume == "" || how.allowResumeConfig) && agentEffortOK(kind, how.effort) {
 		switch kind {
 		case "claude", "agy":
 			args = append(args, "--effort", how.effort)
@@ -1656,7 +1704,7 @@ func agentArgs(kind string, how agentStart) []string {
 			args = append(args, "-c", `model_reasoning_effort="`+how.effort+`"`)
 		}
 	}
-	if kind == "agy" && how.resume == "" {
+	if kind == "agy" && (how.resume == "" || how.allowResumeConfig) {
 		if how.mode != "" && agentModeOK(kind, how.mode) {
 			args = append(args, "--mode", how.mode)
 		}

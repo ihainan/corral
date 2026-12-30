@@ -35,6 +35,15 @@ const (
 	MethodDevinBind          = "permission.devin_bind"
 	MethodDevinPolicy        = "permission.devin_policy"
 	MethodCodexWatchThreads  = "codex.watch_threads"
+	MethodAgyACPList         = "agy_acp.list"
+	MethodAgyACPGet          = "agy_acp.get"
+	MethodAgyACPPrompt       = "agy_acp.prompt"
+	MethodAgyACPCancel       = "agy_acp.cancel"
+	MethodAgyACPSetModel     = "agy_acp.set_model"
+	MethodAgyACPSetMode      = "agy_acp.set_mode"
+	MethodAgyACPSetEffort    = "agy_acp.set_effort"
+	MethodAgyACPRetryAuth    = "agy_acp.retry_auth"
+	MethodAgyACPClose        = "agy_acp.close"
 )
 
 // Server-pushed event names.
@@ -48,6 +57,7 @@ const (
 	EventPermissionDelivered   = "permission.delivered"
 	EventPermissionPostToolUse = "permission.post_tool_use"
 	EventDevinCircuitBreak     = "permission.devin_circuit_break"
+	EventAgyACPUpdated         = "agy_acp.updated"
 )
 
 // Structured RPC error codes.
@@ -223,11 +233,15 @@ const (
 	// that hash Claude Code's input box while preserving internal spaces and
 	// leading indentation (used by expected_text draft withdrawal).
 	FeatureRawBoxGate = "rawbox_gate"
+	// FeatureAgyACP indicates the daemon supports bridging detached Antigravity
+	// CLI ACP workers (`corrald agy-acp-worker`, `agy_acp.*` RPCs, `agy_acp.updated`
+	// events, and `agy_acp` structured permission & elicitation projection).
+	FeatureAgyACP = "agy_acp"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2, FeatureAgySurveyGateV1, FeatureAgySurveyChoiceV2, FeatureAgyTrustGateV1, FeatureAgyModeDigestV1, FeatureAgyStopStrictV1, FeatureAgyPanelGuardV1, FeatureAgyClassfixV3, FeatureAgyClassfixV4, FeatureRawBoxGate}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2, FeatureAgySurveyGateV1, FeatureAgySurveyChoiceV2, FeatureAgyTrustGateV1, FeatureAgyModeDigestV1, FeatureAgyStopStrictV1, FeatureAgyPanelGuardV1, FeatureAgyClassfixV3, FeatureAgyClassfixV4, FeatureRawBoxGate, FeatureAgyACP}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

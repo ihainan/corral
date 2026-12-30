@@ -618,6 +618,16 @@ func (s *Server) apiRestartAgent(w http.ResponseWriter, r *http.Request) {
 	b.Pane = strings.TrimSpace(b.Pane)
 	b.Kind = strings.TrimSpace(b.Kind)
 	b.Session = strings.TrimSpace(b.Session)
+	if sess.CurrentPersistence() == persistACP {
+		if b.Pane != "" && b.Pane != persistACP {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid pane id for ACP session")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), restartActionTimeout)
+		defer cancel()
+		s.restartAgyACPAgent(ctx, w, r, sess)
+		return
+	}
 	if b.Pane == "" {
 		writeError(w, http.StatusBadRequest, "bad_request", "pane is required")
 		return

@@ -21,7 +21,7 @@ export function isObservedSession(s: Pick<SessionInfo, 'id' | 'observed'> | null
 // Filters out observed-only sessions so /t Terminal tabs only display real
 // attached PTY sessions.
 export function filterAttachedTerminalSessions(sessions: readonly SessionInfo[]): SessionInfo[] {
-  return sessions.filter((s) => !isObservedSession(s))
+  return sessions.filter((s) => !isObservedSession(s) && s.persistence !== 'acp')
 }
 
 function normalizeHerdrName(name?: string): string {
@@ -95,6 +95,9 @@ export function observedSourceLabel(
   if (s.persistence === 'tmux') {
     const name = (s.mux_session || s.identity_tuple?.session_name || '').trim()
     return name ? `tmux:${name}` : 'tmux'
+  }
+  if (s.persistence === 'acp') {
+    return 'acp'
   }
   return ''
 }

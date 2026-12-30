@@ -66,7 +66,7 @@ import { keptConvoState, useKeptConvoVersion } from './terminal/conversation'
 import { resolveLiveRestartPlan } from './terminal/reviveExited'
 import { getCachedWorktreeForDir, getWorktreeCacheVersion, subscribeWorktreeCache } from './terminal/worktreeCache'
 import { AgentIcon } from './terminal/agentIcons'
-import { askNewAgent } from './terminal/newAgent'
+import { askNewAgent } from './terminal/newAgentIntent'
 import { buildTerminalNewAgentAsk, NEW_AGENT_KEY } from './terminal/newAgentPolicy'
 import { openSettingsModal } from './pages/settingsModal'
 import { getClosedTabsCount, OPEN_PICKER, readFront, readTabs, readWorkspace } from './pages/agentTabs'
@@ -596,10 +596,13 @@ function Palette({
 
       const fullTermUrl = (() => {
         if (currentRow) {
+          if (currentRow.s.persistence === 'acp') return ''
           const pane = currentRow.a.pane_id
           return `/t/${encodeURIComponent(currentRow.s.id)}${pane ? '?pane=' + encodeURIComponent(pane) : ''}`
         }
         if (activeTab && isAgentsPage && (!currentAgentKey || activeTab.key === currentAgentKey)) {
+          const tabSess = (sessions ?? []).find((x) => x.id === activeTab.s)
+          if (tabSess?.persistence === 'acp') return ''
           return `/t/${encodeURIComponent(activeTab.s)}${activeTab.pane ? '?pane=' + encodeURIComponent(activeTab.pane) : ''}`
         }
         return ''
@@ -628,16 +631,18 @@ function Palette({
 
       // 1. Active agent conversation commands (contextBoost: 0)
       if (inAgentConvo) {
-        pushCmd({
-          key: 'c term-view',
-          icon: <SquareTerminal size={15} strokeWidth={1.75} aria-hidden="true" />,
-          title: t('palette.toggleTermView'),
-          sub: catConvo,
-          shortcut: TERM_VIEW_KEY,
-          keywords: 'terminal chat view switch toggle 切换 聊天 终端 视图',
-          contextBoost: 0,
-          run: () => dispatchPaletteAction({ type: 'toggle-term-view', targetKey: currentAgentKey ?? undefined }),
-        })
+        if (currentRow?.s.persistence !== 'acp') {
+          pushCmd({
+            key: 'c term-view',
+            icon: <SquareTerminal size={15} strokeWidth={1.75} aria-hidden="true" />,
+            title: t('palette.toggleTermView'),
+            sub: catConvo,
+            shortcut: TERM_VIEW_KEY,
+            keywords: 'terminal chat view switch toggle 切换 聊天 终端 视图',
+            contextBoost: 0,
+            run: () => dispatchPaletteAction({ type: 'toggle-term-view', targetKey: currentAgentKey ?? undefined }),
+          })
+        }
         pushCmd({
           key: 'c find-convo',
           icon: <Search size={15} strokeWidth={1.75} aria-hidden="true" />,

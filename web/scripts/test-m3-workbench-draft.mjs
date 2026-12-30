@@ -741,7 +741,7 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
   // submit while attaching a discovered shell never silently drops.
   assert.match(
     newAgentSrc,
-    /const hasLaunchTarget = Boolean\(sess \|\| selectedDiscoveredShell \|\| \(createKind && selectedNewHost\)\)/,
+    /const hasLaunchTarget = Boolean\(sess \|\| selectedDiscoveredShell \|\| \(createKind && selectedNewHost\)(?:\s*\|\|\s*hasAcpHostTarget)?\)/,
     'P1-01: newAgent.tsx must define shared hasLaunchTarget including selectedDiscoveredShell',
   )
   assert.match(

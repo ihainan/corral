@@ -63,7 +63,9 @@ export interface PersistedDraftTabForm {
   permissionMode?: DraftPermissionMode
   worktree?: boolean
   worktreeBranch?: string
+  agyTransport?: 'terminal' | 'acp'
   agySandbox?: boolean
+  agyAcpSandbox?: boolean
   label?: string
   promptText?: string
   first?: string
@@ -242,7 +244,9 @@ export function sanitizeDraftTabForm(raw: unknown, opts?: { forDuplicate?: boole
   if (typeof s.worktree === 'boolean') out.worktree = s.worktree
   const wtBranch = pickStr(s.worktreeBranch)
   if (wtBranch) out.worktreeBranch = wtBranch
+  if (s.agyTransport === 'acp' || s.agyTransport === 'terminal') out.agyTransport = opts?.forDuplicate ? 'terminal' : s.agyTransport
   if (typeof s.agySandbox === 'boolean') out.agySandbox = s.agySandbox
+  if (typeof s.agyAcpSandbox === 'boolean') out.agyAcpSandbox = s.agyAcpSandbox
   const label = pickStr(s.label)
   if (label) out.label = label
   const promptText = pickStr(s.promptText, s.first)
@@ -293,7 +297,9 @@ export function draftFormToSnapshot(form: PersistedDraftTabForm, opts?: { forDup
   })
   snap.worktree = Boolean(s.worktree)
   snap.worktreeBranch = s.worktreeBranch ?? ''
+  snap.agyTransport = opts?.forDuplicate ? 'terminal' : (s.agyTransport === 'acp' ? 'acp' : 'terminal')
   snap.agySandbox = Boolean(s.agySandbox)
+  snap.agyAcpSandbox = typeof s.agyAcpSandbox === 'boolean' ? s.agyAcpSandbox : true
   const caps = getCliDraftCapabilities(snap.kind ?? 'claude')
   snap.permissionMode = opts?.forDuplicate
     ? caps.defaultPermissionMode

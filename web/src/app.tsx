@@ -60,7 +60,7 @@ import { clearPendingPaletteAction } from './paletteLogic'
 import { modalShown } from './shown'
 import { onMac, SUBS_OPEN_KEY, subsOpenKey, takenFromTerminal, terminalHasKeys } from './terminal/pageKeys'
 import { buildTerminalNewAgentAsk, decideNewAgentKey } from './terminal/newAgentPolicy'
-import { askNewAgent, clearNewAgentAsk } from './terminal/newAgent'
+import { askNewAgent, clearNewAgentAsk } from './terminal/newAgentIntent'
 import { AUTO_RELOAD_RETURN_WINDOW_MS, consumeAutoReloadRecord, createUpdateNoticeController, saveAutoReloadRecord, type UpdateNoticeController } from './updateNotice'
 
 interface Session {

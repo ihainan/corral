@@ -58,7 +58,7 @@ import {
 } from '../terminal/draftTabPolicy'
 import { shouldShowMobileNewAgentFab } from '../terminal/mobileRoundTripPolicy'
 import { local } from '../storage'
-import { CLOSE_MENUS, Confirm, copyText, Dialog, Menu, useToast, type MenuItem, type ToastAction } from '../components/ui'
+import { CLOSE_MENUS, Confirm, copyText, Dialog, Menu, MenuLayer, useToast, type MenuItem, type ToastAction } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { CorraldSideBannerContext, useCorraldHintController } from '../components/CorraldHintBanner'
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
@@ -84,7 +84,7 @@ import { choiceText } from '../terminal/askText'
 import { ApprovalStatusIcon, ApprovalStatusRow, outcomeTextFor, StructuredPermissionStack, useActivePermissionOutcome } from '../terminal/structuredPermCard'
 import { activeHeldPermissionRequests, isFallbackOutcome, isSubagentPermissionRequest, latestConvoEntryMs, mergeSubagentPermRequests, sameStructuredSessionCtx, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
 import type { SessionOp } from '../terminal/sessionOps'
-import { askNewAgent, hasPendingNewAgentAsk, NEW_AGENT, NewAgentDialog, NewAgentDraftPane, takeNewAgentAsk, type NewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
+import { askNewAgent, hasPendingNewAgentAsk, NEW_AGENT, takeNewAgentAsk, type NewAgentAsk, type NewSubagentParent } from '../terminal/newAgentIntent'
 import type { CodexRewind, LinkPane, RenameTarget, RewindTarget } from '../terminal/agentOps'
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
@@ -119,7 +119,12 @@ const RenameDialog = lazyRetry(() => import('../terminal/agentOps').then((m) => 
 const RewindDialog = lazyRetry(() => import('../terminal/agentOps').then((m) => ({ default: m.RewindDialog })))
 const PictureDialog = lazyRetry(() => import('../terminal/picture').then((m) => ({ default: m.PictureDialog })))
 const TextPreview = lazyRetry(() => import('../terminal/textPreview').then((m) => ({ default: m.TextPreview })))
+import { evaluateAgyModeConversion, isAcpSessionLike, migrateWorkspaceTabInPlace, type AgyConvertEligibility } from '../terminal/agyAcpConvertLogic'
+import type { AgyConvertBusyDetails } from '../terminal/AgyAcpConvertDialog'
+const AgyAcpConvertDialog = lazyRetry(() => import('../terminal/AgyAcpConvertDialog').then((m) => ({ default: m.AgyAcpConvertDialog })))
 const SessionOpDialog = lazyRetry(() => import('../terminal/sessionOps').then((m) => ({ default: m.SessionOpDialog })))
+const NewAgentDialog = lazyRetry(() => import('../terminal/newAgent').then((m) => ({ default: m.NewAgentDialog })))
+const NewAgentDraftPane = lazyRetry(() => import('../terminal/newAgent').then((m) => ({ default: m.NewAgentDraftPane })))
 import { isLogPic, logPic, lookAt, useDownload } from '../terminal/pictureMeta'
 import { IMAGE_EXT, isDockImagePath, isSvgPath } from '../terminal/filePreviewMeta'
 import { CORRAL_FILE_DRAG_MIME, decodeCorralFileDrag, hasCorralFileDrag } from '../terminal/fileDragPayload'
@@ -2415,6 +2420,164 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     entry: Entry
     plan: Extract<LiveRestartPlan, { enabled: true }>
   } | null>(null)
+  const [convertingKeys, setConvertingKeys] = useState<Set<string>>(() => new Set())
+  const convertingKeysRef = useRef<Set<string>>(new Set())
+  const [acpConvertPrompt, setAcpConvertPrompt] = useState<{
+    entry: Entry
+    targetMode: 'acp' | 'terminal'
+    openTerminalAfter: boolean
+    details: AgyConvertBusyDetails
+    error: string
+  } | null>(null)
+  const [acpStatusMenu, setAcpStatusMenu] = useState<DOMRect | null>(null)
+  const statusSessionBtnRef = useRef<HTMLDivElement>(null)
+  const resolveAgyConvertFor = (
+    e: Entry,
+    opts?: { boundAgent?: string; boundSession?: string; bindTransport?: 'terminal' | 'acp' },
+  ): AgyConvertEligibility => {
+    const r = e.row
+    const liveBind = liveAgentsRef.current.get(e.key)?.getLiveState()?.bind
+    const keptBind = r?.a.exited || e.s.standalone_exited ? undefined : keptConvoState(e.s.id, e.pane)?.bind
+    const hostList = emptyHosts.length > 0 ? emptyHosts : readCachedHosts()
+    const hostObj = hostList.find((h) => h.id === e.s.host_id)
+    return evaluateAgyModeConversion({
+      persistence: e.s.persistence,
+      bindTransport: opts?.bindTransport ?? liveBind?.transport ?? keptBind?.transport,
+      agent: opts?.boundAgent ?? liveBind?.agent ?? keptBind?.agent ?? r?.a.agent,
+      sessionId: opts?.boundSession ?? liveBind?.session ?? keptBind?.session ?? r?.a.session,
+      hostAcpAvailable: hostObj?.agy_acp_available,
+      hostAcpReason: hostObj?.agy_acp_reason,
+      lost: r?.lost,
+      reconnecting: r?.reconnecting || e.s.state === 'reconnecting',
+      exited: r?.a.exited,
+      standaloneExited: !!e.s.standalone_exited,
+    })
+  }
+  const convertAgyMode = async (
+    entry: Entry,
+    opts: { targetMode: 'acp' | 'terminal'; openTerminalAfter?: boolean; confirmBusyToken?: string },
+  ) => {
+    if (convertingKeysRef.current.has(entry.key)) return
+    convertingKeysRef.current.add(entry.key)
+    setConvertingKeys((prev) => new Set(prev).add(entry.key))
+    const liveBind = liveAgentsRef.current.get(entry.key)?.getLiveState()?.bind
+    const keptBind = keptConvoState(entry.s.id, entry.pane)?.bind
+    const expectedSid = liveBind?.session ?? keptBind?.session ?? entry.row?.a.session ?? ''
+    const expectedInstance = liveBind?.worker_instance_id ?? keptBind?.worker_instance_id ?? entry.row?.a.instance_id ?? ''
+    try {
+      const res = await api<{
+        ok: boolean
+        session_id: string
+        pane: string
+        acp_sid: string
+        transport: 'acp' | 'terminal'
+      }>(
+        'POST',
+        `/api/sessions/${encodeURIComponent(entry.s.id)}/agents/convert-mode`,
+        {
+          pane: entry.pane ?? (entry.s.persistence === 'acp' ? 'acp' : ''),
+          expected_sid: expectedSid,
+          ...(expectedInstance ? { expected_instance: expectedInstance } : {}),
+          target_mode: opts.targetMode,
+          ...(opts.confirmBusyToken ? { confirm_busy_token: opts.confirmBusyToken } : {}),
+        },
+        { timeoutMs: 45000 },
+      )
+      setAcpConvertPrompt(null)
+      const targetPane = res.pane || (res.transport === 'acp' ? 'acp' : '')
+      const existingSess = (sessionsRef.current ?? []).find((x) => x.id === res.session_id)
+      const targetSess: SessionInfo = existingSess ?? {
+        id: res.session_id,
+        host_id: entry.s.host_id,
+        host_name: entry.s.host_name,
+        state: 'running',
+        created_at: Math.floor(Date.now() / 1000),
+        viewers: 0,
+        cols: entry.s.cols || 160,
+        rows: entry.s.rows || 50,
+        title: entry.s.title,
+        persistence: res.transport === 'acp' ? 'acp' : 'herdr',
+        mux_session: res.transport === 'acp' ? 'acp' : '',
+        observed: res.transport === 'acp',
+        ...(res.transport === 'acp' && res.acp_sid
+          ? { source_label: `acp:${res.acp_sid.slice(0, 8)}`, inbox_server_key: `acp:${res.acp_sid}` }
+          : {}),
+      }
+      const newKey = targetSess.persistence === 'tmux' && !targetPane ? tmuxKey(targetSess) : agentKey(targetSess, targetPane)
+      // Preserve composer draft text & attachments across mode switch without auto-replaying queued/uncertain sends.
+      migrateAgentDraftKeys(entry.key, newKey, targetPane)
+      setPendingAutoSend(entry.key, null)
+      const migrated = migrateWorkspaceTabInPlace(workspaceRef.current, entry.key, {
+        key: newKey,
+        s: res.session_id,
+        pane: targetPane,
+      })
+      if (migrated.changed) putWorkspace(migrated.state)
+      if (shownKey.current === entry.key) shownKey.current = newKey
+      if (pickKey.current?.key === entry.key) {
+        pickKey.current = { key: newKey, s: res.session_id, pane: targetPane }
+      }
+      const nextPick = {
+        key: newKey,
+        s: res.session_id,
+        pane: targetPane || undefined,
+        explicit: true,
+      }
+      setPick(nextPick)
+      if (activeRef.current) {
+        runInternalNav(() =>
+          navigate(buildAgentAddress({ s: res.session_id, pane: targetPane || undefined, session: targetSess }), true, history.state),
+        )
+      }
+      readSessionsNow()
+      toast(t(res.transport === 'acp' ? 'convo.acp.convertedToAcp' : 'convo.acp.convertedToTerminal'))
+      if (opts.openTerminalAfter && res.transport === 'terminal') {
+        navigate(
+          buildTerminalUrlFromChat(res.session_id, {
+            pane: targetPane || undefined,
+            isHerdr: targetSess.persistence === 'herdr',
+            isTmux: targetSess.persistence === 'tmux',
+            returnTo: buildAgentAddress({ s: res.session_id, pane: targetPane || undefined, session: targetSess }),
+          }),
+        )
+      }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && e.code === 'agent_busy_confirm') {
+        const token = typeof e.extra.confirm_busy_token === 'string' ? e.extra.confirm_busy_token : ''
+        if (token) {
+          setAcpConvertPrompt({
+            entry,
+            targetMode: opts.targetMode,
+            openTerminalAfter: Boolean(opts.openTerminalAfter),
+            details: {
+              targetMode: opts.targetMode,
+              confirmBusyToken: token,
+              turnActive: Boolean(e.extra.turn_active),
+              pendingPermissions: typeof e.extra.pending_permissions === 'number' ? e.extra.pending_permissions : undefined,
+              activeSubagents: typeof e.extra.active_subagents === 'number' ? e.extra.active_subagents : undefined,
+              bgCmds: typeof e.extra.bg_cmds === 'number' ? e.extra.bg_cmds : undefined,
+            },
+            error: '',
+          })
+          return
+        }
+      }
+      const msg = errorText(e)
+      if (opts.confirmBusyToken) {
+        setAcpConvertPrompt((prev) => (prev ? { ...prev, error: msg } : prev))
+      } else {
+        toast(msg, true)
+      }
+    } finally {
+      convertingKeysRef.current.delete(entry.key)
+      setConvertingKeys((prev) => {
+        if (!prev.has(entry.key)) return prev
+        const next = new Set(prev)
+        next.delete(entry.key)
+        return next
+      })
+    }
+  }
   const resolveRestartPlanFor = (
     e: Entry,
     opts?: { boundAgent?: string; boundSession?: string },
@@ -3753,19 +3916,25 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           ? { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, onSelect: () => openInNewAgentWindow(chatAddress(e, exitedAgentsOn)) }
           : null,
         !e.s.standalone_exited
-          ? {
-              label: t('convo.showTerminal'),
-              icon: <SquareTerminal size={16} />,
-              onSelect: () =>
-                navigate(
-                  buildTerminalUrlFromChat(e.s.id, {
-                    pane: e.pane,
-                    isHerdr: e.s.persistence === 'herdr',
-                    isTmux: e.s.persistence === 'tmux',
-                    returnTo: chatAddress(e, exitedAgentsOn),
-                  }),
-                ),
-            }
+          ? e.s.persistence === 'acp'
+            ? {
+                label: t('convo.convertToTerminalAndOpen'),
+                icon: <SquareTerminal size={16} />,
+                onSelect: () => void convertAgyMode(e, { targetMode: 'terminal', openTerminalAfter: true }),
+              }
+            : {
+                label: t('convo.showTerminal'),
+                icon: <SquareTerminal size={16} />,
+                onSelect: () =>
+                  navigate(
+                    buildTerminalUrlFromChat(e.s.id, {
+                      pane: e.pane,
+                      isHerdr: e.s.persistence === 'herdr',
+                      isTmux: e.s.persistence === 'tmux',
+                      returnTo: chatAddress(e, exitedAgentsOn),
+                    }),
+                  ),
+              }
           : null,
       ]
     }
@@ -3877,8 +4046,26 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       ],
       [
         !isStandaloneExited
-          ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', isTmux: e.s.persistence === 'tmux', returnTo: chatAddress(e, exitedAgentsOn) })) }
+          ? e.s.persistence === 'acp'
+            ? {
+                label: t('convo.convertToTerminalAndOpen'),
+                icon: <SquareTerminal size={16} />,
+                onSelect: () => void convertAgyMode(e, { targetMode: 'terminal', openTerminalAfter: true }),
+              }
+            : { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', isTmux: e.s.persistence === 'tmux', returnTo: chatAddress(e, exitedAgentsOn) })) }
           : null,
+        (() => {
+          const conv = resolveAgyConvertFor(e)
+          if (!conv.visible || !conv.targetMode) return null
+          return {
+            label: t(conv.targetMode === 'terminal' ? 'convo.acp.convertToTerminal' : 'convo.acp.convertToAcp'),
+            icon: <ArrowLeftRight size={16} />,
+            disabled: !conv.enabled || convertingKeysRef.current.has(e.key),
+            title: conv.reasonKey ? t(conv.reasonKey as I18nKey) : undefined,
+            hint: !conv.enabled && conv.reasonKey ? t(conv.reasonKey as I18nKey) : undefined,
+            onSelect: () => void convertAgyMode(e, { targetMode: conv.targetMode! }),
+          }
+        })(),
         isHerdrLive
           ? {
               label: t('newAgent.subagentItem'),
@@ -5030,51 +5217,65 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const tabIdToClose = gFrontTab.id
       const tabKey = gFrontTab.key
       return (
-        <NewAgentDraftPane
-          key={tabKey}
-          initialDraft={draftEntry.snap}
-          onDraftChange={(nextSnap) => {
-            const curRec = draftMapRef.current.get(tabKey)
-            if (curRec) curRec.snap = nextSnap
-            else draftMapRef.current.set(tabKey, { snap: nextSnap })
-            writeCurrentWindowDraftTabs(user, workspaceRef.current, collectDraftTabForms(workspaceRef.current))
-          }}
-          sessions={sessions ?? []}
-          sessionsLoaded={sessions !== null}
-          initialHosts={emptyHosts.length > 0 ? emptyHosts : readCachedHosts()}
-          onHostsLoaded={noteCachedHosts}
-          currentSessionId={draftEntry.originSessionId ?? focusedEntry?.s.id ?? cur?.s.id ?? lastCur.current?.s.id}
-          currentDir={ask?.skipCurrentDir ? undefined : (draftEntry.originDir ?? currentConvoDir ?? lastCur.current?.row?.a.cwd)}
-          initialHostId={ask?.hostId}
-          initialHostName={ask?.hostName}
-          initialSessionId={ask?.sessionId}
-          terminalSessionId={ask?.terminalSessionId}
-          initialDir={ask?.dir}
-          initialKind={ask?.kind}
-          initialTab={ask?.initialTab}
-          initialResumeQuery={ask?.initialResumeQuery}
-          lockHost={ask?.lockHost}
-          onDone={(s, pane, first, p, meta) => {
-            started(s, pane, first, p, { ...meta, originFocusedKey: tabKey, originOnPhoneList: false })
+        <LazyDialogSlot
+          reset={NewAgentDraftPane.reset}
+          fallback={
+            <div className="new-agent-draft-pane is-loading" role="status" aria-live="polite">
+              <p className="hint">{t('common.loading')}</p>
+            </div>
+          }
+          onError={(err) => {
+            toast(errorText(err), true)
             closeTabs(new Set([tabIdToClose]))
           }}
-          onOpen={(s, pane) => {
-            choose({ s, pane, key: agentKey(s, pane) }, 'tab')
-            closeTabs(new Set([tabIdToClose]))
-          }}
-          onSessionCreated={() => {
-            void readSessionsNow()
-          }}
-          onViewList={() => {
-            closeTabs(new Set([tabIdToClose]))
-            void readSessionsNow()
-            showConvoSidebar()
-          }}
-          onInstallHerdr={(host) => {
-            setInstallHerdrHost(host)
-          }}
-          onClose={() => closeTabs(new Set([tabIdToClose]))}
-        />
+        >
+          <NewAgentDraftPane
+            key={tabKey}
+            initialDraft={draftEntry.snap}
+            onDraftChange={(nextSnap) => {
+              const curRec = draftMapRef.current.get(tabKey)
+              if (curRec) curRec.snap = nextSnap
+              else draftMapRef.current.set(tabKey, { snap: nextSnap })
+              writeCurrentWindowDraftTabs(user, workspaceRef.current, collectDraftTabForms(workspaceRef.current))
+            }}
+            sessions={sessions ?? []}
+            sessionsLoaded={sessions !== null}
+            initialHosts={emptyHosts.length > 0 ? emptyHosts : readCachedHosts()}
+            onHostsLoaded={noteCachedHosts}
+            currentSessionId={draftEntry.originSessionId ?? focusedEntry?.s.id ?? cur?.s.id ?? lastCur.current?.s.id}
+            currentDir={ask?.skipCurrentDir ? undefined : (draftEntry.originDir ?? currentConvoDir ?? lastCur.current?.row?.a.cwd)}
+            initialHostId={ask?.hostId}
+            initialHostName={ask?.hostName}
+            initialSessionId={ask?.sessionId}
+            terminalSessionId={ask?.terminalSessionId}
+            initialDir={ask?.dir}
+            initialKind={ask?.kind}
+            initialTab={ask?.initialTab}
+            initialResumeQuery={ask?.initialResumeQuery}
+            initialAgyTransport={ask?.agyTransport}
+            lockHost={ask?.lockHost}
+            onDone={(s, pane, first, p, meta) => {
+              started(s, pane, first, p, { ...meta, originFocusedKey: tabKey, originOnPhoneList: false })
+              closeTabs(new Set([tabIdToClose]))
+            }}
+            onOpen={(s, pane) => {
+              choose({ s, pane, key: agentKey(s, pane) }, 'tab')
+              closeTabs(new Set([tabIdToClose]))
+            }}
+            onSessionCreated={() => {
+              void readSessionsNow()
+            }}
+            onViewList={() => {
+              closeTabs(new Set([tabIdToClose]))
+              void readSessionsNow()
+              showConvoSidebar()
+            }}
+            onInstallHerdr={(host) => {
+              setInstallHerdrHost(host)
+            }}
+            onClose={() => closeTabs(new Set([tabIdToClose]))}
+          />
+        </LazyDialogSlot>
       )
     }
     if (stack && screen === 'list' && sessions !== null && displayEntries.length) {
@@ -5577,6 +5778,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         restartingKeys={restartingKeys}
         onRequestRestartEntry={requestRestartEntry}
         onDismissExited={dismissExitedEntry}
+        convertingKeys={convertingKeys}
+        onConvertAgyMode={convertAgyMode}
+        resolveAgyConvertFor={resolveAgyConvertFor}
         liveAgentsRef={liveAgentsRef}
         starting={[...arriving.values()].find((a) => a.key === gEntry.key)}
         pendingAutoSend={pendingAutoSendByKey.get(gEntry.key)}
@@ -5727,21 +5931,23 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           >
             {t('newAgent.again')}
           </button>
-          <button
-            type="button"
-            className="link-btn agents-chat-stale-act"
-            onClick={() =>
-              navigate(
-                buildTerminalUrlFromChat(item.s.id, {
-                  pane: item.pane,
-                  isHerdr: item.s.persistence === 'herdr',
-                  returnTo: '/agents',
-                }),
-              )
-            }
-          >
-            {t('convo.showTerminal')}
-          </button>
+          {item.s.persistence !== 'acp' && (
+            <button
+              type="button"
+              className="link-btn agents-chat-stale-act"
+              onClick={() =>
+                navigate(
+                  buildTerminalUrlFromChat(item.s.id, {
+                    pane: item.pane,
+                    isHerdr: item.s.persistence === 'herdr',
+                    returnTo: '/agents',
+                  }),
+                )
+              }
+            >
+              {t('convo.showTerminal')}
+            </button>
+          )}
           <button
             type="button"
             className="link-btn agents-chat-stale-act"
@@ -6052,41 +6258,50 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         </LazyDialogSlot>
       )}
       {newAgent && (sessions || (typeof newAgent === 'object' && 'terminalSessionId' in newAgent && !!newAgent.terminalSessionId)) && (
-        <NewAgentDialog
-          sessions={sessions ?? []}
-          sessionsLoaded={sessions !== null}
-          initialHosts={emptyHosts.length > 0 ? emptyHosts : readCachedHosts()}
-          onHostsLoaded={noteCachedHosts}
-          parent={typeof newAgent === 'object' && 'pane' in newAgent ? newAgent : undefined}
-          currentSessionId={focusedEntry?.s.id ?? cur?.s.id}
-          currentDir={typeof newAgent === 'object' && 'skipCurrentDir' in newAgent && newAgent.skipCurrentDir ? undefined : currentConvoDir}
-          initialHostId={typeof newAgent === 'object' && 'hostId' in newAgent ? newAgent.hostId : undefined}
-          initialHostName={typeof newAgent === 'object' && 'hostName' in newAgent ? newAgent.hostName : undefined}
-          initialSessionId={typeof newAgent === 'object' && !('pane' in newAgent) && 'sessionId' in newAgent ? newAgent.sessionId : undefined}
-          terminalSessionId={typeof newAgent === 'object' && 'terminalSessionId' in newAgent ? newAgent.terminalSessionId : undefined}
-          initialDir={typeof newAgent === 'object' && 'dir' in newAgent ? newAgent.dir : undefined}
-          initialKind={typeof newAgent === 'object' && 'kind' in newAgent ? newAgent.kind : undefined}
-          initialTab={typeof newAgent === 'object' && 'initialTab' in newAgent ? newAgent.initialTab : undefined}
-          initialResumeQuery={typeof newAgent === 'object' && 'initialResumeQuery' in newAgent ? newAgent.initialResumeQuery : undefined}
-          initialFirst={typeof newAgent === 'object' && 'initialDraft' in newAgent ? newAgent.initialDraft : undefined}
-          lockHost={typeof newAgent === 'object' && 'lockHost' in newAgent ? newAgent.lockHost : undefined}
-          onDone={started}
-          onOpen={(s, pane) => (setNewAgent(false), choose({ s, pane, key: agentKey(s, pane) }, 'tab'))}
-          onSessionCreated={() => {
-            void readSessionsNow()
-          }}
-          onViewList={() => {
+        <LazyDialogSlot
+          reset={NewAgentDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
             setNewAgent(false)
-            void readSessionsNow()
-            if (stack) setScreen('list')
-            else showConvoSidebar()
           }}
-          onInstallHerdr={(host) => {
-            setNewAgent(false)
-            setInstallHerdrHost(host)
-          }}
-          onClose={() => setNewAgent(false)}
-        />
+        >
+          <NewAgentDialog
+            sessions={sessions ?? []}
+            sessionsLoaded={sessions !== null}
+            initialHosts={emptyHosts.length > 0 ? emptyHosts : readCachedHosts()}
+            onHostsLoaded={noteCachedHosts}
+            parent={typeof newAgent === 'object' && 'pane' in newAgent ? newAgent : undefined}
+            currentSessionId={focusedEntry?.s.id ?? cur?.s.id}
+            currentDir={typeof newAgent === 'object' && 'skipCurrentDir' in newAgent && newAgent.skipCurrentDir ? undefined : currentConvoDir}
+            initialHostId={typeof newAgent === 'object' && 'hostId' in newAgent ? newAgent.hostId : undefined}
+            initialHostName={typeof newAgent === 'object' && 'hostName' in newAgent ? newAgent.hostName : undefined}
+            initialSessionId={typeof newAgent === 'object' && !('pane' in newAgent) && 'sessionId' in newAgent ? newAgent.sessionId : undefined}
+            terminalSessionId={typeof newAgent === 'object' && 'terminalSessionId' in newAgent ? newAgent.terminalSessionId : undefined}
+            initialDir={typeof newAgent === 'object' && 'dir' in newAgent ? newAgent.dir : undefined}
+            initialKind={typeof newAgent === 'object' && 'kind' in newAgent ? newAgent.kind : undefined}
+            initialTab={typeof newAgent === 'object' && 'initialTab' in newAgent ? newAgent.initialTab : undefined}
+            initialResumeQuery={typeof newAgent === 'object' && 'initialResumeQuery' in newAgent ? newAgent.initialResumeQuery : undefined}
+            initialFirst={typeof newAgent === 'object' && 'initialDraft' in newAgent ? newAgent.initialDraft : undefined}
+            initialAgyTransport={typeof newAgent === 'object' && 'agyTransport' in newAgent ? newAgent.agyTransport : undefined}
+            lockHost={typeof newAgent === 'object' && 'lockHost' in newAgent ? newAgent.lockHost : undefined}
+            onDone={started}
+            onOpen={(s, pane) => (setNewAgent(false), choose({ s, pane, key: agentKey(s, pane) }, 'tab'))}
+            onSessionCreated={() => {
+              void readSessionsNow()
+            }}
+            onViewList={() => {
+              setNewAgent(false)
+              void readSessionsNow()
+              if (stack) setScreen('list')
+              else showConvoSidebar()
+            }}
+            onInstallHerdr={(host) => {
+              setNewAgent(false)
+              setInstallHerdrHost(host)
+            }}
+            onClose={() => setNewAgent(false)}
+          />
+        </LazyDialogSlot>
       )}
       {hostPickerMode && (() => {
         const pickerHosts =
@@ -6188,6 +6403,29 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onClose={() => setFallbackClosing(null)}
         />
       )}
+      {acpConvertPrompt && (
+        <LazyDialogSlot
+          reset={AgyAcpConvertDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setAcpConvertPrompt(null)
+          }}
+        >
+          <AgyAcpConvertDialog
+            details={acpConvertPrompt.details}
+            busy={convertingKeys.has(acpConvertPrompt.entry.key)}
+            error={acpConvertPrompt.error}
+            onConfirm={() =>
+              void convertAgyMode(acpConvertPrompt.entry, {
+                targetMode: acpConvertPrompt.targetMode,
+                openTerminalAfter: acpConvertPrompt.openTerminalAfter,
+                confirmBusyToken: acpConvertPrompt.details.confirmBusyToken,
+              })
+            }
+            onClose={() => setAcpConvertPrompt(null)}
+          />
+        </LazyDialogSlot>
+      )}
       {restartingTarget && (
         <Confirm
           title={(() => {
@@ -6288,31 +6526,87 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               {cur && (() => {
                 const parts = sessionOptionParts(cur.s)
                 const tip = failed ? t('agents.failed') : parts.fullText
+                const curConv = resolveAgyConvertFor(cur)
+                const isAgyStatusInteractive = curConv.visible
+                const curKept = keptConvoState(cur.s.id, cur.pane)
+                const curLiveBind = liveAgentsRef.current.get(cur.key)?.getLiveState()?.bind
+                const curSandbox = curLiveBind?.sandbox ?? curKept?.bind?.sandbox
                 return (
-                  <StatusItem className="wb-status-session" mark={failed ? 'trouble' : 'on'} title={tip}>
-                    <span className="wb-status-session-main mux-name">
-                      {parts.host}
-                      {parts.name ? (
+                  <div ref={statusSessionBtnRef} className="wb-status-session-wrap">
+                    <StatusItem
+                      className="wb-status-session"
+                      mark={failed ? 'trouble' : 'on'}
+                      title={tip}
+                      onClick={
+                        isAgyStatusInteractive
+                          ? () => {
+                              const rect = statusSessionBtnRef.current?.getBoundingClientRect()
+                              if (rect) setAcpStatusMenu(rect)
+                            }
+                          : undefined
+                      }
+                    >
+                      <span className="wb-status-session-main mux-name">
+                        {parts.host}
+                        {parts.name ? (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            <span className="sr-only">, </span>
+                            {parts.name}
+                          </>
+                        ) : null}
+                        {wbStatusSummary.aggregatedChildTitle ? (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            <span>{wbStatusSummary.aggregatedChildTitle}</span>
+                          </>
+                        ) : null}
+                      </span>
+                      {parts.mux && (
                         <>
-                          <span aria-hidden="true"> · </span>
                           <span className="sr-only">, </span>
-                          {parts.name}
+                          <MuxBadge kind={parts.mux} size={11} className="wb-status-session-kind" />
                         </>
-                      ) : null}
-                      {wbStatusSummary.aggregatedChildTitle ? (
-                        <>
-                          <span aria-hidden="true"> · </span>
-                          <span>{wbStatusSummary.aggregatedChildTitle}</span>
-                        </>
-                      ) : null}
-                    </span>
-                    {parts.mux && (
-                      <>
-                        <span className="sr-only">, </span>
-                        <MuxBadge kind={parts.mux} size={11} className="wb-status-session-kind" />
-                      </>
+                      )}
+                    </StatusItem>
+                    {acpStatusMenu && isAgyStatusInteractive && (
+                      <MenuLayer
+                        label={t('convo.acp.modeMenuLabel')}
+                        note={
+                          cur.s.persistence === 'acp'
+                            ? curSandbox === 'enabled'
+                              ? `${t('convo.acp.modeAcp')} · ${t('convo.acp.sandboxOn')}`
+                              : curSandbox === 'disabled'
+                                ? `${t('convo.acp.modeAcp')} · ${t('convo.acp.sandboxOff')}`
+                                : t('convo.acp.modeAcp')
+                            : t('convo.acp.modeTerminal')
+                        }
+                        anchor={new DOMRect(acpStatusMenu.left, acpStatusMenu.top - 4, 0, 0)}
+                        at="point"
+                        sheet={false}
+                        trigger={() => statusSessionBtnRef.current?.querySelector('button') ?? null}
+                        items={
+                          curConv.targetMode
+                            ? [
+                                {
+                                  label: t(
+                                    curConv.targetMode === 'terminal'
+                                      ? 'convo.acp.convertToTerminal'
+                                      : 'convo.acp.convertToAcp',
+                                  ),
+                                  icon: <ArrowLeftRight size={15} />,
+                                  disabled: !curConv.enabled || convertingKeys.has(cur.key),
+                                  title: curConv.reasonKey ? t(curConv.reasonKey as I18nKey) : undefined,
+                                  hint: !curConv.enabled && curConv.reasonKey ? t(curConv.reasonKey as I18nKey) : undefined,
+                                  onSelect: () => void convertAgyMode(cur, { targetMode: curConv.targetMode! }),
+                                },
+                              ]
+                            : []
+                        }
+                        onClose={() => setAcpStatusMenu(null)}
+                      />
                     )}
-                  </StatusItem>
+                  </div>
                 )
               })()}
               {cur && <CorraldStatusBarItem hostId={cur.s.host_id} hostName={cur.s.host_name} />}
@@ -6818,7 +7112,7 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onMoveToNewWindow, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
+function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onMoveToNewWindow, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, convertingKeys, onConvertAgyMode, resolveAgyConvertFor, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
@@ -6851,6 +7145,15 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
   restartingKeys?: ReadonlySet<string>
   onRequestRestartEntry?: (e: Entry, opts?: { boundAgent?: string; boundSession?: string }) => void
   onDismissExited?: (e: Entry) => void | Promise<void>
+  convertingKeys?: Set<string>
+  onConvertAgyMode?: (
+    e: Entry,
+    opts: { targetMode: 'acp' | 'terminal'; openTerminalAfter?: boolean; confirmBusyToken?: string },
+  ) => void | Promise<void>
+  resolveAgyConvertFor?: (
+    e: Entry,
+    opts?: { boundAgent?: string; boundSession?: string; bindTransport?: 'terminal' | 'acp' },
+  ) => AgyConvertEligibility
   liveAgentsRef?: { current: Map<string, LiveAgentHandle> }
   starting?: ArrivingAgentState<SessionInfo>
   pendingAutoSend?: PendingAutoSendRecord
@@ -10113,7 +10416,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
           const liveHint =
             liveRes?.action ??
             (e instanceof ApiError && needsTerminalActionOnSendError(e.code)
-              ? { label: t('convo.showTerminal'), run: openTerminal }
+              ? { label: t(isAcpSessionLike(cur.s, convo.bind) ? 'convo.convertToTerminalAndOpen' : 'convo.showTerminal'), run: openTerminal }
               : undefined)
           // Whether it went is not known (the gateway lost the host on the way,
           // or the answer was lost on its way here): it is looked for as one
@@ -10432,7 +10735,19 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
   const modEnter = isMac ? '⌘Return' : 'Ctrl+Enter'
   const sendKey = composerEnter === 'send' ? enterKey : modEnter
   const sendNowKey = sendNowShortcutLabel(isMac, composerEnter)
+  const isCurAcp = isAcpSessionLike(cur.s, convo.bind)
+  const curAgyConvert = resolveAgyConvertFor
+    ? resolveAgyConvertFor(cur, {
+        boundAgent: convo.bind?.agent,
+        boundSession: convo.bind?.session,
+        bindTransport: convo.bind?.transport,
+      })
+    : { visible: false, enabled: false }
   const terminalOf = (e: Entry) => () => {
+    if (e.s.persistence === 'acp' || (e.key === cur.key && isCurAcp)) {
+      void onConvertAgyMode?.(e, { targetMode: 'terminal', openTerminalAfter: true })
+      return
+    }
     const targetPane = resolveOpenTerminalPane(e.pane, e.key === cur.key ? convo.bind?.pane : undefined)
     const returnTo = chatAddress(e, exitedAgentsOn)
     if (isObservedSession(e.s)) {
@@ -10939,10 +11254,19 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
         onOpenTab
           ? { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, onSelect: () => openInNewAgentWindow(chatAddress(e, exitedAgentsOn)) }
           : null,
-        !e.s.standalone_exited ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: terminalOf(e) } : null,
+        !e.s.standalone_exited
+          ? {
+              label: t(e.s.persistence === 'acp' ? 'convo.convertToTerminalAndOpen' : 'convo.showTerminal'),
+              icon: <SquareTerminal size={16} />,
+              onSelect: terminalOf(e),
+            }
+          : null,
         splitRowItem(e),
       ]
     }
+    const rowConv = resolveAgyConvertFor
+      ? resolveAgyConvertFor(e, e.key === cur.key ? { boundAgent: convo.bind?.agent, boundSession: convo.bind?.session, bindTransport: convo.bind?.transport } : undefined)
+      : { visible: false, enabled: false }
     return joinMenuGroups([
       [
         onOpenTab && e.key !== cur.key && previewTabKey !== e.key
@@ -10958,7 +11282,23 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       ],
       [
         splitRowItem(e),
-        !e.s.standalone_exited ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: terminalOf(e) } : null,
+        !e.s.standalone_exited
+          ? {
+              label: t(e.s.persistence === 'acp' ? 'convo.convertToTerminalAndOpen' : 'convo.showTerminal'),
+              icon: <SquareTerminal size={16} />,
+              onSelect: terminalOf(e),
+            }
+          : null,
+        rowConv.visible && rowConv.targetMode
+          ? {
+              label: t(rowConv.targetMode === 'terminal' ? 'convo.acp.convertToTerminal' : 'convo.acp.convertToAcp'),
+              icon: <ArrowLeftRight size={16} />,
+              disabled: !rowConv.enabled || !!convertingKeys?.has(e.key),
+              title: rowConv.reasonKey ? t(rowConv.reasonKey as I18nKey) : undefined,
+              hint: !rowConv.enabled && rowConv.reasonKey ? t(rowConv.reasonKey as I18nKey) : undefined,
+              onSelect: () => void onConvertAgyMode?.(e, { targetMode: rowConv.targetMode! }),
+            }
+          : null,
         ((f) => f && { ...f, separator: false })(forkItem(e)),
         newSubagentItem(e),
         renameItem(e),
@@ -11036,7 +11376,23 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       : []),
     reviveItem(cur),
     !isStandaloneExited
-      ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, group: t('menu.group.agent'), separator: !!isInSplit && (!!onSplitSwap || !!onSplitExpand), onSelect: openTerminal }
+      ? {
+          label: t(isCurAcp ? 'convo.convertToTerminalAndOpen' : 'convo.showTerminal'),
+          icon: <SquareTerminal size={16} />,
+          group: t('menu.group.agent'),
+          separator: !!isInSplit && (!!onSplitSwap || !!onSplitExpand),
+          onSelect: openTerminal,
+        }
+      : null,
+    curAgyConvert.visible && curAgyConvert.targetMode
+      ? {
+          label: t(curAgyConvert.targetMode === 'terminal' ? 'convo.acp.convertToTerminal' : 'convo.acp.convertToAcp'),
+          icon: <ArrowLeftRight size={16} />,
+          disabled: !curAgyConvert.enabled || !!convertingKeys?.has(cur.key),
+          title: curAgyConvert.reasonKey ? t(curAgyConvert.reasonKey as I18nKey) : undefined,
+          hint: !curAgyConvert.enabled && curAgyConvert.reasonKey ? t(curAgyConvert.reasonKey as I18nKey) : undefined,
+          onSelect: () => void onConvertAgyMode?.(cur, { targetMode: curAgyConvert.targetMode! }),
+        }
       : null,
     { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, onSelect: () => openInNewAgentWindow(chatAddress(cur, exitedAgentsOn)) },
     onMoveToNewWindow
@@ -11721,6 +12077,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       active={active}
       kActive={kActive}
       herdr={herdr}
+      isAcp={isCurAcp}
       pi={pi}
       codex={codex}
       agy={agy}
@@ -11909,7 +12266,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       onReturnFromTerminal={stableReturnFromTerminal}
       dockSink={dockSink}
       dockTerminal={{
-        can: liveFor(convo.bind?.agent) && !!convo.bind,
+        can: !isCurAcp && liveFor(convo.bind?.agent) && !!convo.bind,
         press: pressBody,
         onFull: stableShowTerminal,
         onSettled: () => {
@@ -11923,7 +12280,41 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       inlinePanel={panelOpen || showInlineLive}
       // (herdr's only: its pane's terminal is had live, tmux's not — review of c2ae00c.)
       viewOf={cur.s.persistence === 'herdr' ? cur.key : undefined}
-      onLook={liveFor(convo.bind?.agent) && convo.bind ? () => setLiveOf(bindKey) : undefined}
+      onLook={!isCurAcp && liveFor(convo.bind?.agent) && convo.bind ? () => setLiveOf(bindKey) : undefined}
+      acpMode={
+        curAgyConvert.visible
+          ? {
+              isAcp: isCurAcp,
+              sandbox: convo.acpSandbox ?? convo.bind?.sandbox,
+              converting: !!convertingKeys?.has(cur.key),
+              canConvert: curAgyConvert.enabled,
+              convertTarget: curAgyConvert.targetMode,
+              convertDisabledReason: curAgyConvert.reasonKey ? t(curAgyConvert.reasonKey as I18nKey) : undefined,
+              onConvert: (openTerminalAfter?: boolean) => {
+                if (!curAgyConvert.targetMode) return
+                void onConvertAgyMode?.(cur, { targetMode: curAgyConvert.targetMode, openTerminalAfter })
+              },
+              onRetryAuth: async () => {
+                try {
+                  const res = await api<{ ok: boolean; auth_required: boolean }>(
+                    'POST',
+                    `/api/sessions/${encodeURIComponent(sid)}/conversation/acp-retry-auth`,
+                    { pane: cur.pane || 'acp' },
+                  )
+                  convo.refresh()
+                  readSessionsNow()
+                  if (!res.auth_required) {
+                    toast(t('convo.acp.authRetryOk'))
+                  } else {
+                    toast(t('convo.acp.authRetryStillNeeded'), true)
+                  }
+                } catch (err) {
+                  toast(errorText(err), true)
+                }
+              },
+            }
+          : undefined
+      }
       onCopied={stableCopied}
       composer={composer}
       dictationActive={dictationActive}
@@ -12382,6 +12773,7 @@ interface ComposerBoxProps {
   active: boolean
   kActive: boolean
   herdr: boolean
+  isAcp?: boolean
   pi: boolean
   codex: boolean
   agy: boolean
@@ -12484,6 +12876,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     active,
     kActive,
     herdr,
+    isAcp,
     pi,
     codex,
     agy,
@@ -13312,7 +13705,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
             )}
             {composerBlock.showTerminalAction && !standaloneExited && (
               <button type="button" className="btn btn-ghost btn-sm composer-blocked-act" onClick={onOpenTerminal}>
-                {t('convo.openTerminal')}
+                {t(isAcp ? 'convo.convertToTerminalAndOpen' : 'convo.openTerminal')}
               </button>
             )}
           </div>

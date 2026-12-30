@@ -19,7 +19,7 @@ function localRandomUUID(): string {
     return (ch === 'x' ? r : (r & 0x3) | 0x8).toString(16)
   })
 }
-import { effortName, formatShortDate, t } from '../i18n'
+import { effortName, formatShortDate, t, type I18nKey } from '../i18n'
 import { Confirm, copyText, Dialog, Menu, MenuLayer, useToast, type MenuItem } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { ListboxSelect, type ListboxOption } from '../components/ListboxSelect'
@@ -54,6 +54,7 @@ import {
   agentModelFlightKey,
   AgentModelFlightTracker,
   agentSupportsStartupModel,
+  agyAcpReasonI18nKey,
   buildDiscoveredShellOpenChoice,
   canForkHistoryKind,
   classifyNewAgentSessions,
@@ -98,6 +99,7 @@ import {
   pickDefaultAgentKind,
   readLastKindForHost,
   reconcileUncertainNewAgent,
+  resolveAgyAcpAvailability,
   resolveClaudeAliasModel,
   resolveEffortState,
   resolveHistorySearchRow,
@@ -117,6 +119,7 @@ import {
   type AgentLaunchInfoResponse,
   type AgentModelChoice,
   type AgyStartupMode,
+  type AgyTransportMode,
   type HistoryBodyHit,
   type HistoryPreviewData,
   type HistoryProjectOption,
@@ -148,46 +151,18 @@ import {
 // of before searched across all folders and resumed, or copied); its first
 // message, if one is written, waits in its composer. See the gateway's apiNewAgent.
 
-export const NEW_AGENT = 'corral:new-agent' // (asked from the list: the page opens this)
-// Asked from elsewhere (the command palette), the agents' page perhaps not
-// there yet: kept until it is, and takes it as it comes.
-export type NewAgentAsk = {
-  hostId?: number
-  hostName?: string
-  sessionId?: string
-  terminalSessionId?: string
-  dir?: string
-  kind?: StartableAgentKind
-  lockHost?: boolean
-  skipCurrentDir?: boolean
-  initialTab?: 'new' | 'resume'
-  initialResumeQuery?: string
-  initialDraft?: string
-}
-let newAgentAsked: NewAgentAsk | null = null
-export function askNewAgent(opts?: NewAgentAsk) {
-  newAgentAsked = opts ? { ...opts } : {}
-  window.dispatchEvent(new Event(NEW_AGENT))
-}
-export function takeNewAgentAsk(): NewAgentAsk | null {
-  const v = newAgentAsked
-  newAgentAsked = null
-  return v
-}
-export function hasPendingNewAgentAsk(): boolean {
-  return newAgentAsked !== null
-}
-export function clearNewAgentAsk() {
-  newAgentAsked = null
-}
-
-export interface NewSubagentParent {
-  sessionId: string
-  pane: string
-  title: string
-  dir: string
-  ws?: string
-}
+// Re-export lightweight intent bus from newAgentIntent.ts for backward
+// compatibility with existing tests importing from ./newAgent.
+export {
+  NEW_AGENT,
+  askNewAgent,
+  takeNewAgentAsk,
+  hasPendingNewAgentAsk,
+  clearNewAgentAsk,
+  type NewAgentAsk,
+  type NewSubagentParent,
+} from './newAgentIntent'
+import type { NewSubagentParent } from './newAgentIntent'
 
 type Kind = StartableAgentKind
 type Placement = 'split' | 'workspace'
@@ -389,6 +364,7 @@ export function NewAgentDialog({
   initialTab,
   initialResumeQuery,
   initialFirst,
+  initialAgyTransport,
   lockHost,
   onDone,
   onOpen,
@@ -416,6 +392,7 @@ export function NewAgentDialog({
   initialTab?: 'new' | 'resume'
   initialResumeQuery?: string
   initialFirst?: string
+  initialAgyTransport?: AgyTransportMode
   lockHost?: boolean
   onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void
   onOpen: (s: SessionInfo, pane: string) => void
@@ -1624,7 +1601,23 @@ export function NewAgentDialog({
       ? (initialDraft.permissionMode as AgyStartupMode)
       : '',
   )
+  const [agyTransport, setAgyTransport] = useState<AgyTransportMode>(() =>
+    !parent && (initialDraft?.agyTransport ?? initialAgyTransport) === 'acp' ? 'acp' : 'terminal',
+  )
   const [agySandbox, setAgySandbox] = useState<boolean>(() => initialDraft?.agySandbox ?? false)
+  const [agyAcpSandbox, setAgyAcpSandbox] = useState<boolean>(() => initialDraft?.agyAcpSandbox ?? true)
+  const [agyModeDiffOpen, setAgyModeDiffOpen] = useState(false)
+  const acpAvailability = useMemo(
+    () => resolveAgyAcpAvailability({ launchInfo, host: currentHost }),
+    [launchInfo, currentHost],
+  )
+  useEffect(() => {
+    if (!acpAvailability.available && agyTransport === 'acp') {
+      setAgyTransport('terminal')
+    }
+  }, [acpAvailability.available, agyTransport])
+  const isAgyAcpLaunch = tab === 'new' && kind === 'agy' && !parent && agyTransport === 'acp'
+  const effectiveAgySandbox = isAgyAcpLaunch ? agyAcpSandbox : agySandbox
   const [label, setLabel] = useState<string>(() => initialDraft?.label ?? '')
   const [first, setFirst] = useState<string>(() => initialDraft?.first ?? initialFirst ?? '')
   const draftInputRef = useRef<HTMLTextAreaElement>(null)
@@ -1717,7 +1710,9 @@ export function NewAgentDialog({
       permissionMode,
       worktree,
       worktreeBranch,
+      agyTransport,
       agySandbox,
+      agyAcpSandbox,
       label,
       first,
       historyHostScope,
@@ -1746,7 +1741,9 @@ export function NewAgentDialog({
     permissionMode,
     worktree,
     worktreeBranch,
+    agyTransport,
     agySandbox,
+    agyAcpSandbox,
     label,
     first,
     historyHostScope,
@@ -2552,7 +2549,7 @@ export function NewAgentDialog({
   if (kind === 'agy' && agyMode) {
     moreParts.push(agyMode)
   }
-  if (kind === 'agy' && agySandbox) {
+  if (kind === 'agy' && effectiveAgySandbox) {
     moreParts.push('sandbox')
   }
   if (first.trim()) moreParts.push(t('newAgent.summaryFirst'))
@@ -2611,7 +2608,7 @@ export function NewAgentDialog({
     dir.trim() !== defaultDir.trim() ||
     (modelChoice !== '' && (modelChoice !== CUSTOM_MODEL || customModel.trim() !== '')) ||
     effortChoice !== '' ||
-    (kind === 'agy' && (agyMode !== '' || agySandbox))
+    (kind === 'agy' && (agyMode !== '' || agySandbox || agyTransport === 'acp' || !agyAcpSandbox))
   )
   const close = () => {
     cancelPendingStart()
@@ -2906,6 +2903,8 @@ export function NewAgentDialog({
             ? ' ' + t('newAgent.checkStarted')
             : ''
       setError((/not an available shell/i.test(why) ? t('newAgent.shellNotReady') : t('newAgent.failed', { why })) + suffix)
+    } else if (err.code === 'agy_auth_required') {
+      setError(t('newAgent.agyAuthRequired'))
     } else if (err.code === 'busy' || err.code === 'in_progress') {
       setError(t('newAgent.busy'))
     } else if (err.code === 'gone') {
@@ -2919,7 +2918,11 @@ export function NewAgentDialog({
 
   const finishLaunch = async (
     r: {
+      session_id?: string
       pane?: string
+      workspace?: string
+      acp_sid?: string
+      transport?: 'acp' | 'terminal'
       tmux?: string
       tmux_session_id?: string
       tmux_socket?: string
@@ -3035,6 +3038,28 @@ export function NewAgentDialog({
       initialPromptSent,
       autoSendFirst,
     }
+    if (r.transport === 'acp' && r.session_id) {
+      const existingAcp = allSessionsRef.current.find((x) => x.id === r.session_id)
+      const acpSess: SessionInfo = existingAcp ?? {
+        id: r.session_id,
+        host_id: targetSess.host_id,
+        host_name: targetSess.host_name,
+        state: 'running',
+        created_at: Math.floor(Date.now() / 1000),
+        viewers: 0,
+        cols: 0,
+        rows: 0,
+        title: launchLabel || 'Antigravity',
+        persistence: 'acp',
+        mux_session: 'acp',
+        observed: true,
+        source_label: r.acp_sid ? `acp:${r.acp_sid.slice(0, 8)}` : 'acp',
+        ...(r.acp_sid ? { inbox_server_key: `acp:${r.acp_sid}` } : {}),
+      }
+      submittingRef.current = false
+      onDone(acpSess, r.pane || 'acp', said, parent, doneMeta)
+      return
+    }
     if (r.tmux) {
       if (r.in_session) {
         submittingRef.current = false
@@ -3132,7 +3157,8 @@ export function NewAgentDialog({
     }
   }
 
-  const hasLaunchTarget = Boolean(sess || selectedDiscoveredShell || (createKind && selectedNewHost))
+  const hasAcpHostTarget = isAgyAcpLaunch && activeHostId > 0 && acpAvailability.available
+  const hasLaunchTarget = Boolean(sess || selectedDiscoveredShell || (createKind && selectedNewHost) || hasAcpHostTarget)
 
   const startSession = async (
     override?: OldSession,
@@ -3212,12 +3238,14 @@ export function NewAgentDialog({
       setError(t('newAgent.invalidEffort'))
       return
     }
-    if (createKind) {
+    if (createKind && !isAgyAcpLaunch) {
       if (effectiveNewNameErr) {
         setNewSessionNameErr(effectiveNewNameErr)
         return
       }
     }
+
+    const useAgyAcp = !useResume && !parent && useKind === 'agy' && agyTransport === 'acp'
 
     // Freeze the exact launch target & options at the moment the user initiates
     // Start so background refreshes (/api/hosts, /api/sessions, model list)
@@ -3234,7 +3262,8 @@ export function NewAgentDialog({
       useModel,
       useEffort,
       useMode: !useResume && useKind === 'agy' && (agyMode === 'accept-edits' || agyMode === 'auto' || agyMode === 'plan') ? agyMode : '',
-      useSandbox: !useResume && useKind === 'agy' && agySandbox,
+      useTransport: useAgyAcp ? ('acp' as const) : undefined,
+      useSandbox: !useResume && useKind === 'agy' && (useAgyAcp ? agyAcpSandbox : agySandbox),
       useLabel: label.trim(),
       useWorktree: !useResume && inWorktree,
       useWorktreeBranch: worktreeBranch.trim(),
@@ -3244,6 +3273,7 @@ export function NewAgentDialog({
       useFork,
       refreshTick: launchInfoRefreshTick,
       hostId: sess?.host_id ?? selectedDiscoveredShell?.host_id ?? selectedNewHost?.id ?? activeHostId,
+      hostName: sess?.host_name ?? selectedDiscoveredShell?.host_name ?? selectedNewHost?.name ?? currentHost?.name ?? initialHostName ?? '',
     }
 
     setPreflightBlockedKind(null)
@@ -3368,6 +3398,7 @@ export function NewAgentDialog({
       model: snap.useModel,
       effort: snap.useEffort,
       mode: snap.useMode,
+      agy_transport: snap.useTransport ?? '',
       sandbox: snap.useSandbox,
       prompt: snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim() ? snap.useFirst.trim() : '',
       create_kind: snap.createKind ?? '',
@@ -3380,7 +3411,7 @@ export function NewAgentDialog({
     const reqKey = keyOf(reqSig)
     const intentId = 'li_' + reqKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 56)
     const hasDevinFirstTurn = Boolean(snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim())
-    const creatingMux = !snap.sess && Boolean(snap.selectedDiscoveredShell || (snap.createKind && snap.selectedNewHost))
+    const creatingMux = !snap.useTransport && !snap.sess && Boolean(snap.selectedDiscoveredShell || (snap.createKind && snap.selectedNewHost))
     setIntentLockMsg('')
     setIntentLockResend(false)
     setLaunchRecovery(null)
@@ -3455,7 +3486,7 @@ export function NewAgentDialog({
 
     let targetSess: SessionInfo | undefined = snap.sess
     let launchedInNewTmux = false
-    if (!targetSess && snap.selectedDiscoveredShell) {
+    if (!targetSess && !snap.useTransport && snap.selectedDiscoveredShell) {
       setCreatingSession(true)
       try {
         const attached = await attachDiscoveredShellSession(snap.selectedDiscoveredShell)
@@ -3504,7 +3535,7 @@ export function NewAgentDialog({
         if (!isStale()) setCreatingSession(false)
       }
     }
-    if (!targetSess && snap.createKind && snap.selectedNewHost) {
+    if (!targetSess && !snap.useTransport && snap.createKind && snap.selectedNewHost) {
       setCreatingSession(true)
       try {
         const created = await createMuxSession({
@@ -3588,7 +3619,8 @@ export function NewAgentDialog({
       }
     }
 
-    if (!targetSess) {
+    const acpDirectHost = snap.useTransport === 'acp' && !targetSess && snap.hostId > 0
+    if (!targetSess && !acpDirectHost) {
       setActiveIntentId('')
       setPendingReqKey('')
       setPendingReqSig('')
@@ -3597,11 +3629,28 @@ export function NewAgentDialog({
       submittingRef.current = false
       return
     }
+    if (!targetSess) {
+      targetSess = {
+        id: `host_${snap.hostId}`,
+        host_id: snap.hostId,
+        host_name: snap.hostName || `#${snap.hostId}`,
+        state: 'running',
+        created_at: Math.floor(Date.now() / 1000),
+        viewers: 0,
+        cols: 0,
+        rows: 0,
+        title: snap.useLabel || 'Antigravity',
+        persistence: 'acp',
+        mux_session: 'acp',
+        observed: true,
+      }
+    }
 
     const useInSession =
-      launchedInNewTmux ||
-      (targetSess.persistence === 'tmux' &&
-        (createdSessions.some((x) => x.id === targetSess!.id) || inSessionTargetIds.includes(targetSess.id)))
+      !acpDirectHost &&
+      (launchedInNewTmux ||
+        (targetSess.persistence === 'tmux' &&
+          (createdSessions.some((x) => x.id === targetSess!.id) || inSessionTargetIds.includes(targetSess.id))))
     const targetIsHerdr = targetSess.persistence === 'herdr'
     const body = {
       dir: snap.useDir,
@@ -3615,7 +3664,11 @@ export function NewAgentDialog({
       ...(snap.useModel ? { model: snap.useModel } : {}),
       ...(snap.useEffort ? { effort: snap.useEffort } : {}),
       ...(snap.useMode ? { mode: snap.useMode } : {}),
-      ...(snap.useSandbox ? { sandbox: true } : {}),
+      ...(snap.useTransport === 'acp'
+        ? { agy_transport: 'acp' as const, sandbox: snap.useSandbox }
+        : snap.useSandbox
+          ? { sandbox: true }
+          : {}),
       ...(snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim() ? { prompt: snap.useFirst.trim() } : {}),
       ...(useInSession ? { in_session: true } : {}),
       ...(confirmDuplicate ? { confirm_duplicate: true } : {}),
@@ -3629,9 +3682,16 @@ export function NewAgentDialog({
     } else {
       setLaunchPhase('launch')
     }
+    const launchEndpoint = acpDirectHost
+      ? `/api/hosts/${snap.hostId}/agents`
+      : `/api/sessions/${targetSess.id}/agents`
     try {
       const r = await api<{
+        session_id?: string
         pane?: string
+        workspace?: string
+        acp_sid?: string
+        transport?: 'acp' | 'terminal'
         tmux?: string
         tmux_session_id?: string
         tmux_socket?: string
@@ -3646,7 +3706,7 @@ export function NewAgentDialog({
         exit_code?: number
         instance_id?: string
         unconfirmed?: boolean
-      }>('POST', `/api/sessions/${targetSess.id}/agents`, { ...body, key: reqKey, intent_id: intentId }, { timeoutMs: 90000 })
+      }>('POST', launchEndpoint, { ...body, key: reqKey, intent_id: intentId }, { timeoutMs: 90000 })
       if (isStale()) return
       await finishLaunch(r, targetSess, snap.useDir, snap.useKind, snap.useResume, snap.useFork, {
         startAuthGen,
@@ -3700,7 +3760,7 @@ export function NewAgentDialog({
       const errWorkspace = err instanceof ApiError && typeof err.extra.workspace === 'string' ? err.extra.workspace : ''
       const errPane = err instanceof ApiError && typeof err.extra.pane === 'string' ? err.extra.pane.trim() : ''
       const errStage = err instanceof ApiError && typeof err.extra.stage === 'string' ? err.extra.stage : ''
-      if (isPrePaneUnknownNewAgentError(err instanceof ApiError ? err : undefined)) {
+      if (acpDirectHost || isPrePaneUnknownNewAgentError(err instanceof ApiError ? err : undefined)) {
         setUncertainRec({
           sessionId: targetSess.id,
           dir: snap.useDir,
@@ -3887,7 +3947,7 @@ export function NewAgentDialog({
     terminalPending ||
     terminalHostUnavailable ||
     !hasLaunchTarget ||
-    (!!createKind && !!effectiveNewNameErr) ||
+    (!isAgyAcpLaunch && !!createKind && !!effectiveNewNameErr) ||
     (tab === 'new' && (!activeDir || noneInstalled || customModelInvalid || preflightBlocksSubmit)) ||
     (tab === 'resume' && (!picked || !activeDir || !pickedCanLaunch || (pickedDirMissing && !pickedExactRunning)))
 
@@ -5079,9 +5139,81 @@ export function NewAgentDialog({
       title: `--mode ${m}`,
     })),
   ]
+  const agyTransportControl =
+    tab === 'new' && kind === 'agy' && !parent ? (
+      <div className="field new-agent-agy-transport">
+        <div className="new-agent-agy-transport-head">
+          <span>{t('newAgent.agyTransport')}</span>
+          <button
+            type="button"
+            className="link-btn new-agent-agy-diff-toggle"
+            aria-expanded={agyModeDiffOpen}
+            onClick={() => setAgyModeDiffOpen((v) => !v)}
+          >
+            {t('newAgent.agyTransportDiffToggle')}
+          </button>
+        </div>
+        <div className="seg new-agent-agy-transport-seg" role="radiogroup" aria-label={t('newAgent.agyTransport')}>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={agyTransport === 'terminal'}
+            aria-pressed={agyTransport === 'terminal'}
+            disabled={busy}
+            onClick={() => {
+              cancelPendingStart()
+              setAgyTransport('terminal')
+            }}
+          >
+            {t('newAgent.agyTransport.terminal')}
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={agyTransport === 'acp'}
+            aria-pressed={agyTransport === 'acp'}
+            disabled={busy || !acpAvailability.available}
+            title={
+              !acpAvailability.available
+                ? t(agyAcpReasonI18nKey(acpAvailability.reason) as I18nKey)
+                : undefined
+            }
+            onClick={() => {
+              if (!acpAvailability.available) return
+              cancelPendingStart()
+              setAgyTransport('acp')
+            }}
+          >
+            {t('newAgent.agyTransport.acp')}
+          </button>
+        </div>
+        {!acpAvailability.available ? (
+          <p className="hint new-agent-acp-reason" role="status">
+            {t(agyAcpReasonI18nKey(acpAvailability.reason) as I18nKey)}
+          </p>
+        ) : (
+          <p className="hint new-agent-acp-summary">
+            {t(agyTransport === 'acp' ? 'newAgent.agyTransportSummary.acp' : 'newAgent.agyTransportSummary.terminal')}
+          </p>
+        )}
+        {agyModeDiffOpen && (
+          <div className="new-agent-acp-diff" role="region" aria-label={t('newAgent.agyTransportDiffToggle')}>
+            <div className="new-agent-acp-diff-row">
+              <strong>{t('newAgent.agyTransport.acp')}</strong>
+              <span>{t('newAgent.agyTransportDiff.acp')}</span>
+            </div>
+            <div className="new-agent-acp-diff-row">
+              <strong>{t('newAgent.agyTransport.terminal')}</strong>
+              <span>{t('newAgent.agyTransportDiff.terminal')}</span>
+            </div>
+          </div>
+        )}
+      </div>
+    ) : null
   const agyOptionsField =
     tab === 'new' && kind === 'agy' ? (
       <div className="field new-agent-agy-opts">
+        {agyTransportControl}
         <div className="field">
           <span id="new-agent-agy-mode-label">{t('newAgent.agyMode')}</span>
           <ListboxSelect
@@ -5103,14 +5235,15 @@ export function NewAgentDialog({
         <label className="check">
           <input
             type="checkbox"
-            checked={agySandbox}
+            checked={effectiveAgySandbox}
             disabled={busy}
             onChange={(e) => {
               cancelPendingStart()
-              setAgySandbox(e.target.checked)
+              if (isAgyAcpLaunch) setAgyAcpSandbox(e.target.checked)
+              else setAgySandbox(e.target.checked)
             }}
           />
-          <span>{t('newAgent.agySandbox')}</span>
+          <span>{t(isAgyAcpLaunch ? 'newAgent.agyAcpSandbox' : 'newAgent.agySandbox')}</span>
         </label>
       </div>
     ) : null
@@ -6154,6 +6287,7 @@ export function NewAgentDialog({
                 </div>
 
                 <div className="new-agent-draft-brands">{kindField}</div>
+                {agyTransportControl}
 
                 <div className="new-agent-draft-composer">
                   <textarea
@@ -6251,14 +6385,15 @@ export function NewAgentDialog({
                     <label className="check">
                       <input
                         type="checkbox"
-                        checked={agySandbox}
+                        checked={effectiveAgySandbox}
                         disabled={busy}
                         onChange={(e) => {
                           cancelPendingStart()
-                          setAgySandbox(e.target.checked)
+                          if (isAgyAcpLaunch) setAgyAcpSandbox(e.target.checked)
+                          else setAgySandbox(e.target.checked)
                         }}
                       />
-                      <span>{t('newAgent.agySandbox')}</span>
+                      <span>{t(isAgyAcpLaunch ? 'newAgent.agyAcpSandbox' : 'newAgent.agySandbox')}</span>
                     </label>
                   )}
                   {kind !== 'agy' && cliDraftCaps.permissionModes.length <= 1 && (

@@ -1,0 +1,909 @@
+package web
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/term"
+)
+
+// strKeyedMutex serializes concurrent operations per arbitrary string key.
+type strKeyedMutex struct {
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex
+}
+
+func (k *strKeyedMutex) lock(key string) func() {
+	k.mu.Lock()
+	if k.locks == nil {
+		k.locks = make(map[string]*sync.Mutex)
+	}
+	m, ok := k.locks[key]
+	if !ok {
+		m = &sync.Mutex{}
+		k.locks[key] = m
+	}
+	k.mu.Unlock()
+	m.Lock()
+	return m.Unlock
+}
+
+const (
+	zeroUUIDString         = "00000000-0000-0000-0000-000000000000"
+	convertBusyTokenTTL    = 5 * time.Minute
+	convertStopWaitTimeout = 5 * time.Second
+	convertOpTimeout       = 45 * time.Second
+)
+
+type convertBusyState struct {
+	TurnActive         bool
+	PendingPermissions int
+	ActiveSubagents    int
+	BgCmds             int
+}
+
+func (b convertBusyState) isBusy() bool {
+	return b.TurnActive || b.PendingPermissions > 0 || b.ActiveSubagents > 0 || b.BgCmds > 0
+}
+
+func (b convertBusyState) fingerprint() string {
+	return fmt.Sprintf("t=%t:p=%d:s=%d:c=%d", b.TurnActive, b.PendingPermissions, b.ActiveSubagents, b.BgCmds)
+}
+
+type convertTerminalAgyInfo struct {
+	PID           int64
+	Start         int64
+	SID           string
+	CWD           string
+	Model         string
+	Mode          string
+	Effort        string
+	Sandbox       bool
+	SandboxKnown  bool
+	Busy          convertBusyState
+	HerdrSocket   string
+	HerdrShellPID int
+	HerdrFgPGID   int
+}
+
+// convertAgyTestOps allows deterministic unit testing of bidirectional
+// conversion without spawning real SSH/herdr/tmux processes. Nil in production.
+type convertAgyTestOps struct {
+	inspectTerminal func(ctx context.Context, sess *term.Session, pane string) (*convertTerminalAgyInfo, error)
+	stopTerminal    func(ctx context.Context, sess *term.Session, pane string, info *convertTerminalAgyInfo) error
+	rollbackStart   func(ctx context.Context, sess *term.Session, pane string, sid string, info *convertTerminalAgyInfo) error
+	spawnACP        func(ctx context.Context, ownerID, hostID int64, dir, resumeSID, label, model, effort, mode string, sandbox bool) (*spawnACPResult, error)
+	closeACP        func(ctx context.Context, ownerID, hostID int64, sid, expectedInst string) error
+	verifyUnlocked  func(ctx context.Context, ownerID, hostID int64, sid string) error
+	launchTerminal  func(ctx context.Context, targetSess *term.Session, sid string, snap proto.AgyACPSessionSnap) (newPane string, err error)
+	nowFn           func() time.Time
+}
+
+func (s *Server) convertNow() time.Time {
+	if s != nil && s.convertOps != nil && s.convertOps.nowFn != nil {
+		return s.convertOps.nowFn()
+	}
+	return time.Now()
+}
+
+func (s *Server) convertTokenMAC(ts int64, ownerID, hostID int64, sid, instance, targetMode, turnState string) string {
+	mac := hmac.New(sha256.New, s.v1TargetFallbackKey[:])
+	fmt.Fprintf(mac, "agy-convert-v1|%d|%d|%d|%s|%s|%s|%s",
+		ts, ownerID, hostID, strings.ToLower(sid), instance, targetMode, turnState)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) mintConvertBusyToken(ownerID, hostID int64, sid, instance, targetMode string, busy convertBusyState) string {
+	ts := s.convertNow().Unix()
+	sig := s.convertTokenMAC(ts, ownerID, hostID, sid, instance, targetMode, busy.fingerprint())
+	return fmt.Sprintf("%d.%s", ts, sig)
+}
+
+func (s *Server) verifyConvertBusyToken(tok string, ownerID, hostID int64, sid, instance, targetMode string, busy convertBusyState) bool {
+	tsStr, sigHex, ok := strings.Cut(strings.TrimSpace(tok), ".")
+	if !ok || tsStr == "" || sigHex == "" {
+		return false
+	}
+	ts, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		return false
+	}
+	now := s.convertNow().Unix()
+	if now-ts < -5 || time.Duration(now-ts)*time.Second > convertBusyTokenTTL {
+		return false
+	}
+	want := s.convertTokenMAC(ts, ownerID, hostID, sid, instance, targetMode, busy.fingerprint())
+	return hmac.Equal([]byte(sigHex), []byte(want))
+}
+
+func (s *Server) writeConvertBusyConfirm(w http.ResponseWriter, ownerID, hostID int64, sid, instance, targetMode string, busy convertBusyState) {
+	tok := s.mintConvertBusyToken(ownerID, hostID, sid, instance, targetMode, busy)
+	writeErrorExtra(w, http.StatusConflict, "agent_busy_confirm",
+		"Antigravity agent is currently active or waiting; confirm conversion to interrupt and switch transport",
+		map[string]any{
+			"confirm_busy_token":  tok,
+			"turn_active":         busy.TurnActive,
+			"pending_permissions": busy.PendingPermissions,
+			"active_subagents":    busy.ActiveSubagents,
+			"bg_cmds":             busy.BgCmds,
+		})
+}
+
+// POST /api/sessions/{id}/agents/convert-mode
+// Bidirectional precondition-guarded conversion between Antigravity Terminal
+// mode and Antigravity ACP native mode.
+func (s *Server) apiConvertAgentMode(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	sess, ok := s.runningSession(w, r)
+	if !ok {
+		return
+	}
+	var b struct {
+		Pane             string `json:"pane"`
+		ExpectedSID      string `json:"expected_sid"`
+		ExpectedInstance string `json:"expected_instance"`
+		TargetMode       string `json:"target_mode"`
+		TargetSessionID  string `json:"target_session_id"`
+		TargetMux        string `json:"target_mux"`
+		ConfirmBusyToken string `json:"confirm_busy_token"`
+	}
+	if err := readJSON(r, &b); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		return
+	}
+	b.Pane = strings.TrimSpace(b.Pane)
+	b.ExpectedSID = strings.ToLower(strings.TrimSpace(b.ExpectedSID))
+	b.ExpectedInstance = strings.TrimSpace(b.ExpectedInstance)
+	b.TargetMode = strings.TrimSpace(b.TargetMode)
+	b.TargetSessionID = strings.TrimSpace(b.TargetSessionID)
+	b.TargetMux = strings.TrimSpace(b.TargetMux)
+	b.ConfirmBusyToken = strings.TrimSpace(b.ConfirmBusyToken)
+
+	if b.TargetMode != persistACP && b.TargetMode != "terminal" {
+		writeError(w, http.StatusBadRequest, "bad_request", "target_mode must be acp or terminal")
+		return
+	}
+	if b.TargetMux != "" && b.TargetMux != store.PersistHerdr && b.TargetMux != store.PersistTmux {
+		writeError(w, http.StatusBadRequest, "bad_request", "target_mux must be herdr or tmux")
+		return
+	}
+	if b.ExpectedSID == "" || b.ExpectedSID == zeroUUIDString || !sessionUUID.MatchString(b.ExpectedSID) {
+		writeError(w, http.StatusConflict, "session_not_committed", "Antigravity session ID is not committed yet; send at least one message before converting")
+		return
+	}
+
+	// Serialize per (ownerID, hostID, expectedSID) in-process.
+	lockKey := fmt.Sprintf("%d:%d:%s", u.ID, sess.HostID, b.ExpectedSID)
+	unlock := s.convertAgyLocks.lock(lockKey)
+	defer unlock()
+
+	ctx, cancel := context.WithTimeout(r.Context(), convertOpTimeout)
+	defer cancel()
+
+	if b.TargetMode == persistACP {
+		if sess.CurrentPersistence() == persistACP {
+			writeError(w, http.StatusConflict, "already_in_mode", "session is already running in Antigravity ACP mode")
+			return
+		}
+		if b.Pane == "" || !validSessionPane(sess.CurrentPersistence(), b.Pane) {
+			writeError(w, http.StatusBadRequest, "bad_request", "valid pane id is required")
+			return
+		}
+		s.convertTerminalToACP(ctx, w, r, u, sess, b.Pane, b.ExpectedSID, b.ExpectedInstance, b.ConfirmBusyToken)
+		return
+	}
+
+	// target_mode == "terminal"
+	if sess.CurrentPersistence() != persistACP {
+		writeError(w, http.StatusConflict, "already_in_mode", "session is already running in terminal mode")
+		return
+	}
+	s.convertACPToTerminal(ctx, w, r, u, sess, b.ExpectedSID, b.ExpectedInstance, b.TargetSessionID, b.TargetMux, b.ConfirmBusyToken)
+}
+
+func (s *Server) convertTerminalToACP(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	u *store.User,
+	sess *term.Session,
+	pane, expectedSID, expectedInstance, confirmBusyToken string,
+) {
+	// Verify ACP readiness on host BEFORE touching the running terminal agent!
+	if s.convertOps == nil || s.convertOps.spawnACP == nil {
+		avail, reason := s.agyACPReadinessForHostID(ctx, u.ID, sess.HostID)
+		if !avail {
+			writeErrorExtra(w, http.StatusConflict, reason, "Antigravity ACP is not available on this host", map[string]any{"reason": reason})
+			return
+		}
+	}
+
+	var (
+		info *convertTerminalAgyInfo
+		err  error
+	)
+	if s.convertOps != nil && s.convertOps.inspectTerminal != nil {
+		info, err = s.convertOps.inspectTerminal(ctx, sess, pane)
+	} else {
+		info, err = s.inspectTerminalAgyForConvert(ctx, sess, pane)
+	}
+	if err != nil || info == nil {
+		writeError(w, http.StatusConflict, "agent_not_found", "could not inspect live Antigravity CLI process in this pane")
+		return
+	}
+	if info.SID != "" && !strings.EqualFold(info.SID, expectedSID) {
+		writeError(w, http.StatusConflict, "session_mismatch", "pane is running a different Antigravity session")
+		return
+	}
+	liveInstance := ""
+	if info.PID > 0 {
+		if info.Start > 0 {
+			liveInstance = fmt.Sprintf("%d:%d", info.PID, info.Start)
+		} else {
+			liveInstance = strconv.FormatInt(info.PID, 10)
+		}
+	}
+	if expectedInstance != "" && liveInstance != "" && expectedInstance != liveInstance {
+		writeError(w, http.StatusConflict, "instance_mismatch", "terminal process instance changed; reload and try again")
+		return
+	}
+
+	if info.Busy.isBusy() && !s.verifyConvertBusyToken(confirmBusyToken, u.ID, sess.HostID, expectedSID, liveInstance, persistACP, info.Busy) {
+		s.writeConvertBusyConfirm(w, u.ID, sess.HostID, expectedSID, liveInstance, persistACP, info.Busy)
+		return
+	}
+
+	// Default sandbox=true for safety when process argv did not prove sandbox=false.
+	sandbox := true
+	if info.SandboxKnown {
+		sandbox = info.Sandbox
+	}
+	cwd := strings.TrimSpace(info.CWD)
+	if cwd == "" {
+		cwd = "~"
+	}
+
+	// Suppress false "exited abnormally" alerts during intentional conversion stop.
+	srvKey := sess.Info().InboxServerKey
+	s.markIntentionalRestart(u.ID, sess.HostID, srvKey, pane, info.PID, restartSuppressTTL)
+
+	// Acquire remote persistent convert flock around stop + resume when running on real SSH.
+	var remoteLockRelease func()
+	if s.convertOps == nil && s.corrald != nil && sess.Client() != nil {
+		if tgt, ok := s.corrald.AgyACPWorkerTargetForHost(u.ID, sess.HostID); ok && tgt.StateDir != "" {
+			rel, lerr := acquireRemoteConvertLock(ctx, sess.Client(), tgt.StateDir, expectedSID)
+			if lerr != nil {
+				writeError(w, http.StatusConflict, "conversion_in_progress", "another conversion for this session is already in progress on the host")
+				return
+			}
+			remoteLockRelease = rel
+		}
+	}
+	if remoteLockRelease != nil {
+		defer remoteLockRelease()
+	}
+
+	// Stop TUI agy and wait up to 5s for exit + presence lock release.
+	if s.convertOps != nil && s.convertOps.stopTerminal != nil {
+		err = s.convertOps.stopTerminal(ctx, sess, pane, info)
+	} else {
+		err = s.stopTerminalAgyForConvert(ctx, sess, pane, expectedSID, info)
+	}
+	if err != nil {
+		writeError(w, http.StatusConflict, "stop_failed", "could not stop terminal Antigravity process cleanly: "+err.Error())
+		return
+	}
+
+	// Start detached ACP worker with --resume <expectedSID>.
+	var spawned *spawnACPResult
+	if s.convertOps != nil && s.convertOps.spawnACP != nil {
+		spawned, err = s.convertOps.spawnACP(ctx, u.ID, sess.HostID, cwd, expectedSID, "", info.Model, info.Effort, info.Mode, sandbox)
+	} else {
+		spawned, err = s.spawnAgyACPWorkerRemote(ctx, u.ID, sess.HostID, cwd, expectedSID, "", info.Model, info.Effort, info.Mode, sandbox, false, "", sess.Client())
+	}
+	if err != nil {
+		// Rollback safety: restart `agy --conversation <sid>` in the original terminal pane!
+		if s.convertOps != nil && s.convertOps.rollbackStart != nil {
+			_ = s.convertOps.rollbackStart(ctx, sess, pane, expectedSID, info)
+		} else {
+			_ = s.rollbackTerminalAgyStart(ctx, sess, pane, expectedSID, info, sandbox)
+		}
+		writeSpawnACPError(w, err)
+		return
+	}
+
+	obsID := ""
+	if spawned.ObsSess != nil {
+		obsID = spawned.ObsSess.ID
+	} else {
+		obsID = term.ObservedSessionID(term.ObservedIdentity{HostID: sess.HostID, MuxKind: persistACP, SessionID: expectedSID})
+	}
+	s.audit(r, "agents.convert_mode", sess.HostName, map[string]any{
+		"from_session": sess.ID,
+		"to_session":   obsID,
+		"target_mode":  persistACP,
+		"acp_sid":      expectedSID,
+		"outcome":      "ok",
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"session_id": obsID,
+		"pane":       persistACP,
+		"acp_sid":    expectedSID,
+		"transport":  persistACP,
+	})
+}
+
+func (s *Server) convertACPToTerminal(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	u *store.User,
+	sess *term.Session,
+	expectedSID, expectedInstance, targetSessionID, targetMux, confirmBusyToken string,
+) {
+	acpSID := ""
+	if sess.IdentityTuple != nil {
+		acpSID = strings.ToLower(strings.TrimSpace(sess.IdentityTuple.SessionID))
+	}
+	if acpSID == "" || acpSID != expectedSID {
+		writeError(w, http.StatusConflict, "session_mismatch", "ACP session ID does not match expected_sid")
+		return
+	}
+
+	var snap proto.AgyACPSessionSnap
+	if s.corrald != nil {
+		if got, err := s.corrald.AgyACPGet(ctx, u.ID, sess.HostID, acpSID); err == nil && got != nil {
+			snap = *got
+		}
+	}
+	if snap.SID == "" && s.observer != nil {
+		if cached, ok := s.observer.GetACPSnap(u.ID, sess.HostID, acpSID); ok {
+			snap = cached
+		}
+	}
+	if snap.SID == "" {
+		writeError(w, http.StatusNotFound, "not_found", "ACP session is no longer active")
+		return
+	}
+	if expectedInstance != "" && snap.WorkerInstanceID != "" && expectedInstance != snap.WorkerInstanceID {
+		writeError(w, http.StatusConflict, "instance_mismatch", "ACP worker instance changed; reload and try again")
+		return
+	}
+
+	// Compute busy state for ACP session.
+	busy := convertBusyState{
+		TurnActive:         snap.Phase == proto.AgyACPPhaseStreaming || snap.Phase == proto.AgyACPPhaseDraining,
+		PendingPermissions: len(snap.PendingPermissions),
+	}
+	if st := s.convos.peek(convoStateKey(sess, persistACP)); st != nil {
+		st.mu.Lock()
+		if st.parser != nil {
+			for _, run := range st.parser.Running() {
+				if run.Kind == "agent" {
+					busy.ActiveSubagents++
+				} else {
+					busy.BgCmds++
+				}
+			}
+		}
+		st.mu.Unlock()
+	}
+	if busy.isBusy() && !s.verifyConvertBusyToken(confirmBusyToken, u.ID, sess.HostID, expectedSID, snap.WorkerInstanceID, "terminal", busy) {
+		s.writeConvertBusyConfirm(w, u.ID, sess.HostID, expectedSID, snap.WorkerInstanceID, "terminal", busy)
+		return
+	}
+
+	// Resolve target herdr/tmux session on the SAME host BEFORE stopping ACP!
+	targetSess, err := s.resolveConvertTargetMuxSession(ctx, u.ID, sess.HostID, targetSessionID, targetMux)
+	if err != nil {
+		writeError(w, http.StatusConflict, "mux_unavailable", err.Error())
+		return
+	}
+
+	// Acquire remote convert lock when running on real SSH.
+	var remoteLockRelease func()
+	if s.convertOps == nil && s.corrald != nil && targetSess.Client() != nil {
+		if tgt, ok := s.corrald.AgyACPWorkerTargetForHost(u.ID, sess.HostID); ok && tgt.StateDir != "" {
+			rel, lerr := acquireRemoteConvertLock(ctx, targetSess.Client(), tgt.StateDir, expectedSID)
+			if lerr != nil {
+				writeError(w, http.StatusConflict, "conversion_in_progress", "another conversion for this session is already in progress on the host")
+				return
+			}
+			remoteLockRelease = rel
+		}
+	}
+	if remoteLockRelease != nil {
+		defer remoteLockRelease()
+	}
+
+	// Stop ACP worker cleanly & wait for lock release.
+	if s.convertOps != nil && s.convertOps.closeACP != nil {
+		err = s.convertOps.closeACP(ctx, u.ID, sess.HostID, expectedSID, snap.WorkerInstanceID)
+	} else if s.corrald != nil {
+		_, err = s.corrald.AgyACPClose(ctx, u.ID, sess.HostID, proto.AgyACPCloseParams{
+			SID:              expectedSID,
+			ExpectedInstance: snap.WorkerInstanceID,
+			ForceCancel:      true,
+		})
+	} else {
+		err = errors.New("corrald unavailable")
+	}
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "acp_close_failed", "could not close ACP worker cleanly: "+err.Error())
+		return
+	}
+	if s.observer != nil {
+		s.observer.RemoveACPSession(u.ID, sess.HostID, expectedSID)
+	}
+
+	// Verify session & presence locks are unlocked before starting TUI agy.
+	if s.convertOps != nil && s.convertOps.verifyUnlocked != nil {
+		if uerr := s.convertOps.verifyUnlocked(ctx, u.ID, sess.HostID, expectedSID); uerr != nil {
+			writeError(w, http.StatusConflict, "presence_locked", uerr.Error())
+			return
+		}
+	} else if targetSess.Client() != nil {
+		_ = waitRemotePresenceUnlocked(ctx, targetSess.Client(), expectedSID, 3*time.Second)
+	}
+
+	// Launch `agy --conversation <sid>` in target herdr/tmux session!
+	var newPane string
+	if s.convertOps != nil && s.convertOps.launchTerminal != nil {
+		newPane, err = s.convertOps.launchTerminal(ctx, targetSess, expectedSID, snap)
+	} else {
+		newPane, err = s.launchConvertedTerminalAgy(ctx, targetSess, expectedSID, snap)
+	}
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "start_failed", "could not launch Antigravity CLI in terminal: "+err.Error())
+		return
+	}
+
+	s.audit(r, "agents.convert_mode", sess.HostName, map[string]any{
+		"from_session": sess.ID,
+		"to_session":   targetSess.ID,
+		"pane":         newPane,
+		"target_mode":  "terminal",
+		"acp_sid":      expectedSID,
+		"outcome":      "ok",
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"session_id": targetSess.ID,
+		"pane":       newPane,
+		"acp_sid":    expectedSID,
+		"transport":  "terminal",
+	})
+}
+
+func (s *Server) resolveConvertTargetMuxSession(ctx context.Context, ownerID, hostID int64, targetSessionID, targetMux string) (*term.Session, error) {
+	isValidMux := func(sess *term.Session) bool {
+		if sess == nil || sess.HostID != hostID || sess.State() != term.StateRunning {
+			return false
+		}
+		p := sess.CurrentPersistence()
+		if p != store.PersistHerdr && p != store.PersistTmux {
+			return false
+		}
+		if targetMux != "" && p != targetMux {
+			return false
+		}
+		return true
+	}
+
+	if targetSessionID != "" {
+		sess, err := s.resolveWorkSession(ownerID, targetSessionID)
+		if err != nil || !isValidMux(sess) {
+			return nil, errors.New("target terminal mux session is not available on this host")
+		}
+		return sess, nil
+	}
+
+	// Prefer attached running herdr/tmux sessions on the same host.
+	var best *term.Session
+	if s.terms != nil {
+		for _, rs := range s.terms.Running(ownerID, hostID) {
+			if !isValidMux(rs) {
+				continue
+			}
+			if best == nil || (rs.CurrentPersistence() == store.PersistHerdr && best.CurrentPersistence() != store.PersistHerdr) {
+				best = rs
+			}
+		}
+	}
+	if best != nil {
+		return best, nil
+	}
+
+	// Next check observed herdr/tmux sessions on the same host.
+	if s.observer != nil {
+		for _, info := range s.observer.ListObservedInfos(ownerID) {
+			if info.HostID != hostID || (info.Persistence != store.PersistHerdr && info.Persistence != store.PersistTmux) {
+				continue
+			}
+			if targetMux != "" && info.Persistence != targetMux {
+				continue
+			}
+			if obs, err := s.observer.GetSession(ownerID, info.ID); err == nil && isValidMux(obs) {
+				if best == nil || (obs.CurrentPersistence() == store.PersistHerdr && best.CurrentPersistence() != store.PersistHerdr) {
+					best = obs
+				}
+			}
+		}
+	}
+	if best != nil {
+		return best, nil
+	}
+
+	return nil, errors.New("no running herdr or tmux session found on this host; open a terminal session first")
+}
+
+func (s *Server) inspectTerminalAgyForConvert(ctx context.Context, sess *term.Session, pane string) (*convertTerminalAgyInfo, error) {
+	info := &convertTerminalAgyInfo{}
+	if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
+		st.mu.Lock()
+		if st.bind != nil {
+			info.PID = st.bind.PID
+			info.Start = st.bind.Start
+			info.SID = strings.ToLower(strings.TrimSpace(st.bind.Session))
+			info.CWD = st.bind.cwd
+		}
+		if st.status == "busy" || strings.HasPrefix(st.status, "waiting:") {
+			info.Busy.TurnActive = true
+		}
+		if st.parser != nil {
+			m := st.meta()
+			if m.Model != "" {
+				info.Model = m.Model
+			}
+			if m.Mode != "" {
+				info.Mode = uiModeToACP(m.Mode)
+			}
+			if m.Effort != "" {
+				info.Effort = m.Effort
+			}
+			for _, run := range st.parser.Running() {
+				if run.Kind == "agent" {
+					info.Busy.ActiveSubagents++
+				} else {
+					info.Busy.BgCmds++
+				}
+			}
+		}
+		st.mu.Unlock()
+	}
+
+	// Count any pending structured permissions for this pane.
+	pctx := s.permSessionCtx(sess, pane)
+	if reqs, _ := s.permHooks.matchAllForConversation(pctx, "", ""); len(reqs) > 0 {
+		info.Busy.PendingPermissions = len(reqs)
+	}
+
+	if sess.CurrentPersistence() == store.PersistHerdr {
+		sock := s.herdrSocks.get(sess.ID)
+		if sock == "" {
+			sock, _ = sess.CurrentHerdrIdentity()
+		}
+		info.HerdrSocket = sock
+		if sock != "" && sess.Client() != nil {
+			if c, err := herdr.DialWait(ctx, sess.Client(), sock, 2*time.Second); err == nil {
+				if pi, perr := c.PaneProcessInfo(ctx, pane); perr == nil && pi != nil {
+					info.HerdrShellPID = pi.ShellPID
+					info.HerdrFgPGID = pi.ForegroundProcessGroupID
+					for _, fp := range pi.ForegroundProcesses {
+						if info.PID == 0 && fp.PID > 0 {
+							info.PID = int64(fp.PID)
+						}
+						if info.CWD == "" && fp.Cwd != "" {
+							info.CWD = fp.Cwd
+						}
+						if len(fp.Argv) > 0 {
+							parseAgyArgvForConvert(fp.Argv, info)
+						}
+					}
+				}
+				_ = c.Close()
+			}
+		}
+	} else if sess.CurrentPersistence() == store.PersistTmux && sess.Client() != nil && info.PID > 0 {
+		// Inspect /proc/<pid>/cmdline and /proc/<pid>/cwd on Linux.
+		cmd := fmt.Sprintf("sh -c 'readlink /proc/%d/cwd 2>/dev/null; printf \"\\001\"; tr \"\\0\" \"\\n\" </proc/%d/cmdline 2>/dev/null'", info.PID, info.PID)
+		if res, err := sshx.Exec(ctx, sess.Client(), cmd, 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second}); err == nil {
+			cwdPart, argvPart, _ := strings.Cut(string(res.Out), "\x01")
+			if c := strings.TrimSpace(cwdPart); c != "" && info.CWD == "" {
+				info.CWD = c
+			}
+			var argv []string
+			for _, line := range strings.Split(argvPart, "\n") {
+				if line != "" {
+					argv = append(argv, line)
+				}
+			}
+			if len(argv) > 0 {
+				parseAgyArgvForConvert(argv, info)
+			}
+		}
+	}
+
+	return info, nil
+}
+
+func parseAgyArgvForConvert(argv []string, info *convertTerminalAgyInfo) {
+	if len(argv) == 0 || info == nil {
+		return
+	}
+	info.SandboxKnown = true
+	info.Sandbox = false
+	for i := 1; i < len(argv); i++ {
+		arg := argv[i]
+		switch {
+		case arg == "--sandbox":
+			info.Sandbox = true
+		case arg == "--no-sandbox":
+			info.Sandbox = false
+		case arg == "--model" && i+1 < len(argv):
+			if info.Model == "" {
+				info.Model = argv[i+1]
+			}
+			i++
+		case arg == "--mode" && i+1 < len(argv):
+			if info.Mode == "" {
+				info.Mode = uiModeToACP(argv[i+1])
+			}
+			i++
+		case arg == "--effort" && i+1 < len(argv):
+			if info.Effort == "" {
+				info.Effort = strings.ToLower(argv[i+1])
+			}
+			i++
+		}
+	}
+}
+
+func (s *Server) stopTerminalAgyForConvert(ctx context.Context, sess *term.Session, pane, sid string, info *convertTerminalAgyInfo) error {
+	if sess.Client() == nil {
+		return errors.New("ssh client unavailable")
+	}
+	if sess.CurrentPersistence() == store.PersistHerdr && info.HerdrSocket != "" {
+		if c, err := herdr.DialWait(ctx, sess.Client(), info.HerdrSocket, 2*time.Second); err == nil {
+			_ = c.SendKeys(ctx, pane, []string{"ctrl+c"})
+			time.Sleep(150 * time.Millisecond)
+			_ = c.SendKeys(ctx, pane, []string{"ctrl+c"})
+			_ = c.Close()
+		}
+		if info.HerdrShellPID > 1 && info.HerdrFgPGID > 1 && info.HerdrFgPGID != info.HerdrShellPID {
+			_, _ = sshx.Exec(ctx, sess.Client(), killPaneFgGroupCommand(info.HerdrShellPID, info.HerdrFgPGID), 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		}
+	} else if sess.CurrentPersistence() == store.PersistTmux {
+		sock := tmuxSocketOf(sess)
+		killCmd := "sh -c " + sshx.QuoteShell(tmuxCmdHelperSh+"\ntcmd send-keys -t "+sshx.QuoteShell(pane)+" C-c 2>/dev/null; sleep 0.15; tcmd send-keys -t "+sshx.QuoteShell(pane)+" C-c 2>/dev/null") + " corral " + sshx.QuoteShell(sock)
+		_, _ = sshx.Exec(ctx, sess.Client(), killCmd, 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		if info.PID > 1 {
+			_, _ = sshx.Exec(ctx, sess.Client(), fmt.Sprintf("sh -c 'kill -TERM %d 2>/dev/null || true'", info.PID), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		}
+	}
+	return waitRemotePresenceUnlocked(ctx, sess.Client(), sid, convertStopWaitTimeout)
+}
+
+func waitRemotePresenceUnlocked(ctx context.Context, client *ssh.Client, sid string, timeout time.Duration) error {
+	if client == nil || !sessionUUID.MatchString(sid) {
+		return nil
+	}
+	script := `sid=$1
+lock="$HOME/.gemini/antigravity-cli/presence/${sid}.lock"
+[ -e "$lock" ] || exit 0
+if command -v flock >/dev/null 2>&1; then
+  flock -n -x "$lock" true 2>/dev/null && exit 0 || exit 1
+fi
+exit 0
+`
+	cmd := "sh -c " + sshx.QuoteShell(script) + " corral-probe " + sshx.QuoteShell(sid)
+	deadline := time.Now().Add(timeout)
+	for {
+		res, err := sshx.Exec(ctx, client, cmd, 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 1 * time.Second})
+		if err == nil && res.Ended {
+			return nil
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return errors.New("presence lock still held after timeout")
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
+func acquireRemoteConvertLock(ctx context.Context, client *ssh.Client, stateDir, sid string) (func(), error) {
+	if client == nil || stateDir == "" || !sessionUUID.MatchString(sid) {
+		return func() {}, nil
+	}
+	lockPath := stateDir + "/acp/locks/" + sid + ".convert.lock"
+	script := `mkdir -p "$(dirname "$1")" && chmod 700 "$(dirname "$1")" 2>/dev/null || true
+if command -v flock >/dev/null 2>&1; then
+  exec 9>>"$1"
+  flock -n 9 || exit 11
+  echo locked
+  read _unused || true
+else
+  echo locked
+  read _unused || true
+fi
+`
+	sess, err := client.NewSession()
+	if err != nil {
+		return nil, err
+	}
+	stdin, err := sess.StdinPipe()
+	if err != nil {
+		_ = sess.Close()
+		return nil, err
+	}
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		_ = sess.Close()
+		return nil, err
+	}
+	cmd := "sh -c " + sshx.QuoteShell(script) + " corral-conv-lock " + sshx.QuoteShell(lockPath)
+	if err := sess.Start(cmd); err != nil {
+		_ = stdin.Close()
+		_ = sess.Close()
+		return nil, err
+	}
+	readyCh := make(chan bool, 1)
+	go func() {
+		var buf [32]byte
+		n, _ := stdout.Read(buf[:])
+		readyCh <- strings.Contains(string(buf[:n]), "locked")
+	}()
+	select {
+	case ok := <-readyCh:
+		if !ok {
+			_ = stdin.Close()
+			_ = sess.Close()
+			return nil, errors.New("convert lock busy")
+		}
+		return func() {
+			_ = stdin.Close()
+			_ = sess.Close()
+		}, nil
+	case <-time.After(3 * time.Second):
+		_ = stdin.Close()
+		_ = sess.Close()
+		return nil, errors.New("convert lock timed out")
+	case <-ctx.Done():
+		_ = stdin.Close()
+		_ = sess.Close()
+		return nil, ctx.Err()
+	}
+}
+
+func (s *Server) rollbackTerminalAgyStart(ctx context.Context, sess *term.Session, pane, sid string, info *convertTerminalAgyInfo, sandbox bool) error {
+	how := agentStart{
+		resume:            sid,
+		allowResumeConfig: true,
+		model:             info.Model,
+		mode:              info.Mode,
+		effort:            info.Effort,
+		sandbox:           sandbox,
+	}
+	if sess.CurrentPersistence() == store.PersistHerdr && info.HerdrSocket != "" {
+		failed, _, _ := s.startAgent(ctx, sess, info.HerdrSocket, pane, "agy", "agy", how)
+		if failed {
+			return errors.New("rollback herdr start failed")
+		}
+		return nil
+	}
+	if sess.CurrentPersistence() == store.PersistTmux && sess.Client() != nil {
+		args := append([]string{"agy"}, agentArgs("agy", how)...)
+		quoted := make([]string, len(args))
+		for i, a := range args {
+			quoted[i] = sshx.QuoteShell(a)
+		}
+		line := strings.Join(quoted, " ")
+		sock := tmuxSocketOf(sess)
+		cmd := "sh -c " + sshx.QuoteShell(tmuxCmdHelperSh+"\ntcmd send-keys -t "+sshx.QuoteShell(pane)+" -l "+sshx.QuoteShell(line)+" && tcmd send-keys -t "+sshx.QuoteShell(pane)+" Enter") + " corral " + sshx.QuoteShell(sock)
+		_, err := sshx.Exec(ctx, sess.Client(), cmd, 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		return err
+	}
+	return nil
+}
+
+func (s *Server) launchConvertedTerminalAgy(ctx context.Context, targetSess *term.Session, sid string, snap proto.AgyACPSessionSnap) (string, error) {
+	effort := strings.ToLower(strings.TrimSpace(snap.ThoughtLevel))
+	if effort == "extra" {
+		effort = "xhigh"
+	}
+	if !agentEffortOK("agy", effort) {
+		effort = ""
+	}
+	mode := uiModeToACP(snap.CurrentModeID)
+	if !agentModeOK("agy", mode) {
+		mode = ""
+	}
+	model := strings.TrimSpace(snap.CurrentModelID)
+	if !agentModelOK("agy", model) {
+		model = ""
+	}
+	how := agentStart{
+		resume:            sid,
+		allowResumeConfig: true,
+		model:             model,
+		mode:              mode,
+		effort:            effort,
+		sandbox:           snap.Sandbox == proto.AgyACPSandboxEnabled,
+	}
+	dir := strings.TrimSpace(snap.CWD)
+	if dir == "" {
+		dir = "~"
+	}
+
+	if targetSess.CurrentPersistence() == store.PersistHerdr {
+		sock := s.herdrSocks.get(targetSess.ID)
+		if sock == "" {
+			sock, _ = targetSess.CurrentHerdrIdentity()
+		}
+		if sock == "" || targetSess.Client() == nil {
+			return "", errors.New("herdr socket unavailable")
+		}
+		c, err := herdr.DialWait(ctx, targetSess.Client(), sock, 3*time.Second)
+		if err != nil {
+			return "", err
+		}
+		label := snap.Label
+		if label == "" {
+			label = agentLabel("", dir)
+		}
+		_, paneID, err := c.CreateWorkspace(ctx, dir, label)
+		_ = c.Close()
+		if err != nil || paneID == "" {
+			if err == nil {
+				err = errors.New("herdr workspace creation returned empty pane")
+			}
+			return "", err
+		}
+		failed, _, why := s.startAgent(ctx, targetSess, sock, paneID, "agy", "agy", how)
+		if failed {
+			return "", errors.New(why)
+		}
+		return paneID, nil
+	}
+
+	if targetSess.CurrentPersistence() == store.PersistTmux && targetSess.Client() != nil {
+		args := append([]string{"agy"}, agentArgs("agy", how)...)
+		quoted := make([]string, len(args))
+		for i, a := range args {
+			quoted[i] = sshx.QuoteShell(a)
+		}
+		agentCmd := agentExtraPathSh + "\nexec " + strings.Join(quoted, " ")
+		sock := tmuxSocketOf(targetSess)
+		target := targetSess.CurrentTmuxSessionID()
+		if target == "" {
+			target = targetSess.CurrentTmuxSession()
+		}
+		script := tmuxCmdHelperSh + "\ntcmd new-window -P -F '#{pane_id}' -t " + sshx.QuoteShell(target) + " -c " + sshx.QuoteShell(dir) + " " + sshx.QuoteShell("sh -c "+sshx.QuoteShell(agentCmd))
+		res, err := sshx.Exec(ctx, targetSess.Client(), "sh -c "+sshx.QuoteShell(script)+" corral "+sshx.QuoteShell(sock), 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		if err != nil {
+			return "", err
+		}
+		newPane := strings.TrimSpace(string(res.Out))
+		if !tmuxPane.MatchString(newPane) {
+			return "", fmt.Errorf("unexpected tmux pane id %q", newPane)
+		}
+		return newPane, nil
+	}
+	return "", errors.New("unsupported target terminal session")
+}

@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -212,6 +213,10 @@ type hostObserverManager struct {
 	sessOwner map[string]int64         // obs_* ID -> ownerID
 	userSync  map[int64]time.Time
 
+	acpByHost  map[hostObserverKey]map[string]*acpObservedEntry
+	acpClients map[hostObserverKey]*ssh.Client
+	acpGen     atomic.Uint64
+
 	// Test hooks (nil in production).
 	nowFn             func() time.Time
 	dialFn            func(ctx context.Context, ownerID, hostID int64, h *store.Host) (*ssh.Client, error)
@@ -225,16 +230,18 @@ type hostObserverManager struct {
 func newHostObserverManager(s *Server) *hostObserverManager {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &hostObserverManager{
-		s:         s,
-		ctx:       ctx,
-		cancel:    cancel,
-		dialSem:   make(chan struct{}, maxObserverDials),
-		hosts:     map[hostObserverKey]*hostObserver{},
-		hostEpoch: map[hostObserverKey]uint64{},
-		userEpoch: map[int64]uint64{},
-		bySessID:  map[string]*term.Session{},
-		sessOwner: map[string]int64{},
-		userSync:  map[int64]time.Time{},
+		s:          s,
+		ctx:        ctx,
+		cancel:     cancel,
+		dialSem:    make(chan struct{}, maxObserverDials),
+		hosts:      map[hostObserverKey]*hostObserver{},
+		hostEpoch:  map[hostObserverKey]uint64{},
+		userEpoch:  map[int64]uint64{},
+		bySessID:   map[string]*term.Session{},
+		sessOwner:  map[string]int64{},
+		userSync:   map[int64]time.Time{},
+		acpByHost:  map[hostObserverKey]map[string]*acpObservedEntry{},
+		acpClients: map[hostObserverKey]*ssh.Client{},
 	}
 }
 
@@ -265,7 +272,23 @@ func (m *hostObserverManager) Close() {
 	for _, ob := range m.hosts {
 		obsList = append(obsList, ob)
 	}
+	var acpSessions []*term.Session
+	for _, hostMap := range m.acpByHost {
+		for _, ent := range hostMap {
+			if ent.sess != nil {
+				acpSessions = append(acpSessions, ent.sess)
+			}
+		}
+	}
+	var acpClients []*ssh.Client
+	for _, c := range m.acpClients {
+		if c != nil {
+			acpClients = append(acpClients, c)
+		}
+	}
 	m.hosts = map[hostObserverKey]*hostObserver{}
+	m.acpByHost = map[hostObserverKey]map[string]*acpObservedEntry{}
+	m.acpClients = map[hostObserverKey]*ssh.Client{}
 	m.bySessID = map[string]*term.Session{}
 	m.sessOwner = map[string]int64{}
 	m.mu.Unlock()
@@ -277,6 +300,12 @@ func (m *hostObserverManager) Close() {
 	for _, ob := range obsList {
 		ob.closeOwnedClient()
 		ob.clearAllObservedLocked()
+	}
+	for _, s := range acpSessions {
+		s.Close("observer stopped")
+	}
+	for _, c := range acpClients {
+		_ = c.Close()
 	}
 }
 
@@ -544,11 +573,18 @@ func (m *hostObserverManager) InvalidateHost(ownerID, hostID int64) {
 	ob := m.hosts[k]
 	delete(m.hosts, k)
 	delete(m.userSync, ownerID)
+	acpSess, acpClient := m.clearACPHostLocked(ownerID, hostID)
 	m.mu.Unlock()
 	if ob != nil {
 		ob.cancel()
 		ob.closeOwnedClient()
 		ob.removeAllAndBroadcast()
+	}
+	for _, sess := range acpSess {
+		sess.Close("host invalidated")
+	}
+	if acpClient != nil {
+		_ = acpClient.Close()
 	}
 }
 
@@ -568,11 +604,18 @@ func (m *hostObserverManager) ForgetUser(ownerID int64) {
 			list = append(list, ob)
 		}
 	}
+	acpSess, acpClients := m.clearACPUserLocked(ownerID)
 	m.mu.Unlock()
 	for _, ob := range list {
 		ob.cancel()
 		ob.closeOwnedClient()
 		ob.removeAllAndBroadcast()
+	}
+	for _, sess := range acpSess {
+		sess.Close("user forgotten")
+	}
+	for _, c := range acpClients {
+		_ = c.Close()
 	}
 }
 
@@ -799,6 +842,11 @@ func (m *hostObserverManager) ObserveHostOnce(ctx context.Context, ownerID, host
 	ob := m.hosts[hostObserverKey{ownerID: ownerID, hostID: hostID}]
 	m.mu.Unlock()
 	if ob == nil {
+		if m.s != nil && m.s.store != nil {
+			if h, err := m.s.store.Host(ctx, ownerID, hostID); err == nil && h != nil {
+				m.ReconcileACPHost(ctx, ownerID, hostID, h.Name, nil)
+			}
+		}
 		return nil
 	}
 	ob.mu.Lock()
@@ -1785,6 +1833,12 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 		}
 	}
 
+	// 7. Reconcile Antigravity ACP workers on this host via corrald (race-free
+	// against direct UpsertACPSession calls because ACP entries live outside o.sessions).
+	if o.mgr.isCurrentObserver(o) {
+		o.mgr.ReconcileACPHost(ctx, o.key.ownerID, o.key.hostID, h.Name, client)
+	}
+
 	if o.mgr.isCurrentObserver(o) {
 		o.reconcileAndBroadcast()
 	}
@@ -2735,6 +2789,10 @@ func (s *Server) apiAttachSession(w http.ResponseWriter, r *http.Request) {
 	obs, err := s.observer.GetSession(u.ID, id)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such observed session")
+		return
+	}
+	if obs.CurrentPersistence() == persistACP {
+		writeACPNoTerminal(w)
 		return
 	}
 	// If a matching real session is already attached, return it idempotently.

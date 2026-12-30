@@ -296,7 +296,8 @@ export function collectRunningAgentSessions<S extends MuxSessionLike>(
   const out = new Map<string, { s: S; pane: string }>()
   for (const s of sessions) {
     if (hostId && hostId > 0 && s.host_id !== hostId) continue
-    if (!isReadyMuxMeta(s)) continue
+    const isLiveAcp = s.persistence === 'acp' && s.meta?.t === 'herdr' && !s.meta.lost
+    if (!isReadyMuxMeta(s) && !isLiveAcp) continue
     for (const w of s.meta?.workspaces ?? []) {
       for (const a of w.agents ?? []) {
         if (a.session && !isUnknownSessionId(a.session) && !out.has(a.session)) {
@@ -1797,12 +1798,52 @@ export interface LaunchPreflightLike {
   backend_error?: string
   preflight_failed?: boolean
   checked_at?: number
+  agy_acp_available?: boolean
+  agy_acp_reason?: string
 }
 
 export interface AgentLaunchInfoResponse {
   models?: Record<string, LaunchModelInfo>
   preflight?: LaunchPreflightLike
   inferred_from_config?: boolean
+  agy_acp_available?: boolean
+  agy_acp_reason?: string
+}
+
+export type AgyTransportMode = 'terminal' | 'acp'
+
+export function resolveAgyAcpAvailability(opts: {
+  launchInfo?: AgentLaunchInfoResponse | null
+  host?: { agy_acp_available?: boolean; agy_acp_reason?: string } | null
+}): { available: boolean; reason: string } {
+  const li = opts.launchInfo
+  if (typeof li?.agy_acp_available === 'boolean') {
+    return { available: li.agy_acp_available, reason: li.agy_acp_reason ?? '' }
+  }
+  if (typeof li?.preflight?.agy_acp_available === 'boolean') {
+    return { available: li.preflight.agy_acp_available, reason: li.preflight.agy_acp_reason ?? '' }
+  }
+  if (typeof opts.host?.agy_acp_available === 'boolean') {
+    return { available: opts.host.agy_acp_available, reason: opts.host.agy_acp_reason ?? '' }
+  }
+  return { available: true, reason: '' }
+}
+
+export function agyAcpReasonI18nKey(reason: string | undefined): string {
+  switch ((reason ?? '').trim()) {
+    case 'corrald_not_running':
+      return 'newAgent.agyAcpReason.corraldNotRunning'
+    case 'corrald_outdated':
+      return 'newAgent.agyAcpReason.corraldOutdated'
+    case 'corrald_needs_consent':
+      return 'newAgent.agyAcpReason.corraldNeedsConsent'
+    case 'agy_not_installed':
+      return 'newAgent.agyAcpReason.agyNotInstalled'
+    case 'agy_acp_unsupported':
+      return 'newAgent.agyAcpReason.agyAcpUnsupported'
+    default:
+      return 'newAgent.agyAcpReason.unavailable'
+  }
 }
 
 // Normalizes a raw /agent-launch-info response in one place: any empty, null,
@@ -2520,7 +2561,7 @@ export interface DiscoveredShellLike {
 export interface DiscoveredShellExistingSessionLike {
   id: string
   host_id: number
-  persistence?: 'none' | 'tmux' | 'herdr'
+  persistence?: 'none' | 'tmux' | 'herdr' | 'acp'
   mux_session?: string
   tmux_session_id?: string
   tmux_socket?: string

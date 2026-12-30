@@ -144,8 +144,10 @@ type Server struct {
 	translateFlight          translateFlightState
 	translateClient          *http.Client // test hook; nil uses translateDefaultClient
 	translateClientOnce      sync.Once
-	restartSup               restartSuppressor // short-lived intentional in-place restart exit suppression (agents_restart.go)
-	restartOps               *restartTestOps   // optional test-only override hooks for apiRestartAgent
+	restartSup               restartSuppressor  // short-lived intentional in-place restart exit suppression (agents_restart.go)
+	restartOps               *restartTestOps    // optional test-only override hooks for apiRestartAgent
+	convertAgyLocks          strKeyedMutex      // per-(owner, host, sid) serialization for ACP<->Terminal conversion
+	convertOps               *convertAgyTestOps // optional test-only override hooks for apiConvertAgentMode
 	translateDefaultClient   *http.Client
 	adminAuxClient           *http.Client // test hook; nil uses adminAuxDefaultClient
 	adminAuxClientOnce       sync.Once
@@ -569,6 +571,7 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /api/sessions/{id}/conversation/reply", SignedIn, s.apiConversationReply)
 	s.handle("POST /api/sessions/{id}/conversation/permission", SignedIn, s.apiConversationPermission)
 	s.handle("POST /api/sessions/{id}/conversation/permission/release", SignedIn, s.apiConversationPermissionRelease)
+	s.handle("POST /api/sessions/{id}/conversation/acp-retry-auth", SignedIn, s.apiConversationACPRetryAuth)
 	s.handle("POST /api/sessions/{id}/conversation/send", SignedIn, s.apiConversationSend)
 	s.handle("POST /api/sessions/{id}/conversation/rewind", SignedIn, s.apiConversationRewind)
 	s.handle("POST /api/sessions/{id}/conversation/command", SignedIn, s.apiConversationCommand)
@@ -577,10 +580,12 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/sessions/{id}/conversation/turns", SignedIn, s.apiConversationTurns)
 	s.handle("GET /api/sessions/{id}/conversation/quota", SignedIn, s.apiConversationQuota)
 	s.handle("GET /api/sessions/{id}/conversation/image", SignedIn, s.apiConversationImage)
+	s.handle("POST /api/hosts/{id}/agents", SignedIn, s.apiHostNewAgent)
 	s.handle("POST /api/sessions/{id}/agents", SignedIn, s.apiNewAgent)
 	s.handle("POST /api/sessions/{id}/agents/check", SignedIn, s.apiCheckNewAgent)
 	s.handle("POST /api/sessions/{id}/agents/preflight", SignedIn, s.apiPreflightNewAgent)
 	s.handle("POST /api/sessions/{id}/agents/restart", SignedIn, s.apiRestartAgent)
+	s.handle("POST /api/sessions/{id}/agents/convert-mode", SignedIn, s.apiConvertAgentMode)
 	s.handle("POST /api/launch-intents", SignedIn, s.apiCreateLaunchIntent)
 	s.handle("GET /api/launch-intents/{id}", SignedIn, s.apiGetLaunchIntent)
 	s.handle("GET /api/sessions/{id}/agent-launch-info", SignedIn, s.apiAgentLaunchInfo)

@@ -154,7 +154,7 @@ export interface InboxProjection {
 
 export interface InboxServerKeySessionLike {
   id: string
-  persistence?: 'none' | 'tmux' | 'herdr'
+  persistence?: 'none' | 'tmux' | 'herdr' | 'acp'
   mux_session?: string
   tmux_session_id?: string
   tmux_socket?: string
@@ -189,6 +189,9 @@ export function canonicalInboxServerKey(session: InboxServerKeySessionLike | nul
       ''
     ).trim()
     return `${persistence}:${sock}:${sessIdent}`
+  }
+  if (persistence === 'acp') {
+    return `acp:${session.id}`
   }
   return session.id || ''
 }

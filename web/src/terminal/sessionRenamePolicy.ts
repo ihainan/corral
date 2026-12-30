@@ -255,7 +255,7 @@ export function migratePinnedKeys(
 export type TmuxKeySessionLike = {
   id?: string
   host_id: number
-  persistence?: 'none' | 'tmux' | 'herdr'
+  persistence?: 'none' | 'tmux' | 'herdr' | 'acp'
   mux_session?: string
   tmux_socket?: string
   meta?: { t?: string; socket_path?: string; server_pid?: string; session_id?: string }
@@ -362,7 +362,7 @@ export const SESSION_RENAMED_EVENT = 'corral:session-renamed'
 export type SessionRenamedPayload = {
   id: string
   host_id: number
-  persistence?: 'none' | 'tmux' | 'herdr'
+  persistence?: 'none' | 'tmux' | 'herdr' | 'acp'
   tmuxSocket?: string
   tmuxSocketPath?: string
   tmuxServerPid?: string
@@ -379,7 +379,7 @@ export function matchesRenamedTmuxSession(
   s: {
     id: string
     host_id: number
-    persistence?: 'none' | 'tmux' | 'herdr'
+    persistence?: 'none' | 'tmux' | 'herdr' | 'acp'
     mux_session?: string
     tmux_socket?: string
     tmux_session_id?: string

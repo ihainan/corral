@@ -18,7 +18,7 @@ import {
   type HostTreeSortMode,
 } from './hostTreePolicy'
 import { formatGitLandedBadge, type GitLandedBadge } from './inboxPolicy'
-import { askNewAgent } from './newAgent'
+import { askNewAgent } from './newAgentIntent'
 
 export interface HostProjectTreeProps {
   items: readonly HostTreeAgentInput[]

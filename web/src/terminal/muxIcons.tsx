@@ -31,6 +31,26 @@ export function MuxIcon({
       </svg>
     )
   }
+  if (kind === 'acp') {
+    return (
+      <svg
+        className={cls}
+        viewBox="0 0 16 16"
+        width={size}
+        height={size}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M6.2 4.5H4.5a3.5 3.5 0 0 0 0 7h1.7" />
+        <path d="M9.8 4.5h1.7a3.5 3.5 0 1 1 0 7H9.8" />
+        <path d="M5.5 8h5" />
+      </svg>
+    )
+  }
   return (
     <svg
       className={cls}
@@ -67,7 +87,7 @@ export function MuxBadge({
   return (
     <span className={className} data-mux={kind}>
       <MuxIcon kind={kind} size={size} className="mux-badge-ic" />
-      <span className="mux-badge-text">{kind}</span>
+      <span className="mux-badge-text">{kind === 'acp' ? 'ACP' : kind}</span>
     </span>
   )
 }

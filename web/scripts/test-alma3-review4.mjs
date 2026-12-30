@@ -89,12 +89,12 @@ await check('Finding #9: findArrivingEntry matches auto-created tmux in_session 
 
 // Finding #10: behavioral check — an ask queued before sign-out is cleared by real signOut()
 await check('Finding #10: sign-out clears pending new-agent ask so dialog does not open afterwards', async () => {
-  // Compile askNewAgent / takeNewAgentAsk / clearNewAgentAsk from real newAgent.tsx (module-level handoff block)
-  const handoffStart = newAgentSrc.indexOf("export const NEW_AGENT = 'corral:new-agent'")
-  const handoffEnd = newAgentSrc.indexOf('export interface NewSubagentParent')
-  assert.ok(handoffStart > 0 && handoffEnd > handoffStart, 'expected newAgent handoff block')
+  // Compile askNewAgent / takeNewAgentAsk / clearNewAgentAsk from real newAgentIntent.ts (module-level handoff block)
+  const intentSrc = readFileSync(fileURLToPath(new URL('../src/terminal/newAgentIntent.ts', import.meta.url)), 'utf8')
+  const handoffStart = intentSrc.indexOf("export const NEW_AGENT = 'corral:new-agent'")
+  assert.ok(handoffStart >= 0, 'expected newAgentIntent handoff block')
   const handoffOut = ts.transpileModule(
-    'type StartableAgentKind = string\n' + newAgentSrc.slice(handoffStart, handoffEnd),
+    'type StartableAgentKind = string\n' + intentSrc.slice(handoffStart),
     { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } },
   ).outputText
   const origWindow = globalThis.window

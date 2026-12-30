@@ -12381,4 +12381,307 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   }
 }
 
+/* Antigravity ACP Dual-Mode UI --------------------------------------------- */
+.new-agent-draft-pane.is-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 220px;
+  padding: 24px;
+}
+.new-agent-agy-transport {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.new-agent-agy-transport-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.new-agent-agy-diff-toggle {
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+}
+.new-agent-agy-transport-seg {
+  width: 100%;
+}
+.new-agent-agy-transport-seg > button {
+  flex: 1 1 0;
+}
+.new-agent-acp-reason,
+.new-agent-acp-summary {
+  margin: 0;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+}
+.new-agent-acp-diff {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--term-line);
+  border-radius: var(--r-md);
+  background: var(--term-surface);
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+}
+.new-agent-acp-diff-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.new-agent-acp-diff-row > strong {
+  color: var(--term-fg);
+  font-weight: 600;
+}
+.new-agent-acp-diff-row > span {
+  color: var(--term-muted);
+}
+
+.convo-acp-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--term-line);
+  border-radius: 999px;
+  background: var(--term-surface);
+  color: var(--term-muted);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-weight: 500;
+  cursor: pointer;
+  flex: none;
+  white-space: nowrap;
+}
+.convo-acp-mode-pill.is-acp {
+  border-color: color-mix(in srgb, var(--term-accent-text) 30%, transparent);
+  background: color-mix(in srgb, var(--term-accent-text) 10%, var(--term-surface));
+  color: var(--term-accent-text);
+}
+.convo-acp-mode-pill:hover {
+  background: var(--term-hover);
+}
+.convo-acp-mode-pill:focus-visible {
+  outline: 2px solid var(--term-accent-text);
+  outline-offset: 1px;
+}
+.convo-bar-acp-term {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex: none;
+}
+
+.convo-acp-live {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--term-line);
+  border-radius: var(--r-md);
+  background: var(--term-surface);
+}
+.convo-acp-live-thought {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.convo-acp-live-thought-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-note);
+  color: var(--term-muted);
+}
+.convo-acp-live-chev {
+  transition: transform 0.14s ease;
+}
+.convo-acp-live-chev.is-open {
+  transform: rotate(90deg);
+}
+.convo-acp-live-thought-body {
+  margin: 0;
+  max-height: 200px;
+  overflow: auto;
+  font-size: var(--fs-note);
+}
+.convo-acp-live-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.convo-acp-live-tool {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+  color: var(--term-muted);
+  min-width: 0;
+}
+.convo-acp-live-tool.is-failed {
+  color: var(--term-danger-text, var(--danger-text));
+}
+.convo-acp-live-tool-ic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.convo-acp-live-tool-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.convo-acp-live-tool-loc {
+  font-family: var(--font-mono);
+  font-size: var(--fs-note);
+  color: var(--term-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+.convo-acp-live-text {
+  min-width: 0;
+}
+
+.convo-acp-auth-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 6px 12px 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--term-warn-line, var(--term-line-strong));
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--term-warn-text) 8%, var(--term-surface));
+}
+.convo-acp-auth-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--term-warn-text);
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+}
+.convo-acp-auth-body {
+  margin: 0;
+  color: var(--term-fg);
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+}
+.convo-acp-auth-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.acp-perm-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--term-line-strong);
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+}
+.acp-perm-warn > svg {
+  flex: none;
+  margin-top: 2px;
+}
+.acp-perm-warn.is-danger {
+  border-color: color-mix(in srgb, var(--danger-text) 40%, transparent);
+  background: color-mix(in srgb, var(--danger-text) 10%, var(--term-surface));
+  color: var(--danger-text);
+}
+.acp-perm-warn.is-caution {
+  border-color: color-mix(in srgb, var(--term-warn-text) 40%, transparent);
+  background: color-mix(in srgb, var(--term-warn-text) 10%, var(--term-surface));
+  color: var(--term-warn-text);
+}
+.acp-perm-code,
+.acp-perm-diff {
+  margin: 0;
+  max-height: 220px;
+  overflow: auto;
+}
+.acp-perm-path {
+  font-family: var(--font-mono);
+  font-size: var(--fs-note);
+  word-break: break-all;
+}
+.acp-perm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.acp-form-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 10px 0 12px;
+}
+.acp-form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.acp-form-field-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.acp-form-field-label {
+  font-weight: 500;
+  color: var(--term-fg);
+  font-size: var(--fs-sub);
+}
+.acp-form-req {
+  color: var(--danger-text);
+}
+.acp-form-field-range {
+  font-size: var(--fs-note);
+  color: var(--term-muted);
+}
+.acp-form-input {
+  width: 100%;
+}
+.acp-form-check {
+  margin: 0;
+}
+
+.acp-convert-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--term-warn-text) 35%, transparent);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--term-warn-text) 8%, var(--surface));
+}
+.acp-convert-warn-ic {
+  flex: none;
+  margin-top: 2px;
+  color: var(--term-warn-text);
+}
+.acp-convert-warn-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.acp-convert-warn-body > p {
+  margin: 0;
+}
+
+
 

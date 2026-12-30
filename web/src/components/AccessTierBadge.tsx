@@ -39,7 +39,7 @@ export interface AccessTierContext {
   distro?: string
   corraldRunning?: boolean
   corraldAdminDisabled?: boolean
-  sessionPersistence?: 'none' | 'tmux' | 'herdr'
+  sessionPersistence?: 'none' | 'tmux' | 'herdr' | 'acp'
   isPlainSession?: boolean
   installHintsMuted?: boolean
 }

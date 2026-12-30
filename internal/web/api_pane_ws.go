@@ -570,6 +570,10 @@ func (s *Server) apiPaneSocket(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
 	}
+	if sess.CurrentPersistence() == persistACP {
+		writeACPNoTerminal(w)
+		return
+	}
 	pane := r.URL.Query().Get("pane")
 	if !herdrPaneID.MatchString(pane) {
 		writeError(w, http.StatusBadRequest, "bad_pane", "invalid pane id")

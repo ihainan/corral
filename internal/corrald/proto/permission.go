@@ -107,14 +107,19 @@ const (
 
 	// OpenCode 2.x form reply decision.
 	PermissionBehaviorAnswer = "answer"
+
+	// Antigravity ACP permission and elicitation decisions.
+	PermissionBehaviorSelectOption = "select_option"
+	PermissionBehaviorDecline      = "decline"
 )
 
-// OpenCode agent kind and structured request kinds carried over the permission
-// pipeline (PermissionAgentClaude and PermissionAgentCodex live in
-// codex_app_server.go).
+// OpenCode, Devin, and Antigravity ACP agent kinds and structured request kinds
+// carried over the permission pipeline (PermissionAgentClaude and
+// PermissionAgentCodex live in codex_app_server.go).
 const (
 	PermissionAgentOpenCode = "opencode"
 	PermissionAgentDevin    = "devin"
+	PermissionAgentAgyACP   = "agy_acp"
 
 	PermissionKindPermission = "permission"
 	PermissionKindForm       = "form"
@@ -208,11 +213,12 @@ type PermissionListResult struct {
 // structured permission or form request.
 type PermissionDecideParams struct {
 	ID                 string          `json:"id"`
-	Behavior           string          `json:"behavior"` // claude: allow|deny; codex: allow|allow_session|deny|cancel; opencode: once|always|reject|answer|cancel
+	Behavior           string          `json:"behavior"` // claude: allow|deny; codex: allow|allow_session|deny|cancel; opencode: once|always|reject|answer|cancel; agy_acp: select_option|answer|decline|cancel
+	OptionID           string          `json:"option_id,omitempty"`
 	Message            string          `json:"message,omitempty"`
 	UpdatedInput       json.RawMessage `json:"updated_input,omitempty"`
 	UpdatedPermissions json.RawMessage `json:"updated_permissions,omitempty"`
-	Answer             json.RawMessage `json:"answer,omitempty"` // opencode form answer object
+	Answer             json.RawMessage `json:"answer,omitempty"` // opencode / agy_acp form answer object
 }
 
 // PermissionDecideResult is returned by permission.decide on success.

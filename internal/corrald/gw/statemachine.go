@@ -585,6 +585,7 @@ func CapAllowedByScope(consented, running proto.Manifest, capName string) bool {
 			if item == "actions:"+proto.ActionAnswerCard ||
 				item == "reads:"+proto.ReadCodexAppServer ||
 				item == "reads:"+proto.ReadOpenCodeService ||
+				item == "reads:"+proto.ReadAgyACP ||
 				strings.HasPrefix(item, "reads:pane-screen:") ||
 				item == "reads:"+proto.ReadProc {
 				return false
@@ -601,6 +602,17 @@ func CapAllowedByScope(consented, running proto.Manifest, capName string) bool {
 			if item == "actions:"+proto.ActionAnswerCard ||
 				item == "reads:"+proto.ReadOpenCodeService ||
 				item == "egress:"+proto.EgressOpenCodeLocal ||
+				strings.HasPrefix(item, "reads:pane-screen:") ||
+				item == "reads:"+proto.ReadProc {
+				return false
+			}
+		case proto.ReadAgyACP, // equals proto.EgressAgyACP ("agy-acp")
+			proto.MethodAgyACPList, proto.MethodAgyACPGet, proto.MethodAgyACPPrompt,
+			proto.MethodAgyACPCancel, proto.MethodAgyACPSetModel, proto.MethodAgyACPSetMode,
+			proto.MethodAgyACPSetEffort, proto.MethodAgyACPRetryAuth, proto.MethodAgyACPClose:
+			if item == "actions:"+proto.ActionAnswerCard ||
+				item == "reads:"+proto.ReadAgyACP ||
+				item == "egress:"+proto.EgressAgyACP ||
 				strings.HasPrefix(item, "reads:pane-screen:") ||
 				item == "reads:"+proto.ReadProc {
 				return false
@@ -642,6 +654,25 @@ func manifestHasOpenCodeService(m proto.Manifest) bool {
 	}
 	for _, e := range m.Egress {
 		if e == proto.EgressOpenCodeLocal {
+			return true
+		}
+	}
+	return false
+}
+
+func manifestHasAgyACP(m proto.Manifest) bool {
+	hasRead := false
+	for _, r := range m.Reads {
+		if r == proto.ReadAgyACP {
+			hasRead = true
+			break
+		}
+	}
+	if !hasRead {
+		return false
+	}
+	for _, e := range m.Egress {
+		if e == proto.EgressAgyACP {
 			return true
 		}
 	}

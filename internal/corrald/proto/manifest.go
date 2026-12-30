@@ -26,6 +26,7 @@ const (
 	ReadPaneScreenTmux    = "pane-screen:tmux"
 	ReadPaneScreenHerdr   = "pane-screen:herdr"
 	ReadCodexAppServer    = "codex-app-server"
+	ReadAgyACP            = "agy-acp"
 
 	// Declared environment variable reads. Only these variables are inspected
 	// from target /proc/<pid>/environ (and /proc/self/environ where needed);
@@ -61,6 +62,7 @@ const (
 	EgressGateway        = "gateway"
 	EgressCodexAppServer = "codex-app-server"
 	EgressOpenCodeLocal  = "opencode-local"
+	EgressAgyACP         = "agy-acp"
 )
 
 // Budget declares the upper resource envelope promised by a corrald build.
@@ -99,6 +101,7 @@ func DefaultManifest() Manifest {
 			ReadPaneScreenTmux,
 			ReadPaneScreenHerdr,
 			ReadCodexAppServer,
+			ReadAgyACP,
 			ReadEnvClaudeConfigDir,
 			ReadEnvCodexHome,
 			ReadEnvHerdrPaneID,
@@ -132,6 +135,7 @@ func DefaultManifest() Manifest {
 			EgressGateway,
 			EgressCodexAppServer,
 			EgressOpenCodeLocal,
+			EgressAgyACP,
 		},
 		Budget: Budget{
 			RSSMB:  50,

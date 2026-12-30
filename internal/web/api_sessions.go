@@ -1044,6 +1044,12 @@ func (s *Server) apiCloseSession(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	id := r.PathValue("id")
 	if strings.HasPrefix(id, "obs_") {
+		if s.observer != nil {
+			if obs, oerr := s.observer.GetSession(u.ID, id); oerr == nil && obs.CurrentPersistence() == persistACP {
+				s.closeACPSessionHTTP(w, r, u.ID, obs)
+				return
+			}
+		}
 		writeError(w, http.StatusConflict, "observed_session", "observed sessions cannot be closed; attach a terminal first")
 		return
 	}
@@ -1206,6 +1212,10 @@ func (s *Server) apiSessionTmuxPrefix(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "ended", "the session has ended")
 		return
 	}
+	if sess.CurrentPersistence() == persistACP {
+		writeACPNoTerminal(w)
+		return
+	}
 	if sess.CurrentPersistence() != store.PersistTmux {
 		writeError(w, http.StatusBadRequest, "not_tmux", "tmux prefix is only available for tmux sessions")
 		return
@@ -1273,6 +1283,11 @@ echo ok
 // Focuses the given tmux pane (and its containing window) in the owner's
 // running tmux session after verifying the pane belongs to that session.
 func (s *Server) apiSessionTmuxFocusPane(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	if sess, err := s.resolveWorkSession(u.ID, r.PathValue("id")); err == nil && sess.CurrentPersistence() == persistACP {
+		writeACPNoTerminal(w)
+		return
+	}
 	var b struct {
 		Pane string `json:"pane"`
 	}
@@ -1280,7 +1295,6 @@ func (s *Server) apiSessionTmuxFocusPane(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "bad_request", "valid tmux pane id is required")
 		return
 	}
-	u := currentUser(r)
 	sess, err := s.resolveWorkSession(u.ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
@@ -1507,6 +1521,12 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	if strings.HasPrefix(id, "obs_") && s.observer != nil {
+		if obs, oerr := s.observer.GetSession(u.ID, id); oerr == nil && obs.CurrentPersistence() == persistACP {
+			s.closeACPSessionHTTP(w, r, u.ID, obs)
+			return
+		}
+	}
 	sess, err := s.terms.Get(u.ID, id)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
@@ -2232,8 +2252,15 @@ func tmuxScrollbackCommandWithTarget(name, boundID, sock string) string {
 // session so "Select text" can inspect output above the current viewport.
 func (s *Server) apiSessionScrollback(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
+	id := r.PathValue("id")
+	sess, err := s.terms.Get(u.ID, id)
 	if err != nil {
+		if s.observer != nil {
+			if obs, oerr := s.observer.GetSession(u.ID, id); oerr == nil && obs.CurrentPersistence() == persistACP {
+				writeACPNoTerminal(w)
+				return
+			}
+		}
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
 	}
@@ -2330,8 +2357,16 @@ const (
 var loginRecheck = time.Minute
 
 func (s *Server) apiSessionSocket(w http.ResponseWriter, r *http.Request) {
-	sess, err := s.terms.Get(currentUser(r).ID, r.PathValue("id"))
+	u := currentUser(r)
+	id := r.PathValue("id")
+	sess, err := s.terms.Get(u.ID, id)
 	if err != nil {
+		if s.observer != nil {
+			if obs, oerr := s.observer.GetSession(u.ID, id); oerr == nil && obs.CurrentPersistence() == persistACP {
+				writeACPNoTerminal(w)
+				return
+			}
+		}
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
 	}

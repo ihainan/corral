@@ -96,6 +96,7 @@ type ManagerConfig struct {
 	OnPermissionResolved  func(refs []HostUserRef, ev proto.PermissionResolvedEventData)
 	OnPermissionSyncBegin func() uint64
 	OnPermissionSync      func(refs []HostUserRef, reqs []proto.PermissionRequestInfo, syncSeq uint64)
+	OnAgyACPUpdated       func(refs []HostUserRef, ev proto.AgyACPUpdatedEvent)
 	HasNotifyDemand       func(userID, hostID int64) bool
 	PerfCompare           func(ctx context.Context, hostID, consentAt int64) []PerfCompareItem
 
@@ -540,6 +541,7 @@ type Manager struct {
 	onDevinCircuitBreak     func(refs []HostUserRef, ev proto.DevinCircuitBreakEventData)
 	onPermissionSyncBegin   func() uint64
 	onPermissionSync        func(refs []HostUserRef, reqs []proto.PermissionRequestInfo, syncSeq uint64)
+	onAgyACPUpdated         func(refs []HostUserRef, ev proto.AgyACPUpdatedEvent)
 	hasNotifyDemand         func(userID, hostID int64) bool
 	onScopeAutoExtended     func(userID, hostID int64, hostName, fromVer, toVer, manifestHash string, added []string)
 	onScopeConsentNeeded    func(userID, hostID int64, hostName, targetVer, manifestHash string, added []string)
@@ -654,6 +656,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 		onPermissionResolved:   cfg.OnPermissionResolved,
 		onPermissionSyncBegin:  cfg.OnPermissionSyncBegin,
 		onPermissionSync:       cfg.OnPermissionSync,
+		onAgyACPUpdated:        cfg.OnAgyACPUpdated,
 		hasNotifyDemand:        cfg.HasNotifyDemand,
 		lanes:                  make(map[accountKey]*accountLane),
 		conns:                  make(map[connKey]*sharedConn),
@@ -1049,6 +1052,7 @@ func (m *Manager) clientAndConnForCap(userID, hostID int64, capName string) (*Cl
 		consented, hasConsented := parseManifestJSON(ch.ManifestJSON)
 		isCodexCap := capName == proto.MethodCodexWatchThreads || capName == proto.ReadCodexAppServer
 		isOpenCodeCap := capName == proto.ReadOpenCodeService || capName == proto.EgressOpenCodeLocal
+		isAgyACPCap := isAgyACPCapName(capName)
 		if hasConsented {
 			if !CapAllowedByScope(consented, sc.hello.Manifest, capName) {
 				return nil, nil, false
@@ -1059,9 +1063,12 @@ func (m *Manager) clientAndConnForCap(userID, hostID int64, capName string) (*Cl
 			if isOpenCodeCap && !manifestHasOpenCodeService(consented) {
 				return nil, nil, false
 			}
-		} else if isCodexCap || isOpenCodeCap {
+			if isAgyACPCap && !manifestHasAgyACP(consented) {
+				return nil, nil, false
+			}
+		} else if isCodexCap || isOpenCodeCap || isAgyACPCap {
 			// Missing or unparseable consented manifest must never silently
-			// authorize Codex app-server or OpenCode local service capabilities.
+			// authorize Codex app-server, OpenCode local service, or Agy ACP capabilities.
 			return nil, nil, false
 		}
 	}
@@ -4777,6 +4784,8 @@ func (m *Manager) handleDaemonEvent(sc *sharedConn, src *Client, ev proto.Event)
 		m.handlePermissionPostToolUseEvent(sc, ev)
 	case proto.EventDevinCircuitBreak:
 		m.handleDevinCircuitBreakEvent(sc, ev)
+	case proto.EventAgyACPUpdated:
+		m.handleAgyACPUpdatedEvent(sc, ev)
 	}
 }
 

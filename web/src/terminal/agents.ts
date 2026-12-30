@@ -289,7 +289,10 @@ function listAgentsCached(
   }
   for (const s of sessions) {
     const m = s.meta
-    const hasSummary = (s.persistence === 'herdr' && m?.t === 'herdr') || (s.persistence === 'tmux' && m?.t === 'tmux')
+    const hasSummary =
+      (s.persistence === 'herdr' && m?.t === 'herdr') ||
+      (s.persistence === 'tmux' && m?.t === 'tmux') ||
+      (s.persistence === 'acp' && m?.t === 'herdr')
     if (!hasSummary || !isMuxSummary(m)) {
       if (s.persistence === 'tmux' || s.persistence === 'herdr') others.push(s)
       continue
@@ -1965,7 +1968,7 @@ export function currentHerdrSnapshot(sessionId: string, pane: string | undefined
   const cacheKey = `${sessionId}\0${pane}`
   if (cache.snapshots.has(cacheKey)) return cache.snapshots.get(cacheKey)
   const s = cache.sessionsById.get(sessionId)
-  if (!s || (s.persistence !== 'herdr' && s.persistence !== 'tmux')) {
+  if (!s || (s.persistence !== 'herdr' && s.persistence !== 'tmux' && s.persistence !== 'acp')) {
     cache.snapshots.set(cacheKey, undefined)
     return undefined
   }

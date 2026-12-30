@@ -192,6 +192,8 @@ export interface Host {
   credential_unreadable?: boolean
   host_key_trusted?: boolean
   corrald_running?: boolean
+  agy_acp_available?: boolean
+  agy_acp_reason?: string
   experience_level?: ExperienceLevel
   diagnostics?: HostDiagnostics
 }
@@ -265,7 +267,7 @@ export interface SessionInfo {
   // Client-only exact corrald alert tag ("herdr-<8hex>-<pane>") propagated from
   // /api/exited-agents for standalone exited herdr records.
   alert_tag?: string
-  persistence?: 'none' | 'tmux' | 'herdr' // what the shell runs in
+  persistence?: 'none' | 'tmux' | 'herdr' | 'acp' // what the shell runs in
   mux_session?: string // the tmux or herdr session ('' for herdr's default)
   tmux_session_id?: string // immutable tmux #{session_id} ($N)
   tmux_socket?: string // actual tmux socket recorded for this terminal ('' = default)
@@ -931,6 +933,7 @@ export interface AgentWorktree {
 export interface HerdrAgent {
   pane_id: string
   agent: string
+  agy_transport?: 'terminal' | 'acp'
   status: string
   title: string
   cwd: string
