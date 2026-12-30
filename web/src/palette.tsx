@@ -4,6 +4,7 @@ import {
   ArrowLeftRight,
   ArrowRight,
   Bell,
+  BookmarkCheck,
   Bot,
   ChevronLeft,
   ChevronRight,
@@ -857,20 +858,39 @@ function Palette({
               run: () => dispatchPaletteAction({ type: 'focus-other-split' }),
             })
           }
-          pushCmd({
-            key: 'c pintab',
-            icon: activeTab.preview ? <Pin size={15} strokeWidth={1.75} aria-hidden="true" /> : <PinOff size={15} strokeWidth={1.75} aria-hidden="true" />,
-            title: t(activeTab.preview ? 'palette.pinTab' : 'palette.unpinTab'),
-            sub: catTab,
-            keywords: 'pin unpin tab preview 固定 取消固定 标签',
-            contextBoost: 1,
-            run: () =>
-              dispatchPaletteAction({
-                type: activeTab.preview ? 'pin-tab' : 'unpin-tab',
-                tabId: activeTab.id,
-                targetKey: currentAgentKey ?? undefined,
-              }),
-          })
+          if (activeTab.preview) {
+            pushCmd({
+              key: 'c keeptab',
+              icon: <BookmarkCheck size={15} strokeWidth={1.75} aria-hidden="true" />,
+              title: t('agentTabs.pin'),
+              sub: catTab,
+              keywords: 'keep tab open preview promote 保持 打开 预览 标签',
+              contextBoost: 1,
+              run: () =>
+                dispatchPaletteAction({
+                  type: 'keep-tab-open',
+                  tabId: activeTab.id,
+                  targetKey: currentAgentKey ?? undefined,
+                }),
+            })
+          }
+          if (!isDraftTabKey(activeTab.key)) {
+            const isPinnedTab = Boolean(activeTab.pinned)
+            pushCmd({
+              key: 'c pintab',
+              icon: isPinnedTab ? <PinOff size={15} strokeWidth={1.75} aria-hidden="true" /> : <Pin size={15} strokeWidth={1.75} aria-hidden="true" />,
+              title: t(isPinnedTab ? 'palette.unpinTab' : 'palette.pinTab'),
+              sub: catTab,
+              keywords: 'pin unpin tab 固定 取消固定 标签',
+              contextBoost: 1,
+              run: () =>
+                dispatchPaletteAction({
+                  type: isPinnedTab ? 'unpin-tab' : 'pin-tab',
+                  tabId: activeTab.id,
+                  targetKey: currentAgentKey ?? undefined,
+                }),
+            })
+          }
           pushCmd({
             key: 'c closetab',
             icon: <X size={15} strokeWidth={1.75} aria-hidden="true" />,

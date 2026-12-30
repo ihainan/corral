@@ -48,6 +48,7 @@ import {
   createFreshDraftState,
   FIRST_MSG_REFRESH_DELAYS_MS,
   FIRST_MSG_SESSION_REFRESH_DELAYS_MS,
+  hasUnsavedDraftContent,
   isDraftTabKey,
   isPendingAutoSendActive,
   isTransientAutoSendStartupError,
@@ -59,7 +60,7 @@ import {
 } from '../terminal/draftTabPolicy'
 import { shouldShowMobileNewAgentFab } from '../terminal/mobileRoundTripPolicy'
 import { local } from '../storage'
-import { CLOSE_MENUS, Confirm, copyText, Dialog, Menu, MenuLayer, useToast, type MenuItem, type ToastAction } from '../components/ui'
+import { CLOSE_MENUS, Confirm, copyText, Dialog, Menu, MenuLayer, useFocusTrap, useToast, type MenuItem, type ToastAction } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { CorraldSideBannerContext, useCorraldHintController } from '../components/CorraldHintBanner'
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
@@ -315,6 +316,7 @@ import {
   MIN_SPLIT_ROW_PANE_WIDTH,
   moveTabInWorkspace,
   moveTabToOtherGroup,
+  normalizeAgentTabs,
   openAgentInSplit,
   openAgentInWorkspace,
   pinTabByKeyInWorkspace,
@@ -331,7 +333,6 @@ import {
   splitAgentTab,
   swapGroupsInWorkspace,
   toggleTruePinInWorkspace,
-  unpinTabInWorkspace,
   updateMruTabOrder,
   type AgentTabColor,
   type AgentTabGroup,
@@ -853,6 +854,79 @@ const MISSING_MS = 15000
 
 const openInNewAgentWindow = (address: string) => openInNewTab(location.origin + appendNewWindowParams(address))
 
+function RecentTabSwitcherDialog({
+  ids,
+  index,
+  tabViewById,
+  onHoverIndex,
+  onCommit,
+  onClose,
+}: {
+  ids: readonly string[]
+  index: number
+  tabViewById: ReadonlyMap<string, TabView>
+  onHoverIndex: (idx: number) => void
+  onCommit: (idx: number) => void
+  onClose: () => void
+}) {
+  const trapRef = useFocusTrap<HTMLDivElement>(onClose, undefined, undefined, undefined, '.agent-recent-row.is-selected')
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      trapRef.current?.querySelector<HTMLElement>('.agent-recent-row.is-selected')?.focus()
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [index, trapRef])
+  return createPortal(
+    <div
+      className="agent-recent-switcher-backdrop"
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget) onClose()
+      }}
+    >
+      <div
+        ref={trapRef}
+        className="agent-recent-switcher"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('agentTabs.recentTitle')}
+      >
+        <div className="agent-recent-head">
+          <span>{t('agentTabs.recentTitle')}</span>
+        </div>
+        <div className="agent-recent-list" role="listbox" aria-label={t('agentTabs.recentTitle')}>
+          {ids.map((id, idx) => {
+            const v = tabViewById.get(id)
+            if (!v) return null
+            const selected = idx === index
+            const subText = [v.topic && v.topic !== v.title ? v.topic : '', v.hostName, v.branch].filter(Boolean).join(' · ')
+            return (
+              <button
+                key={id}
+                type="button"
+                role="option"
+                aria-selected={selected}
+                className={'agent-recent-row' + (selected ? ' is-selected' : '')}
+                onMouseEnter={() => onHoverIndex(idx)}
+                onClick={() => onCommit(idx)}
+              >
+                <AgentIcon program={v.program} size={15} bare />
+                <span className="agent-recent-row-text">
+                  <span className="agent-recent-row-title">{v.title}</span>
+                  {subText && <span className="agent-recent-row-sub">{subText}</span>}
+                </span>
+                {v.tab.color && <span className={'agent-tab-color-dot is-' + v.tab.color} aria-hidden="true" />}
+                {!v.ended && v.mark && <AgentTabStateGlyph mark={v.mark} />}
+              </button>
+            )
+          })}
+        </div>
+        <div className="agent-recent-foot">{t('agentTabs.recentHint')}</div>
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
 export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; active?: boolean; onHead?: (h: AgentsHead | null) => void }) {
   const toast = useToast()
   const prefs = usePrefs()
@@ -1358,10 +1432,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const res = pinTabInWorkspace(workspaceRef.current, id)
     if (res.changed) putWorkspace(res.state)
   }
-  const unpinTab = (id: string | null) => {
-    const res = unpinTabInWorkspace(workspaceRef.current, id)
-    if (res.changed) putWorkspace(res.state)
-  }
   const toggleTruePinTab = (id: string) => {
     const res = toggleTruePinInWorkspace(workspaceRef.current, id)
     if (res.changed) putWorkspace(res.state)
@@ -1778,7 +1848,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     for (const g of ws.groups) {
       g.tabs.forEach((tab, index) => {
         if (ids.has(tab.id) && !isDraftTabKey(tab.key)) {
-          closedList.push({ tab, groupId: g.id, index, wasPinned: !tab.preview, closedAt: nowMs })
+          closedList.push({
+            tab,
+            groupId: g.id,
+            index,
+            wasPinned: Boolean(tab.pinned),
+            wasPreview: Boolean(tab.preview),
+            closedAt: nowMs,
+          })
         }
       })
     }
@@ -1867,10 +1944,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       classifyEntry: classifyClosedEntry,
       groups: ws.groups.map((g) => ({
         id: g.id,
-        tabs: g.tabs.map((x) => ({ key: x.key, pinned: !x.preview, preview: x.preview })),
+        tabs: g.tabs.map((x) => ({ key: x.key, pinned: Boolean(x.pinned), preview: x.preview })),
       })),
       activeGroupId: ws.focusedGroupId,
-      isPinnedTab: (x) => !x.preview,
+      isPinnedTab: (x) => Boolean(x.pinned),
     })
     setClosedTabs(pop.nextStack)
     if (!pop.entry) {
@@ -1883,7 +1960,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       id: newTabId(),
       s: liveEntry?.s.id ?? pop.entry.tab.s,
       pane: liveEntry?.pane ?? pop.entry.tab.pane,
-      preview: pop.entry.wasPinned ? undefined : true,
+    }
+    if (pop.entry.wasPinned) {
+      restoredTab.pinned = true
+      delete restoredTab.preview
+    } else {
+      delete restoredTab.pinned
+      if (pop.entry.wasPreview) restoredTab.preview = true
+      else delete restoredTab.preview
     }
     const targetGroupId = pop.targetGroupId ?? ws.focusedGroupId
     const nextGroups = ws.groups.map((g) => {
@@ -1895,7 +1979,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       }
       const idx = Math.max(0, Math.min(pop.insertIndex, nextTabs.length))
       nextTabs.splice(idx, 0, restoredTab)
-      return { ...g, tabs: nextTabs, front: restoredTab.id }
+      return { ...g, tabs: normalizeAgentTabs(nextTabs), front: restoredTab.id }
     })
     const nextWs = { ...ws, groups: nextGroups, focusedGroupId: targetGroupId }
     putWorkspace(nextWs)
@@ -2019,7 +2103,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (targetTab && !isDraftTabKey(targetTab.key)) moveTabToNewWindow(targetTab)
       return
     }
-    if (a.type !== 'close-tab' && a.type !== 'close-other-tabs' && a.type !== 'pin-tab' && a.type !== 'unpin-tab') {
+    if (
+      a.type !== 'close-tab' &&
+      a.type !== 'close-other-tabs' &&
+      a.type !== 'keep-tab-open' &&
+      a.type !== 'pin-tab' &&
+      a.type !== 'unpin-tab'
+    ) {
       return
     }
     const targetId =
@@ -2027,10 +2117,25 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (!targetId) return
     if (a.type === 'close-tab') closeTabs(new Set([targetId]))
     else if (a.type === 'close-other-tabs') {
-      const others = new Set(flattenWorkspaceTabs(ws).filter((x) => x.id !== targetId && !x.pinned).map((x) => x.id))
+      const others = new Set(
+        flattenWorkspaceTabs(ws)
+          .filter(
+            (x) =>
+              x.id !== targetId &&
+              !x.pinned &&
+              !(isDraftTabKey(x.key) && hasUnsavedDraftContent(draftMapRef.current.get(x.key)?.snap)),
+          )
+          .map((x) => x.id),
+      )
       if (others.size) closeTabs(others)
-    } else if (a.type === 'pin-tab') pinTab(targetId)
-    else if (a.type === 'unpin-tab') unpinTab(targetId)
+    } else if (a.type === 'keep-tab-open') pinTab(targetId)
+    else if (a.type === 'pin-tab') {
+      const targetTab = findTabInWorkspace(ws, targetId)?.tab
+      if (targetTab && !targetTab.pinned) toggleTruePinTab(targetId)
+    } else if (a.type === 'unpin-tab') {
+      const targetTab = findTabInWorkspace(ws, targetId)?.tab
+      if (targetTab?.pinned) toggleTruePinTab(targetId)
+    }
   }
   useEffect(() => {
     if (!active) return
@@ -3484,6 +3589,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         status: '',
         mark: '',
         ended: false,
+        hasUnsavedDraft: hasUnsavedDraftContent(draftMapRef.current.get(x.key)?.snap),
         address: primaryNavHref('agents', getPrefs().defaultHome),
       }
     }
@@ -6495,53 +6601,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     <div className={'term-root agents-chat ' + (scheme.dark ? 'dark' : 'light') + (active ? '' : ' inactive') + (stack ? ' is-stack is-' + screen : '') + (wbOn ? ' wb-on' : '')} inert={!active} aria-hidden={active ? undefined : true} style={chromeVars(scheme) as React.CSSProperties} ref={rootRef}>
       {corraldHintDialog}
       {reopenConnect.dialogs}
-      {recentSwitcher &&
-        createPortal(
-          <div
-            className="agent-recent-switcher-backdrop"
-            role="dialog"
-            aria-modal="true"
-            aria-label={t('agentTabs.recentTitle')}
-            onPointerDown={(e) => {
-              if (e.target === e.currentTarget) setRecentSwitcher(null)
-            }}
-          >
-            <div className="agent-recent-switcher">
-              <div className="agent-recent-head">
-                <span>{t('agentTabs.recentTitle')}</span>
-              </div>
-              <div className="agent-recent-list" role="listbox" aria-label={t('agentTabs.recentTitle')}>
-                {recentSwitcher.ids.map((id, idx) => {
-                  const v = tabViewById.get(id)
-                  if (!v) return null
-                  const selected = idx === recentSwitcher.index
-                  const subText = [v.topic && v.topic !== v.title ? v.topic : '', v.hostName, v.branch].filter(Boolean).join(' · ')
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      role="option"
-                      aria-selected={selected}
-                      className={'agent-recent-row' + (selected ? ' is-selected' : '')}
-                      onMouseEnter={() => setRecentSwitcher((prev) => (prev ? { ...prev, index: idx } : prev))}
-                      onClick={() => commitRecentSwitcherRef.current(idx)}
-                    >
-                      <AgentIcon program={v.program} size={15} bare />
-                      <span className="agent-recent-row-text">
-                        <span className="agent-recent-row-title">{v.title}</span>
-                        {subText && <span className="agent-recent-row-sub">{subText}</span>}
-                      </span>
-                      {v.tab.color && <span className={'agent-tab-color-dot is-' + v.tab.color} aria-hidden="true" />}
-                      {!v.ended && v.mark && <AgentTabStateGlyph mark={v.mark} />}
-                    </button>
-                  )
-                })}
-              </div>
-              <div className="agent-recent-foot">{t('agentTabs.recentHint')}</div>
-            </div>
-          </div>,
-          document.body,
-        )}
+      {recentSwitcher && (
+        <RecentTabSwitcherDialog
+          ids={recentSwitcher.ids}
+          index={recentSwitcher.index}
+          tabViewById={tabViewById}
+          onHoverIndex={(idx) => setRecentSwitcher((prev) => (prev ? { ...prev, index: idx } : prev))}
+          onCommit={(idx) => commitRecentSwitcherRef.current(idx)}
+          onClose={() => setRecentSwitcher(null)}
+        />
+      )}
       {broadcastOpen && sessions !== null && (
         <LazyDialogSlot
           reset={BroadcastDialog.reset}

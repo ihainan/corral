@@ -3925,7 +3925,7 @@ const zh = {
   'agentTabs.renamePlaceholder': '输入标签名称，留空恢复自动标题',
   'agentTabs.searchPlaceholder': '搜索已打开标签…',
   'agentTabs.searchEmpty': '没有匹配的标签页',
-  'agentTabs.attentionCount': '屏幕外有 {n} 个标签待处理',
+  'agentTabs.attentionCount': '屏幕外有 {n} 个标签页等你处理',
   'agentTabs.unreadHidden': '屏幕外有未读完成的标签',
   'agentTabs.colorLabel': '标签颜色',
   'agentTabs.colorClear': '无颜色',

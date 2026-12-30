@@ -184,6 +184,7 @@ export type TabView = {
   mark: AgentStatusMark
   bgNote?: string
   ended: boolean
+  hasUnsavedDraft?: boolean
   address: string
 }
 
@@ -379,7 +380,7 @@ function AgentTabsOverflowPopover(props: {
   triggerRef.current = trigger
   const [query, setQuery] = useState('')
   const [hi, setHi] = useState(0)
-  const [pos, setPos] = useState<{ top: number; left: number } | null>(null)
+  const [pos, setPos] = useState<{ top: number; left: number; maxHeight: number } | null>(null)
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -408,13 +409,21 @@ function AgentTabsOverflowPopover(props: {
     if (!el) return
     const place = () => {
       const w = el.offsetWidth || 320
-      const h = el.offsetHeight || 260
+      const desiredH = Math.min(420, el.scrollHeight || el.offsetHeight || 260)
       const vw = window.innerWidth
       const vh = window.innerHeight
       const left = Math.max(8, Math.min(vw - w - 8, Math.round(anchor.right - w)))
       const belowTop = Math.round(anchor.bottom + 6)
-      const top = belowTop + Math.min(h, 240) <= vh ? belowTop : Math.max(8, Math.round(anchor.top - h - 6))
-      setPos((prev) => (prev && prev.top === top && prev.left === left ? prev : { top, left }))
+      const spaceBelow = vh - belowTop - 8
+      const spaceAbove = Math.round(anchor.top - 6) - 8
+      const openDown = spaceBelow >= desiredH || spaceBelow >= spaceAbove
+      const maxHeight = Math.max(120, Math.min(420, openDown ? spaceBelow : spaceAbove))
+      const top = openDown ? belowTop : Math.max(8, Math.round(anchor.top - Math.min(desiredH, maxHeight) - 6))
+      setPos((prev) =>
+        prev && prev.top === top && prev.left === left && prev.maxHeight === maxHeight
+          ? prev
+          : { top, left, maxHeight },
+      )
     }
     place()
     const ro = new ResizeObserver(place)
@@ -447,7 +456,7 @@ function AgentTabsOverflowPopover(props: {
       className="agent-tabs-overflow-pop"
       role="dialog"
       aria-label={t('agentTabs.all')}
-      style={pos ? { top: pos.top, left: pos.left } : { top: -9999, left: -9999 }}
+      style={pos ? { top: pos.top, left: pos.left, maxHeight: pos.maxHeight } : { top: -9999, left: -9999 }}
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
           e.preventDefault()
@@ -920,6 +929,8 @@ export function AgentTabBar(p: {
       ended: x.ended,
       mark: x.mark,
       status: x.status,
+      hasUnsavedDraft: x.hasUnsavedDraft,
+      active: x.tab.id === p.front,
     }))
     const tabsById = new Map(p.views.map((x) => [x.tab.id, x.tab]))
     const pickClosable = (mode: 'others' | 'right' | 'left' | 'idle' | 'ended') =>

@@ -535,7 +535,7 @@ const tabs3 = [
   assert.equal('color' in wsColorClear.state.groups[0].tabs[0], false)
 }
 
-// 24. selectBatchClosableTabIds across all 5 modes protecting pinned & unread tabs.
+// 24. selectBatchClosableTabIds across all 5 modes protecting pinned, unread, unsaved-draft, and active tabs.
 {
   const descriptors = [
     { id: 'p1', key: '1||p1', pinned: true, status: 'idle', ended: true },
@@ -545,23 +545,27 @@ const tabs3 = [
     { id: 'u3', key: '1||p5', status: 'done', mark: '' }, // read done -> closable in 'idle'
     { id: 'u4', key: '1||p6', status: 'working' },
     { id: 'u5', key: '1||p7', status: 'idle', ended: true },
-    { id: 'd1', key: 'draft:1', status: 'idle' },
+    { id: 'u6', key: '1||p8', status: 'idle', active: true }, // active idle tab -> protected in 'idle'
+    { id: 'u7', key: '1||p9', status: 'idle', ended: true, active: true }, // active ended tab -> protected in 'ended'
+    { id: 'd1', key: 'draft:1', status: 'idle' }, // untouched empty draft -> closable in others/left/right
+    { id: 'd2', key: 'draft:2', status: 'idle', hasUnsavedDraft: true }, // unsaved draft -> protected in ALL modes
   ]
 
-  // others: excludes anchor and all pinned tabs
-  assert.deepEqual(selectBatchClosableTabIds(descriptors, 'others', 'u3'), ['u1', 'u2', 'u4', 'u5', 'd1'])
+  // others: excludes anchor, all pinned tabs, and unsaved drafts
+  assert.deepEqual(selectBatchClosableTabIds(descriptors, 'others', 'u3'), ['u1', 'u2', 'u4', 'u5', 'u6', 'u7', 'd1'])
   assert.deepEqual(selectBatchClosableTabIds(descriptors, 'others', null), [])
-  // right: tabs after anchor, excluding pinned
-  assert.deepEqual(selectBatchClosableTabIds(descriptors, 'right', 'u2'), ['u3', 'u4', 'u5', 'd1'])
-  assert.deepEqual(selectBatchClosableTabIds(descriptors, 'right', 'p1'), ['u1', 'u2', 'u3', 'u4', 'u5', 'd1'])
+  // right: tabs after anchor, excluding pinned & unsaved drafts
+  assert.deepEqual(selectBatchClosableTabIds(descriptors, 'right', 'u2'), ['u3', 'u4', 'u5', 'u6', 'u7', 'd1'])
+  assert.deepEqual(selectBatchClosableTabIds(descriptors, 'right', 'p1'), ['u1', 'u2', 'u3', 'u4', 'u5', 'u6', 'u7', 'd1'])
   assert.deepEqual(selectBatchClosableTabIds(descriptors, 'right', 'missing'), [])
-  // left: tabs before anchor, excluding pinned
+  // left: tabs before anchor, excluding pinned & unsaved drafts
   assert.deepEqual(selectBatchClosableTabIds(descriptors, 'left', 'u4'), ['u1', 'u2', 'u3'])
+  assert.deepEqual(selectBatchClosableTabIds(descriptors, 'left', 'd1'), ['u1', 'u2', 'u3', 'u4', 'u5', 'u6', 'u7'])
   assert.deepEqual(selectBatchClosableTabIds(descriptors, 'left', 'p2'), [])
   assert.deepEqual(selectBatchClosableTabIds(descriptors, 'left', 'p1'), [])
-  // ended: only non-pinned, non-draft ended tabs
+  // ended: only non-pinned, non-draft, non-active ended tabs
   assert.deepEqual(selectBatchClosableTabIds(descriptors, 'ended'), ['u5'])
-  // idle: non-pinned, non-ended, non-draft, no unread mark, status idle|done
+  // idle: non-pinned, non-ended, non-draft, non-active, no unread mark, status idle|done
   assert.deepEqual(selectBatchClosableTabIds(descriptors, 'idle'), ['u1', 'u3'])
 }
 

@@ -225,14 +225,69 @@ const i18nSrc = readSrc('../src/i18n.ts')
   assert.match(agentsChatSrc, /onRename=\{\(tab, customTitle\) => renameTab\(tab\.id, customTitle\)\}/)
   assert.match(agentsChatSrc, /onSetColor=\{\(tab, color\) => setTabColor\(tab\.id, color\)\}/)
 
-  // MRU Recent Tab Switcher (Alt+Q everywhere, Ctrl+Tab in standalone PWA, Palette command)
+  // MRU Recent Tab Switcher (Alt+Q everywhere, Ctrl+Tab in standalone PWA, Palette command, focus trap)
   assert.match(agentsChatSrc, /updateMruTabOrder\(/)
+  assert.match(agentsChatSrc, /function RecentTabSwitcherDialog\(/)
+  assert.match(agentsChatSrc, /useFocusTrap<HTMLDivElement>\(onClose, undefined, undefined, undefined, '\.agent-recent-row\.is-selected'\)/)
   assert.match(agentsChatSrc, /className="agent-recent-switcher-backdrop"/)
   assert.match(agentsChatSrc, /e\.code === 'KeyQ'/)
   assert.match(agentsChatSrc, /openRecentSwitcherRef\.current\('ctrl-tab'/)
   assert.match(agentsChatSrc, /openRecentSwitcherRef\.current\('alt-q'/)
   assert.match(agentsChatSrc, /if \(a\.type === 'recent-tabs'\)/)
-  assert.match(agentsChatSrc, /x\.id !== targetId && !x\.pinned/)
+  assert.match(agentsChatSrc, /x\.id !== targetId &&[\s\S]{0,120}!x\.pinned &&[\s\S]{0,120}hasUnsavedDraftContent/)
+
+  // P1 #1/#3/#4/#5/#6 regression checks
+  // P1 #1: hasUnsavedDraftContent pure policy & wiring
+  const draftPolicySrc = readSrc('../src/terminal/draftTabPolicy.ts')
+  const draftPolicyJs = ts.transpileModule(draftPolicySrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  const draftPolicy = await import(`data:text/javascript;base64,${Buffer.from(draftPolicyJs).toString('base64')}`)
+  assert.equal(draftPolicy.hasUnsavedDraftContent(null), false)
+  assert.equal(draftPolicy.hasUnsavedDraftContent({ first: '   ', label: '', worktreeBranch: '' }), false)
+  assert.equal(draftPolicy.hasUnsavedDraftContent({ first: 'Hello world' }), true)
+  assert.equal(draftPolicy.hasUnsavedDraftContent({ label: 'Feature X' }), true)
+  assert.equal(draftPolicy.hasUnsavedDraftContent({ worktreeBranch: 'feat/tabs' }), true)
+  assert.equal(draftPolicy.hasUnsavedDraftContent({ activeIntentId: 'int-1' }), true)
+  assert.match(agentTabsSrc, /hasUnsavedDraft:\s*x\.hasUnsavedDraft/)
+  assert.match(agentTabsSrc, /active:\s*x\.tab\.id === p\.front/)
+  assert.match(agentsChatSrc, /hasUnsavedDraft:\s*hasUnsavedDraftContent\(/)
+
+  // P1 #4: closed tab reopen tracks true pinned separately from preview & normalizes partition
+  const closedStackSrc = readSrc('../src/terminal/closedTabsStack.ts')
+  const draftPolicyUrl = `data:text/javascript;base64,${Buffer.from(draftPolicyJs).toString('base64')}`
+  const closedStackJs = ts
+    .transpileModule(closedStackSrc, {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    })
+    .outputText.replace(/from\s+['"]\.\/draftTabPolicy['"]/g, `from '${draftPolicyUrl}'`)
+  const closedStack = await import(`data:text/javascript;base64,${Buffer.from(closedStackJs).toString('base64')}`)
+  const pushed = closedStack.pushClosedTabs([], [
+    { tab: { id: 'tA', key: '1||A', s: 's1' }, groupId: 'g1', index: 0, wasPinned: false, wasPreview: false, closedAt: 100 },
+  ])
+  assert.equal(pushed[0].wasPinned, false)
+  assert.equal(pushed[0].wasPreview, false)
+  const popped = closedStack.popReopenableTab(pushed, new Set(['1||B', '1||C']), {
+    groups: [{ id: 'g1', tabs: [{ key: '1||B', pinned: true }, { key: '1||C' }] }],
+    activeGroupId: 'g1',
+    isPinnedTab: (x) => Boolean(x.pinned),
+  })
+  assert.equal(popped.insertIndex, 1, 'reopening an unpinned tab must land AFTER true-pinned tabs, not at index 0')
+  assert.match(agentsChatSrc, /wasPinned:\s*Boolean\(tab\.pinned\),\s*wasPreview:\s*Boolean\(tab\.preview\)/)
+  assert.match(agentsChatSrc, /isPinnedTab:\s*\(x\) => Boolean\(x\.pinned\)/)
+  assert.match(agentsChatSrc, /tabs:\s*normalizeAgentTabs\(nextTabs\)/)
+
+  // P1 #5: Command Palette aligns pin/unpin with true pinned + separate keep-tab-open for preview
+  assert.match(paletteLogicSrc, /\{\s*type:\s*'keep-tab-open'/)
+  assert.match(paletteSrc, /key:\s*'c keeptab'/)
+  assert.match(paletteSrc, /const isPinnedTab = Boolean\(activeTab\.pinned\)/)
+  assert.match(agentsChatSrc, /else if \(a\.type === 'keep-tab-open'\) pinTab\(targetId\)/)
+  assert.match(agentsChatSrc, /if \(targetTab && !targetTab\.pinned\) toggleTruePinTab\(targetId\)/)
+
+  // P1 #6: AgentTabsOverflowPopover clamps maxHeight against spaceBelow / spaceAbove
+  assert.match(agentTabsSrc, /const spaceBelow = vh - belowTop - 8/)
+  assert.match(agentTabsSrc, /const spaceAbove = Math\.round\(anchor\.top - 6\) - 8/)
+  assert.match(agentTabsSrc, /maxHeight:\s*pos\.maxHeight/)
 
   // Palette wiring
   assert.match(paletteLogicSrc, /\{\s*type:\s*'recent-tabs'\s*\}/)

@@ -22,6 +22,7 @@ export interface ClosedTabEntry<T extends ClosedTabLike = ClosedTabLike> {
   groupId: string
   index: number
   wasPinned: boolean
+  wasPreview?: boolean
   closedAt: number
 }
 
@@ -142,6 +143,7 @@ export function pushClosedTabs<T extends ClosedTabLike>(
       groupId: item.groupId,
       index: Math.max(0, Number.isFinite(item.index) ? Math.trunc(item.index) : 0),
       wasPinned: Boolean(item.wasPinned),
+      ...(item.wasPreview !== undefined ? { wasPreview: Boolean(item.wasPreview) } : {}),
       closedAt: item.closedAt,
     })
     if (next.length >= limit) return next

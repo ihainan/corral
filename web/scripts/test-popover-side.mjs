@@ -739,7 +739,7 @@ try {
   const closeAnyMenu = async () => {
     await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
     await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-    await waitFor(`!document.querySelector('[role="menu"], [role="listbox"].listbox-select-pop, .new-agent-hm-pop, .convo-runs-pop')`, 'menu closed', 4000)
+    await waitFor(`!document.querySelector('[role="menu"], [role="listbox"].listbox-select-pop, .new-agent-hm-pop, .convo-runs-pop, .agent-tabs-overflow-pop')`, 'menu closed', 4000)
   }
 
   const setViewport = async (width, height, opts = {}) => {
@@ -1028,12 +1028,12 @@ try {
 
         // 3. Tab bar "All tabs" menu (visible on desktop/tablet workbench when tabs overflow)
         const hasAllTabs = await evalJson(`(() => {
-          const el = document.querySelector('.term-tab-new[aria-haspopup="menu"]');
+          const el = document.querySelector('.agent-tabs-all-btn, .term-tab-new[aria-haspopup="menu"]');
           return Boolean(el && el.getBoundingClientRect().width > 0);
         })()`)
         if (hasAllTabs) {
-          const btnRect = await clickSelector('.term-tab-new[aria-haspopup="menu"]', `${tag}: all tabs`)
-          await assertMenuGeometry({ label: `${tag}/tabs-all`, btnRect })
+          const btnRect = await clickSelector('.agent-tabs-all-btn, .term-tab-new[aria-haspopup="menu"]', `${tag}: all tabs`)
+          await assertMenuGeometry({ label: `${tag}/tabs-all`, btnRect, menuSel: '.agent-tabs-overflow-pop, .menu[role="menu"]' })
           checks++
           if (lang === 'zh-CN' && vw === 1440) {
             await captureShot(`tabs-all-${tag}`)

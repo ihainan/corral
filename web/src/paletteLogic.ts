@@ -178,6 +178,7 @@ export interface PaletteTabLike {
   split?: string
   focus?: 'primary' | 'secondary'
   preview?: boolean
+  pinned?: boolean
 }
 
 export interface PaletteRowRef {
@@ -536,6 +537,7 @@ export type PaletteAction =
   | { type: 'close-other-tabs'; tabId?: string; targetKey?: string }
   | { type: 'reopen-closed-tab' }
   | { type: 'recent-tabs' }
+  | { type: 'keep-tab-open'; tabId?: string; targetKey?: string }
   | { type: 'pin-tab'; tabId?: string; targetKey?: string }
   | { type: 'unpin-tab'; tabId?: string; targetKey?: string }
   | { type: 'step-tab'; dir: -1 | 1 }

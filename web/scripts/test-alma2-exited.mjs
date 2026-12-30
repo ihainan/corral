@@ -1067,7 +1067,7 @@ async function runR38BrowserChecks(bin) {
       await waitFor(`(document.body?.innerText || '').includes('Old Crashed Run')`, `${label} r38a sole exited visible`)
       // Click the sole exited row in the sidebar to open it as a tab, then verify it shows the exited view.
       await evalJson(`(() => {
-        const el = [...document.querySelectorAll('button, [role="button"], li, a')].find((n) => (n.textContent || '').includes('Old Crashed Run'));
+        const el = [...document.querySelectorAll('button, [role="button"], li, a')].find((n) => !n.closest('.term-tabs') && (n.textContent || '').includes('Old Crashed Run'));
         if (el) el.click();
       })()`)
       await waitFor(

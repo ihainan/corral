@@ -19,6 +19,19 @@ export function isDraftTabKey(key: string | null | undefined): boolean {
   return typeof key === 'string' && key.startsWith(DRAFT_TAB_KEY_PREFIX)
 }
 
+export function hasUnsavedDraftContent(snap: Partial<DraftTabSnapshot> | null | undefined): boolean {
+  return Boolean(
+    snap &&
+      (snap.first?.trim() ||
+        snap.label?.trim() ||
+        snap.worktreeBranch?.trim() ||
+        snap.newSessionName?.trim() ||
+        snap.activeIntentId ||
+        snap.pendingReqKey ||
+        snap.launchRecovery),
+  )
+}
+
 export function isLaunchableAgentKind(kind: string): kind is DraftAgentKind {
   return kind === 'claude' || kind === 'codex' || kind === 'devin' || kind === 'opencode' || kind === 'agy'
 }

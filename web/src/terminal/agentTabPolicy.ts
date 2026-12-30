@@ -1877,10 +1877,14 @@ export type ClosableTabDescriptor = {
   ended?: boolean
   mark?: string
   status?: string
+  hasUnsavedDraft?: boolean
+  active?: boolean
 }
 
 // Select tab IDs eligible for batch closing under `mode`.
-// True left-pinned tabs (`pinned: true`) are NEVER returned under any mode.
+// True left-pinned tabs (`pinned: true`) and unsaved draft tabs
+// (`hasUnsavedDraft: true`) are NEVER returned under any mode; `'idle'` and
+// `'ended'` also never close the group's active tab (`active: true`).
 export function selectBatchClosableTabIds(
   tabs: readonly ClosableTabDescriptor[],
   mode: BatchCloseTabMode,
@@ -1888,7 +1892,7 @@ export function selectBatchClosableTabIds(
 ): string[] {
   if (mode === 'others') {
     if (!anchorId) return []
-    return tabs.filter((x) => !x.pinned && x.id !== anchorId).map((x) => x.id)
+    return tabs.filter((x) => !x.pinned && !x.hasUnsavedDraft && x.id !== anchorId).map((x) => x.id)
   }
   if (mode === 'right') {
     if (!anchorId) return []
@@ -1896,7 +1900,7 @@ export function selectBatchClosableTabIds(
     if (at < 0) return []
     return tabs
       .slice(at + 1)
-      .filter((x) => !x.pinned)
+      .filter((x) => !x.pinned && !x.hasUnsavedDraft)
       .map((x) => x.id)
   }
   if (mode === 'left') {
@@ -1905,12 +1909,12 @@ export function selectBatchClosableTabIds(
     if (at <= 0) return []
     return tabs
       .slice(0, at)
-      .filter((x) => !x.pinned)
+      .filter((x) => !x.pinned && !x.hasUnsavedDraft)
       .map((x) => x.id)
   }
   if (mode === 'ended') {
     return tabs
-      .filter((x) => !x.pinned && !x.key.startsWith('draft:') && Boolean(x.ended))
+      .filter((x) => !x.pinned && !x.hasUnsavedDraft && !x.active && !x.key.startsWith('draft:') && Boolean(x.ended))
       .map((x) => x.id)
   }
   // 'idle'
@@ -1918,6 +1922,8 @@ export function selectBatchClosableTabIds(
     .filter(
       (x) =>
         !x.pinned &&
+        !x.hasUnsavedDraft &&
+        !x.active &&
         !x.ended &&
         !x.key.startsWith('draft:') &&
         (!x.mark || x.mark === '') &&
