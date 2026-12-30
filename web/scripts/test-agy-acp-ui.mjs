@@ -605,6 +605,11 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
   assert.match(newAgentSrc, /const isStillMounted = \(\) => mountedRef\.current && authGen\(\) === startAuthGen/, 'P1-04: model fetch must always finalize hmCatalogs[oldKey] when mounted even after harness switch')
   assert.match(newAgentSrc, /wtResolvedData\.reason !== 'timeout' && wtResolvedData\.reason !== 'oldgit'/, 'P1-06: wtExplicitNoRepo must exclude transient timeout and oldgit')
   assert.match(newAgentSrc, /new-agent-wt-pop is-portaled/, 'P1-07: draft worktree popover must portal with viewport clamping')
+  assert.match(newAgentSrc, /maxHeight:\s*wtPopPos\.maxHeight/, 'R2-P1-07: portaled worktree popover must apply directional maxHeight')
+  assert.match(newAgentSrc, /maxHeight:\s*Math\.max\(120,\s*spaceAbove - 6\)/, 'R2-P1-07: upward worktree popover must clamp maxHeight to spaceAbove')
+  assert.match(newAgentSrc, /if \(pendingCommit !== null\) preserveModelOnKindCommitRef\.current = null/, 'R2-P1-02: preserveModelOnKindCommitRef must be single-use and cleared unconditionally on first transition')
+  assert.match(newAgentSrc, /effortChoice:\s*effortChoiceInvalid \? '' : effortChoice/, 'R2-P1-01: submit-time resolveNewAgentLaunchParams must guard against invalid/disabled effortChoice')
+  assert.match(newAgentSrc, /if \(effortChoiceInvalid\) \{\s*setEffortChoice\(''\)/, 'R2-P1-01: async effort invalidation effect must clear stale effortChoice')
   assert.doesNotMatch(termCss, /\.new-agent-draft-wt-wrap \.new-agent-wt-pop\s*\{\s*left:\s*auto;\s*right:\s*0;/, 'P1-07: broken mobile right:0 override must be removed')
   assert.match(
     newAgentSrc,

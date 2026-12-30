@@ -1344,7 +1344,7 @@ export function NewAgentDialog({
   const [dirPickerOpen, setDirPickerOpen] = useState(false)
   const [wtPickerOpen, setWtPickerOpen] = useState(false)
   const [wtMenuOpen, setWtMenuOpen] = useState(false)
-  const [wtPopPos, setWtPopPos] = useState<{ left: number; top?: number; bottom?: number; width: number } | null>(null)
+  const [wtPopPos, setWtPopPos] = useState<{ left: number; top?: number; bottom?: number; width: number; maxHeight: number } | null>(null)
   const [wtPopRec, setWtPopRec] = useState<{ key: string; data: GitWorktreesResponse } | null>(null)
   const [wtPopLoadingKey, setWtPopLoadingKey] = useState('')
   const [wtPopErrRec, setWtPopErrRec] = useState<{ key: string; err: string } | null>(null)
@@ -1470,9 +1470,9 @@ export function NewAgentDialog({
       const spaceBelow = vh - rect.bottom - 12
       const spaceAbove = rect.top - 12
       if (spaceBelow >= 220 || spaceBelow >= spaceAbove) {
-        setWtPopPos({ left, top: Math.min(vh - 80, rect.bottom + 6), width })
+        setWtPopPos({ left, top: Math.min(vh - 80, rect.bottom + 6), width, maxHeight: Math.max(120, spaceBelow - 6) })
       } else {
-        setWtPopPos({ left, bottom: Math.max(12, vh - rect.top + 6), width })
+        setWtPopPos({ left, bottom: Math.max(12, vh - rect.top + 6), width, maxHeight: Math.max(120, spaceAbove - 6) })
       }
     }
     updatePos()
@@ -1662,7 +1662,7 @@ export function NewAgentDialog({
       pendingCommit !== null &&
       pendingCommit.kind === kind &&
       (pendingCommit.hostId > 0 && sessHostId > 0 ? pendingCommit.hostId === sessHostId : pendingCommit.sessId === sessId)
-    if (preserveCommit) preserveModelOnKindCommitRef.current = null
+    if (pendingCommit !== null) preserveModelOnKindCommitRef.current = null
     if (prevModelTargetRef.current !== targetKey) {
       const [prevSess, prevHost, prevKind] = prevModelTargetRef.current.split('|')
       const loadedOnly = !prevSess && !!sessId && prevKind === kind && (!(Number(prevHost) > 0) || Number(prevHost) === sessHostId)
@@ -1874,6 +1874,28 @@ export function NewAgentDialog({
       alive = false
     }
   }, [sessId, sessHostId, kind, noneInstalled, modelRetryTick])
+  const effortState = resolveEffortState({
+    kind,
+    modelChoice,
+    isCustom: modelChoice === CUSTOM_MODEL,
+    cachedModels,
+    hostModelRaw: hostConfigModelRaw,
+    hostEffortRaw: hostConfigEffortRaw,
+    hostLaunchInfo: hostLaunchModel,
+    customModelRaw: customModel,
+  })
+  const effortChoiceInvalid =
+    effortChoice !== '' &&
+    (!effortState.visible ||
+      effortState.disabled ||
+      (effortState.efforts.length > 0 && !effortState.efforts.some((e) => e.level === effortChoice)))
+  useEffect(() => {
+    if (effortChoice === '' || fetchingModels || !hostsLoaded) return
+    if (modelChoice !== '' && modelChoice !== CUSTOM_MODEL && cachedModels.length === 0 && !modelLoadFailed) return
+    if (effortChoiceInvalid) {
+      setEffortChoice('')
+    }
+  }, [effortChoice, effortChoiceInvalid, fetchingModels, hostsLoaded, modelChoice, cachedModels.length, modelLoadFailed])
   const [placement, setPlacement] = useState<Placement>(lastPlacement)
   // In a git worktree of its own: Herdr sessions support native worktree.create
   // for all 4 agent kinds (with optional custom branch), while tmux supports
@@ -3547,7 +3569,7 @@ export function NewAgentDialog({
           kind: useKind,
           modelChoice,
           customModel,
-          effortChoice,
+          effortChoice: effortChoiceInvalid ? '' : effortChoice,
           isCustom: modelChoice === CUSTOM_MODEL,
           cachedModels,
           hostModelRaw: launchInfo?.models?.[useKind]?.model,
@@ -4436,6 +4458,7 @@ export function NewAgentDialog({
       style={{
         left: wtPopPos.left,
         width: wtPopPos.width,
+        maxHeight: wtPopPos.maxHeight,
         ...(wtPopPos.top !== undefined ? { top: wtPopPos.top } : {}),
         ...(wtPopPos.bottom !== undefined ? { bottom: wtPopPos.bottom } : {}),
       }}
@@ -5216,16 +5239,6 @@ export function NewAgentDialog({
     }
   }
 
-  const effortState = resolveEffortState({
-    kind,
-    modelChoice,
-    isCustom: modelChoice === CUSTOM_MODEL,
-    cachedModels,
-    hostModelRaw: hostConfigModelRaw,
-    hostEffortRaw: hostConfigEffortRaw,
-    hostLaunchInfo: hostLaunchModel,
-    customModelRaw: customModel,
-  })
   const selectedModelItem =
     modelChoice && modelChoice !== CUSTOM_MODEL ? cachedModels.find((m) => m.value === modelChoice) ?? null : null
   const matchedHostChoice = effortState.matchedHost?.choice ?? null
