@@ -4452,6 +4452,7 @@ func agyNormalizeStructuredToolInput(tc agyToolCall, mappedToolName, cmd, cwd st
 	if bypassSandbox {
 		compact["bypass_sandbox"] = true
 	}
+	var compactPrimaryKey, compactPrimaryVal string
 
 	var payload any
 	switch {
@@ -4460,8 +4461,8 @@ func agyNormalizeStructuredToolInput(tc agyToolCall, mappedToolName, cmd, cwd st
 		m := map[string]any{
 			"command": command,
 		}
-		if len(command) > 0 && len(command) <= maxCompactFieldLen {
-			compact["command"] = command
+		if len(command) > 0 && len(command) <= maxAgyPendingCmd {
+			compactPrimaryKey, compactPrimaryVal = "command", command
 		}
 		if description != "" {
 			m["description"] = description
@@ -4486,8 +4487,8 @@ func agyNormalizeStructuredToolInput(tc agyToolCall, mappedToolName, cmd, cwd st
 		payload = m
 	case tc.Name == "edit_file" || tc.Name == "replace_file_content" || tc.Name == "multi_replace_file_content":
 		filePath := firstNonEmpty(str("Path", "TargetFile", "FilePath", "AbsolutePath", "file_path", "path"), cmd)
-		if len(filePath) > 0 && len(filePath) <= maxCompactFieldLen {
-			compact["file_path"] = filePath
+		if len(filePath) > 0 && len(filePath) <= maxAgyPendingCmd {
+			compactPrimaryKey, compactPrimaryVal = "file_path", filePath
 		}
 		editsRaw, hasEdits := agyParseJSONSlice(args, "Edits", "edits", "ReplacementChunks", "replacement_chunks")
 		if hasEdits && len(editsRaw) > 0 {
@@ -4522,8 +4523,8 @@ func agyNormalizeStructuredToolInput(tc agyToolCall, mappedToolName, cmd, cwd st
 		}
 	case tc.Name == "write_file" || tc.Name == "write_to_file":
 		filePath := firstNonEmpty(str("Path", "TargetFile", "FilePath", "AbsolutePath", "file_path", "path"), cmd)
-		if len(filePath) > 0 && len(filePath) <= maxCompactFieldLen {
-			compact["file_path"] = filePath
+		if len(filePath) > 0 && len(filePath) <= maxAgyPendingCmd {
+			compactPrimaryKey, compactPrimaryVal = "file_path", filePath
 		}
 		m := map[string]any{
 			"file_path": filePath,
@@ -4540,7 +4541,10 @@ func agyNormalizeStructuredToolInput(tc agyToolCall, mappedToolName, cmd, cwd st
 		}
 		payload = m
 	case tc.Name == "call_mcp_tool":
-		m := map[string]any{}
+		m := map[string]any{
+			"_agy_mcp": true,
+		}
+		compact["_agy_mcp"] = true
 		if srv := strings.TrimSpace(str("ServerName", "server_name")); srv != "" {
 			m["server_name"] = srv
 			if len(srv) <= maxCompactFieldLen {
@@ -4567,8 +4571,8 @@ func agyNormalizeStructuredToolInput(tc agyToolCall, mappedToolName, cmd, cwd st
 		payload = args
 	default:
 		payload = args
-		if fp := strings.TrimSpace(str("Path", "TargetFile", "FilePath", "AbsolutePath", "file_path", "path")); fp != "" && len(fp) <= maxCompactFieldLen {
-			compact["file_path"] = fp
+		if fp := strings.TrimSpace(str("Path", "TargetFile", "FilePath", "AbsolutePath", "file_path", "path")); fp != "" && len(fp) <= maxAgyPendingCmd {
+			compactPrimaryKey, compactPrimaryVal = "file_path", fp
 		}
 		if c := strings.TrimSpace(firstNonEmpty(str("Cwd", "cwd", "WorkingDirectory", "working_directory"), cwd)); c != "" && len(c) <= maxCompactFieldLen {
 			compact["cwd"] = c
@@ -4579,8 +4583,8 @@ func agyNormalizeStructuredToolInput(tc agyToolCall, mappedToolName, cmd, cwd st
 		if tn := strings.TrimSpace(str("ToolName", "tool_name")); tn != "" && len(tn) <= maxCompactFieldLen {
 			compact["tool_name"] = tn
 		}
-		if cl := str("CommandLine", "command"); cl != "" && len(cl) <= maxCompactFieldLen {
-			compact["command"] = cl
+		if cl := str("CommandLine", "command"); cl != "" && len(cl) <= maxAgyPendingCmd && compactPrimaryKey == "" {
+			compactPrimaryKey, compactPrimaryVal = "command", cl
 		}
 	}
 
@@ -4589,6 +4593,16 @@ func agyNormalizeStructuredToolInput(tc agyToolCall, mappedToolName, cmd, cwd st
 		return nil, false, bypassSandbox, description
 	}
 	if len(marshaled) > maxAgyStructuredToolInput {
+		if compactPrimaryKey != "" {
+			withPrimary := make(map[string]any, len(compact)+1)
+			for k, v := range compact {
+				withPrimary[k] = v
+			}
+			withPrimary[compactPrimaryKey] = compactPrimaryVal
+			if compactBytes, cerr := json.Marshal(agyStringifyUnsafeJSNumbers(withPrimary)); cerr == nil && len(compactBytes) > 0 && len(compactBytes) <= maxAgyStructuredToolInput {
+				return json.RawMessage(compactBytes), true, bypassSandbox, description
+			}
+		}
 		if len(compact) > 0 {
 			if compactBytes, cerr := json.Marshal(agyStringifyUnsafeJSNumbers(compact)); cerr == nil && len(compactBytes) > 0 && len(compactBytes) <= maxAgyStructuredToolInput {
 				return json.RawMessage(compactBytes), true, bypassSandbox, description

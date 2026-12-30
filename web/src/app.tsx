@@ -26,7 +26,6 @@ import { disablePush, syncPush } from './push'
 import { AgentsChat } from './pages/AgentsChat'
 import { AgentsChatGate } from './pages/agentTabs'
 import { ensureAgentWindowOwnership, releaseAgentWindowOwnership } from './terminal/agentWindow'
-import { MobileTerminalsPage } from './pages/MobileTerminalsPage'
 import { isDesktopSettings, OPEN_SETTINGS, openSettingsModal, type SettingsCatId, type SettingsSubId } from './pages/settingsModal'
 import { buildSettingsPath, parseLegacyAdminSettingsTarget } from './pages/settingsNav'
 import {
@@ -38,6 +37,7 @@ import {
   HostsPage,
   InvitePage,
   LoginPage,
+  MobileTerminalsPage,
   NewPasswordPage,
   preloadHosts,
   preloadSettings,

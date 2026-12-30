@@ -24,6 +24,7 @@ type HostDiagnosticsModule = typeof import('./HostDiagnostics')
 type HostsModule = typeof import('./Hosts')
 type TwoStepModule = typeof import('./TwoStep')
 type AuthModule = typeof import('./Auth')
+type MobileTerminalsModule = typeof import('./MobileTerminalsPage')
 
 function createLazyLoader<M>(importer: () => Promise<M>) {
   let cached: M | null = null
@@ -54,6 +55,7 @@ const hostDiagnosticsLoader = createLazyLoader<HostDiagnosticsModule>(() => impo
 const hostsLoader = createLazyLoader<HostsModule>(() => import('./Hosts'))
 const twoStepLoader = createLazyLoader<TwoStepModule>(() => import('./TwoStep'))
 const authLoader = createLazyLoader<AuthModule>(() => import('./Auth'))
+const mobileTerminalsLoader = createLazyLoader<MobileTerminalsModule>(() => import('./MobileTerminalsPage'))
 
 export const preloadTerminal = terminalLoader.load
 export const preloadAdmin = adminLoader.load
@@ -253,4 +255,9 @@ export function SetupPage() {
 export function InvitePage(props: ComponentProps<AuthModule['InvitePage']>) {
   const { mod: m, failed } = useModule(authLoader.get(), authLoader.load)
   return m ? <m.InvitePage {...props} /> : failed ? <LoadFailed /> : <p className="loading">{t('common.loading')}</p>
+}
+
+export function MobileTerminalsPage() {
+  const { mod: m, failed } = useModule(mobileTerminalsLoader.get(), mobileTerminalsLoader.load)
+  return m ? <m.MobileTerminalsPage /> : failed ? <LoadFailed /> : <p className="loading">{t('common.loading')}</p>
 }

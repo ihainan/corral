@@ -3348,39 +3348,67 @@ func ResolveAgyCallV2WithDB(raw []byte, scope, rawScreen string, dbSteps *AgyDBT
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
 	}
 	strictSingle := isAgyStrictEvidenceCategory(permCat)
-	if len(st.pending) == 1 {
-		cand := st.pending[0]
-		if st.hadAmbiguousMultiGeneric {
-			var nonTermTurnCompat []agyTrackedCall
-			for _, tc := range st.turnCalls {
-				if len(dbStatus) > 0 && agyDBStepIsTerminal(dbStatus[tc.synthID]) {
-					continue
-				}
-				if AgyToolCompatibleWithDialog(tc.toolName, rd) {
-					nonTermTurnCompat = append(nonTermTurnCompat, tc)
-				}
+
+	// When an earlier unnamed multi-call GENERIC completion was not reconciled
+	// by full DB matches, blind FIFO may have popped the wrong call even when
+	// len(st.pending) > 1 (e.g. 3-way concurrent calls). Evaluate all
+	// non-known-non-WAITING compatible calls from st.turnCalls uniformly and
+	// require a strictly unique preview match that is also in st.pending.
+	if st.hadAmbiguousMultiGeneric {
+		pendingSet := make(map[string]bool, len(st.pending))
+		for _, p := range st.pending {
+			pendingSet[p.synthID] = true
+		}
+		var nonTermTurnCompat []agyTrackedCall
+		for _, tc := range st.turnCalls {
+			if status, ok := dbStatus[tc.synthID]; ok && status != AgyStepStatusWaiting {
+				continue
 			}
-			if len(nonTermTurnCompat) > 1 {
-				var strictMatches []agyTrackedCall
-				for _, c := range nonTermTurnCompat {
-					if !c.complete {
-						return AgyInstanceMatch{
-							Status:     InstanceAmbiguous,
-							Candidates: agyPendingCandidates(nonTermTurnCompat),
-						}, rd
-					}
-					if agyCallMatchesScreenPreview(c, rd, true) {
-						strictMatches = append(strictMatches, c)
-					}
-				}
-				if len(strictMatches) != 1 || strictMatches[0].synthID != cand.synthID {
+			if AgyToolCompatibleWithDialog(tc.toolName, rd) {
+				nonTermTurnCompat = append(nonTermTurnCompat, tc)
+			}
+		}
+		if len(nonTermTurnCompat) == 0 {
+			var cands []AgyPendingCandidate
+			if len(st.pending) > 1 {
+				cands = agyPendingCandidates(st.pending)
+			}
+			return AgyInstanceMatch{
+				Status:     InstanceNotFound,
+				Candidates: cands,
+			}, rd
+		}
+		if len(nonTermTurnCompat) > 1 {
+			var strictMatches []agyTrackedCall
+			for _, c := range nonTermTurnCompat {
+				if !c.complete {
 					return AgyInstanceMatch{
 						Status:     InstanceAmbiguous,
 						Candidates: agyPendingCandidates(nonTermTurnCompat),
 					}, rd
 				}
+				if agyCallMatchesScreenPreview(c, rd, true) {
+					strictMatches = append(strictMatches, c)
+				}
 			}
+			if len(strictMatches) != 1 || !pendingSet[strictMatches[0].synthID] {
+				return AgyInstanceMatch{
+					Status:     InstanceAmbiguous,
+					Candidates: agyPendingCandidates(nonTermTurnCompat),
+				}, rd
+			}
+			return agyMatchFromTrackedCall(strictMatches[0], agyPendingCandidates(nonTermTurnCompat), isAsk, qCur, qTotal), rd
 		}
+		if !pendingSet[nonTermTurnCompat[0].synthID] {
+			return AgyInstanceMatch{
+				Status:     InstanceAmbiguous,
+				Candidates: agyPendingCandidates(nonTermTurnCompat),
+			}, rd
+		}
+	}
+
+	if len(st.pending) == 1 {
+		cand := st.pending[0]
 		if !cand.complete || !AgyToolCompatibleWithDialog(cand.toolName, rd) {
 			return AgyInstanceMatch{Status: InstanceNotFound}, rd
 		}

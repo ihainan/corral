@@ -97,6 +97,33 @@ export function questionText(q: string): string {
   return q
 }
 
+const AGY_SW_HDR = /(?:[🔓⚠️⚠\s]*)?Allow sandbox bypass for command execution\??/i
+const AGY_SW_CONFIRM = /(?:[🔓⚠️⚠\s]*)?Confirm the command is safe to run outside the sandbox\.?/i
+const AGY_SW_ADMIN = /^(?:[🔓⚠️⚠\s]*)?Allow administrator elevation\??$/i
+const AGY_SW_OUTSIDE = /^Reason:\s*outside workspace\b/i
+
+export function securityWarningText(raw: string): string {
+  if (!raw || getLang() !== 'zh-CN') return raw
+  const lines = raw.split('\n').map((l) => l.trim()).filter(Boolean)
+  if (!lines.length) return raw
+  const joined = lines.join(' ')
+  if (AGY_SW_HDR.test(joined) && AGY_SW_CONFIRM.test(joined)) {
+    const extra = lines
+      .map((l) => l.replace(AGY_SW_HDR, '').replace(AGY_SW_CONFIRM, '').trim())
+      .filter(Boolean)
+      .map((l) => l.replace(AGY_SW_OUTSIDE, '原因：访问工作区外路径'))
+    return ['此命令请求绕过沙箱运行，请确认在沙箱外执行安全。', ...extra].join('\n')
+  }
+  return lines
+    .map((l) => {
+      if (AGY_SW_HDR.test(l) && !l.replace(AGY_SW_HDR, '').trim()) return '此命令请求绕过沙箱运行。'
+      if (AGY_SW_CONFIRM.test(l) && !l.replace(AGY_SW_CONFIRM, '').trim()) return '请确认此命令在沙箱外执行安全。'
+      if (AGY_SW_ADMIN.test(l)) return '此命令请求管理员提权运行。'
+      return l.replace(AGY_SW_OUTSIDE, '原因：访问工作区外路径')
+    })
+    .join('\n')
+}
+
 // An agent's name as the person reads it (claude, codex…: its process's).
 export function agentName(agent?: string): string {
   switch (agent) {

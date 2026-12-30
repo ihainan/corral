@@ -8,7 +8,7 @@ import { Dialog, isCoarse, LoadError, useToast } from '../components/ui'
 import { getReplyDraft, keepReplyDraft } from './drafts'
 import { asksQuestion, choices, codexAsk, codexMenu, codexOptions, codexQuestionKey, dashedRule, devinAsk, escActionOf, isNonToolStartupMenu, promptBlock, promptRegion, question, splitAskedBlock, terminalOnlyStartupReason, textCols, type EscAction } from './menu'
 import { isSolidPureRule } from './screenDecor'
-import { agentName, choiceText, lasting, questionText } from './askText'
+import { agentName, choiceText, lasting, questionText, securityWarningText } from './askText'
 import { askLead, readAskScreen, reviewAsDrawn } from './askScreen'
 import { readNoticeDialog } from './noticeDialog'
 import { reportScreenFallback } from './screenFallback'
@@ -23,7 +23,7 @@ import { isPaneOwnershipErrorCode } from './busyCode'
 import { keepShown, steadily } from './steadyReply'
 import { normalizeInlineText } from './sendText'
 import { codexAnswerWith, MaybeAnswered, NotAsShown as CodexNotAsShown } from './codexAnswer'
-import { formatScreenSubagentHeading, formatToolApprovalView, isLocalResolvedStatusActive, PERM_OUTCOME_TTL_MS, resolveAgyActiveAsk, resolveEffectiveAgyToolInput } from './structuredPermLogic'
+import { enrichAgyAskOptions, formatScreenSubagentHeading, isLocalResolvedStatusActive, PERM_OUTCOME_TTL_MS, resolveAgyStructuredState, type ToolApprovalField, type ToolApprovalView } from './structuredPermLogic'
 import { ApprovalStatusRow } from './structuredPermCard'
 import { trimPlainLines } from './ansi'
 import { foldCommandLines, formatReceiptText, receiptMatchesActivePrompt, resolveAuthoritativeCommand } from './approvalReceiptLogic'
@@ -56,6 +56,92 @@ export function escActionLabel(action: EscAction, fallbackRejectKey: 'reply.esc'
   }
   if (action === 'reject') return t(fallbackRejectKey)
   return t(escLabelKey(action))
+}
+
+function renderAgyStructuredToolBlock({
+  screen,
+  agyToolView,
+  agyVisibleFields,
+  agyExpandedFields,
+  setAgyExpandedFields,
+  block,
+  onOpenTerminal,
+}: {
+  screen: Screen | null
+  agyToolView: ToolApprovalView | null
+  agyVisibleFields: ToolApprovalField[]
+  agyExpandedFields: Set<string>
+  setAgyExpandedFields: (updater: (prev: Set<string>) => Set<string>) => void
+  block: ReturnType<typeof promptBlock>
+  onOpenTerminal?: () => void
+}) {
+  return (
+    <div className="convo-ask-asked convo-ask-agy-structured" data-agy-structured="tool">
+      {(screen?.log_tool_name || screen?.log_bypass_sandbox) && (
+        <div className="convo-ask-agy-head">
+          {screen?.log_tool_name && (
+            <code className="convo-ask-ro-code convo-ask-agy-tool" data-agy-tool-name={screen.log_tool_name}>
+              {screen.log_tool_name}
+            </code>
+          )}
+          {screen?.log_bypass_sandbox && (
+            <span className="convo-ask-bypass-badge" role="note" data-bypass-sandbox="true">
+              {t('permHook.field.bypass_sandbox')}
+            </span>
+          )}
+        </div>
+      )}
+      {(agyToolView?.description || screen?.log_description) && (
+        <p className="convo-ask-desc">{agyToolView?.description || screen?.log_description}</p>
+      )}
+      {agyVisibleFields.length > 0 && (
+        <div className="convo-ask-fields">
+          {agyVisibleFields.map((field, idx) => {
+            const fieldKey = `${screen?.instance_id ?? screen?.digest ?? ''}:${idx}`
+            const expanded = agyExpandedFields.has(fieldKey)
+            const shownText = field.collapsible && !expanded ? field.preview : field.value
+            return (
+              <div key={idx} className="convo-ask-field">
+                <div className="convo-ask-field-head">
+                  <span className={'convo-ask-field-label' + (field.isRawLabel ? ' is-raw' : '')}>{field.label}</span>
+                  {field.collapsible && (
+                    <button
+                      type="button"
+                      className="link-btn convo-ask-expand-btn"
+                      aria-expanded={expanded}
+                      onClick={() =>
+                        setAgyExpandedFields((prev) => {
+                          const next = new Set(prev)
+                          if (next.has(fieldKey)) next.delete(fieldKey)
+                          else next.add(fieldKey)
+                          return next
+                        })
+                      }
+                    >
+                      {expanded ? t('permHook.collapse') : t('permHook.showFull', { n: field.totalChars })}
+                    </button>
+                  )}
+                </div>
+                {field.code ? (
+                  <pre className={'convo-pre convo-ask-block' + (expanded ? ' is-expanded' : '')}>{shownText}</pre>
+                ) : (
+                  <p className="convo-ask-desc">{shownText}</p>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
+      {screen?.log_tool_input_truncated && block && block.lines.length > 0 && (
+        <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={onOpenTerminal} />
+      )}
+      {screen?.log_tool_input_truncated && (
+        <p className="convo-ask-note" role="note" data-tool-input-truncated="true">
+          {t('convo.agyToolInputTruncated')}
+        </p>
+      )}
+    </div>
+  )
 }
 
 function AgySpecialReadonlyCard({
@@ -762,58 +848,12 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   // prompt found on it is cut to its last lines.)
   const region = screen ? promptRegion(screen.text) : { lines: [], found: false }
   const dialogLines = trimPlainLines(whole || region.found ? region.lines : region.lines.slice(-shownLines))
-  const agyBound = agent.agent === 'agy' && Boolean(screen?.instance_id)
-  const agyLogAsks = agyBound && Array.isArray(screen?.log_asks) && screen.log_asks.length > 0 ? screen.log_asks : null
-  const agyAskInfo =
-    agyLogAsks && screen && typeof resolveAgyActiveAsk === 'function'
-      ? resolveAgyActiveAsk(screen, region.lines)
-      : null
-  const agyHasToolPayload =
-    agyBound &&
-    !agyLogAsks &&
-    ((!!screen?.log_tool_input && typeof screen.log_tool_input === 'object' && !Array.isArray(screen.log_tool_input)) ||
-      screen?.log_tool_input_truncated === true)
-  const agyToolInput =
-    agyHasToolPayload && screen && typeof resolveEffectiveAgyToolInput === 'function'
-      ? resolveEffectiveAgyToolInput(screen)
-      : null
-  const agyToolView =
-    agyToolInput && typeof formatToolApprovalView === 'function'
-      ? formatToolApprovalView(screen?.log_tool_name || 'tool', agyToolInput, (k) => t(k))
-      : null
-  const agyVisibleFields = agyToolView
-    ? agyToolView.fields.filter((f) => !(screen?.log_bypass_sandbox && f.key === 'bypass_sandbox'))
-    : []
-  const agyTruncatedTargetless =
-    agyBound &&
-    !agyLogAsks &&
-    screen?.log_tool_input_truncated === true &&
-    !(agyToolView && agyToolView.fields.length > 0) &&
-    !screen?.log_command?.trim() &&
-    !(block && block.lines.length > 0)
-  const hasAgyStructured = Boolean(agyHasToolPayload || agyAskInfo)
-  const dialogOpts = (() => {
-    if (!agyAskInfo || !agyAskInfo.ask.options?.length) return activeOpts
-    const stripOpt = (s: string) => s.replace(/^\[[ ✔✓xX]\]\s+/, '').trim()
-    const matchOpt = (optLabel: string, askOptLabel: string) => {
-      const a = stripOpt(optLabel).toLowerCase()
-      const b = askOptLabel.trim().toLowerCase()
-      if (!a || !b) return false
-      if (a === b) return true
-      const p = a.replace(/(?:\.\.\.|…)+$/, '').trim()
-      return p.length >= 2 && (a.endsWith('…') || a.endsWith('...')) && b.startsWith(p)
-    }
-    const askOpts = agyAskInfo.ask.options
-    return activeOpts.map((o, i) => {
-      const atI = askOpts[i]
-      const matched = (atI && matchOpt(o.label, atI.label) ? atI : null) ?? askOpts.find((c) => matchOpt(o.label, c.label))
-      if (!matched?.description) return o
-      if (!o.desc || o.desc.endsWith('…') || o.desc.endsWith('...') || matched.description.length > o.desc.length) {
-        return { ...o, desc: matched.description }
-      }
-      return o
-    })
-  })()
+  const { agyAskInfo, agyHasToolPayload, agyToolView, agyVisibleFields, agyTruncatedTargetless, hasAgyStructured } =
+    typeof resolveAgyStructuredState === 'function'
+      ? resolveAgyStructuredState(agent.agent, screen, region.lines, Boolean(block && block.lines.length > 0), (k) => t(k))
+      : { agyAskInfo: null, agyHasToolPayload: false, agyToolView: null, agyVisibleFields: [], agyTruncatedTargetless: false, hasAgyStructured: false }
+  const dialogOpts =
+    typeof enrichAgyAskOptions === 'function' ? enrichAgyAskOptions(activeOpts, agyAskInfo) : activeOpts
   const title = agent.agent || t('reply.terminal')
   const agyProactiveSurvey =
     agent.agent === 'agy' &&
@@ -1089,75 +1129,19 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
           {securityWarning && (
             <div className="convo-ask-security-warn" role="note">
               <ShieldAlert size={15} className="convo-ask-security-warn-ic" aria-hidden="true" />
-              <p className="convo-ask-security-warn-text">{securityWarning}</p>
+              <p className="convo-ask-security-warn-text">{typeof securityWarningText === 'function' ? securityWarningText(securityWarning) : securityWarning}</p>
             </div>
           )}
           {agyHasToolPayload ? (
-            <div className="convo-ask-asked convo-ask-agy-structured" data-agy-structured="tool">
-              {(screen?.log_tool_name || screen?.log_bypass_sandbox) && (
-                <div className="convo-ask-agy-head">
-                  {screen?.log_tool_name && (
-                    <code className="convo-ask-ro-code convo-ask-agy-tool" data-agy-tool-name={screen.log_tool_name}>
-                      {screen.log_tool_name}
-                    </code>
-                  )}
-                  {screen?.log_bypass_sandbox && (
-                    <span className="convo-ask-bypass-badge" role="note" data-bypass-sandbox="true">
-                      {t('permHook.field.bypass_sandbox')}
-                    </span>
-                  )}
-                </div>
-              )}
-              {(agyToolView?.description || screen?.log_description) && (
-                <p className="convo-ask-desc">{agyToolView?.description || screen?.log_description}</p>
-              )}
-              {agyVisibleFields.length > 0 && (
-                <div className="convo-ask-fields">
-                  {agyVisibleFields.map((field, idx) => {
-                    const fieldKey = `${screen?.instance_id ?? screen?.digest ?? ''}:${idx}`
-                    const expanded = agyExpandedFields.has(fieldKey)
-                    const shownText = field.collapsible && !expanded ? field.preview : field.value
-                    return (
-                      <div key={idx} className="convo-ask-field">
-                        <div className="convo-ask-field-head">
-                          <span className={'convo-ask-field-label' + (field.isRawLabel ? ' is-raw' : '')}>{field.label}</span>
-                          {field.collapsible && (
-                            <button
-                              type="button"
-                              className="link-btn convo-ask-expand-btn"
-                              aria-expanded={expanded}
-                              onClick={() =>
-                                setAgyExpandedFields((prev) => {
-                                  const next = new Set(prev)
-                                  if (next.has(fieldKey)) next.delete(fieldKey)
-                                  else next.add(fieldKey)
-                                  return next
-                                })
-                              }
-                            >
-                              {expanded ? t('permHook.collapse') : t('permHook.showFull', { n: field.totalChars })}
-                            </button>
-                          )}
-                        </div>
-                        {field.code ? (
-                          <pre className={'convo-pre convo-ask-block' + (expanded ? ' is-expanded' : '')}>{shownText}</pre>
-                        ) : (
-                          <p className="convo-ask-desc">{shownText}</p>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-              {screen?.log_tool_input_truncated && block && block.lines.length > 0 && (
-                <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={openTerminal} />
-              )}
-              {screen?.log_tool_input_truncated && (
-                <p className="convo-ask-note" role="note" data-tool-input-truncated="true">
-                  {t('convo.agyToolInputTruncated')}
-                </p>
-              )}
-            </div>
+            renderAgyStructuredToolBlock({
+              screen,
+              agyToolView,
+              agyVisibleFields,
+              agyExpandedFields,
+              setAgyExpandedFields,
+              block,
+              onOpenTerminal: openTerminal,
+            })
           ) : (
             <>
               {opts.length > 0 && block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={openTerminal} />}
@@ -2110,36 +2094,10 @@ export function InlineReply({
     screen.update_digest.trim().length > 0
   const block = screen ? promptBlock(screen.text) : null
   const screenRegion = screen ? promptRegion(screen.text) : { lines: [], found: false }
-  const agyBound = target.agent === 'agy' && Boolean(screen?.instance_id)
-  const agyLogAsks = agyBound && Array.isArray(screen?.log_asks) && screen.log_asks.length > 0 ? screen.log_asks : null
-  const agyAskInfo =
-    agyLogAsks && screen && typeof resolveAgyActiveAsk === 'function'
-      ? resolveAgyActiveAsk(screen, screenRegion.lines)
-      : null
-  const agyHasToolPayload =
-    agyBound &&
-    !agyLogAsks &&
-    ((!!screen?.log_tool_input && typeof screen.log_tool_input === 'object' && !Array.isArray(screen.log_tool_input)) ||
-      screen?.log_tool_input_truncated === true)
-  const agyToolInput =
-    agyHasToolPayload && screen && typeof resolveEffectiveAgyToolInput === 'function'
-      ? resolveEffectiveAgyToolInput(screen)
-      : null
-  const agyToolView =
-    agyToolInput && typeof formatToolApprovalView === 'function'
-      ? formatToolApprovalView(screen?.log_tool_name || 'tool', agyToolInput, (k) => t(k))
-      : null
-  const agyVisibleFields = agyToolView
-    ? agyToolView.fields.filter((f) => !(screen?.log_bypass_sandbox && f.key === 'bypass_sandbox'))
-    : []
-  const agyTruncatedTargetless =
-    agyBound &&
-    !agyLogAsks &&
-    screen?.log_tool_input_truncated === true &&
-    !(agyToolView && agyToolView.fields.length > 0) &&
-    !screen?.log_command?.trim() &&
-    !(block && block.lines.length > 0)
-  const hasAgyStructured = Boolean(agyHasToolPayload || agyAskInfo)
+  const { agyAskInfo, agyHasToolPayload, agyToolView, agyVisibleFields, agyTruncatedTargetless, hasAgyStructured } =
+    typeof resolveAgyStructuredState === 'function'
+      ? resolveAgyStructuredState(target.agent, screen, screenRegion.lines, Boolean(block && block.lines.length > 0), (k) => t(k))
+      : { agyAskInfo: null, agyHasToolPayload: false, agyToolView: null, agyVisibleFields: [], agyTruncatedTargetless: false, hasAgyStructured: false }
   const inlineReadonlyReason = screen?.approval_readonly_reason
   const inlineAgySpecialReadonlyReason =
     inlineReadonlyReason === 'subagent_view' || inlineReadonlyReason === 'workspace_trust'
@@ -2880,28 +2838,8 @@ export function InlineReply({
   const shownOpts =
     cx?.kind === 'question'
       ? codexOptions(activeOpts.map((o) => o.label)).map((c, i) => ({ ...activeOpts[i], ...c, ...(/^None of the above$/i.test(c.label) ? { desc: t('convo.askNotes') } : {}) }))
-      : agyAskInfo && agyAskInfo.ask.options?.length
-        ? (() => {
-            const stripOpt = (s: string) => s.replace(/^\[[ ✔✓xX]\]\s+/, '').trim()
-            const matchOpt = (optLabel: string, askOptLabel: string) => {
-              const a = stripOpt(optLabel).toLowerCase()
-              const b = askOptLabel.trim().toLowerCase()
-              if (!a || !b) return false
-              if (a === b) return true
-              const p = a.replace(/(?:\.\.\.|…)+$/, '').trim()
-              return p.length >= 2 && (a.endsWith('…') || a.endsWith('...')) && b.startsWith(p)
-            }
-            const askOpts = agyAskInfo.ask.options
-            return activeOpts.map((o, i) => {
-              const atI = askOpts[i]
-              const matched = (atI && matchOpt(o.label, atI.label) ? atI : null) ?? askOpts.find((c) => matchOpt(o.label, c.label))
-              if (!matched?.description) return o
-              if (!o.desc || o.desc.endsWith('…') || o.desc.endsWith('...') || matched.description.length > o.desc.length) {
-                return { ...o, desc: matched.description }
-              }
-              return o
-            })
-          })()
+      : typeof enrichAgyAskOptions === 'function'
+        ? enrichAgyAskOptions(activeOpts, agyAskInfo)
         : activeOpts
   return (
     <div className={'convo-ask' + (fresh ? ' is-new' : '')} role="group" aria-label={waiting} ref={cardRef} aria-busy={busy} onPointerDown={arm} onFocus={arm}>
@@ -2919,78 +2857,20 @@ export function InlineReply({
       {securityWarning && (
         <div className="convo-ask-security-warn" role="note">
           <ShieldAlert size={15} className="convo-ask-security-warn-ic" aria-hidden="true" />
-          <p className="convo-ask-security-warn-text">{securityWarning}</p>
+          <p className="convo-ask-security-warn-text">{typeof securityWarningText === 'function' ? securityWarningText(securityWarning) : securityWarning}</p>
         </div>
       )}
       {(() => {
         if (agyHasToolPayload) {
-          return (
-            <div className="convo-ask-asked convo-ask-agy-structured" data-agy-structured="tool">
-              {(screen?.log_tool_name || screen?.log_bypass_sandbox) && (
-                <div className="convo-ask-agy-head">
-                  {screen?.log_tool_name && (
-                    <code className="convo-ask-ro-code convo-ask-agy-tool" data-agy-tool-name={screen.log_tool_name}>
-                      {screen.log_tool_name}
-                    </code>
-                  )}
-                  {screen?.log_bypass_sandbox && (
-                    <span className="convo-ask-bypass-badge" role="note" data-bypass-sandbox="true">
-                      {t('permHook.field.bypass_sandbox')}
-                    </span>
-                  )}
-                </div>
-              )}
-              {(agyToolView?.description || screen?.log_description) && (
-                <p className="convo-ask-desc">{agyToolView?.description || screen?.log_description}</p>
-              )}
-              {agyVisibleFields.length > 0 && (
-                <div className="convo-ask-fields">
-                  {agyVisibleFields.map((field, idx) => {
-                    const fieldKey = `${screen?.instance_id ?? screen?.digest ?? ''}:${idx}`
-                    const expanded = agyExpandedFields.has(fieldKey)
-                    const shownText = field.collapsible && !expanded ? field.preview : field.value
-                    return (
-                      <div key={idx} className="convo-ask-field">
-                        <div className="convo-ask-field-head">
-                          <span className={'convo-ask-field-label' + (field.isRawLabel ? ' is-raw' : '')}>{field.label}</span>
-                          {field.collapsible && (
-                            <button
-                              type="button"
-                              className="link-btn convo-ask-expand-btn"
-                              aria-expanded={expanded}
-                              onClick={() =>
-                                setAgyExpandedFields((prev) => {
-                                  const next = new Set(prev)
-                                  if (next.has(fieldKey)) next.delete(fieldKey)
-                                  else next.add(fieldKey)
-                                  return next
-                                })
-                              }
-                            >
-                              {expanded ? t('permHook.collapse') : t('permHook.showFull', { n: field.totalChars })}
-                            </button>
-                          )}
-                        </div>
-                        {field.code ? (
-                          <pre className={'convo-pre convo-ask-block' + (expanded ? ' is-expanded' : '')}>{shownText}</pre>
-                        ) : (
-                          <p className="convo-ask-desc">{shownText}</p>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-              {screen?.log_tool_input_truncated && block && block.lines.length > 0 && (
-                <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={showTerminal} />
-              )}
-              {screen?.log_tool_input_truncated && (
-                <p className="convo-ask-note" role="note" data-tool-input-truncated="true">
-                  {t('convo.agyToolInputTruncated')}
-                </p>
-              )}
-            </div>
-          )
+          return renderAgyStructuredToolBlock({
+            screen,
+            agyToolView,
+            agyVisibleFields,
+            agyExpandedFields,
+            setAgyExpandedFields,
+            block,
+            onOpenTerminal: showTerminal,
+          })
         }
         if (authCmd.lines && authCmd.lines.length > 0) {
           const descList = authCmd.desc ? [authCmd.desc] : block?.desc

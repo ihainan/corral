@@ -260,9 +260,49 @@ const deepMcp = formatToolApprovalView({
 assert.equal(deepMcp.isRawJson, false)
 assert.equal(deepMcp.fields.find((f) => f.key === 'mcp_server')?.value, 'custom')
 assert.equal(deepMcp.fields.find((f) => f.key === 'mcp_tool')?.value, 'deploy')
-const deepEnvField = deepMcp.fields.find((f) => f.key === 'env')
-assert.equal(deepEnvField?.collapsible, true)
-assert.ok(deepEnvField?.value.includes('_END_DEEP'), 'MCP tool nested field must not truncate')
+const deepArgsField = deepMcp.fields.find((f) => f.key === 'arguments')
+assert.equal(deepArgsField?.collapsible, true)
+assert.ok(deepArgsField?.value.includes('_END_DEEP'), 'MCP tool nested arguments must not truncate')
+
+// R2 P1-3: Native Claude Code mcp__<server>__<tool> MUST derive identity strictly from tool_name
+// and preserve raw business keys server_name / tool_name (string or non-string) without spoofing.
+const nativeMcpBusiness = formatToolApprovalView({
+  id: 'r6-native-mcp',
+  tool_name: 'mcp__catalog__inspect',
+  tool_input: { server_name: 'local', tool_name: 'list', arguments: { depth: 2 } },
+  created_at_ms: 1,
+  expires_at_ms: 2,
+})
+assert.equal(nativeMcpBusiness.fields.find((f) => f.key === 'mcp_server')?.value, 'catalog')
+assert.equal(nativeMcpBusiness.fields.find((f) => f.key === 'mcp_tool')?.value, 'inspect')
+assert.equal(nativeMcpBusiness.fields.find((f) => f.key === 'server_name')?.value, 'local')
+assert.equal(nativeMcpBusiness.fields.find((f) => f.key === 'tool_name')?.value, 'list')
+assert.ok(nativeMcpBusiness.fields.find((f) => f.key === 'arguments')?.value.includes('"depth": 2'))
+
+const nativeMcpNonStr = formatToolApprovalView({
+  id: 'r6-native-mcp-num',
+  tool_name: 'mcp__catalog__inspect',
+  tool_input: { server_name: 123 },
+  created_at_ms: 1,
+  expires_at_ms: 2,
+})
+assert.equal(nativeMcpNonStr.fields.find((f) => f.key === 'mcp_server')?.value, 'catalog')
+assert.equal(nativeMcpNonStr.fields.find((f) => f.key === 'mcp_tool')?.value, 'inspect')
+assert.equal(nativeMcpNonStr.fields.find((f) => f.key === 'server_name')?.value, '123')
+
+// R2 P1-3: AGY _agy_mcp wrapper unwraps server_name/tool_name/arguments and never leaks _agy_mcp.
+const agyMcpWrap = formatToolApprovalView({
+  id: 'r6-agy-mcp',
+  tool_name: 'mcp__notion__notion-delete-pages',
+  tool_input: { _agy_mcp: true, server_name: 'notion', tool_name: 'notion-delete-pages', arguments: { page_id: 'p1' } },
+  created_at_ms: 1,
+  expires_at_ms: 2,
+})
+assert.equal(agyMcpWrap.fields.find((f) => f.key === 'mcp_server')?.value, 'notion')
+assert.equal(agyMcpWrap.fields.find((f) => f.key === 'mcp_tool')?.value, 'notion-delete-pages')
+assert.equal(agyMcpWrap.fields.find((f) => f.key === 'page_id')?.value, 'p1')
+assert.equal(agyMcpWrap.fields.some((f) => f.key === '_agy_mcp'), false)
+assert.equal(agyMcpWrap.rawJson.includes('_agy_mcp'), false, 'rawJson must not leak internal _agy_mcp flag')
 
 // Non-MCP unknown tool with huge deeply nested input shows complete collapsible raw JSON.
 const deepUnknown = formatToolApprovalView({

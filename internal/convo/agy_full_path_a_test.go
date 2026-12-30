@@ -240,14 +240,14 @@ func TestAgyStructuredToolInputNormalizationAndCap(t *testing.T) {
 		t.Fatalf("unexpected Write ToolInput: %+v", writeIn)
 	}
 
-	// 5. call_mcp_tool preserves server_name, tool_name, and arguments (or {}).
+	// 5. call_mcp_tool preserves _agy_mcp, server_name, tool_name, and arguments (or {}).
 	gotMCP := ExtractAgyPendingApproval([]byte(`{"step_index":5,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"call_mcp_tool","args":{"ServerName":"playwright","ToolName":"browser_click","Arguments":{"ref":"btn-1"}}}]}` + "\n"))
 	var mcpIn map[string]any
 	if err := json.Unmarshal(gotMCP.ToolInput, &mcpIn); err != nil {
 		t.Fatalf("unmarshal MCP ToolInput: %v", err)
 	}
 	mcpArgs, _ := mcpIn["arguments"].(map[string]any)
-	if mcpIn["server_name"] != "playwright" || mcpIn["tool_name"] != "browser_click" || mcpArgs["ref"] != "btn-1" {
+	if mcpIn["_agy_mcp"] != true || mcpIn["server_name"] != "playwright" || mcpIn["tool_name"] != "browser_click" || mcpArgs["ref"] != "btn-1" {
 		t.Fatalf("unexpected MCP ToolInput: %s", gotMCP.ToolInput)
 	}
 	gotMCPEmpty := ExtractAgyPendingApproval([]byte(`{"step_index":5,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"call_mcp_tool","args":{"ServerName":"playwright","ToolName":"browser_snapshot"}}]}` + "\n"))
@@ -255,14 +255,15 @@ func TestAgyStructuredToolInputNormalizationAndCap(t *testing.T) {
 	if err := json.Unmarshal(gotMCPEmpty.ToolInput, &mcpEmptyIn); err != nil {
 		t.Fatalf("unmarshal empty MCP ToolInput: %v", err)
 	}
-	if mcpEmptyIn["server_name"] != "playwright" || mcpEmptyIn["tool_name"] != "browser_snapshot" {
+	if mcpEmptyIn["_agy_mcp"] != true || mcpEmptyIn["server_name"] != "playwright" || mcpEmptyIn["tool_name"] != "browser_snapshot" {
 		t.Fatalf("unexpected empty MCP ToolInput: %s", gotMCPEmpty.ToolInput)
 	}
 	if emptyArgs, ok := mcpEmptyIn["arguments"].(map[string]any); !ok || len(emptyArgs) != 0 {
 		t.Fatalf("empty MCP arguments must be {}, got %s", gotMCPEmpty.ToolInput)
 	}
 
-	// 6. 64 KiB cap sets ToolInputTruncated=true AND retains compact identity fields.
+	// 6. 64 KiB cap sets ToolInputTruncated=true AND retains compact identity fields
+	// (including non-oversized command/file_path up to maxAgyPendingCmd when compact fits).
 	bigContent := strings.Repeat("x", 70000)
 	bigArgs, _ := json.Marshal(map[string]any{
 		"Path":        "/repo/big.txt",
@@ -285,6 +286,52 @@ func TestAgyStructuredToolInputNormalizationAndCap(t *testing.T) {
 	}
 	if _, hasContent := bigCompact["content"]; hasContent {
 		t.Fatalf("oversized content must be omitted from compact fallback: %+v", bigCompact)
+	}
+
+	// 6b. 25,000-byte run_command with quotes: if full marshaled JSON exceeds 64 KiB
+	// due to oversized Cwd, compact fallback drops oversized Cwd and RETAINS full 25,000-byte command!
+	// And if 40,000 quotes push even compact+command > 64 KiB, compact drops command cleanly and retains cwd.
+	cmd25k := "echo " + strings.Repeat(`"`, 25000)
+	cmd25kArgs, _ := json.Marshal(map[string]any{
+		"CommandLine": cmd25k,
+		"Cwd":         "/" + strings.Repeat("d", 20000),
+		"toolSummary": "Quoted 25k command",
+	})
+	cmd25kLog := append([]byte(`{"step_index":6,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":`), cmd25kArgs...)
+	cmd25kLog = append(cmd25kLog, []byte(`}]}`+"\n")...)
+	got25k := ExtractAgyPendingApproval(cmd25kLog)
+	if !got25k.Complete || !got25k.ToolInputTruncated {
+		t.Fatalf("expected complete=true truncated=true for >64KiB run_command, got complete=%v truncated=%v", got25k.Complete, got25k.ToolInputTruncated)
+	}
+	var c25k map[string]any
+	if err := json.Unmarshal(got25k.ToolInput, &c25k); err != nil {
+		t.Fatalf("expected compact JSON retaining 25k command: %v", err)
+	}
+	if c25k["command"] != cmd25k || c25k["description"] != "Quoted 25k command" {
+		t.Fatalf("compact fallback must preserve full 25k command when it fits <= 64KiB; got keys=%v len(command)=%d", c25k["description"], len(c25k["command"].(string)))
+	}
+
+	cmd40kQuotes := strings.Repeat(`"`, 40000) // JSON-escaped length ~80000 > 65536
+	cmd40kArgs, _ := json.Marshal(map[string]any{
+		"CommandLine": cmd40kQuotes,
+		"Cwd":         "/repo",
+		"toolSummary": "Ultra quoted command",
+	})
+	cmd40kLog := append([]byte(`{"step_index":6,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":`), cmd40kArgs...)
+	cmd40kLog = append(cmd40kLog, []byte(`}]}`+"\n")...)
+	got40k := ExtractAgyPendingApproval(cmd40kLog)
+	if !got40k.Complete || !got40k.ToolInputTruncated {
+		t.Fatalf("expected complete=true truncated=true for 40k-quote command, got complete=%v truncated=%v", got40k.Complete, got40k.ToolInputTruncated)
+	}
+	var c40k map[string]any
+	if err := json.Unmarshal(got40k.ToolInput, &c40k); err != nil {
+		t.Fatalf("expected compact JSON without oversized command: %v", err)
+	}
+	if c40k["cwd"] != "/repo" || c40k["description"] != "Ultra quoted command" {
+		t.Fatalf("expected cwd and description retained when command alone > 64KiB, got %+v", c40k)
+	}
+	if _, hasCmd := c40k["command"]; hasCmd {
+		t.Fatalf("oversized escaped command must be dropped when compact+command > 64KiB")
 	}
 
 	// 7. Adjacent large 64-bit integers (2^53 vs 2^53+1): distinct CallIDs, distinct
@@ -527,6 +574,42 @@ func TestAgyDBTurnStepsDisambiguation(t *testing.T) {
 	)
 	if mHet, _ := ResolveAgyCallV2WithDB(logHetero, "sess-hetero", gitScr, nil); mHet.Status != InstanceOK || !strings.HasPrefix(mHet.CallID, "agy:84:1:Bash:") {
 		t.Fatalf("heterogeneous [read_file, run_command] + GENERIC without DB must bind InstanceOK, got %+v", mHet)
+	}
+
+	// Scenario 8b (R2 P1-1): 3-way concurrent turn [A: git status (/a), B: git status (/b), C: pytest]
+	// + 1 unnamed GENERIC without DB (dbSteps == nil). FIFO pops A leaving pending=[B, C] (len == 2 > 1).
+	// - Screen showing "git status" MUST fail closed as InstanceAmbiguous (never mis-bind B!).
+	// - Screen showing "pytest" binds InstanceOK (C).
+	argsPytest := `{"CommandLine":"pytest","Cwd":"/repo"}`
+	pytestScr := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"Run this command?",
+		"Command: pytest",
+		"",
+		"› 1. Yes, run command",
+		"  2. No, and tell Antigravity CLI what to do differently",
+		"",
+		"Enter confirm · Tab amend · Esc cancel",
+	}, "\n")
+	gitLabeledScr := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"Run this command?",
+		"Command: git status",
+		"",
+		"› 1. Yes, run command",
+		"  2. No, and tell Antigravity CLI what to do differently",
+		"",
+		"Enter confirm · Tab amend · Esc cancel",
+	}, "\n")
+	log3Way := []byte(
+		`{"step_index":86,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":` + argsSameCwd1 + `},{"name":"run_command","args":` + argsSameCwd2 + `},{"name":"run_command","args":` + argsPytest + `}]}` + "\n" +
+			`{"step_index":87,"type":"GENERIC","content":"done"}` + "\n",
+	)
+	if m3Amb, _ := ResolveAgyCallV2WithDB(log3Way, "sess-3way", gitLabeledScr, nil); m3Amb.Status != InstanceAmbiguous {
+		t.Fatalf("3-way concurrent turn with unnamed GENERIC must fail closed as InstanceAmbiguous on git status, got %+v", m3Amb)
+	}
+	if m3Py, _ := ResolveAgyCallV2WithDB(log3Way, "sess-3way", pytestScr, nil); m3Py.Status != InstanceOK || !strings.HasPrefix(m3Py.CallID, "agy:86:2:Bash:") {
+		t.Fatalf("3-way concurrent turn with unnamed GENERIC must uniquely bind pytest (Call 2), got %+v", m3Py)
 	}
 
 	// Scenario 9 (P1-2): Multi-question AskQuestionModel where scrollback mentions
