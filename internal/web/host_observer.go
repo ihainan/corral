@@ -175,6 +175,7 @@ type hostObserver struct {
 	backoffUntil      time.Time
 	explicitWake      bool
 	sessions          map[string]*term.Session // obs_* ID -> *term.Session
+	acpSessions       map[string]*term.Session // sid -> observed ACP *term.Session (synced under m.mu -> o.mu)
 	shells            []DiscoveredShell
 	tmuxTrackers      map[string]*tmuxSessionTracker // identity key -> tracker
 	herdrSnaps        map[string]*herdr.Snapshot     // obs_* ID -> latest snapshot
@@ -482,6 +483,12 @@ func (m *hostObserverManager) SyncUserHosts(ctx context.Context, ownerID int64) 
 		}
 		octx, ocancel := context.WithCancel(m.ctx)
 		m.nextGen++
+		acpCopy := make(map[string]*term.Session, len(m.acpByHost[k]))
+		for sid, ent := range m.acpByHost[k] {
+			if ent != nil && ent.sess != nil {
+				acpCopy[sid] = ent.sess
+			}
+		}
 		ob := &hostObserver{
 			mgr:             m,
 			key:             k,
@@ -492,6 +499,7 @@ func (m *hostObserverManager) SyncUserHosts(ctx context.Context, ownerID int64) 
 			host:            h,
 			hostCfg:         cfg,
 			sessions:        map[string]*term.Session{},
+			acpSessions:     acpCopy,
 			tmuxTrackers:    map[string]*tmuxSessionTracker{},
 			herdrSnaps:      map[string]*herdr.Snapshot{},
 			herdrSnapAt:     map[string]time.Time{},
@@ -889,19 +897,19 @@ func (o *hostObserver) consumeExplicitWake() bool {
 }
 
 func (o *hostObserver) closeOwnedClient() {
-	o.mgr.mu.Lock()
+	// Strictly acquire only o.mu (never o.mgr.mu) so callers already holding
+	// m.mu (e.g. SyncUserHosts -> resetConnectionAndBackoff) cannot self-deadlock (P0-1).
 	o.mu.Lock()
 	c := o.ownClient
 	o.ownClient = nil
-	o.mu.Unlock()
 	if c != nil {
-		for _, ent := range o.mgr.acpByHost[o.key] {
-			if ent != nil && ent.sess != nil && ent.sess.Client() == c {
-				ent.sess.SetClient(nil)
+		for _, sess := range o.acpSessions {
+			if sess != nil && sess.Client() == c {
+				sess.SetClient(nil)
 			}
 		}
 	}
-	o.mgr.mu.Unlock()
+	o.mu.Unlock()
 	if c != nil {
 		_ = c.Close()
 	}
@@ -1053,9 +1061,14 @@ func (o *hostObserver) acquireClient(ctx context.Context, h *store.Host) (*ssh.C
 	for _, sess := range o.sessions {
 		sess.SetClient(client)
 	}
+	for _, sess := range o.acpSessions {
+		if sess != nil {
+			sess.SetClient(client)
+		}
+	}
 	o.mu.Unlock()
 	for _, ent := range o.mgr.acpByHost[o.key] {
-		if ent != nil && ent.sess != nil {
+		if ent != nil && ent.sess != nil && ent.sess.Client() != client {
 			ent.sess.SetClient(client)
 		}
 	}

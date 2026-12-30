@@ -1841,6 +1841,32 @@ export function resolveAgyAcpAvailability(opts: {
   return { available: true, reason: '' }
 }
 
+export type AgyCorraldSetupActionKind = 'enable' | 'update' | 'consent'
+
+export function agyCorraldSetupActionForReason(reason: string | undefined): AgyCorraldSetupActionKind | null {
+  switch ((reason ?? '').trim()) {
+    case 'corrald_not_running':
+      return 'enable'
+    case 'corrald_outdated':
+      return 'update'
+    case 'corrald_needs_consent':
+      return 'consent'
+    default:
+      return null
+  }
+}
+
+export function agyCorraldSetupCtaI18nKey(action: AgyCorraldSetupActionKind): string {
+  switch (action) {
+    case 'enable':
+      return 'newAgent.agyAcpCta.enableCorrald'
+    case 'update':
+      return 'newAgent.agyAcpCta.updateCorrald'
+    case 'consent':
+      return 'newAgent.agyAcpCta.consentCorrald'
+  }
+}
+
 export function agyAcpReasonI18nKey(reason: string | undefined): string {
   switch ((reason ?? '').trim()) {
     case 'corrald_not_running':
@@ -1849,6 +1875,8 @@ export function agyAcpReasonI18nKey(reason: string | undefined): string {
       return 'newAgent.agyAcpReason.corraldOutdated'
     case 'corrald_needs_consent':
       return 'newAgent.agyAcpReason.corraldNeedsConsent'
+    case 'corrald_admin_disabled':
+      return 'corrald.adminDisabled'
     case 'agy_not_installed':
       return 'newAgent.agyAcpReason.agyNotInstalled'
     case 'agy_acp_unsupported':

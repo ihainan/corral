@@ -232,10 +232,21 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
     { available: false, reason: 'corrald_needs_consent' },
   )
 
-  for (const reason of ['corrald_not_running', 'corrald_outdated', 'corrald_needs_consent', 'agy_not_installed', 'agy_acp_unsupported', '']) {
+  for (const reason of ['corrald_not_running', 'corrald_outdated', 'corrald_needs_consent', 'corrald_admin_disabled', 'agy_not_installed', 'agy_acp_unsupported', '']) {
     const key = newAgentPolicy.agyAcpReasonI18nKey(reason)
     assert.equal(i18nMod.hasKey(key), true, `missing i18n key ${key} for reason "${reason}"`)
   }
+
+  // In-place corrald setup CTA action mapping
+  assert.equal(newAgentPolicy.agyCorraldSetupActionForReason('corrald_not_running'), 'enable')
+  assert.equal(newAgentPolicy.agyCorraldSetupActionForReason('corrald_outdated'), 'update')
+  assert.equal(newAgentPolicy.agyCorraldSetupActionForReason('corrald_needs_consent'), 'consent')
+  assert.equal(newAgentPolicy.agyCorraldSetupActionForReason('corrald_admin_disabled'), null)
+  assert.equal(newAgentPolicy.agyCorraldSetupActionForReason('agy_not_installed'), null)
+  assert.equal(newAgentPolicy.agyCorraldSetupActionForReason('agy_acp_unsupported'), null)
+  assert.equal(newAgentPolicy.agyCorraldSetupCtaI18nKey('enable'), 'newAgent.agyAcpCta.enableCorrald')
+  assert.equal(newAgentPolicy.agyCorraldSetupCtaI18nKey('update'), 'newAgent.agyAcpCta.updateCorrald')
+  assert.equal(newAgentPolicy.agyCorraldSetupCtaI18nKey('consent'), 'newAgent.agyAcpCta.consentCorrald')
 
   // Running ACP session is recognized by collectRunningAgentSessions for Resume dedup
   const runningMap = newAgentPolicy.collectRunningAgentSessions([
@@ -433,7 +444,7 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
   assert.equal(preTurn1.enabled, false)
   assert.equal(preTurn1.reasonKey, 'convo.acp.convertNeedsFirstTurn')
 
-  // Terminal agy with reason-only host unavailability is disabled
+  // Terminal agy with reason-only host unavailability is disabled & exposes rawReason for corrald CTA
   const hostReasonOnly = agyConvertLogic.evaluateAgyModeConversion({
     persistence: 'herdr',
     agent: 'agy',
@@ -443,6 +454,7 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
   assert.equal(hostReasonOnly.visible, true)
   assert.equal(hostReasonOnly.enabled, false)
   assert.equal(hostReasonOnly.reasonKey, 'newAgent.agyAcpReason.corraldOutdated')
+  assert.equal(hostReasonOnly.rawReason, 'corrald_outdated')
 
   // Terminal agy with committed UUID -> ACP enabled
   assert.deepEqual(
@@ -528,6 +540,26 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
   assert.match(newAgentSrc, /newAgent\.draftModelDefault/, 'Draft toolbar must disambiguate default model label')
   assert.match(newAgentSrc, /newAgent\.draftEffortDefault/, 'Draft toolbar must disambiguate default effort label')
   assert.match(newAgentSrc, /newAgent\.draftAgyModeDefault/, 'Draft toolbar must disambiguate default agy mode label')
+  assert.match(newAgentSrc, /newAgent\.draftMore/, 'Draft toolbar More trigger must use concise draftMore label')
+  assert.match(newAgentSrc, /AgyCorraldSetupDialog/, 'newAgent must lazy-load AgyCorraldSetupDialog for in-place helper daemon setup')
+  assert.match(newAgentSrc, /handleCorraldSetupReady[\s\S]{0,900}setAgyTransport\('acp'\)/, 'Completing in-place corrald setup must auto-select ACP')
+  assert.match(newAgentSrc, /if \(isAgyAcpLaunch\)\s*\{\s*if \(hostId > 0\) lastKindAutoHostRef\.current = hostId\s*return\s*\}/, 'P1-13: ACP host switch must not auto-switch kind away from agy')
+  assert.match(newAgentSrc, /acpHostMissing/, 'P1-15: deleted restored ACP host must not silently fall back to another host')
+  assert.match(newAgentSrc, /otherHostHasAcp/, 'P1-16: pure-ACP host must remain reachable when current terminal host lacks ACP')
+  assert.match(newAgentSrc, /retrySameKey:\s*true/, 'P1-7: uncertain ACP Retry must reuse idempotency key')
+
+  // In-place AgyCorraldSetupDialog uses CorraldConsentAlert & CorraldScopeAlert
+  const setupDlgSrc = readSrc('terminal/AgyCorraldSetupDialog.tsx')
+  assert.match(setupDlgSrc, /CorraldConsentAlert/)
+  assert.match(setupDlgSrc, /CorraldScopeAlert/)
+  assert.match(setupDlgSrc, /resumeHostCorrald/)
+  assert.match(setupDlgSrc, /updateHostCorrald/)
+  assert.match(setupDlgSrc, /installHostCorrald/)
+  assert.match(setupDlgSrc, /shouldPollCorrald/)
+
+  // AgentsChat attaches observed sessions on ACP -> Terminal open & wires in-place corrald setup
+  assert.match(agentsChatSrc, /AgyCorraldSetupDialog/, 'AgentsChat must lazy-load AgyCorraldSetupDialog')
+  assert.match(agentsChatSrc, /res\.session_id\.startsWith\('obs_'\)[\s\S]{0,200}\/attach/, 'P1-6: convertAgyMode must attach observed sessions before navigating to /t')
 
   // Conversation.tsx buildq regex invariants & ACP polish
   assert.match(convoSrc, /else if \(list\.length === 0 && !convo\.older && pending\.length === 0\)/)
@@ -566,9 +598,18 @@ const newAgentIntent = await loadTs('terminal/newAgentIntent.ts')
     'corrald.scope.reads:agy-acp',
     'corrald.scope.egress:agy-acp',
     'newAgent.targetHost',
+    'newAgent.draftMore',
     'newAgent.draftModelDefault',
     'newAgent.draftEffortDefault',
     'newAgent.draftAgyModeDefault',
+    'newAgent.acpHostDeleted',
+    'newAgent.agyAcpOtherHostsHint',
+    'newAgent.agyAcpCta.enableCorrald',
+    'newAgent.agyAcpCta.updateCorrald',
+    'newAgent.agyAcpCta.consentCorrald',
+    'corrald.acpSetupReady',
+    'corrald.unavailableForHost',
+    'corrald.updatingTitle',
     'newAgent.agyRunModeHeading',
     'newAgent.agyRunModePill.terminal',
     'newAgent.agyRunModePill.acp',

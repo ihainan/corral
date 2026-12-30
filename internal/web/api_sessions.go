@@ -3177,6 +3177,9 @@ func (s *Server) apiUpload(w http.ResponseWriter, r *http.Request) {
 		ext = ".bin"
 	}
 
+	if sess.CurrentPersistence() == persistACP {
+		s.ensureACPSessionClient(ctx, sess)
+	}
 	client, err := s.openTransferSFTP(t, sess)
 	if errors.Is(err, sshx.ErrBusy) {
 		writeError(w, http.StatusTooManyRequests, "ssh_channels_busy", "too many active SSH channels on this connection; close a panel or try again shortly")

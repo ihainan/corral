@@ -121,7 +121,9 @@ const PictureDialog = lazyRetry(() => import('../terminal/picture').then((m) => 
 const TextPreview = lazyRetry(() => import('../terminal/textPreview').then((m) => ({ default: m.TextPreview })))
 import { evaluateAgyModeConversion, isAcpSessionLike, migrateWorkspaceTabInPlace, type AgyConvertEligibility } from '../terminal/agyAcpConvertLogic'
 import type { AgyConvertBusyDetails } from '../terminal/AgyAcpConvertDialog'
+import type { AgyCorraldSetupRequest } from '../terminal/AgyCorraldSetupDialog'
 const AgyAcpConvertDialog = lazyRetry(() => import('../terminal/AgyAcpConvertDialog').then((m) => ({ default: m.AgyAcpConvertDialog })))
+const AgyCorraldSetupDialog = lazyRetry(() => import('../terminal/AgyCorraldSetupDialog').then((m) => ({ default: m.AgyCorraldSetupDialog })))
 const SessionOpDialog = lazyRetry(() => import('../terminal/sessionOps').then((m) => ({ default: m.SessionOpDialog })))
 const NewAgentDialog = lazyRetry(() => import('../terminal/newAgent').then((m) => ({ default: m.NewAgentDialog })))
 const NewAgentDraftPane = lazyRetry(() => import('../terminal/newAgent').then((m) => ({ default: m.NewAgentDraftPane })))
@@ -330,7 +332,7 @@ import {
   type SplitDirection,
   type TabDropTarget,
 } from '../terminal/agentTabPolicy'
-import { findArrivingEntry, resolveCodexForkToasts, resolveProvisionalEntry, shouldAutoFocusArriving, type ArrivingAgentState, type NewAgentStartMeta } from '../terminal/newAgentPolicy'
+import { agyCorraldSetupActionForReason, agyCorraldSetupCtaI18nKey, findArrivingEntry, resolveCodexForkToasts, resolveProvisionalEntry, shouldAutoFocusArriving, type ArrivingAgentState, type NewAgentStartMeta } from '../terminal/newAgentPolicy'
 import { classifyWorkbenchColdStart, resolveAgentsEmptyPlan } from '../terminal/onboardingLogic'
 import { openPalette } from '../palette'
 import { noteRecentAgent, PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
@@ -2431,6 +2433,22 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     error: string
   } | null>(null)
   const [acpStatusMenu, setAcpStatusMenu] = useState<DOMRect | null>(null)
+  const [acpCorraldSetup, setAcpCorraldSetup] = useState<AgyCorraldSetupRequest | null>(null)
+  const openAcpCorraldSetup = (hostId: number, hostName: string, reason: string) => {
+    if (!hostId || !agyCorraldSetupActionForReason(reason)) return
+    setAcpCorraldSetup({ hostId, hostName: hostName || `#${hostId}`, reason })
+  }
+  const handleAcpCorraldSetupReady = async () => {
+    setAcpCorraldSetup(null)
+    try {
+      const list = await api<Host[]>('GET', '/api/hosts')
+      setEmptyHosts(list)
+      noteCachedHosts(list)
+    } catch {
+      /* ignore host refresh error */
+    }
+    readSessionsNow()
+  }
   const statusSessionBtnRef = useRef<HTMLDivElement>(null)
   const resolveAgyConvertFor = (
     e: Entry,
@@ -2533,14 +2551,32 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       readSessionsNow()
       toast(t(res.transport === 'acp' ? 'convo.acp.convertedToAcp' : 'convo.acp.convertedToTerminal'))
       if (opts.openTerminalAfter && res.transport === 'terminal') {
-        navigate(
-          buildTerminalUrlFromChat(res.session_id, {
-            pane: targetPane || undefined,
-            isHerdr: targetSess.persistence === 'herdr',
-            isTmux: targetSess.persistence === 'tmux',
-            returnTo: buildAgentAddress({ s: res.session_id, pane: targetPane || undefined, session: targetSess }),
-          }),
-        )
+        const returnTo = buildAgentAddress({ s: res.session_id, pane: targetPane || undefined, session: targetSess })
+        if (res.session_id.startsWith('obs_') || isObservedSession(targetSess)) {
+          try {
+            const attached = await api<SessionInfo>('POST', `/api/sessions/${encodeURIComponent(res.session_id)}/attach`, estimateSize())
+            readSessionsNow()
+            navigate(
+              buildTerminalUrlFromChat(attached.id, {
+                pane: targetPane || undefined,
+                isHerdr: attached.persistence === 'herdr',
+                isTmux: attached.persistence === 'tmux',
+                returnTo: buildAgentAddress({ s: attached.id, pane: targetPane || undefined, session: attached }),
+              }),
+            )
+          } catch (attachErr) {
+            toast(errorText(attachErr), true)
+          }
+        } else {
+          navigate(
+            buildTerminalUrlFromChat(res.session_id, {
+              pane: targetPane || undefined,
+              isHerdr: targetSess.persistence === 'herdr',
+              isTmux: targetSess.persistence === 'tmux',
+              returnTo,
+            }),
+          )
+        }
       }
     } catch (e) {
       if (e instanceof ApiError && e.status === 409 && e.code === 'agent_busy_confirm') {
@@ -4071,13 +4107,24 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         (() => {
           const conv = resolveAgyConvertFor(e)
           if (!conv.visible || !conv.targetMode) return null
+          const setupAct = !conv.enabled && conv.targetMode === 'acp' ? agyCorraldSetupActionForReason(conv.rawReason) : null
           return {
             label: t(conv.targetMode === 'terminal' ? 'convo.acp.convertToTerminal' : 'convo.acp.convertToAcp'),
             icon: <ArrowLeftRight size={16} />,
-            disabled: !conv.enabled || convertingKeysRef.current.has(e.key),
+            disabled: (!conv.enabled && !setupAct) || convertingKeysRef.current.has(e.key),
             title: conv.reasonKey ? t(conv.reasonKey as I18nKey) : undefined,
-            hint: !conv.enabled && conv.reasonKey ? t(conv.reasonKey as I18nKey) : undefined,
-            onSelect: () => void convertAgyMode(e, { targetMode: conv.targetMode! }),
+            hint: setupAct
+              ? t(agyCorraldSetupCtaI18nKey(setupAct) as I18nKey)
+              : !conv.enabled && conv.reasonKey
+                ? t(conv.reasonKey as I18nKey)
+                : undefined,
+            onSelect: () => {
+              if (setupAct && conv.rawReason) {
+                openAcpCorraldSetup(e.s.host_id, e.s.host_name, conv.rawReason)
+                return
+              }
+              void convertAgyMode(e, { targetMode: conv.targetMode! })
+            },
           }
         })(),
         isHerdrLive
@@ -5794,6 +5841,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         onDismissExited={dismissExitedEntry}
         convertingKeys={convertingKeys}
         onConvertAgyMode={convertAgyMode}
+        onSetupCorraldForAcp={openAcpCorraldSetup}
         resolveAgyConvertFor={resolveAgyConvertFor}
         liveAgentsRef={liveAgentsRef}
         starting={[...arriving.values()].find((a) => a.key === gEntry.key)}
@@ -6417,6 +6465,21 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onClose={() => setFallbackClosing(null)}
         />
       )}
+      {acpCorraldSetup && (
+        <LazyDialogSlot
+          reset={AgyCorraldSetupDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setAcpCorraldSetup(null)
+          }}
+        >
+          <AgyCorraldSetupDialog
+            request={acpCorraldSetup}
+            onReady={() => void handleAcpCorraldSetupReady()}
+            onClose={() => setAcpCorraldSetup(null)}
+          />
+        </LazyDialogSlot>
+      )}
       {acpConvertPrompt && (
         <LazyDialogSlot
           reset={AgyAcpConvertDialog.reset}
@@ -6601,20 +6664,36 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                         trigger={() => statusSessionBtnRef.current?.querySelector('button') ?? null}
                         items={
                           curConv.targetMode
-                            ? [
-                                {
-                                  label: t(
-                                    curConv.targetMode === 'terminal'
-                                      ? 'convo.acp.convertToTerminal'
-                                      : 'convo.acp.convertToAcp',
-                                  ),
-                                  icon: <ArrowLeftRight size={15} />,
-                                  disabled: !curConv.enabled || convertingKeys.has(cur.key),
-                                  title: curConv.reasonKey ? t(curConv.reasonKey as I18nKey) : undefined,
-                                  hint: !curConv.enabled && curConv.reasonKey ? t(curConv.reasonKey as I18nKey) : undefined,
-                                  onSelect: () => void convertAgyMode(cur, { targetMode: curConv.targetMode! }),
-                                },
-                              ]
+                            ? (() => {
+                                const setupAct =
+                                  !curConv.enabled && curConv.targetMode === 'acp'
+                                    ? agyCorraldSetupActionForReason(curConv.rawReason)
+                                    : null
+                                return [
+                                  {
+                                    label: t(
+                                      curConv.targetMode === 'terminal'
+                                        ? 'convo.acp.convertToTerminal'
+                                        : 'convo.acp.convertToAcp',
+                                    ),
+                                    icon: <ArrowLeftRight size={15} />,
+                                    disabled: (!curConv.enabled && !setupAct) || convertingKeys.has(cur.key),
+                                    title: curConv.reasonKey ? t(curConv.reasonKey as I18nKey) : undefined,
+                                    hint: setupAct
+                                      ? t(agyCorraldSetupCtaI18nKey(setupAct) as I18nKey)
+                                      : !curConv.enabled && curConv.reasonKey
+                                        ? t(curConv.reasonKey as I18nKey)
+                                        : undefined,
+                                    onSelect: () => {
+                                      if (setupAct && curConv.rawReason) {
+                                        openAcpCorraldSetup(cur.s.host_id, cur.s.host_name, curConv.rawReason)
+                                        return
+                                      }
+                                      void convertAgyMode(cur, { targetMode: curConv.targetMode! })
+                                    },
+                                  },
+                                ]
+                              })()
                             : []
                         }
                         onClose={() => setAcpStatusMenu(null)}
@@ -7126,7 +7205,7 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onMoveToNewWindow, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, convertingKeys, onConvertAgyMode, resolveAgyConvertFor, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
+function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onMoveToNewWindow, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, convertingKeys, onConvertAgyMode, onSetupCorraldForAcp, resolveAgyConvertFor, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
@@ -7164,6 +7243,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
     e: Entry,
     opts: { targetMode: 'acp' | 'terminal'; openTerminalAfter?: boolean; confirmBusyToken?: string },
   ) => void | Promise<void>
+  onSetupCorraldForAcp?: (hostId: number, hostName: string, reason: string) => void
   resolveAgyConvertFor?: (
     e: Entry,
     opts?: { boundAgent?: string; boundSession?: string; bindTransport?: 'terminal' | 'acp' },
@@ -11319,14 +11399,30 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
             }
           : null,
         rowConv.visible && rowConv.targetMode
-          ? {
-              label: t(rowConv.targetMode === 'terminal' ? 'convo.acp.convertToTerminal' : 'convo.acp.convertToAcp'),
-              icon: <ArrowLeftRight size={16} />,
-              disabled: !rowConv.enabled || !!convertingKeys?.has(e.key),
-              title: rowConv.reasonKey ? t(rowConv.reasonKey as I18nKey) : undefined,
-              hint: !rowConv.enabled && rowConv.reasonKey ? t(rowConv.reasonKey as I18nKey) : undefined,
-              onSelect: () => void onConvertAgyMode?.(e, { targetMode: rowConv.targetMode! }),
-            }
+          ? (() => {
+              const setupAct =
+                !rowConv.enabled && rowConv.targetMode === 'acp'
+                  ? agyCorraldSetupActionForReason(rowConv.rawReason)
+                  : null
+              return {
+                label: t(rowConv.targetMode === 'terminal' ? 'convo.acp.convertToTerminal' : 'convo.acp.convertToAcp'),
+                icon: <ArrowLeftRight size={16} />,
+                disabled: (!rowConv.enabled && !setupAct) || !!convertingKeys?.has(e.key),
+                title: rowConv.reasonKey ? t(rowConv.reasonKey as I18nKey) : undefined,
+                hint: setupAct
+                  ? t(agyCorraldSetupCtaI18nKey(setupAct) as I18nKey)
+                  : !rowConv.enabled && rowConv.reasonKey
+                    ? t(rowConv.reasonKey as I18nKey)
+                    : undefined,
+                onSelect: () => {
+                  if (setupAct && rowConv.rawReason) {
+                    onSetupCorraldForAcp?.(e.s.host_id, e.s.host_name, rowConv.rawReason)
+                    return
+                  }
+                  void onConvertAgyMode?.(e, { targetMode: rowConv.targetMode! })
+                },
+              }
+            })()
           : null,
         ((f) => f && { ...f, separator: false })(forkItem(e)),
         newSubagentItem(e),
@@ -11414,16 +11510,32 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
         }
       : null,
     curAgyConvert.visible && curAgyConvert.targetMode
-      ? {
-          label: t(curAgyConvert.targetMode === 'terminal' ? 'convo.acp.convertToTerminal' : 'convo.acp.convertToAcp'),
-          icon: <ArrowLeftRight size={16} />,
-          group: isCurAcp ? t('menu.group.agent') : undefined,
-          separator: isCurAcp ? !!isInSplit && (!!onSplitSwap || !!onSplitExpand) : undefined,
-          disabled: !curAgyConvert.enabled || !!convertingKeys?.has(cur.key),
-          title: curAgyConvert.reasonKey ? t(curAgyConvert.reasonKey as I18nKey) : undefined,
-          hint: !curAgyConvert.enabled && curAgyConvert.reasonKey ? t(curAgyConvert.reasonKey as I18nKey) : undefined,
-          onSelect: () => void onConvertAgyMode?.(cur, { targetMode: curAgyConvert.targetMode! }),
-        }
+      ? (() => {
+          const setupAct =
+            !curAgyConvert.enabled && curAgyConvert.targetMode === 'acp'
+              ? agyCorraldSetupActionForReason(curAgyConvert.rawReason)
+              : null
+          return {
+            label: t(curAgyConvert.targetMode === 'terminal' ? 'convo.acp.convertToTerminal' : 'convo.acp.convertToAcp'),
+            icon: <ArrowLeftRight size={16} />,
+            group: isCurAcp ? t('menu.group.agent') : undefined,
+            separator: isCurAcp ? !!isInSplit && (!!onSplitSwap || !!onSplitExpand) : undefined,
+            disabled: (!curAgyConvert.enabled && !setupAct) || !!convertingKeys?.has(cur.key),
+            title: curAgyConvert.reasonKey ? t(curAgyConvert.reasonKey as I18nKey) : undefined,
+            hint: setupAct
+              ? t(agyCorraldSetupCtaI18nKey(setupAct) as I18nKey)
+              : !curAgyConvert.enabled && curAgyConvert.reasonKey
+                ? t(curAgyConvert.reasonKey as I18nKey)
+                : undefined,
+            onSelect: () => {
+              if (setupAct && curAgyConvert.rawReason) {
+                onSetupCorraldForAcp?.(cur.s.host_id, cur.s.host_name, curAgyConvert.rawReason)
+                return
+              }
+              void onConvertAgyMode?.(cur, { targetMode: curAgyConvert.targetMode! })
+            },
+          }
+        })()
       : null,
     { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, onSelect: () => openInNewAgentWindow(chatAddress(cur, exitedAgentsOn)) },
     onMoveToNewWindow
@@ -12314,37 +12426,48 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       onLook={!isCurAcp && liveFor(convo.bind?.agent) && convo.bind ? () => setLiveOf(bindKey) : undefined}
       acpMode={
         curAgyConvert.visible
-          ? {
-              isAcp: isCurAcp,
-              hostName: cur.s.host_name,
-              sandbox: convo.acpSandbox ?? convo.bind?.sandbox,
-              converting: !!convertingKeys?.has(cur.key),
-              canConvert: curAgyConvert.enabled,
-              convertTarget: curAgyConvert.targetMode,
-              convertDisabledReason: curAgyConvert.reasonKey ? t(curAgyConvert.reasonKey as I18nKey) : undefined,
-              onConvert: (openTerminalAfter?: boolean) => {
-                if (!curAgyConvert.targetMode) return
-                void onConvertAgyMode?.(cur, { targetMode: curAgyConvert.targetMode, openTerminalAfter })
-              },
-              onRetryAuth: async () => {
-                try {
-                  const res = await api<{ ok: boolean; auth_required: boolean }>(
-                    'POST',
-                    `/api/sessions/${encodeURIComponent(sid)}/conversation/acp-retry-auth`,
-                    { pane: cur.pane || 'acp' },
-                  )
-                  convo.refresh()
-                  readSessionsNow()
-                  if (!res.auth_required) {
-                    toast(t('convo.acp.authRetryOk'))
-                  } else {
-                    toast(t('convo.acp.authRetryStillNeeded'), true)
+          ? (() => {
+              const setupAct =
+                !curAgyConvert.enabled && curAgyConvert.targetMode === 'acp'
+                  ? agyCorraldSetupActionForReason(curAgyConvert.rawReason)
+                  : null
+              return {
+                isAcp: isCurAcp,
+                hostName: cur.s.host_name,
+                sandbox: convo.acpSandbox ?? convo.bind?.sandbox,
+                converting: !!convertingKeys?.has(cur.key),
+                canConvert: curAgyConvert.enabled,
+                convertTarget: curAgyConvert.targetMode,
+                convertDisabledReason: curAgyConvert.reasonKey ? t(curAgyConvert.reasonKey as I18nKey) : undefined,
+                corraldSetupCta: setupAct ? t(agyCorraldSetupCtaI18nKey(setupAct) as I18nKey) : undefined,
+                onSetupCorrald:
+                  setupAct && curAgyConvert.rawReason
+                    ? () => onSetupCorraldForAcp?.(cur.s.host_id, cur.s.host_name, curAgyConvert.rawReason!)
+                    : undefined,
+                onConvert: (openTerminalAfter?: boolean) => {
+                  if (!curAgyConvert.targetMode) return
+                  void onConvertAgyMode?.(cur, { targetMode: curAgyConvert.targetMode, openTerminalAfter })
+                },
+                onRetryAuth: async () => {
+                  try {
+                    const res = await api<{ ok: boolean; auth_required: boolean }>(
+                      'POST',
+                      `/api/sessions/${encodeURIComponent(sid)}/conversation/acp-retry-auth`,
+                      { pane: cur.pane || 'acp' },
+                    )
+                    convo.refresh()
+                    readSessionsNow()
+                    if (!res.auth_required) {
+                      toast(t('convo.acp.authRetryOk'))
+                    } else {
+                      toast(t('convo.acp.authRetryStillNeeded'), true)
+                    }
+                  } catch (err) {
+                    toast(errorText(err), true)
                   }
-                } catch (err) {
-                  toast(errorText(err), true)
-                }
-              },
-            }
+                },
+              }
+            })()
           : undefined
       }
       onCopied={stableCopied}

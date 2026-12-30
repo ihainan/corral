@@ -2175,8 +2175,11 @@ func (w *agyACPWorker) serve(ctx context.Context) {
 		w.removeSessionRecordIfOwned()
 		w.releaseSessionLock()
 	case <-w.stopServeCh:
-		// Close RPC already shut down child, removed session record, released lock,
-		// and wrote its {"ok": true} response frame.
+		// Close RPC already shut down child and wrote/flushed its {"ok": true}
+		// response frame; remove session record & release lock AFTER the response
+		// is sent so AgyACPBridge's 1s reconcile cannot prune the worker conn mid-RPC.
+		w.removeSessionRecordIfOwned()
+		w.releaseSessionLock()
 	case <-w.childDone:
 		w.mu.Lock()
 		closedByRPC := w.closing
@@ -2194,13 +2197,15 @@ func (w *agyACPWorker) serve(ctx context.Context) {
 		if closedByRPC {
 			// Child exited as part of handleCloseRPC: wait until handleWorkerConn
 			// has written & flushed the {"ok": true} RPC response before tearing down
-			// the Unix listener and subscriber connections (P1-2).
+			// the Unix listener, subscriber connections, and session record (P1-2 / R2-#2).
 			flushTimer := time.NewTimer(2 * time.Second)
 			select {
 			case <-w.stopServeCh:
 				flushTimer.Stop()
 			case <-flushTimer.C:
 			}
+			w.removeSessionRecordIfOwned()
+			w.releaseSessionLock()
 		} else {
 			// Child exited unexpectedly: broadcast removal and clean up state.
 			w.broadcastSnapshot(snap, true)
@@ -2276,8 +2281,17 @@ func (w *agyACPWorker) handleWorkerConn(conn *net.UnixConn) {
 			return
 		}
 		if req.Method == proto.AgyACPWorkerMethodSubscribe {
+			w.mu.Lock()
+			isClosed := w.closing || w.phase == proto.AgyACPPhaseClosed
+			snap := w.snapshotLocked()
+			w.mu.Unlock()
+			if isClosed {
+				sub.mu.Lock()
+				_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Error: &proto.RPCError{Code: proto.ErrShuttingDown, Message: "worker is closing"}})
+				sub.mu.Unlock()
+				return
+			}
 			startWriter()
-			snap := w.snapshot()
 			raw, _ := json.Marshal(snap)
 			sub.mu.Lock()
 			werr := proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: raw})
@@ -2887,9 +2901,11 @@ func (w *agyACPWorker) handleCloseRPC(p proto.AgyACPCloseParams) (*proto.AgyACPC
 	w.mu.Unlock()
 
 	w.shutdownChild(p.ForceCancel)
-	w.removeSessionRecordIfOwned()
 	w.releaseSessionLock()
 	w.broadcastSnapshot(snap, true)
+	// Session record removal happens in serve() right after handleWorkerConn
+	// writes {"ok": true} and signals stopServeCh so reconcile cannot observe a
+	// missing file mid-RPC while the lock is already released for immediate resume (R2-#2).
 	return &proto.AgyACPCloseResult{OK: true}, nil
 }
 

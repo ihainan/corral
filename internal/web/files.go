@@ -1392,6 +1392,8 @@ func (s *Server) pathPrefix(ctx context.Context, sess *term.Session) string {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	switch sess.CurrentPersistence() {
+	case persistACP:
+		return "@"
 	case "herdr":
 		socket := s.herdrSocks.get(sess.ID)
 		if socket == "" {

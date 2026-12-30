@@ -41,6 +41,9 @@ const RemoteDirPickerDialog = lazyRetry(() =>
 const WorktreePickerDialog = lazyRetry(() =>
   import('./WorktreePickerDialog').then((m) => ({ default: m.WorktreePickerDialog })),
 )
+const AgyCorraldSetupDialog = lazyRetry(() =>
+  import('./AgyCorraldSetupDialog').then((m) => ({ default: m.AgyCorraldSetupDialog })),
+)
 import {
   fetchHostWorktrees,
   getCachedWorktreeForDir,
@@ -56,6 +59,8 @@ import {
   AgentModelFlightTracker,
   agentSupportsStartupModel,
   agyAcpReasonI18nKey,
+  agyCorraldSetupActionForReason,
+  agyCorraldSetupCtaI18nKey,
   buildDiscoveredShellOpenChoice,
   canForkHistoryKind,
   classifyNewAgentSessions,
@@ -907,6 +912,7 @@ export function NewAgentDialog({
   const [agySandbox, setAgySandbox] = useState<boolean>(() => initialDraft?.agySandbox ?? false)
   const [agyAcpSandbox, setAgyAcpSandbox] = useState<boolean>(() => initialDraft?.agyAcpSandbox ?? true)
   const [agyRunModePopOpen, setAgyRunModePopOpen] = useState(false)
+  const [corraldSetup, setCorraldSetup] = useState<{ hostId: number; hostName: string; reason: string } | null>(null)
   const agyRunModeTriggerRef = useRef<HTMLButtonElement>(null)
   const agyRunModePopRef = useRef<HTMLDivElement>(null)
   const [agyRunModePopPos, setAgyRunModePopPos] = useState<{ left: number; top?: number; bottom?: number; width: number } | null>(null)
@@ -915,11 +921,18 @@ export function NewAgentDialog({
     return seed > 0 ? seed : 0
   })
   const acpHostPickedRef = useRef(false)
+  const acpHostRestoredRef = useRef(Boolean(initialDraft?.agyTransport === 'acp' && initialDraft.hostId && initialDraft.hostId > 0))
   const acpEligibleHosts = useMemo(
     () => (hostLock ? availHosts.filter((h) => h.id === hostLock) : availHosts),
     [availHosts, hostLock],
   )
+  const acpHostMissing =
+    hostsLoaded &&
+    acpHostId > 0 &&
+    (acpHostRestoredRef.current || acpHostPickedRef.current) &&
+    !acpEligibleHosts.some((h) => h.id === acpHostId)
   const acpHost = useMemo(() => {
+    if (acpHostMissing) return null
     if (acpHostId > 0) {
       const exact = acpEligibleHosts.find((h) => h.id === acpHostId)
       if (exact) return exact
@@ -928,7 +941,7 @@ export function NewAgentDialog({
       return terminalCurrentHost
     }
     return acpEligibleHosts[0] ?? null
-  }, [acpEligibleHosts, acpHostId, terminalCurrentHost])
+  }, [acpHostMissing, acpEligibleHosts, acpHostId, terminalCurrentHost])
   const hasAcpEligibleHost = useMemo(
     () => !parent && !inSession && acpEligibleHosts.some((h) => h.agy_acp_available !== false && !(h.agy_acp_reason ?? '').trim()),
     [parent, inSession, acpEligibleHosts],
@@ -944,7 +957,17 @@ export function NewAgentDialog({
   const sess = isAgyAcpLaunch ? undefined : termSess
   const effectiveAgySandbox = isAgyAcpLaunch ? agyAcpSandbox : agySandbox
   const currentHost = isAgyAcpLaunch ? acpHost : terminalCurrentHost
-  const activeHostId = isAgyAcpLaunch ? (acpHost?.id ?? (acpHostId > 0 ? acpHostId : 0)) : terminalActiveHostId
+  const activeHostId = isAgyAcpLaunch
+    ? (acpHost?.id ?? (acpHostMissing ? 0 : acpHostId > 0 ? acpHostId : 0))
+    : terminalActiveHostId
+  const otherHostHasAcp = useMemo(
+    () =>
+      !hostLock &&
+      acpEligibleHosts.some(
+        (h) => h.id !== activeHostId && resolveAgyAcpAvailability({ host: h }).available,
+      ),
+    [hostLock, acpEligibleHosts, activeHostId],
+  )
   useEffect(() => {
     if (!isAgyAcpLaunch && !acpHostPickedRef.current && terminalActiveHostId > 0 && acpHostId !== terminalActiveHostId) {
       setAcpHostId(terminalActiveHostId)
@@ -992,13 +1015,21 @@ export function NewAgentDialog({
         agyRunModeTriggerRef.current?.focus()
       }
     }
+    const scrollParents: HTMLElement[] = []
+    let curEl: HTMLElement | null = agyRunModeTriggerRef.current?.parentElement ?? null
+    while (curEl) {
+      scrollParents.push(curEl)
+      curEl = curEl.parentElement
+    }
     window.addEventListener('resize', updatePos)
-    window.addEventListener('scroll', updatePos, true)
+    window.addEventListener('scroll', updatePos)
+    for (const sp of scrollParents) sp.addEventListener('scroll', updatePos, { passive: true })
     document.addEventListener('pointerdown', onPointerDown, true)
     window.addEventListener('keydown', onKeyDown, true)
     return () => {
       window.removeEventListener('resize', updatePos)
-      window.removeEventListener('scroll', updatePos, true)
+      window.removeEventListener('scroll', updatePos)
+      for (const sp of scrollParents) sp.removeEventListener('scroll', updatePos)
       document.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('keydown', onKeyDown, true)
     }
@@ -1250,6 +1281,12 @@ export function NewAgentDialog({
   useEffect(() => {
     if (waitingPreflight || waitingPreflightRef.current !== null) return
     const hostId = activeHostId
+    // P1-13: Never auto-switch kind away from Antigravity while the user is
+    // explicitly in Antigravity ACP mode and browsing/switching ACP target hosts.
+    if (isAgyAcpLaunch) {
+      if (hostId > 0) lastKindAutoHostRef.current = hostId
+      return
+    }
     const prevHostId = lastKindAutoHostRef.current
     const hostChanged = hostId > 0 && prevHostId !== hostId
     const switchedRealHost = hostChanged && prevHostId > 0
@@ -1286,7 +1323,7 @@ export function NewAgentDialog({
         if (next && next !== kind) setKind(next)
       }
     }
-  }, [activeHostId, visibleKinds, unknownKinds, kind, effectiveHostAgents, waitingPreflight, preflightPending])
+  }, [activeHostId, isAgyAcpLaunch, visibleKinds, unknownKinds, kind, effectiveHostAgents, waitingPreflight, preflightPending])
   const [modelChoice, setModelChoice] = useState<string>(() => initialDraft?.modelChoice ?? '')
   const [customModel, setCustomModel] = useState<string>(() => initialDraft?.customModel ?? '')
   const [effortChoice, setEffortChoice] = useState<string>(() => initialDraft?.effortChoice ?? '')
@@ -1865,6 +1902,7 @@ export function NewAgentDialog({
       .then((intentSnap) => {
         if (!alive || !mountedRef.current || authGen() !== startAuthGen) return
         const recUi = resolveLaunchIntentRecoveryUi(intentSnap)
+        const pendingFirst = first
         if (intentSnap.status === 'succeeded') {
           setFirst('')
           setActiveIntentId('')
@@ -1874,9 +1912,37 @@ export function NewAgentDialog({
           setIntentLockMsg('')
           setIntentLockResend(false)
           if (intentSnap.session_id) {
-            const targetSess = allSessionsRef.current.find((s) => s.id === intentSnap.session_id)
+            const targetSess =
+              allSessionsRef.current.find((s) => s.id === intentSnap.session_id) ??
+              (agyTransport === 'acp' && activeHostId > 0
+                ? ({
+                    id: intentSnap.session_id,
+                    host_id: activeHostId,
+                    host_name: currentHost?.name || `#${activeHostId}`,
+                    state: 'running',
+                    created_at: Math.floor(Date.now() / 1000),
+                    viewers: 0,
+                    cols: 0,
+                    rows: 0,
+                    title: label.trim() || 'Antigravity',
+                    persistence: 'acp',
+                    mux_session: 'acp',
+                    observed: true,
+                  } as SessionInfo)
+                : undefined)
             if (targetSess) {
-              onOpen(targetSess, intentSnap.pane_id ?? '')
+              const targetPane = intentSnap.pane_id ?? (targetSess.persistence === 'acp' ? 'acp' : '')
+              if (pendingFirst.trim() && (targetSess.persistence === 'acp' || agyTransport === 'acp')) {
+                onDone(targetSess, targetPane, pendingFirst, parent, {
+                  kind,
+                  label: label.trim() || undefined,
+                  dir: dir.trim() || undefined,
+                  initialPromptSent: true,
+                  autoSendFirst: true,
+                })
+                return
+              }
+              onOpen(targetSess, targetPane)
               return
             }
           }
@@ -3262,7 +3328,7 @@ export function NewAgentDialog({
 
   const startSession = async (
     override?: OldSession,
-    opts?: { confirmDuplicate?: boolean; forceFork?: boolean; confirmMaybeRunning?: boolean },
+    opts?: { confirmDuplicate?: boolean; retrySameKey?: boolean; forceFork?: boolean; confirmMaybeRunning?: boolean },
   ) => {
     if (intentLockResend) return
     if (submittingRef.current || busy || waitingPreflightRef.current !== null) return
@@ -3451,7 +3517,9 @@ export function NewAgentDialog({
 
     const confirmDuplicate = Boolean(
       opts?.confirmDuplicate ||
-        (uncertainRec?.noPane &&
+        (!opts?.retrySameKey &&
+          !useAgyAcp &&
+          uncertainRec?.noPane &&
           uncertainRec.sessionId === (snap.sess?.id ?? '') &&
           uncertainRec.kind === snap.useKind &&
           normalizeLaunchDir(uncertainRec.dir) === normalizeLaunchDir(snap.useDir)),
@@ -3547,6 +3615,7 @@ export function NewAgentDialog({
           { timeoutMs: 8000 },
         )
         if (isStale()) return
+        const pendingFirst = snap.useFirst
         if (reg && reg.status === 'succeeded') {
           setFirst('')
           setActiveIntentId('')
@@ -3558,9 +3627,37 @@ export function NewAgentDialog({
           setBusy(false)
           submittingRef.current = false
           if (reg.session_id) {
-            const existingSess = allSessionsRef.current.find((s) => s.id === reg.session_id)
+            const existingSess =
+              allSessionsRef.current.find((s) => s.id === reg.session_id) ??
+              (snap.useTransport === 'acp' && snap.hostId > 0
+                ? ({
+                    id: reg.session_id,
+                    host_id: snap.hostId,
+                    host_name: snap.hostName || `#${snap.hostId}`,
+                    state: 'running',
+                    created_at: Math.floor(Date.now() / 1000),
+                    viewers: 0,
+                    cols: 0,
+                    rows: 0,
+                    title: snap.useLabel || 'Antigravity',
+                    persistence: 'acp',
+                    mux_session: 'acp',
+                    observed: true,
+                  } as SessionInfo)
+                : undefined)
             if (existingSess) {
-              onOpen(existingSess, reg.pane_id ?? '')
+              const targetPane = reg.pane_id ?? (existingSess.persistence === 'acp' ? 'acp' : '')
+              if (pendingFirst.trim() && (existingSess.persistence === 'acp' || snap.useTransport === 'acp')) {
+                onDone(existingSess, targetPane, pendingFirst, parent, {
+                  kind: snap.useKind,
+                  label: snap.useLabel || undefined,
+                  dir: snap.useDir || undefined,
+                  initialPromptSent: true,
+                  autoSendFirst: true,
+                })
+                return
+              }
+              onOpen(existingSess, targetPane)
               return
             }
           }
@@ -4062,7 +4159,7 @@ export function NewAgentDialog({
     const form = formRef.current
     if (!form) return false
     if (form.querySelector('[aria-haspopup][aria-expanded="true"]')) return true
-    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || agyRunModePopOpen || confirmDiscard || !!inlineInstallHost || !!histCtxMenu) return true
+    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || agyRunModePopOpen || !!corraldSetup || confirmDiscard || !!inlineInstallHost || !!histCtxMenu) return true
     return false
   }
 
@@ -5257,28 +5354,69 @@ export function NewAgentDialog({
       title: `--mode ${m}`,
     })),
   ]
+  const openCorraldSetup = (host: Host | null, reason: string) => {
+    if (!host || !agyCorraldSetupActionForReason(reason)) return
+    cancelPendingStart()
+    setAgyRunModePopOpen(false)
+    setCorraldSetup({ hostId: host.id, hostName: host.name || `#${host.id}`, reason })
+  }
+  const handleCorraldSetupReady = async (readyHostId: number) => {
+    setCorraldSetup(null)
+    const startAuthGen = authGen()
+    try {
+      const list = await api<Host[]>('GET', '/api/hosts')
+      if (!mountedRef.current || authGen() !== startAuthGen) return
+      setAvailHosts(list)
+      onHostsLoaded?.(list)
+    } catch {
+      /* keep current host list if refresh fails */
+    }
+    if (!mountedRef.current || authGen() !== startAuthGen) return
+    setLaunchInfoRec(null)
+    setLaunchInfoRefreshTick((n) => n + 1)
+    acpHostPickedRef.current = true
+    acpHostRestoredRef.current = false
+    setAcpHostId(readyHostId)
+    setAgyTransport('acp')
+  }
   const selectAgyTransport = (nextMode: AgyTransportMode) => {
     if (nextMode === agyTransport) return
     cancelPendingStart()
     if (nextMode === 'acp') {
       if (terminalActiveHostId > 0 && !acpHostPickedRef.current) {
         setAcpHostId(terminalActiveHostId)
+      } else if (acpHostPickedRef.current && acpHost && acpHost.id !== terminalActiveHostId) {
+        // Switching back to a previously chosen ACP host on a different machine resets dir cleanly.
+        hostPickedRef.current = true
       }
       setAgyTransport('acp')
     } else {
+      let switchedHost = false
       if (acpHost && (!termSess || termSess.host_id !== acpHost.id)) {
         const matchSess = herdrs.find((s) => s.host_id === acpHost.id)
-        if (matchSess) setSid(matchSess.id)
+        if (matchSess) {
+          setSid(matchSess.id)
+        } else if (terminalActiveHostId !== acpHost.id) {
+          // P1-14: Switching ACP -> Terminal onto a different host must reset manually typed dir.
+          switchedHost = true
+        }
+      }
+      if (switchedHost) {
+        hostPickedRef.current = true
       }
       setAgyTransport('terminal')
     }
   }
+  const acpSetupHost = isAgyAcpLaunch ? acpHost : currentHost
+  const acpSetupAction = !acpAvailability.available ? agyCorraldSetupActionForReason(acpAvailability.reason) : null
   const agyRunModeRadios = (inPopover: boolean) => {
+    const canActionableSetup = Boolean(acpSetupAction && acpSetupHost)
+    const acpRowClickable = acpAvailability.available || canActionableSetup || otherHostHasAcp
     const onRadioKeyDown = (ev: KeyboardEvent<HTMLButtonElement>, curVal: AgyTransportMode) => {
       if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return
       ev.preventDefault()
       const nextVal: AgyTransportMode = curVal === 'terminal' ? 'acp' : 'terminal'
-      if (nextVal === 'acp' && !acpAvailability.available) return
+      if (nextVal === 'acp' && !acpAvailability.available && !otherHostHasAcp) return
       selectAgyTransport(nextVal)
       const parentGroup = ev.currentTarget.closest('[role="radiogroup"]')
       const nextBtn = parentGroup?.querySelector<HTMLButtonElement>(`[data-agy-mode="${nextVal}"]`)
@@ -5314,56 +5452,98 @@ export function NewAgentDialog({
           </span>
           {agyTransport === 'terminal' && <Check size={14} className="new-agent-acp-opt-chk" aria-hidden="true" />}
         </button>
-        <button
-          type="button"
-          role="radio"
-          data-agy-mode="acp"
-          aria-checked={agyTransport === 'acp'}
-          className={'new-agent-acp-opt' + (agyTransport === 'acp' ? ' is-selected' : '') + (!acpAvailability.available ? ' is-unavail' : '')}
-          disabled={busy || !acpAvailability.available}
-          onKeyDown={(e) => onRadioKeyDown(e, 'acp')}
-          onClick={() => {
-            if (!acpAvailability.available) return
-            selectAgyTransport('acp')
-            if (inPopover) {
-              setAgyRunModePopOpen(false)
-              agyRunModeTriggerRef.current?.focus()
-            }
-          }}
-        >
-          <span className="new-agent-acp-opt-ic" aria-hidden="true">
-            <MuxIcon kind="acp" size={14} />
-          </span>
-          <span className="new-agent-acp-opt-body">
-            <span className="new-agent-acp-opt-head">
-              <span className="new-agent-acp-opt-title">{t('newAgent.agyTransport.acp')}</span>
+        <div className={'new-agent-acp-opt-item' + (!acpAvailability.available ? ' is-unavail' : '')}>
+          <button
+            type="button"
+            role="radio"
+            data-agy-mode="acp"
+            aria-checked={agyTransport === 'acp'}
+            className={'new-agent-acp-opt' + (agyTransport === 'acp' ? ' is-selected' : '') + (!acpAvailability.available ? ' is-unavail' : '')}
+            disabled={busy || !acpRowClickable}
+            onKeyDown={(e) => onRadioKeyDown(e, 'acp')}
+            onClick={() => {
+              if (acpAvailability.available) {
+                selectAgyTransport('acp')
+                if (inPopover) {
+                  setAgyRunModePopOpen(false)
+                  agyRunModeTriggerRef.current?.focus()
+                }
+                return
+              }
+              if (canActionableSetup && !otherHostHasAcp) {
+                openCorraldSetup(acpSetupHost, acpAvailability.reason)
+                return
+              }
+              if (otherHostHasAcp) {
+                selectAgyTransport('acp')
+                if (inPopover) {
+                  setAgyRunModePopOpen(false)
+                  agyRunModeTriggerRef.current?.focus()
+                }
+              }
+            }}
+          >
+            <span className="new-agent-acp-opt-ic" aria-hidden="true">
+              <MuxIcon kind="acp" size={14} />
             </span>
-            <span className="new-agent-acp-opt-desc">{t('newAgent.agyRunModeDesc.acp')}</span>
-            {!acpAvailability.available && (
-              <span className="new-agent-acp-opt-warn">
-                {t(agyAcpReasonI18nKey(acpAvailability.reason) as I18nKey)}
+            <span className="new-agent-acp-opt-body">
+              <span className="new-agent-acp-opt-head">
+                <span className="new-agent-acp-opt-title">{t('newAgent.agyTransport.acp')}</span>
               </span>
-            )}
-          </span>
-          {agyTransport === 'acp' && <Check size={14} className="new-agent-acp-opt-chk" aria-hidden="true" />}
-        </button>
+              <span className="new-agent-acp-opt-desc">{t('newAgent.agyRunModeDesc.acp')}</span>
+              {!acpAvailability.available && (
+                <span className="new-agent-acp-opt-warn">
+                  {t(agyAcpReasonI18nKey(acpAvailability.reason) as I18nKey)}
+                </span>
+              )}
+              {!acpAvailability.available && otherHostHasAcp && (
+                <span className="new-agent-acp-opt-hint">{t('newAgent.agyAcpOtherHostsHint')}</span>
+              )}
+            </span>
+            {agyTransport === 'acp' && <Check size={14} className="new-agent-acp-opt-chk" aria-hidden="true" />}
+          </button>
+          {canActionableSetup && (
+            <div className="new-agent-acp-opt-cta-row">
+              <button
+                type="button"
+                className="btn btn-sm btn-primary new-agent-acp-setup-btn"
+                disabled={busy}
+                onClick={() => openCorraldSetup(acpSetupHost, acpAvailability.reason)}
+              >
+                {t(agyCorraldSetupCtaI18nKey(acpSetupAction!) as I18nKey)}
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     )
   }
   const agyAcpUnavailableNotice =
-    isAgyAcpLaunch && !acpAvailability.available ? (
+    isAgyAcpLaunch && !acpAvailability.available && !acpHostMissing ? (
       <div className="new-agent-acp-unavail-bar" role="status">
         <span className="new-agent-acp-unavail-text">
           {t(agyAcpReasonI18nKey(acpAvailability.reason) as I18nKey)}
         </span>
-        <button
-          type="button"
-          className="btn btn-sm new-agent-acp-switch-btn"
-          disabled={busy}
-          onClick={() => selectAgyTransport('terminal')}
-        >
-          {t('newAgent.agySwitchToTerminal')}
-        </button>
+        <span className="new-agent-acp-unavail-acts">
+          {acpSetupAction && acpHost && (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary new-agent-acp-setup-btn"
+              disabled={busy}
+              onClick={() => openCorraldSetup(acpHost, acpAvailability.reason)}
+            >
+              {t(agyCorraldSetupCtaI18nKey(acpSetupAction) as I18nKey)}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-sm new-agent-acp-switch-btn"
+            disabled={busy}
+            onClick={() => selectAgyTransport('terminal')}
+          >
+            {t('newAgent.agySwitchToTerminal')}
+          </button>
+        </span>
       </div>
     ) : null
   const agyModalRunModeField =
@@ -6034,6 +6214,7 @@ export function NewAgentDialog({
     cancelPendingStart()
     hostPickedRef.current = true
     acpHostPickedRef.current = true
+    acpHostRestoredRef.current = false
     setAcpHostId(nextId)
     setWorktree(false)
     setWorktreeBranch('')
@@ -6049,7 +6230,7 @@ export function NewAgentDialog({
         value={acpHost ? String(acpHost.id) : ''}
         placeholder={t('newAgent.selectSession')}
         disabled={busy}
-        invalid={!acpAvailability.available}
+        invalid={acpHostMissing || !acpAvailability.available}
         popMinWidth={360}
         triggerContent={
           acpHost ? (
@@ -6093,6 +6274,11 @@ export function NewAgentDialog({
         })}
         onChange={switchAcpHost}
       />
+      {acpHostMissing && (
+        <p className="err new-agent-field-err" role="alert">
+          {t('newAgent.acpHostDeleted')}
+        </p>
+      )}
     </div>
   ) : (
     <>
@@ -6620,7 +6806,7 @@ export function NewAgentDialog({
                         onClick={() => setMoreOpen((v) => !v)}
                       >
                         <ChevronDown size={13} className="new-agent-more-caret" aria-hidden="true" />
-                        <span>{t('newAgent.more')}</span>
+                        <span>{t('newAgent.draftMore')}</span>
                       </button>
                     </div>
                     <div className="new-agent-draft-actions dialog-actions">
@@ -7152,7 +7338,7 @@ export function NewAgentDialog({
                       type="button"
                       className="btn btn-sm btn-primary"
                       disabled={busy}
-                      onClick={() => void startSession(undefined, { confirmDuplicate: true })}
+                      onClick={() => void startSession(undefined, { retrySameKey: true })}
                     >
                       {t('common.retry')}
                     </button>
@@ -7454,6 +7640,21 @@ export function NewAgentDialog({
           />
         )
       })()}
+      {corraldSetup && (
+        <LazyDialogSlot
+          reset={AgyCorraldSetupDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setCorraldSetup(null)
+          }}
+        >
+          <AgyCorraldSetupDialog
+            request={corraldSetup}
+            onReady={(readyHostId) => void handleCorraldSetupReady(readyHostId)}
+            onClose={() => setCorraldSetup(null)}
+          />
+        </LazyDialogSlot>
+      )}
       {agyRunModePopOpen &&
         agyRunModePopPos &&
         typeof document !== 'undefined' &&

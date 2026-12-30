@@ -572,6 +572,11 @@ func (s *Server) resolveConvertTargetMuxSession(ctx context.Context, ownerID, ho
 		if sess == nil || sess.HostID != hostID || sess.State() != term.StateRunning {
 			return false
 		}
+		// Never target an unattached observed session (obs_...): /t/obs_... cannot
+		// open a live terminal WS without first attaching a real terminal session (R2-#6).
+		if strings.HasPrefix(sess.ID, "obs_") || sess.Observed {
+			return false
+		}
 		p := sess.CurrentPersistence()
 		if p != store.PersistHerdr && p != store.PersistTmux {
 			return false
@@ -590,7 +595,7 @@ func (s *Server) resolveConvertTargetMuxSession(ctx context.Context, ownerID, ho
 		return sess, nil
 	}
 
-	// Prefer attached running herdr/tmux sessions on the same host.
+	// Only auto-pick attached live herdr/tmux sessions on the same host (never unattached obs_*).
 	var best *term.Session
 	if s.terms != nil {
 		for _, rs := range s.terms.Running(ownerID, hostID) {
@@ -606,27 +611,7 @@ func (s *Server) resolveConvertTargetMuxSession(ctx context.Context, ownerID, ho
 		return best, nil
 	}
 
-	// Next check observed herdr/tmux sessions on the same host.
-	if s.observer != nil {
-		for _, info := range s.observer.ListObservedInfos(ownerID) {
-			if info.HostID != hostID || (info.Persistence != store.PersistHerdr && info.Persistence != store.PersistTmux) {
-				continue
-			}
-			if targetMux != "" && info.Persistence != targetMux {
-				continue
-			}
-			if obs, err := s.observer.GetSession(ownerID, info.ID); err == nil && isValidMux(obs) {
-				if best == nil || (obs.CurrentPersistence() == store.PersistHerdr && best.CurrentPersistence() != store.PersistHerdr) {
-					best = obs
-				}
-			}
-		}
-	}
-	if best != nil {
-		return best, nil
-	}
-
-	return nil, errors.New("no running herdr or tmux session found on this host; open a terminal session first")
+	return nil, errors.New("no attached herdr or tmux terminal session found on this host; open a terminal session first")
 }
 
 func (s *Server) inspectTerminalAgyForConvert(ctx context.Context, sess *term.Session, pane string) (*convertTerminalAgyInfo, error) {
@@ -958,6 +943,39 @@ fi
 	}
 }
 
+func (s *Server) launchConvertedTmuxWindow(ctx context.Context, targetSess *term.Session, dir string, how agentStart) (string, error) {
+	if targetSess == nil || targetSess.Client() == nil {
+		return "", errors.New("tmux ssh client unavailable")
+	}
+	if strings.TrimSpace(dir) == "" {
+		dir = "~"
+	}
+	args := append([]string{"agy"}, agentArgs("agy", how)...)
+	quoted := make([]string, len(args))
+	for i, a := range args {
+		quoted[i] = sshx.QuoteShell(a)
+	}
+	agentCmd := agentExtraPathSh + "\nexec " + strings.Join(quoted, " ")
+	sock := sanitizeTmuxSocketArg(tmuxSocketOf(targetSess))
+	target := targetSess.CurrentTmuxSessionID()
+	if target == "" {
+		target = targetSess.CurrentTmuxSession()
+	}
+	script := "unset TMUX TMUX_PANE\ntsock=$1\ntarget=$2\ndir=$3\ncmd=$4\n" + tmuxCmdHelperSh + "\ntcmd new-window -P -F '#{pane_id}' -t \"$target\" -c \"$dir\" \"$cmd\""
+	res, err := sshx.Exec(ctx, targetSess.Client(), "sh -c "+sshx.QuoteShell(script)+" corral-convert-tmux "+sshx.QuoteShell(sock)+" "+sshx.QuoteShell(target)+" "+sshx.QuoteShell(dir)+" "+sshx.QuoteShell("sh -c "+sshx.QuoteShell(agentCmd)), 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	if err != nil {
+		if errors.Is(err, sshx.ErrBusy) {
+			return "", errConvertSSHBusy
+		}
+		return "", err
+	}
+	newPane := strings.TrimSpace(string(res.Out))
+	if !tmuxPane.MatchString(newPane) {
+		return "", fmt.Errorf("unexpected tmux pane id %q", newPane)
+	}
+	return newPane, nil
+}
+
 func (s *Server) rollbackTerminalAgyStart(ctx context.Context, sess *term.Session, pane, sid string, info *convertTerminalAgyInfo, sandbox bool) error {
 	how := agentStart{
 		resume:            sid,
@@ -969,7 +987,7 @@ func (s *Server) rollbackTerminalAgyStart(ctx context.Context, sess *term.Sessio
 	}
 	if sess.CurrentPersistence() == store.PersistHerdr && info.HerdrSocket != "" {
 		failed, busy, why := s.startAgent(ctx, sess, info.HerdrSocket, pane, "agy", "agy", how)
-		if failed || busy {
+		if failed || busy || strings.TrimSpace(why) != "" {
 			if why == "" {
 				why = "rollback herdr start failed"
 			}
@@ -983,6 +1001,14 @@ func (s *Server) rollbackTerminalAgyStart(ctx context.Context, sess *term.Sessio
 		sock := sanitizeTmuxSocketArg(tmuxSocketOf(sess))
 		cmd := tmuxRestartPaneCommand(sock, sess.CurrentTmuxSessionID(), sess.CurrentTmuxSession(), pane, info.CWD, "agy", "", how, 0, 0)
 		_, err := sshx.Exec(ctx, sess.Client(), cmd, 4<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		if err != nil {
+			// If the original pane was closed when the direct-exec agy wrapper
+			// exited (pane_not_found), fall back to creating a new tmux window
+			// running `agy --conversation <sid>` so rollback still recovers cleanly (R2-#3).
+			if _, fbErr := s.launchConvertedTmuxWindow(ctx, sess, info.CWD, how); fbErr == nil {
+				return nil
+			}
+		}
 		return err
 	}
 	return nil
@@ -1038,6 +1064,7 @@ func (s *Server) launchConvertedTerminalAgy(ctx context.Context, targetSess *ter
 		}
 		wsID, paneID, err := c.CreateWorkspace(ctx, dir, label)
 		_ = c.Close()
+		paneID = strings.TrimSpace(paneID)
 		if err != nil || paneID == "" {
 			if err == nil {
 				err = errors.New("herdr workspace creation returned empty pane")
@@ -1045,8 +1072,8 @@ func (s *Server) launchConvertedTerminalAgy(ctx context.Context, targetSess *ter
 			return "", err
 		}
 		failed, busy, why := s.startAgent(ctx, targetSess, sock, paneID, "agy", "agy", how)
-		if failed || busy {
-			// Clean up the newly created empty workspace so no orphan blank tab remains (P1-5).
+		if failed || busy || strings.TrimSpace(why) != "" {
+			// Clean up the newly created empty workspace so no orphan blank tab remains (P1-5 / R2-#4).
 			if wsID != "" {
 				cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 				if c2, derr := herdr.DialWait(cctx, targetSess.Client(), sock, 2*time.Second); derr == nil {
@@ -1067,30 +1094,7 @@ func (s *Server) launchConvertedTerminalAgy(ctx context.Context, targetSess *ter
 	}
 
 	if targetSess.CurrentPersistence() == store.PersistTmux && targetSess.Client() != nil {
-		args := append([]string{"agy"}, agentArgs("agy", how)...)
-		quoted := make([]string, len(args))
-		for i, a := range args {
-			quoted[i] = sshx.QuoteShell(a)
-		}
-		agentCmd := agentExtraPathSh + "\nexec " + strings.Join(quoted, " ")
-		sock := sanitizeTmuxSocketArg(tmuxSocketOf(targetSess))
-		target := targetSess.CurrentTmuxSessionID()
-		if target == "" {
-			target = targetSess.CurrentTmuxSession()
-		}
-		script := "unset TMUX TMUX_PANE\ntsock=$1\ntarget=$2\ndir=$3\ncmd=$4\n" + tmuxCmdHelperSh + "\ntcmd new-window -P -F '#{pane_id}' -t \"$target\" -c \"$dir\" \"$cmd\""
-		res, err := sshx.Exec(ctx, targetSess.Client(), "sh -c "+sshx.QuoteShell(script)+" corral-convert-tmux "+sshx.QuoteShell(sock)+" "+sshx.QuoteShell(target)+" "+sshx.QuoteShell(dir)+" "+sshx.QuoteShell("sh -c "+sshx.QuoteShell(agentCmd)), 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-		if err != nil {
-			if errors.Is(err, sshx.ErrBusy) {
-				return "", errConvertSSHBusy
-			}
-			return "", err
-		}
-		newPane := strings.TrimSpace(string(res.Out))
-		if !tmuxPane.MatchString(newPane) {
-			return "", fmt.Errorf("unexpected tmux pane id %q", newPane)
-		}
-		return newPane, nil
+		return s.launchConvertedTmuxWindow(ctx, targetSess, dir, how)
 	}
 	return "", errors.New("unsupported target terminal session")
 }

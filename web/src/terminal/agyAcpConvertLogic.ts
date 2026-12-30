@@ -9,6 +9,7 @@ export interface AgyConvertEligibility {
   enabled: boolean
   targetMode?: 'acp' | 'terminal'
   reasonKey?: string
+  rawReason?: string
   needsFirstTurn?: boolean
 }
 
@@ -71,6 +72,7 @@ export function evaluateAgyModeConversion(opts: {
       enabled: false,
       targetMode: 'acp',
       reasonKey: agyAcpReasonI18nKey(hostReason),
+      rawReason: hostReason || undefined,
     }
   }
   if (!isCommittedSessionId(opts.sessionId)) {

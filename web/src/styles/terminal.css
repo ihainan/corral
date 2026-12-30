@@ -12577,10 +12577,36 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   line-height: var(--lh-note);
   color: var(--term-fg-2);
 }
+.new-agent-acp-opt-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
 .new-agent-acp-opt-warn {
   font-size: var(--fs-note);
   line-height: var(--lh-note);
   color: var(--term-warn-text);
+}
+.new-agent-acp-opt-hint {
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--term-fg-3);
+}
+.new-agent-acp-opt-cta-row {
+  display: flex;
+  align-items: center;
+  padding: 0 10px 6px 32px;
+}
+.new-agent-acp-setup-btn {
+  flex: none;
+  white-space: nowrap;
+}
+.new-agent-acp-unavail-acts {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: none;
 }
 .new-agent-acp-sb-row {
   margin: 0;

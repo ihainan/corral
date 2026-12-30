@@ -709,9 +709,6 @@ func TestAgyACPWorkerDetachedFullLifecycle(t *testing.T) {
 	}, &closeRes); rpcErr != nil || !closeRes.OK {
 		t.Fatalf("close worker: %+v %v", closeRes, rpcErr)
 	}
-	if _, err := os.Stat(recPath); !os.IsNotExist(err) {
-		t.Fatalf("expected session record removed after close, stat err=%v", err)
-	}
 	lockPath := filepath.Join(stateDir, "acp", "locks", sid+".lock")
 	if _, err := os.Stat(lockPath); err != nil {
 		t.Fatalf("lock file must never be unlinked: %v", err)
@@ -721,6 +718,18 @@ func TestAgyACPWorkerDetachedFullLifecycle(t *testing.T) {
 		t.Fatalf("expected session lock to be released immediately after close: %v", err)
 	}
 	_ = lk.Close()
+	// Session record is removed by serve() right after flushing the Close RPC response.
+	recDeadline := time.Now().Add(2 * time.Second)
+	for {
+		_, serr := os.Stat(recPath)
+		if os.IsNotExist(serr) {
+			break
+		}
+		if time.Now().After(recDeadline) {
+			t.Fatalf("expected session record removed after close, stat err=%v", serr)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 }
 
 func TestAgyACPWorkerResumeCancelAndMidSessionRetryAuth(t *testing.T) {

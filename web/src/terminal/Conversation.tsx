@@ -954,6 +954,8 @@ export function ConversationView({
     canConvert: boolean
     convertTarget?: 'acp' | 'terminal'
     convertDisabledReason?: string
+    corraldSetupCta?: string
+    onSetupCorrald?: () => void
     onConvert?: (openTerminalAfter?: boolean) => void
     onRetryAuth?: () => Promise<void>
   }
@@ -4571,10 +4573,16 @@ export function ConversationView({
                             ? 'convo.acp.convertToTerminal'
                             : 'convo.acp.convertToAcp',
                         ),
-                        disabled: !acpMode.canConvert || !!acpMode.converting,
+                        disabled: (!acpMode.canConvert && !acpMode.onSetupCorrald) || !!acpMode.converting,
                         title: acpMode.convertDisabledReason,
-                        hint: !acpMode.canConvert ? acpMode.convertDisabledReason : undefined,
-                        onSelect: () => acpMode.onConvert?.(false),
+                        hint: acpMode.corraldSetupCta ?? (!acpMode.canConvert ? acpMode.convertDisabledReason : undefined),
+                        onSelect: () => {
+                          if (!acpMode.canConvert && acpMode.onSetupCorrald) {
+                            acpMode.onSetupCorrald()
+                            return
+                          }
+                          acpMode.onConvert?.(false)
+                        },
                       },
                     ]
                   : []),

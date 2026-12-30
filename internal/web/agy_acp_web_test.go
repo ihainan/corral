@@ -10,6 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1026,6 +1029,9 @@ func TestAgyACPRound1P1FixesCoverage(t *testing.T) {
 		if len(ans.Entries) == 0 || len(ans.Entries[0].Parts) == 0 || ans.Entries[0].Parts[0].Trouble == nil || ans.Entries[0].Parts[0].Trouble.Kind != "limit" {
 			t.Fatalf("expected synthetic trouble entry for LastError, got entries=%+v", ans.Entries)
 		}
+		if ans.Entries[0].Seq < acpSyntheticErrSeqOffset {
+			t.Fatalf("expected synthetic trouble entry Seq >= %d (R2-#11), got %d", acpSyntheticErrSeqOffset, ans.Entries[0].Seq)
+		}
 
 		// P1-10: Send with @/tmp/big.png passes ImagePath (never inline Data) over corrald RPC!
 		sendReq := func(text string) *httptest.ResponseRecorder {
@@ -1247,4 +1253,219 @@ func TestAgyACPAvailableFalseSerializedExplicitly(t *testing.T) {
 	if !strings.Contains(string(rawInfo), `"agy_acp_available":false`) {
 		t.Fatalf("AgentLaunchInfo missing explicit agy_acp_available:false; body=%s", string(rawInfo))
 	}
+}
+
+func TestAgyACPRound2Fixes(t *testing.T) {
+	// 1. Live E2E /bin/dash tilde expansion in buildSpawnAgyACPWorkerCmd.
+	t.Run("DashTildeExpansionInSpawnCmd", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		projDir := filepath.Join(fakeHome, "projects", "acp-svc")
+		binDir := filepath.Join(fakeHome, ".local", "bin")
+		if err := os.MkdirAll(projDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(binDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fakeAgy := filepath.Join(binDir, "agy")
+		if err := os.WriteFile(fakeAgy, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeCorrald := filepath.Join(binDir, "corrald")
+		if err := os.WriteFile(fakeCorrald, []byte("#!/bin/sh\nprintf 'args=%s\\n' \"$*\"\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmdStr := buildSpawnAgyACPWorkerCmd(gw.AgyACPWorkerTarget{
+			BinPath:   fakeCorrald,
+			HomeDir:   fakeHome,
+			StateDir:  filepath.Join(fakeHome, "state"),
+			SocketDir: filepath.Join(fakeHome, "sock"),
+		}, "~/projects/acp-svc", "", "", "", "", "", false, false, "")
+
+		c := exec.Command("/bin/sh", "-c", cmdStr)
+		c.Env = []string{"HOME=" + fakeHome, "PATH=" + binDir + ":/usr/bin:/bin"}
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("buildSpawnAgyACPWorkerCmd failed under /bin/sh: %v\n%s", err, string(out))
+		}
+		wantLine := "resolved_dir=" + projDir
+		if !strings.Contains(string(out), wantLine) {
+			t.Fatalf("expected %q in output, got:\n%s", wantLine, string(out))
+		}
+	})
+
+	// 2. P0-1: SyncUserHosts calling resetConnectionAndBackoff -> closeOwnedClient
+	// while holding m.mu MUST NOT self-deadlock when an ACP session exists on host.
+	t.Run("P0-1_SyncUserHostsResetOwnClientNoDeadlock", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		uid := h.userID(admin)
+		ctx := context.Background()
+
+		kr := admin.do("POST", "/api/credentials", map[string]any{"name": "k-p0", "mode": "generate"})
+		mustStatus(t, kr, http.StatusCreated, "create key")
+		credID := int64(kr.json()["id"].(float64))
+		hr := admin.do("POST", "/api/hosts", map[string]any{
+			"name": "p0-box", "address": "127.0.0.1", "port": 2222, "username": "alice",
+			"auth": "key", "credential_id": credID, "auto_discover_agents": true,
+		})
+		mustStatus(t, hr, http.StatusCreated, "create host")
+		hostID := int64(hr.json()["id"].(float64))
+		if err := h.store.PinHostKey(ctx, uid, hostID, &store.HostKey{KeyType: "ssh-ed25519", KeyData: []byte("k"), Fingerprint: "SHA256:p0"}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Create observer via SyncUserHosts.
+		h.srv.observer.SyncUserHosts(ctx, uid)
+		key := hostObserverKey{ownerID: uid, hostID: hostID}
+
+		// Register an ACP session and attach a real dialed SSH client as ob.ownClient.
+		sshSrv := h.sshServer(t.TempDir())
+		sshClient, err := ssh.Dial("tcp", sshSrv.Addr.String(), &ssh.ClientConfig{
+			User:            "alice",
+			Auth:            []ssh.AuthMethod{ssh.Password("alice-pass")},
+			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+			Timeout:         3 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("dial ssh: %v", err)
+		}
+		obs := h.srv.observer.UpsertACPSession(uid, hostID, "p0-box", proto.AgyACPSessionSnap{
+			SID: "99999999-aaaa-4bbb-8ccc-dddddddd0009", WorkerInstanceID: "inst-p0", CWD: "/work", Phase: proto.AgyACPPhaseIdle, UpdatedAtMs: time.Now().UnixMilli(),
+		}, sshClient)
+
+		h.srv.observer.mu.Lock()
+		ob := h.srv.observer.hosts[key]
+		h.srv.observer.mu.Unlock()
+		if ob == nil {
+			t.Fatal("expected hostObserver to be registered")
+		}
+		ob.mu.Lock()
+		ob.ownClient = sshClient
+		ob.mu.Unlock()
+
+		// Update host port so hostCfg changes -> SyncUserHosts triggers ob.resetConnectionAndBackoff() under m.mu!
+		ur := admin.do("PUT", fmt.Sprintf("/api/hosts/%d", hostID), map[string]any{
+			"name": "p0-box", "address": "127.0.0.1", "port": 2223, "username": "alice",
+			"auth": "key", "credential_id": credID, "auto_discover_agents": true,
+		})
+		mustStatus(t, ur, http.StatusOK, "update host port")
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.srv.observer.SyncUserHosts(ctx, uid)
+		}()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("SyncUserHosts deadlocked inside closeOwnedClient!")
+		}
+		if obs.Client() != nil {
+			t.Fatal("expected obs.Client() to be cleared when ob.ownClient closed")
+		}
+	})
+
+	// 3. R2-#6: resolveConvertTargetMuxSession must never auto-pick or accept obs_* observed sessions.
+	t.Run("R2-6_NeverTargetObservedMuxSession", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		uid := h.userID(admin)
+		kr := admin.do("POST", "/api/credentials", map[string]any{"name": "k-r26", "mode": "generate"})
+		mustStatus(t, kr, http.StatusCreated, "create key")
+		credID := int64(kr.json()["id"].(float64))
+		hr := admin.do("POST", "/api/hosts", map[string]any{
+			"name": "r26-box", "address": "127.0.0.1", "port": 2222, "username": "alice",
+			"auth": "key", "credential_id": credID,
+		})
+		mustStatus(t, hr, http.StatusCreated, "create host")
+		hostID := int64(hr.json()["id"].(float64))
+
+		// Seed an observed herdr session (obs_...) in hostObserverManager with ZERO attached terms.
+		obsHerdr := term.NewObservedSession(term.ObservedSessionSpec{
+			OwnerID: uid, HostID: hostID, HostName: "r26-box",
+			Persistence: store.PersistHerdr, MuxSession: "default",
+			IdentityTuple: term.ObservedIdentity{HostID: hostID, MuxKind: store.PersistHerdr, SessionID: "default"},
+		})
+		h.srv.observer.mu.Lock()
+		h.srv.observer.bySessID[obsHerdr.ID] = obsHerdr
+		h.srv.observer.sessOwner[obsHerdr.ID] = uid
+		h.srv.observer.mu.Unlock()
+
+		if _, err := h.srv.resolveConvertTargetMuxSession(context.Background(), uid, hostID, "", ""); err == nil {
+			t.Fatal("expected resolveConvertTargetMuxSession to reject auto-picking unattached obs_* session")
+		}
+		if _, err := h.srv.resolveConvertTargetMuxSession(context.Background(), uid, hostID, obsHerdr.ID, ""); err == nil {
+			t.Fatal("expected resolveConvertTargetMuxSession to reject explicit obs_* target_session_id")
+		}
+	})
+
+	// 4. R2-#9: pathPrefix returns "@" for ACP & buildACPPromptBlocks recognizes bare upload paths.
+	t.Run("R2-9_UploadPrefixAndBareUploadImageBlocks", func(t *testing.T) {
+		srv := &Server{}
+		acpSess := term.NewObservedSession(term.ObservedSessionSpec{
+			OwnerID: 1, HostID: 1, Persistence: persistACP,
+			IdentityTuple: term.ObservedIdentity{HostID: 1, MuxKind: persistACP, SessionID: "11111111-2222-4333-8444-555555555599"},
+		})
+		if got := srv.pathPrefix(context.Background(), acpSess); got != "@" {
+			t.Fatalf("pathPrefix(acp) = %q, want \"@\"", got)
+		}
+		blocks := srv.buildACPPromptBlocks("Look at /home/alice/.cache/corral/uploads/20261230-abcd.png and @/tmp/explicit.jpg and /tmp/corral-uploads/shot.webp")
+		if len(blocks) != 4 {
+			t.Fatalf("expected 1 text + 3 image blocks, got %+v", blocks)
+		}
+		gotPaths := map[string]bool{}
+		for _, blk := range blocks[1:] {
+			gotPaths[blk.ImagePath] = true
+		}
+		for _, want := range []string{"/home/alice/.cache/corral/uploads/20261230-abcd.png", "/tmp/explicit.jpg", "/tmp/corral-uploads/shot.webp"} {
+			if !gotPaths[want] {
+				t.Fatalf("missing expected ImagePath %q in %+v", want, blocks)
+			}
+		}
+	})
+
+	// 5. R2-#11 & R2-#12: synthetic KindTrouble Seq offset + invalidateACPSessionClient clears borrowed ob.ownClient.
+	t.Run("R2-11_SeqOffsetAndR2-12_InvalidateOwnClient", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		uid := h.userID(admin)
+		ctx := context.Background()
+
+		sshSrv := h.sshServer(t.TempDir())
+		sshClient, err := ssh.Dial("tcp", sshSrv.Addr.String(), &ssh.ClientConfig{
+			User:            "alice",
+			Auth:            []ssh.AuthMethod{ssh.Password("alice-pass")},
+			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+			Timeout:         3 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("dial ssh: %v", err)
+		}
+		const hostID int64 = 42
+		key := hostObserverKey{ownerID: uid, hostID: hostID}
+		obs := h.srv.observer.UpsertACPSession(uid, hostID, "box42", proto.AgyACPSessionSnap{
+			SID: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0012", WorkerInstanceID: "inst-12", CWD: "/work", Phase: proto.AgyACPPhaseIdle, UpdatedAtMs: time.Now().UnixMilli(),
+		}, sshClient)
+
+		ob := &hostObserver{
+			mgr:         h.srv.observer,
+			key:         key,
+			cancel:      func() {},
+			ownClient:   sshClient,
+			acpSessions: map[string]*term.Session{obs.IdentityTuple.SessionID: obs},
+		}
+		h.srv.observer.mu.Lock()
+		h.srv.observer.hosts[key] = ob
+		h.srv.observer.mu.Unlock()
+
+		h.srv.invalidateACPSessionClient(obs, sshClient)
+		ob.mu.Lock()
+		remainingOwn := ob.ownClient
+		ob.mu.Unlock()
+		if remainingOwn != nil || obs.Client() != nil {
+			t.Fatalf("expected invalidateACPSessionClient to clear borrowed ob.ownClient and obs.Client(); own=%v sess=%v", remainingOwn, obs.Client())
+		}
+		_ = ctx
+	})
 }

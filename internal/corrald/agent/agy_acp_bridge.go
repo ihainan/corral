@@ -229,6 +229,9 @@ func (b *AgyACPBridge) pruneMissing(discovered map[string]proto.AgyACPWorkerReco
 	var stale []*acpWorkerConn
 	b.mu.Lock()
 	for sid, wc := range b.workers {
+		if wc.closingInFlight.Load() {
+			continue
+		}
 		rec, exists := discovered[sid]
 		if !exists || wc.closed.Load() || wc.instanceID != rec.WorkerInstanceID || wc.sockPath != rec.SockPath {
 			delete(b.workers, sid)
@@ -345,6 +348,10 @@ func (b *AgyACPBridge) dialAndSubscribe(rec proto.AgyACPWorkerRecord) (*acpWorke
 	if err := wc.call(ctx, proto.AgyACPWorkerMethodSubscribe, nil, &snap); err != nil {
 		wc.close()
 		return nil, proto.AgyACPSessionSnap{}, err
+	}
+	if snap.Phase == proto.AgyACPPhaseClosed {
+		wc.close()
+		return nil, proto.AgyACPSessionSnap{}, errors.New("acp worker already closed")
 	}
 	return wc, snap, nil
 }
@@ -506,7 +513,10 @@ func (b *AgyACPBridge) CloseSession(ctx context.Context, params proto.AgyACPClos
 		return nil, &proto.RPCError{Code: proto.ErrNotFound, Message: "acp session not found"}
 	}
 	var res proto.AgyACPCloseResult
-	if err := wc.call(ctx, proto.AgyACPWorkerMethodClose, params, &res); err != nil {
+	wc.closingInFlight.Store(true)
+	err := wc.call(ctx, proto.AgyACPWorkerMethodClose, params, &res)
+	wc.closingInFlight.Store(false)
+	if err != nil {
 		return nil, toACPRPCError(err)
 	}
 	b.mu.Lock()
@@ -554,9 +564,10 @@ type acpWorkerConn struct {
 	snap          proto.AgyACPSessionSnap
 	projectedKeys map[string]struct{}
 
-	closed    atomic.Bool
-	closeOnce sync.Once
-	readDone  chan struct{}
+	closed          atomic.Bool
+	closingInFlight atomic.Bool
+	closeOnce       sync.Once
+	readDone        chan struct{}
 }
 
 func (wc *acpWorkerConn) permPrefix() string {

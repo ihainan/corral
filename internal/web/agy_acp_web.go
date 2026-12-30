@@ -30,6 +30,7 @@ const (
 	persistACP               = "acp"
 	acpMaxImageAttachmentB   = 20 << 20 // 20 MiB cap enforced on host worker
 	acpMaxPromptTextBytes    = 1 << 20  // 1 MiB text cap well below corrald 4 MiB frame limit
+	acpSyntheticErrSeqOffset = 1000000  // keeps synthetic trouble entry Seq strictly above real entries (R2-#11)
 	acpWorkerLaunchTimeout   = 35 * time.Second
 	acpReconcileGetRetries   = 4
 	acpReconcileGetRetryStep = 150 * time.Millisecond
@@ -42,6 +43,7 @@ var (
 	errAgyACPSessionNotFound = errors.New("session_not_found")
 	acpSemverRE              = regexp.MustCompile(`(\d+)\.(\d+)(?:\.(\d+))?`)
 	acpImageRefRE            = regexp.MustCompile(`@((?:/[^\s"'<>]+)\.(?:png|jpe?g|webp|gif))`)
+	acpBareUploadImageRE     = regexp.MustCompile(`(?:^|[\s"'(\[])((?:/[^\s"'<>]*/\.cache/corral/uploads/|/tmp/corral-uploads/)[^\s"'<>]+\.(?:png|jpe?g|webp|gif))`)
 )
 
 type agyACPWorkerErr struct {
@@ -352,6 +354,10 @@ func (m *hostObserverManager) UpsertACPSession(ownerID, hostID int64, hostName s
 	}
 	if ob := m.hosts[key]; ob != nil {
 		ob.mu.Lock()
+		if ob.acpSessions == nil {
+			ob.acpSessions = make(map[string]*term.Session)
+		}
+		ob.acpSessions[sid] = sess
 		shellCount = len(ob.shells)
 		ob.mu.Unlock()
 	}
@@ -421,6 +427,7 @@ func (m *hostObserverManager) RemoveACPSession(ownerID, hostID int64, sid string
 	}
 	if ob := m.hosts[key]; ob != nil {
 		ob.mu.Lock()
+		delete(ob.acpSessions, sid)
 		shellCount = len(ob.shells)
 		ob.mu.Unlock()
 	}
@@ -617,8 +624,10 @@ func (s *Server) acquireSSHClientForHost(ctx context.Context, ownerID, hostID in
 	return dialed.Client, func() { _ = dialed.Client.Close() }, h, nil
 }
 
-// invalidateACPSessionClient clears a dead/broken *ssh.Client from sess and
-// from observer.acpClients so the next ensureACPSessionClient call redials cleanly.
+// invalidateACPSessionClient clears a dead/broken *ssh.Client from sess,
+// from observer.acpClients, AND from hostObserver.ownClient if borrowed (R2-#12),
+// so the next ensureACPSessionClient call redials cleanly instead of re-borrowing
+// the dead connection.
 func (s *Server) invalidateACPSessionClient(sess *term.Session, dead *ssh.Client) {
 	if s == nil || sess == nil || dead == nil {
 		return
@@ -629,6 +638,7 @@ func (s *Server) invalidateACPSessionClient(sess *term.Session, dead *ssh.Client
 	if s.observer != nil {
 		key := hostObserverKey{ownerID: sess.OwnerID, hostID: sess.HostID}
 		var toClose *ssh.Client
+		var obToReset *hostObserver
 		s.observer.mu.Lock()
 		for _, ent := range s.observer.acpByHost[key] {
 			if ent != nil && ent.sess != nil && ent.sess.Client() == dead {
@@ -639,7 +649,17 @@ func (s *Server) invalidateACPSessionClient(sess *term.Session, dead *ssh.Client
 			delete(s.observer.acpClients, key)
 			toClose = dead
 		}
+		if ob := s.observer.hosts[key]; ob != nil {
+			ob.mu.Lock()
+			if ob.ownClient == dead {
+				obToReset = ob
+			}
+			ob.mu.Unlock()
+		}
 		s.observer.mu.Unlock()
+		if obToReset != nil {
+			obToReset.closeOwnedClient()
+		}
 		if toClose != nil {
 			_ = toClose.Close()
 		}
@@ -748,7 +768,7 @@ func buildSpawnAgyACPWorkerCmd(target gw.AgyACPWorkerTarget, dir, resumeSID, lab
 	b.WriteString("raw_dir=" + sshx.QuoteShell(dir) + "\n")
 	b.WriteString(`case "$raw_dir" in
   "~"|"") resolved_dir="$HOME" ;;
-  "~/"*) resolved_dir="$HOME/${raw_dir#~/}" ;;
+  "~/"*) resolved_dir="$HOME/${raw_dir#"~/"}" ;;
   /*) resolved_dir="$raw_dir" ;;
   *) printf 'error=bad_folder\ndetail=directory must be absolute or under ~/\n'; exit 1 ;;
 esac
@@ -1602,13 +1622,23 @@ func (s *Server) readConversationAgyACP(w http.ResponseWriter, r *http.Request, 
 			if tKind == "" {
 				tKind = "api"
 			}
-			nextSeq := st.parser.Rev() + 1
-			if len(ans.Entries) > 0 && ans.Entries[len(ans.Entries)-1].Seq >= nextSeq {
-				nextSeq = ans.Entries[len(ans.Entries)-1].Seq + 1
+			// Compute maxSeq across all known parser entries (not Rev(), which is
+			// batch count) and offset by acpSyntheticErrSeqOffset so the synthetic
+			// trouble entry never overwrites real entries in conversation.ts (R2-#11).
+			maxSeq := 0
+			for _, e := range st.parser.Since(0) {
+				if e.Seq > maxSeq {
+					maxSeq = e.Seq
+				}
+			}
+			for _, e := range ans.Entries {
+				if e.Seq > maxSeq {
+					maxSeq = e.Seq
+				}
 			}
 			ans.Entries = append(ans.Entries, convo.Entry{
 				ID:   fmt.Sprintf("acp-err-%d", snap.UpdatedAtMs),
-				Seq:  nextSeq,
+				Seq:  maxSeq + acpSyntheticErrSeqOffset,
 				Rev:  ans.Rev,
 				Role: convo.RoleNote,
 				Parts: []convo.Part{{
@@ -1721,38 +1751,40 @@ func imageMimeFromExt(p string) string {
 }
 
 // buildACPPromptBlocks converts text and referenced `@/abs/path.<ext>` images
-// into ACP prompt blocks using remote ImagePath references so large image bytes
-// are read and base64-encoded directly by the host ACP worker without crossing
-// corrald's 4 MiB control frame limit (P1-10).
+// (as well as bare Corral upload paths under `.cache/corral/uploads/` or
+// `/tmp/corral-uploads/`) into ACP prompt blocks using remote ImagePath
+// references so large image bytes are read and base64-encoded directly by the
+// host ACP worker without crossing corrald's 4 MiB control frame limit (P1-10 / R2-#9).
 func (s *Server) buildACPPromptBlocks(text string) []proto.AgyACPPromptBlock {
 	blocks := []proto.AgyACPPromptBlock{{Type: "text", Text: text}}
-	matches := acpImageRefRE.FindAllStringSubmatch(text, 8)
-	if len(matches) == 0 {
-		return blocks
-	}
-	seen := make(map[string]struct{}, len(matches))
-	for _, m := range matches {
-		rawPath := m[1]
-		if strings.ContainsAny(rawPath, "\x00\r\n") {
-			continue
+	seen := make(map[string]struct{}, 8)
+	addPath := func(rawPath string) {
+		if len(seen) >= 8 || strings.ContainsAny(rawPath, "\x00\r\n") {
+			return
 		}
 		imgPath := path.Clean(rawPath)
 		if !strings.HasPrefix(imgPath, "/") {
-			continue
+			return
 		}
 		if _, dup := seen[imgPath]; dup {
-			continue
+			return
 		}
-		seen[imgPath] = struct{}{}
 		mime := imageMimeFromExt(imgPath)
 		if mime == "" {
-			continue
+			return
 		}
+		seen[imgPath] = struct{}{}
 		blocks = append(blocks, proto.AgyACPPromptBlock{
 			Type:      "image",
 			ImagePath: imgPath,
 			MimeType:  mime,
 		})
+	}
+	for _, m := range acpImageRefRE.FindAllStringSubmatch(text, 8) {
+		addPath(m[1])
+	}
+	for _, m := range acpBareUploadImageRE.FindAllStringSubmatch(text, 8) {
+		addPath(m[1])
 	}
 	return blocks
 }
