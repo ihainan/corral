@@ -167,6 +167,7 @@ export function ListboxSelect<T extends string = string>({
   }, [open, activeValue, resolvedActiveValue])
 
   const restoreTriggerOrFallback = useCallback(() => {
+    const prevActive = typeof document !== 'undefined' ? document.activeElement : null
     const tryFocus = () => {
       const trig = triggerRef.current
       if (trig && trig.isConnected) {
@@ -181,15 +182,20 @@ export function ListboxSelect<T extends string = string>({
     // unmounted the trigger in the same update.
     queueMicrotask(() => {
       const active = typeof document !== 'undefined' ? document.activeElement : null
+      const shouldRefocus =
+        !active ||
+        active === document.body ||
+        active === document.documentElement ||
+        !active.isConnected ||
+        active === prevActive
+      if (!shouldRefocus) return
       const trig = triggerRef.current
       if (trig && trig.isConnected) {
         if (active !== trig) trig.focus()
         return
       }
-      if (!active || active === document.body || active === document.documentElement || !active.isConnected) {
-        const fb = fallbackFocusRef.current?.()
-        if (fb && fb.isConnected) fb.focus()
-      }
+      const fb = fallbackFocusRef.current?.()
+      if (fb && fb.isConnected) fb.focus()
     })
   }, [])
 
@@ -252,7 +258,8 @@ export function ListboxSelect<T extends string = string>({
     if (sheet) {
       sheetListRef.current?.focus({ preventScroll: true })
     } else if (searchable && (keysInUse() || !isCoarse())) {
-      requestAnimationFrame(() => searchInputRef.current?.focus({ preventScroll: true }))
+      const frame = requestAnimationFrame(() => searchInputRef.current?.focus({ preventScroll: true }))
+      return () => cancelAnimationFrame(frame)
     }
   }, [open, sheet, searchable])
 

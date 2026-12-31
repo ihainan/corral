@@ -1037,11 +1037,9 @@ func TestAgyLoginFlagMtimePreLoginBoundaryAndSelfEviction(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = os.Chtimes(flagPath, loginTime, loginTime)
-	outOrphan, err := exec.Command("sh", "-c", agyHostAuthProbeCommand("", 0)).Output()
-	_ = outOrphan
 	cOrphan := exec.Command("sh", "-c", agyHostAuthProbeCommand("", 0))
 	cOrphan.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
-	outOrphan, err = cOrphan.Output()
+	outOrphan, err := cOrphan.Output()
 	if err != nil {
 		t.Fatalf("orphan probe failed: %v", err)
 	}

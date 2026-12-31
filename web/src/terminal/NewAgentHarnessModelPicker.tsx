@@ -219,7 +219,26 @@ export function NewAgentHarnessModelPicker({
       searchFetchedRef.current = false
       onOpenChange?.(false)
       if (refocus) {
-        requestAnimationFrame(() => triggerRef.current?.focus())
+        const closingPop = popRef.current
+        const trig = triggerRef.current
+        if (trig && trig.isConnected) {
+          trig.focus()
+        }
+        queueMicrotask(() => {
+          const nextTrig = triggerRef.current
+          if (!nextTrig || !nextTrig.isConnected) return
+          const active = typeof document !== 'undefined' ? document.activeElement : null
+          const insideClosingPop = !!(active && closingPop && closingPop.contains(active))
+          if (
+            !active ||
+            !active.isConnected ||
+            active === document.body ||
+            active === document.documentElement ||
+            insideClosingPop
+          ) {
+            nextTrig.focus()
+          }
+        })
       }
     },
     [clearHoverTimer, onOpenChange],
@@ -267,13 +286,14 @@ export function NewAgentHarnessModelPicker({
   useEffect(() => {
     if (!open || sheetMode) return
     if (!keysInUse() && isCoarse()) return
-    requestAnimationFrame(() => {
+    const frame = requestAnimationFrame(() => {
       if (modelChoice === CUSTOM_MODEL_VALUE && customOpen) {
         customInputRef.current?.focus({ preventScroll: true })
       } else {
         searchRef.current?.focus({ preventScroll: true })
       }
     })
+    return () => cancelAnimationFrame(frame)
   }, [open, sheetMode]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Trigger cross-harness model fetch once the user starts searching
