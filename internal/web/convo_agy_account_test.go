@@ -119,15 +119,8 @@ fi
 
 func TestAgyMultiAccountSwitchPreservesSnapshotsAndEnforcesCap(t *testing.T) {
 	h := newHarness(t)
-	admin := h.admin()
-	alice := h.member(admin, "alice")
-	aliceUser, err := h.store.UserByName(context.Background(), "alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	var clockMu sync.Mutex
-	curTime := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	curTime := time.Now().UTC().Truncate(time.Second)
 	clock := func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
@@ -140,6 +133,13 @@ func TestAgyMultiAccountSwitchPreservesSnapshotsAndEnforcesCap(t *testing.T) {
 	}
 	h.srv.agyQuota.nowFn = clock
 	h.store.SetClock(clock)
+
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	aliceUser, err := h.store.UserByName(context.Background(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	hostHome := t.TempDir()
 	binDir := filepath.Join(hostHome, ".local", "bin")
@@ -405,15 +405,8 @@ fi
 
 func TestAgySessionAccountBindingMismatchColdStartAndAck(t *testing.T) {
 	h := newHarness(t)
-	admin := h.admin()
-	alice := h.member(admin, "alice")
-	aliceUser, err := h.store.UserByName(context.Background(), "alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	var clockMu sync.Mutex
-	t0 := time.Date(2026, 12, 31, 11, 0, 0, 0, time.UTC)
+	t0 := time.Now().UTC().Truncate(time.Second)
 	curTime := t0
 	clock := func() time.Time {
 		clockMu.Lock()
@@ -427,6 +420,13 @@ func TestAgySessionAccountBindingMismatchColdStartAndAck(t *testing.T) {
 	}
 	h.srv.agyQuota.nowFn = clock
 	h.store.SetClock(clock)
+
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	aliceUser, err := h.store.UserByName(context.Background(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	const (
 		sid1 = "11111111-1111-4111-8111-111111111111"
@@ -783,16 +783,16 @@ func TestAgyRestartRequireIdleAndSharedServerGuard(t *testing.T) {
 
 func TestAgySingleAccountLongRunningSessionHealsFromUnknownAndCached(t *testing.T) {
 	h := newHarness(t)
+	t0 := time.Now().UTC().Truncate(time.Second)
+	h.srv.agyQuota.nowFn = func() time.Time { return t0 }
+	h.store.SetClock(func() time.Time { return t0 })
+
 	admin := h.admin()
 	alice := h.member(admin, "alice")
 	aliceUser, err := h.store.UserByName(context.Background(), "alice")
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	t0 := time.Date(2026, 12, 31, 14, 0, 0, 0, time.UTC)
-	h.srv.agyQuota.nowFn = func() time.Time { return t0 }
-	h.store.SetClock(func() time.Time { return t0 })
 
 	const sidLong = "77777777-7777-4777-8777-777777777777"
 	srv := h.sshServer(t.TempDir())
@@ -902,7 +902,7 @@ func TestAgySingleAccountLongRunningSessionHealsFromUnknownAndCached(t *testing.
 func TestAgyHardeningPendingACPPaneUnverifiedSigAndMissingEmailQuota(t *testing.T) {
 	// 1. agyPendingLaunchStore must NEVER share "acp" pane key across ACP sessions.
 	var pl agyPendingLaunchStore
-	now := time.Date(2026, 12, 31, 15, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	const (
 		sidA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 		sidB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
@@ -1029,7 +1029,8 @@ func TestAgyLoginFlagMtimePreLoginBoundaryAndSelfEviction(t *testing.T) {
 	flagPath := filepath.Join(agyDir, "antigravity-oauth-token-unified-session")
 	tokPath := filepath.Join(agyDir, "antigravity-oauth-token-unified")
 
-	loginTime := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	tNow := time.Now().UTC().Truncate(time.Second)
+	loginTime := tNow.Add(-2*time.Hour - 10*time.Minute)
 	refreshTime := loginTime.Add(2 * time.Hour)
 
 	// Orphaned 0-byte -session file alone must still report signed_out & login_flag_mtime=0.
@@ -1097,16 +1098,15 @@ func TestAgyLoginFlagMtimePreLoginBoundaryAndSelfEviction(t *testing.T) {
 	//    host is NOT falsely bound (AccountState=="unknown", PreLogin==true) AND evicts
 	//    a legacy pre-0067 Source=="" confirmed row!
 	h := newHarness(t)
+	h.srv.agyQuota.nowFn = func() time.Time { return tNow }
+	h.store.SetClock(func() time.Time { return tNow })
+
 	admin := h.admin()
 	alice := h.member(admin, "alice")
 	aliceUser, err := h.store.UserByName(context.Background(), "alice")
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	tNow := refreshTime.Add(10 * time.Minute)
-	h.srv.agyQuota.nowFn = func() time.Time { return tNow }
-	h.store.SetClock(func() time.Time { return tNow })
 
 	const (
 		sidPostLogin = "11111111-aaaa-4111-8111-111111111111"
@@ -1209,7 +1209,7 @@ func TestAgyLoginFlagMtimePreLoginBoundaryAndSelfEviction(t *testing.T) {
 }
 
 func TestAgyModelsQuotaScreenParserAndPassiveBind(t *testing.T) {
-	now := time.Date(2026, 12, 31, 5, 4, 30, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	screen := `
 ╵ Models & Quota
 
@@ -1255,14 +1255,15 @@ func TestAgyModelsQuotaScreenParserAndPassiveBind(t *testing.T) {
 	// with existing snapshot (preserving Plan & scrolled-off 5h bucket), and flips
 	// AccountMismatch=true on /conversation/quota when host is signed into fujigao20@gmail.com!
 	h := newHarness(t)
+	h.srv.agyQuota.nowFn = func() time.Time { return now }
+	h.store.SetClock(func() time.Time { return now })
+
 	admin := h.admin()
 	alice := h.member(admin, "alice")
 	aliceUser, err := h.store.UserByName(context.Background(), "alice")
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.srv.agyQuota.nowFn = func() time.Time { return now }
-	h.store.SetClock(func() time.Time { return now })
 
 	srv := h.sshServer(t.TempDir())
 	rHost := alice.do("POST", "/api/hosts", map[string]any{

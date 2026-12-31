@@ -15,7 +15,7 @@ func TestAgyAccountsStoreLifecycle(t *testing.T) {
 	}
 	defer s.Close()
 
-	now := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	s.SetClock(func() time.Time { return now })
 	ctx := context.Background()
 
