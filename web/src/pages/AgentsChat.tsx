@@ -8497,7 +8497,15 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
     setInlineTermViewShown(cur.key, true)
     return true
   }
-  const applyLive = (code: string | undefined, agentKind?: string, extra?: Record<string, unknown> | ScreenBlocker): { action?: ToastAction; decision: ReturnType<typeof decideLiveTerminal> } => {
+  const clearSurveyBlockerForBind = (targetBind: string) => {
+    setBlocker((cur) => (cur && cur.bind === targetBind && cur.reason === 'proactive_feedback' ? null : cur))
+  }
+  const applyLive = (
+    code: string | undefined,
+    agentKind?: string,
+    extra?: Record<string, unknown> | ScreenBlocker,
+    opts?: { nonBlocking?: boolean },
+  ): { action?: ToastAction; decision: ReturnType<typeof decideLiveTerminal> } => {
     const extraObj = extra as Record<string, unknown> | undefined
     const draftText = typeof extraObj?.draft === 'string' ? extraObj.draft : undefined
     const digest = typeof extraObj?.digest === 'string' ? extraObj.digest : undefined
@@ -8562,6 +8570,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
         mode: 'survey_card',
         surveyDigest,
         screenDigest,
+        nonBlocking: !!opts?.nonBlocking,
         openedEndSeq: endSeqNow.current,
       })
     } else if (decision === 'trust_card' && code === 'workspace_trust') {
@@ -8835,6 +8844,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
     api<{ ok: boolean; mode?: string; pressed?: boolean; missing?: boolean; incomplete?: boolean }>('POST', `/api/sessions/${sid}/conversation/mode`, { pane: b.pane, pid: b.pid, start: b.start, session: b.session, mode: target }, { timeoutMs: MODE_MS })
       .then((r) => {
         if (!r.pressed && !r.mode) return toast(t('convo.modeUnread'), true)
+        clearSurveyBlockerForBind(bind)
         if (r.mode) shown(r.mode)
         else unknown()
         if (r.missing) toast(t('convo.modeMissing', { mode: name(target) }), true)
@@ -8991,6 +9001,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
     setEffortBusy(true)
     own(api<{ effort?: string }>('POST', `/api/sessions/${sid}/conversation/effort`, { ...pressBody(), effort: level }, { timeoutMs: MODEL_MS }))
       .then((r) => {
+        clearSurveyBlockerForBind(bind)
         const took = r.effort || level
         setEffortNow({ effort: took, bind, was })
         toast(t('convo.effortSet', { e: t(`convo.effort.${took}` as I18nKey) }))
@@ -9104,6 +9115,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       ),
     )
       .then((r) => {
+        clearSurveyBlockerForBind(bind)
         const effVal = r.effort || effort || ''
         const effKey = effVal ? (`convo.effort.${effVal.toLowerCase()}` as I18nKey) : null
         const effShown = effVal ? (['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effVal.toLowerCase()) ? t(effKey!) : effVal) : ''
@@ -10205,7 +10217,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
           }
           const nb = normalizeScreenBlocker(res)
           if (nb?.code === 'proactive_feedback') {
-            applyLiveRef.current('proactive_feedback', 'agy', nb)
+            applyLiveRef.current('proactive_feedback', 'agy', nb, { nonBlocking: true })
           }
         },
         () => {
@@ -10571,7 +10583,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
   // Why it cannot send now, if it cannot.
   // (Waiting for an answer, a message's Enter could take an option of its
   // question, or of a permission it asks: the answer first.)
-  const activeBlockerKey = activeBlocker ? composerBlockKey(activeBlocker.reason) : null
+  const activeBlockerKey = activeBlocker && !activeBlocker.nonBlocking ? composerBlockKey(activeBlocker.reason) : null
   const hostReconnecting = latestSession.state === 'reconnecting'
   const unboundKey = composerUnboundCopyKey(convo.status, convo.reason, agent)
   const composerBlock = resolveComposerBlockState({
@@ -10978,6 +10990,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
           }
           // (The same words were in its box already — put back there by a stop: Enter only.)
           if (r?.in_box) toast(t('convo.inBoxSent'))
+          clearSurveyBlockerForBind(sentBind)
           recentInterruptRef.current = null
           setRecentInterrupt(null)
           // (Queued: said so once it is — Tab pressed — not before: review q-2.)

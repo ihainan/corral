@@ -1327,7 +1327,7 @@ var (
 )
 
 var (
-	agySteadySpinnerRe     = regexp.MustCompile(`^([ \t]*)(?:⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|◐|◑|◒|◓|○|◌)([ \t]+)`)
+	agySteadySpinnerRe     = regexp.MustCompile(`^([ \t]*)(?:⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|◐|◑|◒|◓|○|◌|✽|✢|✳|✶|✻|✼)([ \t]+)`)
 	agySteadyTrailDurRe    = regexp.MustCompile(`[ \t]*·[ \t]*[0-9]+[hms](?:[ \t]*[0-9]+[hms])*$`)
 	agySteadyParenDurRe    = regexp.MustCompile(`[ \t]*\([0-9]+[hms](?:[ \t]*[0-9]+[hms])*\)`)
 	agySteadyTimerPrefixRe = regexp.MustCompile(`\[[0-9]{2}:[0-9]{2}:[0-9]{2}\][ \t]+[0-9]+[hms][0-9hms]*[ \t]+timer[ \t]+running`)

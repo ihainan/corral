@@ -2302,10 +2302,37 @@ func TestCorraldGatedAgyNewFeatureFlagsMixedVersionFallback(t *testing.T) {
 			},
 		},
 		{
+			name:        "asendnow_requires_FeatureAgyAutocompleteCursorV1",
+			dropFeature: proto.FeatureAgyAutocompleteCursorV1,
+			req: gatedReq{
+				Gate: "asendnow:" + dig64, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				Keys: []string{"ctrl+enter"}, Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
 			name:        "amode_digest_requires_FeatureAgyModeDigestV1",
 			dropFeature: proto.FeatureAgyModeDigestV1,
 			req: gatedReq{
 				Gate: "amode:" + dig64, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				Keys: []string{"shift+tab"}, Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
+			name:        "amode_digest_requires_FeatureAgyAutocompleteCursorV1",
+			dropFeature: proto.FeatureAgyAutocompleteCursorV1,
+			req: gatedReq{
+				Gate: "amode:" + dig64, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				Keys: []string{"shift+tab"}, Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
+			name:        "amode_bare_requires_FeatureAgyAutocompleteCursorV1",
+			dropFeature: proto.FeatureAgyAutocompleteCursorV1,
+			req: gatedReq{
+				Gate: "amode", Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
 				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
 				Keys: []string{"shift+tab"}, Agent: "agy", MaxOut: 4096,
 			},
@@ -2875,6 +2902,21 @@ func TestAgyScreenDigest16ThreeWayParity(t *testing.T) {
 			name: "circle_spinner_and_spaced_paren_duration",
 			a:    "  ◐ Running (1m 23s)\n" + baseSurvey,
 			b:    "  ◌ Running (2m 4s)\n" + baseSurvey,
+		},
+		{
+			name: "indented_asterisk_spinner_and_elapsed_dot_duration",
+			a:    "  ✽ Agent(self: Worker) · 12s\n" + baseSurvey,
+			b:    "  ✻ Agent(self: Worker) · 15s\n" + baseSurvey,
+		},
+		{
+			name: "indented_asterisk_spinner_all_glyphs_1",
+			a:    "  ✢ Agent(self: Worker) · 1s\n" + baseSurvey,
+			b:    "  ✳ Agent(self: Worker) · 2s\n" + baseSurvey,
+		},
+		{
+			name: "indented_asterisk_spinner_all_glyphs_2",
+			a:    "  ✶ Agent(self: Worker) · 3s\n" + baseSurvey,
+			b:    "  ✼ Agent(self: Worker) · 4s\n" + baseSurvey,
 		},
 	}
 	for _, p := range pairs {

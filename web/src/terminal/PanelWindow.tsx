@@ -174,6 +174,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   const [said, setSaid] = useState('')
   const [ptyFailed, setPtyFailed] = useState(false)
   const [paneComp, setPaneComp] = useState<PaneTerminalComp | null>(() => getLoadedPaneTerminal())
+  const [ptyChunkSlow, setPtyChunkSlow] = useState(false)
   const [initialWaitExpired, setInitialWaitExpired] = useState(false)
   const allowNotice = !live || !!live.canNotice
   // (Wherever a notice may be shown as a card, the screen is read once before the live terminal takes over: the
@@ -195,6 +196,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   const retry = useRef<ReturnType<typeof setTimeout>>(undefined)
   useEffect(() => {
     setPtyFailed(false)
+    setPtyChunkSlow(false)
     setLookGaveUp(false)
     setInitialWaitExpired(false)
     tries.current = 0
@@ -602,11 +604,21 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   // PaneTerminal so queued keys are never dropped and cannot strand ANSI polling
   // if the live PTY later falls back.
   const usePty = wantPty && !!loadedPane && !hasPendingKeys
+  const waitingPtyChunk = !!live?.main && wantPty && !loadedPane
+  useEffect(() => {
+    if (!waitingPtyChunk) {
+      setPtyChunkSlow(false)
+      return
+    }
+    const timer = setTimeout(() => setPtyChunkSlow(true), 3000)
+    return () => clearTimeout(timer)
+  }, [waitingPtyChunk])
   // In standalone full Terminal Mode (live.main), avoid firing a wasted SSH
   // `panel-screen` exec while the PaneTerminal JS chunk is loading — it would
   // contend with `/pane-ws` for SSH session channels. If the chunk fails to
-  // load (`ptyFailed = true`), `wantPty` becomes false and ANSI polling resumes.
-  const skipAnsiPoll = usePty || (!!live?.main && wantPty && !hasPendingKeys)
+  // load (`ptyFailed = true`) or stalls for >3s (`ptyChunkSlow = true`), ANSI
+  // polling resumes automatically as fallback.
+  const skipAnsiPoll = usePty || (!!live?.main && wantPty && !ptyChunkSlow && !hasPendingKeys)
   useEffect(() => {
     if (!canPty || ptyFailed || loadedPane) return
     let live = true

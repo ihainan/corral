@@ -25,6 +25,15 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-31",
+		Zh: []string{
+			"改进 Antigravity 终端在斜杠命令自动补全列表展开时的输入框识别，避免误判或漏发；同时提升存在活跃后台任务与倒计时器时的发送校验稳定性，并优化动态计时刷新下体验评价卡片的点击响应稳定性。",
+		},
+		En: []string{
+			"Improved Antigravity terminal input-box detection when the slash-command autocomplete menu is open, strengthened pre-send verification while background tasks and live timers are active, and stabilized experience feedback card submissions during live timer ticks.",
+		},
+	},
+	{
 		Version: "2026-12-30",
 		Zh: []string{
 			"新增 Antigravity 原生协议（ACP）托管与会话管理能力，支持在后台直接收发消息、同步实时进度、处理结构化授权与表单确认，并与终端模式双向切换。",

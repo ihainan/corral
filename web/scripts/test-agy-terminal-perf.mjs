@@ -306,7 +306,83 @@ const { isNoButtonHoverMouseReport, isTerminalMouseOrFocusReport, createHoverMou
   assert.ok(pollCalls >= 1, 'once PaneTerminal chunk fails (ptyFailed=true), live.main must fall back to ANSI panel-screen polling')
   hMainFail.cleanup()
 
+  // 4c. If PaneTerminal chunk stalls for >3s on live.main, ptyChunkSlow flips true and ANSI polling resumes.
+  {
+    const origSetTimeout = globalThis.setTimeout
+    const origClearTimeout = globalThis.clearTimeout
+    const scheduled = []
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      const id = scheduled.length + 1
+      scheduled.push({ id, fn, ms, args, cleared: false })
+      return id
+    }
+    globalThis.clearTimeout = (id) => {
+      const entry = scheduled.find((x) => x.id === id)
+      if (entry) entry.cleared = true
+    }
+    try {
+      pollCalls = 0
+      panelMod.__setPaneTerminalLoaderForTest(() => new Promise(() => {}), true)
+      const hSlow = createHarness()
+      globalThis.__tpReact = hSlow.hooks
+      hSlow.render(mainProps)
+      assert.equal(pollCalls, 0, '0 panel-screen calls while PaneTerminal chunk is still within 3s grace window')
+      const chunkTimer = scheduled.find((x) => x.ms === 3000 && !x.cleared)
+      assert.ok(chunkTimer, 'live.main must arm a 3000ms fallback timer while waiting for PaneTerminal chunk')
+      chunkTimer.fn(...chunkTimer.args)
+      hSlow.render(mainProps)
+      assert.ok(pollCalls >= 1, 'after 3000ms chunk stall timeout, live.main must fall back to ANSI panel-screen polling')
+      hSlow.cleanup()
+    } finally {
+      globalThis.setTimeout = origSetTimeout
+      globalThis.clearTimeout = origClearTimeout
+    }
+  }
+
   globalThis.document = origDoc
+}
+
+// ============================================================================
+// 4d. liveTerminalPolicy.ts: nonBlocking preserved on survey_card refresh, cleared on blocker switch
+// ============================================================================
+{
+  const livePolicyMod = await import(toDataUrl(transpile(readSrc('../src/terminal/liveTerminalPolicy.ts'))))
+  const curSurvey = {
+    bind: 's1 p1',
+    reason: 'proactive_feedback',
+    mode: 'survey_card',
+    surveyDigest: '0123456789abcdef',
+    screenDigest: '0123456789abcdef',
+    nonBlocking: true,
+    openedEndSeq: 10,
+  }
+  const refreshed = livePolicyMod.reduceBlockerOnScreen(curSurvey, 'agy', {
+    screenChecked: true,
+    screenBlocker: { code: 'proactive_feedback', survey_digest: 'fedcba9876543210', screen_digest: 'fedcba9876543210' },
+  })
+  assert.equal(refreshed.next?.mode, 'survey_card')
+  assert.equal(refreshed.next?.nonBlocking, true, 'in-place surveyDigest refresh must preserve nonBlocking: true')
+
+  const switchedTrust = livePolicyMod.reduceBlockerOnScreen(curSurvey, 'agy', {
+    screenChecked: true,
+    screenBlocker: { code: 'workspace_trust', workspace_path: '/tmp/repo', trust_digest: '1111222233334444' },
+  })
+  assert.equal(switchedTrust.next?.mode, 'trust_card')
+  assert.equal(switchedTrust.next?.nonBlocking, undefined, 'switching from survey_card to trust_card must clear nonBlocking')
+
+  const switchedDraft = livePolicyMod.reduceBlockerOnScreen(curSurvey, 'agy', {
+    screenChecked: true,
+    screenBlocker: { code: 'box_draft', draft: 'hello', digest: 'a'.repeat(64), complete: true },
+  })
+  assert.equal(switchedDraft.next?.mode, 'draft_card')
+  assert.equal(switchedDraft.next?.nonBlocking, undefined, 'switching from survey_card to draft_card must clear nonBlocking')
+
+  const switchedTerm = livePolicyMod.reduceBlockerOnScreen(curSurvey, 'agy', {
+    screenChecked: true,
+    screenBlocker: { code: 'picker', screen_digest: 'aaaa1111bbbb2222' },
+  })
+  assert.equal(switchedTerm.next?.mode, 'terminal')
+  assert.equal(switchedTerm.next?.nonBlocking, undefined, 'switching from survey_card to terminal must clear nonBlocking')
 }
 
 // ============================================================================
@@ -344,14 +420,18 @@ const { isNoButtonHoverMouseReport, isTerminalMouseOrFocusReport, createHoverMou
   assert.match(convoViewSrc, /export function subscribeInlineTermViews\(/, 'Conversation.tsx must export subscribeInlineTermViews')
   assert.match(convoViewSrc, /preloadPaneTerminal\(\)\.catch\(\(\) => \{\}\)/, 'Conversation.tsx must idle-preload PaneTerminal when canTermView && active')
 
-  // conversation.ts: slowPoll 5th parameter clamps poll to >= 12000ms and pokes immediately on true->false
+  // conversation.ts: slowPoll 5th parameter clamps poll to >= 12000ms (no duplicate prevSlowPollRef pokeNow; onReturnFromTerminal refreshes)
   assert.match(convoHookSrc, /export function useConversation\([^)]*slowPoll = false\)/, 'useConversation must accept optional 5th slowPoll parameter')
   assert.match(convoHookSrc, /if \(slowPollRef\.current\) next = Math\.max\(next, 12000\)/, 'useConversation must clamp ready poll delay to >= 12000ms when slowPoll is true')
+  assert.doesNotMatch(convoHookSrc, /prevSlowPollRef/, 'conversation.ts must not duplicate onReturnFromTerminal refresh via prevSlowPollRef')
 
-  // AgentsChat.tsx: routes agy herdr explicit terminal actions to embedded PaneTerminal + quiet post-turn survey probe
+  // AgentsChat.tsx: routes agy herdr explicit terminal actions to embedded PaneTerminal + non-blocking quiet post-turn survey probe
   assert.match(chatSrc, /const openCurInlineTermView = \(\): boolean =>/, 'AgentsChat must define openCurInlineTermView helper')
   assert.match(chatSrc, /useConversation\([^)]*curInlineTermShown\)/, 'AgentsChat must pass curInlineTermShown as slowPoll to useConversation')
-  assert.match(chatSrc, /nb\?\.code === 'proactive_feedback'[\s\S]*?applyLiveRef\.current\('proactive_feedback', 'agy', nb\)/, 'AgentsChat must quietly probe proactive_feedback after agy turn finishes')
+  assert.match(chatSrc, /nb\?\.code === 'proactive_feedback'[\s\S]*?applyLiveRef\.current\('proactive_feedback', 'agy', nb, \{ nonBlocking: true \}\)/, 'AgentsChat must open quiet post-turn survey card in nonBlocking mode')
+  assert.match(chatSrc, /const activeBlockerKey = activeBlocker && !activeBlocker\.nonBlocking \? composerBlockKey\(activeBlocker\.reason\) : null/, 'AgentsChat must not block composer for nonBlocking survey card')
+  assert.match(chatSrc, /clearSurveyBlockerForBind\(sentBind\)/, 'AgentsChat must clear survey blocker after send succeeds')
+  assert.match(chatSrc, /clearSurveyBlockerForBind\(bind\)/, 'AgentsChat must clear survey blocker after model/effort/mode switch succeeds')
 }
 
 console.log('agy-terminal-perf: all tests passed')

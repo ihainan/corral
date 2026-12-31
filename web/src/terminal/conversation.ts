@@ -1580,15 +1580,6 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
     poke.current()
   }, [pane])
 
-  const prevSlowPollRef = useRef(slowPoll)
-  useEffect(() => {
-    const was = prevSlowPollRef.current
-    prevSlowPollRef.current = slowPoll
-    if (was && !slowPoll) {
-      pokeNow.current()
-    }
-  }, [slowPoll])
-
   const loadOlder = useCallback(() => {
     if (wantOlder.current !== null) return
     setConvo((c) => {

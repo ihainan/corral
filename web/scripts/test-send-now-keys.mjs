@@ -56,7 +56,7 @@ for (const agent of ['claude', 'codex', 'agy', 'opencode', 'devin', '', undefine
 }
 const paneSrc = readFileSync(fileURLToPath(new URL('../src/terminal/PaneTerminal.tsx', import.meta.url)), 'utf8')
 assert.match(paneSrc, /terminalCtrlEnterBytes\([\s\S]*keysApart:\s*null[\s\S]*claudeFocused:\s*agentRef\.current === 'claude'/)
-assert.match(paneSrc, /onInputRef\.current\?\.\(\)\s*\n\s*sendBytesRef\.current\(sendNowBytes\)/)
+assert.match(paneSrc, /onInputRef\.current\?\.\(\)\s*\n(?:\s*hoverCoalescer\.flushBeforeNonHover\(\)\s*\n)?\s*sendBytesRef\.current\(sendNowBytes\)/)
 
 // 3. Active shortcut labels match composerEnter setting and platform
 assert.equal(sendNowShortcutLabel(false, 'send'), 'Ctrl+Enter')

@@ -1480,7 +1480,7 @@ func corraldSupportsGate(cl *gw.Client, req gatedReq, lenSpec string, isCallGate
 				return false, true
 			}
 		}
-		if strings.HasPrefix(req.Gate, "asendnow:") && !hello.HasFeature(proto.FeatureAgySurveyGateV1) {
+		if strings.HasPrefix(req.Gate, "asendnow:") && (!hello.HasFeature(proto.FeatureAgySurveyGateV1) || !hello.HasFeature(proto.FeatureAgyAutocompleteCursorV1)) {
 			return false, true
 		}
 		if strings.HasPrefix(req.Gate, "asurvey:") {
@@ -1497,7 +1497,7 @@ func corraldSupportsGate(cl *gw.Client, req gatedReq, lenSpec string, isCallGate
 		if strings.HasPrefix(req.Gate, "atrust:") && !hello.HasFeature(proto.FeatureAgyTrustGateV1) {
 			return false, true
 		}
-		if (req.Gate == "amode" || strings.HasPrefix(req.Gate, "amode:")) && !hello.HasFeature(proto.FeatureAgyModeDigestV1) {
+		if (req.Gate == "amode" || strings.HasPrefix(req.Gate, "amode:")) && (!hello.HasFeature(proto.FeatureAgyModeDigestV1) || !hello.HasFeature(proto.FeatureAgyAutocompleteCursorV1)) {
 			return false, true
 		}
 		if req.Gate == "astop" && !hello.HasFeature(proto.FeatureAgyStopStrictV1) {

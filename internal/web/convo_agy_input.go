@@ -901,7 +901,7 @@ var (
 )
 
 var (
-	agySteadySpinnerRe     = regexp.MustCompile(`^([ \t]*)(?:⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|◐|◑|◒|◓|○|◌)([ \t]+)`)
+	agySteadySpinnerRe     = regexp.MustCompile(`^([ \t]*)(?:⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|◐|◑|◒|◓|○|◌|✽|✢|✳|✶|✻|✼)([ \t]+)`)
 	agySteadyTrailDurRe    = regexp.MustCompile(`[ \t]*·[ \t]*[0-9]+[hms](?:[ \t]*[0-9]+[hms])*$`)
 	agySteadyParenDurRe    = regexp.MustCompile(`[ \t]*\([0-9]+[hms](?:[ \t]*[0-9]+[hms])*\)`)
 	agySteadyTimerPrefixRe = regexp.MustCompile(`\[[0-9]{2}:[0-9]{2}:[0-9]{2}\][ \t]+[0-9]+[hms][0-9hms]*[ \t]+timer[ \t]+running`)
@@ -4221,7 +4221,7 @@ END {
 // and bracketed wall-clock timer rows, strips CR and trailing horizontal
 // whitespace + trailing blank lines, hashes with sha256sum, and outputs the
 // first 16 lowercase hex characters.
-var agyScreenDigest16Pipe = lookNormPipe + ` | tr -d '\r' | LC_ALL=C awk 'BEGIN{sp="\342\240\213|\342\240\231|\342\240\271|\342\240\270|\342\240\274|\342\240\264|\342\240\246|\342\240\247|\342\240\207|\342\240\217|\342\227\220|\342\227\221|\342\227\222|\342\227\223|\342\227\213|\342\227\214"} {sub(/[ 	]+$/, ""); if (match($0, "^[ 	]*(" sp ")[ 	]+")) sub("(" sp ")", " "); sub(/[ 	]*\302\267[ 	]*[0-9]+[hms]([ 	]*[0-9]+[hms])*$/, ""); gsub(/[ 	]*\([0-9]+[hms]([ 	]*[0-9]+[hms])*\)/, ""); gsub(/\[[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\][ 	]+[0-9]+[hms][0-9hms]*[ 	]+timer[ 	]+running/, "[timer] timer running"); sub(/[ 	]+$/, ""); a[NR]=$0} END {n=NR; while(n>0 && a[n]=="") n--; for(i=1;i<=n;i++) print a[i]}' | sha256sum | cut -c1-16`
+var agyScreenDigest16Pipe = lookNormPipe + ` | tr -d '\r' | LC_ALL=C awk 'BEGIN{sp="\342\240\213|\342\240\231|\342\240\271|\342\240\270|\342\240\274|\342\240\264|\342\240\246|\342\240\247|\342\240\207|\342\240\217|\342\227\220|\342\227\221|\342\227\222|\342\227\223|\342\227\213|\342\227\214|\342\234\275|\342\234\242|\342\234\263|\342\234\266|\342\234\273|\342\234\274"} {sub(/[ 	]+$/, ""); if (match($0, "^[ 	]*(" sp ")[ 	]+")) sub("(" sp ")", " "); sub(/[ 	]*\302\267[ 	]*[0-9]+[hms]([ 	]*[0-9]+[hms])*$/, ""); gsub(/[ 	]*\([0-9]+[hms]([ 	]*[0-9]+[hms])*\)/, ""); gsub(/\[[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\][ 	]+[0-9]+[hms][0-9hms]*[ 	]+timer[ 	]+running/, "[timer] timer running"); sub(/[ 	]+$/, ""); a[NR]=$0} END {n=NR; while(n>0 && a[n]=="") n--; for(i=1;i<=n;i++) print a[i]}' | sha256sum | cut -c1-16`
 
 // agyTrustPipe parses Antigravity CLI's WorkspaceTrustModel startup screen on
 // the host in strict parity with convo.ParseAgyWorkspaceTrust.

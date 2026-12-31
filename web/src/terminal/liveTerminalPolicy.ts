@@ -116,6 +116,7 @@ export interface TerminalBlockerState {
   trustDigest?: string
   surveyDigest?: string
   draftComplete?: boolean
+  nonBlocking?: boolean
   openedEndSeq: number
 }
 
@@ -558,6 +559,7 @@ export function reduceBlockerOnScreen(
           trustDigest: sb.trust_digest,
           surveyDigest: undefined,
           screenDigest: sb.screen_digest,
+          nonBlocking: undefined,
         },
         resolved: false,
       }
@@ -573,6 +575,7 @@ export function reduceBlockerOnScreen(
           draftComplete,
           surveyDigest: undefined,
           screenDigest: sb.screen_digest,
+          nonBlocking: undefined,
         },
         resolved: false,
       }
@@ -588,6 +591,7 @@ export function reduceBlockerOnScreen(
           surveyDigest: undefined,
           screenDigest: sb.screen_digest,
           draftComplete,
+          nonBlocking: undefined,
         },
         resolved: false,
       }
