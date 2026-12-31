@@ -32,6 +32,7 @@ import {
   isAgySwitchGuardPhase,
   isAgySwitchPollingPhase,
   shouldOfferSharedServerRestart,
+  type AgyBatchRestartRequest,
   type AgyBatchRestartResponse,
   type AgyBatchRestartResult,
   type AgySwitchCandidateSession,
@@ -72,6 +73,19 @@ function formatBusyReasonLabel(
       return t('agySwitch.busySharedServer')
     default:
       return t('agySwitch.busyGeneric')
+  }
+}
+
+function formatBatchRestartError(result: AgyBatchRestartResult): string {
+  switch (result.error_code) {
+    case 'shared_server_restart_failed':
+      return t('agySwitch.errSharedServerRestartFailed')
+    case 'host_account_changed':
+      return t('agySwitch.errHostAccountChanged')
+    case 'batch_timeout':
+      return t('agySwitch.errBatchTimeout')
+    default:
+      return result.error_message || result.error_code || t('agySwitch.resultFailed')
   }
 }
 
@@ -480,7 +494,7 @@ export function AgyAccountSwitchBody({
   const planLabel = quotaPlanLabel(flow.quota?.plan)
   const freshQuotaParts = extractQuotaRemainingParts(flow.quota, nowSec, true)
   const categorized = categorizeAgySwitchSessions(
-    flow.sessions ?? preview?.sessions ?? [],
+    flow.sessions ?? [],
     newAccount,
     currentAgySid,
   )
@@ -569,7 +583,7 @@ export function AgyAccountSwitchBody({
                       ) : result.skipped_busy ? (
                         <span>{t('agySwitch.resultSkippedBusy')}</span>
                       ) : (
-                        <span>{result.error_message || result.error_code || t('agySwitch.resultFailed')}</span>
+                        <span>{formatBatchRestartError(result)}</span>
                       )}
                     </span>
                   )}
@@ -779,7 +793,7 @@ export function AgyAccountSwitchDialog({
         })
         emitAgyAccountSwitchCompleted(hostId)
         onCompletedRef.current?.()
-        const cat = categorizeAgySwitchSessions(next.sessions ?? preview?.sessions ?? [], next.new_account, currentAgySid)
+        const cat = categorizeAgySwitchSessions(next.sessions ?? [], next.new_account, currentAgySid)
         setSelectedKeys(new Set(cat.idleEligible.map((s) => agySwitchCandidateKey(s))))
         setRestartSharedServer(shouldOfferSharedServerRestart(cat.idleEligible, preview))
         setBatchResults(null)
@@ -984,11 +998,11 @@ export function AgyAccountSwitchDialog({
   const idleEligible = useMemo(() => {
     if (flow?.phase !== 'completed') return [] as AgySwitchCandidateSession[]
     return categorizeAgySwitchSessions(
-      flow.sessions ?? preview?.sessions ?? [],
+      flow.sessions ?? [],
       flow.new_account,
       currentAgySid,
     ).idleEligible
-  }, [flow?.phase, flow?.sessions, flow?.new_account, preview?.sessions, currentAgySid])
+  }, [flow?.phase, flow?.sessions, flow?.new_account, currentAgySid])
 
   const handleBatchRestart = useCallback(async () => {
     if (restarting || flow?.phase !== 'completed') return
@@ -998,17 +1012,19 @@ export function AgyAccountSwitchDialog({
     setRestarting(true)
     setBatchError(null)
     try {
+      const body: AgyBatchRestartRequest = {
+        targets: selected.map((s) => ({
+          work_session_id: s.work_session_id,
+          pane: s.pane,
+          agy_sid: s.agy_sid,
+        })),
+        ...(offerShared ? { restart_shared_server: restartSharedServer } : {}),
+        ...(flow.new_account ? { expected_host_account: flow.new_account } : {}),
+      }
       const res = await api<AgyBatchRestartResponse>(
         'POST',
         `/api/hosts/${hostId}/agy-switch/batch-restart`,
-        {
-          targets: selected.map((s) => ({
-            work_session_id: s.work_session_id,
-            pane: s.pane,
-            agy_sid: s.agy_sid,
-          })),
-          ...(offerShared ? { restart_shared_server: restartSharedServer } : {}),
-        },
+        body,
         { timeoutMs: AGY_SWITCH_BATCH_RESTART_TIMEOUT_MS },
       )
       const map = new Map<string, AgyBatchRestartResult>()
@@ -1028,7 +1044,7 @@ export function AgyAccountSwitchDialog({
     } finally {
       setRestarting(false)
     }
-  }, [restarting, flow?.phase, idleEligible, selectedKeys, preview, hostId, restartSharedServer])
+  }, [restarting, flow?.phase, flow?.new_account, idleEligible, selectedKeys, preview, hostId, restartSharedServer])
 
   const handleRestartFlow = useCallback(() => {
     completedEmittedFlowRef.current = null

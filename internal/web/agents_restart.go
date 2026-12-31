@@ -203,21 +203,21 @@ type tmuxRestartPaneInspect struct {
 // restartTestOps provides optional test-only seams for apiRestartAgent without
 // requiring live SSH/herdr sockets. Nil in production.
 type restartTestOps struct {
-	herdrSnapshot   func(ctx context.Context, sess *term.Session, socket string) (*herdr.Snapshot, error)
-	herdrProcInfo   func(ctx context.Context, sess *term.Session, socket, pane string) (*herdr.PaneProcessInfoResult, error)
-	sendStopKeys    func(ctx context.Context, sess *term.Session, socket, pane string, keys []string) error
-	herdrSendInput  func(ctx context.Context, sess *term.Session, socket, pane, text string, keys []string) error
-	herdrKillGroup  func(ctx context.Context, sess *term.Session, shellPID, fgPGID int) error
-	herdrStartAgent func(ctx context.Context, sess *term.Session, socket, pane, name, kind string, how agentStart) (failed, busy bool, why string)
-	agyPlainScreen  func(ctx context.Context, sess *term.Session, socket, pane string) ([]byte, error)
+	herdrSnapshot       func(ctx context.Context, sess *term.Session, socket string) (*herdr.Snapshot, error)
+	herdrProcInfo       func(ctx context.Context, sess *term.Session, socket, pane string) (*herdr.PaneProcessInfoResult, error)
+	sendStopKeys        func(ctx context.Context, sess *term.Session, socket, pane string, keys []string) error
+	herdrSendInput      func(ctx context.Context, sess *term.Session, socket, pane, text string, keys []string) error
+	herdrKillGroup      func(ctx context.Context, sess *term.Session, shellPID, fgPGID int) error
+	herdrStartAgent     func(ctx context.Context, sess *term.Session, socket, pane, name, kind string, how agentStart) (failed, busy bool, why string)
+	agyPlainScreen      func(ctx context.Context, sess *term.Session, socket, pane string) ([]byte, error)
 	tmuxInspectPane     func(ctx context.Context, sess *term.Session, pane string) (*tmuxRestartPaneInspect, error)
 	tmuxRestartPane     func(ctx context.Context, sess *term.Session, cmd string) ([]byte, error)
 	agySharedServerInfo func(ctx context.Context, sess *term.Session, sid string) (shared bool, activeTurns int)
 	restartSharedServer func(ctx context.Context, sess *term.Session) error
 	devinHookToken      string
-	devinHookSocket string
-	graceTimeout    time.Duration
-	pollInterval    time.Duration
+	devinHookSocket     string
+	graceTimeout        time.Duration
+	pollInterval        time.Duration
 }
 
 // normalizeRestartAgentKind normalizes a pane's agent label or request kind to
@@ -931,10 +931,71 @@ func (s *Server) unbindConvoPIDForRestart(sess *term.Session, pane string) {
 	}
 }
 
+func isAgyStatusBusy(status string) bool {
+	s := strings.ToLower(strings.TrimSpace(status))
+	return s == herdr.StatusWorking || s == "busy" || s == herdr.StatusBlocked || strings.HasPrefix(s, "waiting:")
+}
+
+// inspectAgySummaryMetaBusy checks the terminal session's published herdrSummary
+// metadata for an agent matching pane or sid so sessions without an open/fresh
+// convoState are still recognized as busy during require_idle restarts.
+func inspectAgySummaryMetaBusy(metaRaw []byte, pane, sid string) (turnActive bool, activeSubagents, bgCmds int) {
+	if len(metaRaw) == 0 {
+		return false, 0, 0
+	}
+	var sum herdrSummary
+	if json.Unmarshal(metaRaw, &sum) != nil || len(sum.Workspaces) == 0 {
+		return false, 0, 0
+	}
+	paneTrim := strings.TrimSpace(pane)
+	sidTrim := strings.TrimSpace(sid)
+	for _, ws := range sum.Workspaces {
+		for _, ag := range ws.Agents {
+			if ag.Exited || strings.EqualFold(ag.Status, "exited") {
+				continue
+			}
+			paneMatch := paneTrim != "" && strings.TrimSpace(ag.PaneID) == paneTrim
+			sidMatch := sidTrim != "" && strings.EqualFold(strings.TrimSpace(ag.Session), sidTrim)
+			if !paneMatch && !sidMatch {
+				continue
+			}
+			if isAgyStatusBusy(ag.Status) {
+				turnActive = true
+			}
+			if ag.Bg == "running" {
+				n := ag.BgN
+				if n <= 0 {
+					n = 1
+				}
+				if n > activeSubagents {
+					activeSubagents = n
+				}
+			}
+			if ag.BgCmds > bgCmds {
+				bgCmds = ag.BgCmds
+			}
+		}
+	}
+	return turnActive, activeSubagents, bgCmds
+}
+
 // inspectAgySessionBusyState checks active turns, pending permissions, active
-// subagents, and running background tasks for an Antigravity session.
+// subagents, running background tasks, and published terminal summary metadata
+// for an Antigravity session.
 func (s *Server) inspectAgySessionBusyState(ctx context.Context, sess *term.Session, pane, sid string) (turnActive bool, activeSubagents, bgCmds int) {
 	pendingPerms := 0
+	if sess != nil {
+		metaTurn, metaSub, metaBg := inspectAgySummaryMetaBusy(sess.Meta(), pane, sid)
+		if metaTurn {
+			turnActive = true
+		}
+		if metaSub > activeSubagents {
+			activeSubagents = metaSub
+		}
+		if metaBg > bgCmds {
+			bgCmds = metaBg
+		}
+	}
 	inspectConvo := func(st *convoState) {
 		if st == nil {
 			return
@@ -1225,6 +1286,9 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 				if targetPane.Label == "" {
 					targetPane.Label = snap.Panes[i].Label
 				}
+				if targetPane.AgentStatus == "" {
+					targetPane.AgentStatus = snap.Panes[i].AgentStatus
+				}
 			}
 			break
 		}
@@ -1369,6 +1433,18 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 				writeErrorExtra(w, http.StatusConflict, "agent_busy_confirm",
 					"Antigravity session has active work or uses a shared CLI server; confirm before restarting",
 					extra)
+				return
+			}
+			if isAgyStatusBusy(targetPane.AgentStatus) {
+				writeErrorExtra(w, http.StatusConflict, "agent_busy_confirm",
+					"Antigravity session has active work or uses a shared CLI server; confirm before restarting",
+					map[string]any{
+						"turn_active":                true,
+						"active_subagents":           0,
+						"bg_cmds":                    0,
+						"shared_server":              false,
+						"shared_server_active_turns": 0,
+					})
 				return
 			}
 		}
@@ -1751,6 +1827,25 @@ func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r 
 				writeErrorExtra(w, http.StatusConflict, "agent_busy_confirm",
 					"Antigravity session has active work or uses a shared CLI server; confirm before restarting",
 					extra)
+				return
+			}
+			if hasPane && (isAgyStatusBusy(paneAg.Status) || paneAg.Bg == "running" || paneAg.BgCmds > 0) {
+				subCnt := 0
+				if paneAg.Bg == "running" {
+					subCnt = paneAg.BgN
+					if subCnt <= 0 {
+						subCnt = 1
+					}
+				}
+				writeErrorExtra(w, http.StatusConflict, "agent_busy_confirm",
+					"Antigravity session has active work or uses a shared CLI server; confirm before restarting",
+					map[string]any{
+						"turn_active":                isAgyStatusBusy(paneAg.Status),
+						"active_subagents":           subCnt,
+						"bg_cmds":                    paneAg.BgCmds,
+						"shared_server":              false,
+						"shared_server_active_turns": 0,
+					})
 				return
 			}
 		}

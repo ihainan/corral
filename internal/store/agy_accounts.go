@@ -122,27 +122,48 @@ func (s *Store) UpsertAgyHostAuthState(ctx context.Context, ownerID, hostID int6
 	}
 
 	var verifiedSince int64
-	if !signedOut && email != "" {
+	if signedOut {
+		if hasPrev && prevSignedOutInt == 0 && prevEmail != "" {
+			if _, uerr := tx.ExecContext(ctx,
+				`UPDATE agy_session_accounts
+				 SET state = 'confirmed', account_email = ?, updated_at = ?
+				 WHERE owner_id = ? AND host_id = ? AND state = 'unknown'`,
+				prevEmail, now, ownerID, hostID,
+			); uerr != nil {
+				return nil, uerr
+			}
+		}
+	} else if email != "" {
 		if !hasPrev || (prevEmail == "" && prevSignedOutInt == 0) {
 			// Initial baseline discovery (no account transition observed): use epoch baseline 1.
 			verifiedSince = 1
 		} else if prevSignedOutInt == 0 && strings.EqualFold(prevEmail, email) {
 			// Same account still active: preserve verified_since, and self-heal
-			// existing single-account deployments back to baseline 1.
+			// existing single-account deployments back to baseline 1 ONLY when
+			// neither subscription_snapshots nor agy_session_accounts records
+			// another email for this owner/host.
 			verifiedSince = prevVerifiedSince
 			if verifiedSince <= 0 {
 				verifiedSince = 1
 			}
 			if verifiedSince > 1 {
-				var otherCount int
+				var otherSnapCount, otherSessCount int
 				acctKey := "acct:" + strings.ToLower(email)
-				if qerr := tx.QueryRowContext(ctx,
+				if q1 := tx.QueryRowContext(ctx,
 					`SELECT COUNT(DISTINCT account_key)
 					 FROM subscription_snapshots
 					 WHERE owner_id = ? AND provider = 'agy' AND account_key LIKE 'acct:%' AND account_key != ?`,
 					ownerID, acctKey,
-				).Scan(&otherCount); qerr == nil && otherCount == 0 {
-					verifiedSince = 1
+				).Scan(&otherSnapCount); q1 == nil && otherSnapCount == 0 {
+					if q2 := tx.QueryRowContext(ctx,
+						`SELECT COUNT(1)
+						 FROM agy_session_accounts
+						 WHERE owner_id = ? AND host_id = ? AND state = 'confirmed'
+						   AND account_email != '' AND LOWER(account_email) != LOWER(?)`,
+						ownerID, hostID, email,
+					).Scan(&otherSessCount); q2 == nil && otherSessCount == 0 {
+						verifiedSince = 1
+					}
 				}
 			}
 		} else {
@@ -269,6 +290,26 @@ func (s *Store) DeleteAgySessionAccount(ctx context.Context, ownerID, hostID int
 		ownerID, hostID, sid,
 	)
 	return err
+}
+
+// HasOtherConfirmedAgySessionEmail reports whether any confirmed Antigravity
+// session on (ownerID, hostID) is bound to an email different from activeEmail.
+func (s *Store) HasOtherConfirmedAgySessionEmail(ctx context.Context, ownerID, hostID int64, activeEmail string) (bool, error) {
+	if ownerID <= 0 || hostID <= 0 {
+		return false, nil
+	}
+	var cnt int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(1)
+		 FROM agy_session_accounts
+		 WHERE owner_id = ? AND host_id = ? AND state = 'confirmed'
+		   AND account_email != '' AND LOWER(account_email) != LOWER(?)`,
+		ownerID, hostID, strings.TrimSpace(activeEmail),
+	).Scan(&cnt)
+	if err != nil {
+		return false, err
+	}
+	return cnt > 0, nil
 }
 
 // TryClaimAgyAccountRefresh atomically enforces both:

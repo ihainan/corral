@@ -2589,6 +2589,10 @@ assert.match(cssSrc, /\.subs-all-hidden\s*\{/, 'subscriptions must style all-hid
 assert.match(pageSrc, /\/api\/subscriptions\/hidden/, 'Subscriptions.tsx must call POST /api/subscriptions/hidden')
 assert.match(pageSrc, /err\.code === 'signed_out'/, 'Subscriptions.tsx must reload on signed_out')
 assert.match(pageSrc, /subs\.hiddenToast/, 'Subscriptions.tsx must show undoable toast on hide')
+assert.match(pageSrc, /const canSwitchAgyInline = canSwitchAgy && !isAccountInactive/, 'Subscriptions.tsx must hide inline switch button on inactive historical AGY cards')
+assert.match(pageSrc, /className="subs-switch-btn"\s+aria-label=\{t\('agySwitch\.switchAction'\)\}/, 'inline .subs-switch-btn must expose aria-label for narrow icon-only mode')
+assert.match(cssSrc, /@container subs-wrap \(max-width: 420px\)[\s\S]*?\.subs-switch-btn\s*\{\s*width:\s*24px;\s*padding:\s*0;\s*justify-content:\s*center;\s*\}\s*\.subs-switch-btn span\s*\{\s*display:\s*none;\s*\}/, 'narrow mobile subs-wrap must collapse .subs-switch-btn to icon-only')
+assert.match(cssSrc, /@container subs-wrap \(min-width: 560px\) and \(max-width: 780px\)[\s\S]*?\.subs-switch-btn\s*\{\s*width:\s*24px;\s*padding:\s*0;\s*justify-content:\s*center;\s*\}\s*\.subs-switch-btn span\s*\{\s*display:\s*none;\s*\}/, 'narrow 2-col settings modal subs-wrap must collapse .subs-switch-btn to icon-only')
 
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 for (const key of [

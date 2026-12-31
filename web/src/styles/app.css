@@ -5081,6 +5081,8 @@ html.modal-open .inpage-alerts .inpage-card {
   .subs-plan { padding: 0 4px; }
   .subs-card-right { gap: 2px; }
   .subs-cooldown-tag { padding: 0 4px; }
+  .subs-switch-btn { width: 24px; padding: 0; justify-content: center; }
+  .subs-switch-btn span { display: none; }
 }
 @container subs-wrap (min-width: 560px) and (max-width: 780px) {
   .subs-card { padding: 12px 14px; }
@@ -5090,6 +5092,8 @@ html.modal-open .inpage-alerts .inpage-card {
   .subs-plan { padding: 0 4px; }
   .subs-card-right { gap: 2px; }
   .subs-cooldown-tag { padding: 0 4px; }
+  .subs-switch-btn { width: 24px; padding: 0; justify-content: center; }
+  .subs-switch-btn span { display: none; }
 }
 .subs-hide-btn {
   position: relative; width: 24px; height: 24px; padding: 0; border-radius: var(--r-sm);
@@ -5287,8 +5291,8 @@ html.modal-open .inpage-alerts .inpage-card {
     width: 44px; height: 44px; transform: translate(-50%, -50%);
   }
   .subs-switch-btn::after {
-    content: ''; position: absolute; left: -4px; right: -4px; top: 50%;
-    height: 44px; transform: translateY(-50%);
+    content: ''; position: absolute; left: 50%; top: 50%;
+    width: max(100%, 44px); height: 44px; transform: translate(-50%, -50%);
   }
   .subs-hide-btn::after {
     content: ''; position: absolute; left: 50%; top: 50%;

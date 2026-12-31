@@ -763,7 +763,7 @@ func TestAgyRestartRequireIdleAndSharedServerGuard(t *testing.T) {
 		t.Fatalf("expected 1 shared server restart and 1 pane start, got shared=%d start=%d", sharedRestartCalls.Load(), startCalls.Load())
 	}
 	// Verify pending launch binding was recorded for Bob!
-	if email, ok := h.srv.agyPendingLaunch.lookup(aliceUser.ID, hostID, sid, pane, h.srv.agyQuota.now(), false); !ok || email != "bob@example.com" {
+	if email, _, ok := h.srv.agyPendingLaunch.lookup(aliceUser.ID, hostID, sid, pane, h.srv.agyQuota.now(), false); !ok || email != "bob@example.com" {
 		t.Fatalf("expected pending launch binding to bob@example.com after restart, got ok=%v email=%q", ok, email)
 	}
 
@@ -895,12 +895,12 @@ func TestAgyHardeningPendingACPPaneUnverifiedSigAndMissingEmailQuota(t *testing.
 		sidA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 		sidB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	)
-	pl.set(1, 10, sidA, persistACP, "bob@example.com", now)
-	if email, ok := pl.lookup(1, 10, sidB, persistACP, now, true); ok || email != "" {
+	pl.set(1, 10, sidA, persistACP, "bob@example.com", "sig-bob", now)
+	if email, _, ok := pl.lookup(1, 10, sidB, persistACP, now, true); ok || email != "" {
 		t.Fatalf("ACP session B must NOT steal pending launch binding from ACP session A: ok=%v email=%q", ok, email)
 	}
-	if email, ok := pl.lookup(1, 10, sidA, persistACP, now, true); !ok || email != "bob@example.com" {
-		t.Fatalf("ACP session A should still receive its own pending launch binding: ok=%v email=%q", ok, email)
+	if email, sig, ok := pl.lookup(1, 10, sidA, persistACP, now, true); !ok || email != "bob@example.com" || sig != "sig-bob" {
+		t.Fatalf("ACP session A should still receive its own pending launch binding: ok=%v email=%q sig=%q", ok, email, sig)
 	}
 
 	// 2. Unverified changed TokenSig must NOT auto-confirm a brand-new PID onto stale hostAuth email.
@@ -958,6 +958,44 @@ func TestAgyHardeningPendingACPPaneUnverifiedSigAndMissingEmailQuota(t *testing.
 	state, email, _ := h.srv.resolveAgySessionAccount(context.Background(), sess, sidB, "w1:p9", changedProbe, staleAuth)
 	if state != "unknown" || email != "" {
 		t.Fatalf("expected unknown when TokenSig changed and login --status failed, got state=%q email=%q", state, email)
+	}
+
+	// 2b. ?cached=1 (probe==nil) returns confirmed for display WITHOUT locking an unprobed PID
+	//     in SQLite, so a later unverified TokenSig change still evaluates to unknown.
+	const sidCached = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+	stCached := h.srv.convos.get(sess.ID + "\x00w1:p10")
+	stCached.mu.Lock()
+	stCached.agent = "agy"
+	stCached.sid = sidCached
+	stCached.bind = &convoBind{PID: 9998, Start: 888, Session: sidCached}
+	stCached.mu.Unlock()
+	stCached.done()
+	cState, cEmail, _ := h.srv.resolveAgySessionAccount(context.Background(), sess, sidCached, "w1:p10", nil, staleAuth)
+	if cState != "confirmed" || cEmail != "alice@example.com" {
+		t.Fatalf("expected cached display confirmed alice@example.com, got state=%q email=%q", cState, cEmail)
+	}
+	if rec, err := h.store.GetAgySessionAccount(context.Background(), aliceUser.ID, hostID, sidCached); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("?cached=1 (probe==nil) must NOT persist permanent PID binding to SQLite, got rec=%+v err=%v", rec, err)
+	}
+	// Now if a live probe sees a changed unverified TokenSig, sidCached must NOT confirm onto stale Alice!
+	changedCachedProbe := &agyHostProbeResult{
+		DirExists:     true,
+		Initialized:   true,
+		TokenSig:      "new-unverified-token-sig",
+		AuthPID:       9998,
+		StartTicks:    888,
+		ProcStartUnix: now.Unix(),
+	}
+	uState, uEmail, _ := h.srv.resolveAgySessionAccount(context.Background(), sess, sidCached, "w1:p10", changedCachedProbe, staleAuth)
+	if uState != "unknown" || uEmail != "" {
+		t.Fatalf("expected unknown after unverified TokenSig change (not locked by ?cached=1), got state=%q email=%q", uState, uEmail)
+	}
+
+	// 2c. Pending launch binding with mismatched unverified TokenSig must NOT confirm.
+	h.srv.agyPendingLaunch.set(aliceUser.ID, hostID, sidCached, "w1:p10", "alice@example.com", "old-token-sig", now)
+	pState, pEmail, _ := h.srv.resolveAgySessionAccount(context.Background(), sess, sidCached, "w1:p10", changedCachedProbe, staleAuth)
+	if pState != "unknown" || pEmail != "" {
+		t.Fatalf("expected pending launch with unverified TokenSig mismatch to stay unknown, got state=%q email=%q", pState, pEmail)
 	}
 
 	// 3. fetchAgyQuotaHost must reject unverified-account quota (q.Account=="") when acct:<email> was requested!

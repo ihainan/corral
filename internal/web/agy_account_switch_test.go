@@ -284,6 +284,9 @@ func TestAgySwitchPreviewStartSubmitAndSecretRedaction(t *testing.T) {
 	// 1. Preview is read-only (0 driver launches) and accurately classifies sessions + other_accounts.
 	rPrev := alice.do("GET", hostPath+"/agy-switch/preview", nil)
 	mustStatus(t, rPrev, http.StatusOK, "preview")
+	if !strings.Contains(string(rPrev.Body), `"shared_server":false`) {
+		t.Fatalf("expected explicit shared_server:false in preview JSON, got %s", rPrev.Body)
+	}
 	var prev agySwitchPreviewResponse
 	if err := json.Unmarshal(rPrev.Body, &prev); err != nil {
 		t.Fatal(err)
@@ -403,7 +406,7 @@ func TestAgySwitchPreviewStartSubmitAndSecretRedaction(t *testing.T) {
 	if stDone.Quota == nil || !stDone.Quota.Known || stDone.Quota.Plan != "Google AI Ultra" {
 		t.Fatalf("expected fresh quota populated on completion, got %+v", stDone.Quota)
 	}
-	if len(stDone.Sessions) != 3 {
+	if stDone.Sessions == nil || len(*stDone.Sessions) != 3 {
 		t.Fatalf("expected 3 previous-account/unknown sessions listed on completion, got %+v", stDone.Sessions)
 	}
 	stateMu.Lock()
@@ -531,10 +534,13 @@ func TestAgySwitchMultiPlanSelection(t *testing.T) {
 		"plan_index": 1,
 	})
 	mustStatus(t, rPlan, http.StatusOK, "submit plan_index")
+	if !strings.Contains(string(rPlan.Body), `"sessions":[]`) {
+		t.Fatalf("expected explicit empty sessions:[] on completed flow, got %s", rPlan.Body)
+	}
 	var st3 agySwitchFlowState
 	_ = json.Unmarshal(rPlan.Body, &st3)
-	if st3.Phase != "completed" || st3.NewAccount != "multi@example.com" || chosenPlan.Load() != 1 {
-		t.Fatalf("expected completed with chosenPlan=1, got st=%+v chosen=%d", st3, chosenPlan.Load())
+	if st3.Phase != "completed" || st3.NewAccount != "multi@example.com" || chosenPlan.Load() != 1 || st3.Sessions == nil || len(*st3.Sessions) != 0 {
+		t.Fatalf("expected completed with chosenPlan=1 and empty sessions slice, got st=%+v chosen=%d", st3, chosenPlan.Load())
 	}
 }
 
@@ -645,14 +651,18 @@ func TestAgySwitchBatchRestartGuardsAndPartialSuccess(t *testing.T) {
 	sessID2 := rSess2.json()["id"].(string)
 
 	const (
-		paneIdle    = "w1:p1"
-		sidIdle     = "11111111-1111-4111-8111-111111111111"
-		paneBusy    = "w1:p2"
-		sidBusy     = "22222222-2222-4222-8222-222222222222"
-		paneUnknown = "w1:p3"
-		sidUnknown  = "33333333-3333-4333-8333-333333333333"
-		paneShared  = "w1:p4"
-		sidShared   = "44444444-4444-4444-8444-444444444444"
+		paneIdle     = "w1:p1"
+		sidIdle      = "11111111-1111-4111-8111-111111111111"
+		paneBusy     = "w1:p2"
+		sidBusy      = "22222222-2222-4222-8222-222222222222"
+		paneUnknown  = "w1:p3"
+		sidUnknown   = "33333333-3333-4333-8333-333333333333"
+		paneShared   = "w1:p4"
+		sidShared    = "44444444-4444-4444-8444-444444444444"
+		paneCurrent  = "w1:p5"
+		sidCurrent   = "55555555-5555-4555-8555-555555555555"
+		paneMetaBusy = "w1:p6"
+		sidMetaBusy  = "66666666-6666-4666-8666-666666666666"
 	)
 
 	// Seed multi-account host snapshot (alice) so after switching to bob, sidUnknown
@@ -672,6 +682,28 @@ func TestAgySwitchBatchRestartGuardsAndPartialSuccess(t *testing.T) {
 	_ = h.store.UpsertAgySessionAccount(context.Background(), store.AgySessionAccount{
 		OwnerID: aliceUser.ID, HostID: hostID, SID: sidShared, AuthPID: 204, StartTicks: 4, AccountEmail: "alice@example.com", State: "confirmed", SharedServer: true, UpdatedAt: nowUnix,
 	})
+	_ = h.store.UpsertAgySessionAccount(context.Background(), store.AgySessionAccount{
+		OwnerID: aliceUser.ID, HostID: hostID, SID: sidCurrent, AuthPID: 205, StartTicks: 5, AccountEmail: "bob@example.com", State: "confirmed", UpdatedAt: nowUnix,
+	})
+	_ = h.store.UpsertAgySessionAccount(context.Background(), store.AgySessionAccount{
+		OwnerID: aliceUser.ID, HostID: hostID, SID: sidMetaBusy, AuthPID: 206, StartTicks: 6, AccountEmail: "alice@example.com", State: "confirmed", UpdatedAt: nowUnix,
+	})
+
+	// Publish terminal summary meta marking paneMetaBusy as working (with NO convoState open!).
+	batchSess, err := h.terms.Get(aliceUser.ID, sessID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaBusyBytes, _ := json.Marshal(herdrSummary{
+		T: "herdr",
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Label: "work",
+			Agents: []herdrAgent{
+				{PaneID: paneMetaBusy, Agent: "agy", Status: "working", Session: sidMetaBusy},
+			},
+		}},
+	})
+	batchSess.PublishMeta(metaBusyBytes)
 
 	// Make paneBusy actively busy in convoState.
 	stBusy := h.srv.convos.get(sessID + "\x00" + paneBusy)
@@ -703,21 +735,27 @@ func TestAgySwitchBatchRestartGuardsAndPartialSuccess(t *testing.T) {
 				pr.AuthPID, pr.StartTicks, pr.ProcStartUnix = 203, 3, nowUnix-3600
 			case sidShared:
 				pr.AuthPID, pr.StartTicks, pr.SharedServer = 204, 4, true
+			case sidCurrent:
+				pr.AuthPID, pr.StartTicks = 205, 5
+			case sidMetaBusy:
+				pr.AuthPID, pr.StartTicks = 206, 6
 			}
 			return pr, st
 		},
 	}
 
 	var mu sync.Mutex
-	fgRunning := map[string]bool{paneIdle: true, paneBusy: true, paneUnknown: true, paneShared: true}
+	fgRunning := map[string]bool{paneIdle: true, paneBusy: true, paneUnknown: true, paneShared: true, paneCurrent: true, paneMetaBusy: true}
 	restartedPanes := []string{}
 	var sharedServerRestarts atomic.Int32
 
 	paneToSID := map[string]string{
-		paneIdle:    sidIdle,
-		paneBusy:    sidBusy,
-		paneUnknown: sidUnknown,
-		paneShared:  sidShared,
+		paneIdle:     sidIdle,
+		paneBusy:     sidBusy,
+		paneUnknown:  sidUnknown,
+		paneShared:   sidShared,
+		paneCurrent:  sidCurrent,
+		paneMetaBusy: sidMetaBusy,
 	}
 
 	h.srv.restartOps = &restartTestOps{
@@ -727,6 +765,8 @@ func TestAgySwitchBatchRestartGuardsAndPartialSuccess(t *testing.T) {
 				{ID: paneBusy, WorkspaceID: "w1", Agent: "agy", Label: "agy", Cwd: "/repo"},
 				{ID: paneUnknown, WorkspaceID: "w1", Agent: "agy", Label: "agy", Cwd: "/repo"},
 				{ID: paneShared, WorkspaceID: "w1", Agent: "agy", Label: "agy", Cwd: "/repo"},
+				{ID: paneCurrent, WorkspaceID: "w1", Agent: "agy", Label: "agy", Cwd: "/repo"},
+				{ID: paneMetaBusy, WorkspaceID: "w1", Agent: "agy", Label: "agy", Cwd: "/repo"},
 			}
 			return &herdr.Snapshot{Agents: panes, Panes: panes}, nil
 		},
@@ -786,9 +826,21 @@ func TestAgySwitchBatchRestartGuardsAndPartialSuccess(t *testing.T) {
 		t.Fatalf("expected signed_out, got %q", rSO.code())
 	}
 
-	// 3. Host signed into Bob -> run batch with idle, busy, unknown, shared (no restart_shared_server), and wrong-host session.
+	// 3. Host signed into Bob: first verify expected_host_account mismatch returns 409 host_account_changed!
 	hostSignedOut.Store(false)
+	rMismatch := alice.do("POST", hostPath+"/agy-switch/batch-restart", map[string]any{
+		"expected_host_account": "carol@example.com",
+		"targets":               []map[string]any{{"work_session_id": sessID, "pane": paneIdle, "agy_sid": sidIdle}},
+	})
+	mustStatus(t, rMismatch, http.StatusConflict, "expected_host_account mismatch")
+	if rMismatch.code() != "host_account_changed" {
+		t.Fatalf("expected host_account_changed, got %q", rMismatch.code())
+	}
+
+	// 3b. Run batch with idle, busy (convo), unknown, shared (no restart_shared_server),
+	//     wrong-host, already-current (bob), and terminal-summary busy (meta only).
 	rBatch := alice.do("POST", hostPath+"/agy-switch/batch-restart", map[string]any{
+		"expected_host_account": "bob@example.com",
 		"restart_shared_server": false,
 		"targets": []map[string]any{
 			{"work_session_id": sessID, "pane": paneIdle, "agy_sid": sidIdle},
@@ -796,6 +848,8 @@ func TestAgySwitchBatchRestartGuardsAndPartialSuccess(t *testing.T) {
 			{"work_session_id": sessID, "pane": paneUnknown, "agy_sid": sidUnknown},
 			{"work_session_id": sessID, "pane": paneShared, "agy_sid": sidShared},
 			{"work_session_id": sessID2, "pane": paneIdle, "agy_sid": sidIdle},
+			{"work_session_id": sessID, "pane": paneCurrent, "agy_sid": sidCurrent},
+			{"work_session_id": sessID, "pane": paneMetaBusy, "agy_sid": sidMetaBusy},
 		},
 	})
 	mustStatus(t, rBatch, http.StatusOK, "batch restart partial success")
@@ -803,8 +857,8 @@ func TestAgySwitchBatchRestartGuardsAndPartialSuccess(t *testing.T) {
 	if err := json.Unmarshal(rBatch.Body, &br); err != nil {
 		t.Fatal(err)
 	}
-	if len(br.Results) != 5 {
-		t.Fatalf("expected 5 results, got %+v", br.Results)
+	if len(br.Results) != 7 {
+		t.Fatalf("expected 7 results, got %+v", br.Results)
 	}
 	if !br.Results[0].OK {
 		t.Fatalf("expected target 0 (idle confirmed) ok=true, got %+v", br.Results[0])
@@ -821,12 +875,37 @@ func TestAgySwitchBatchRestartGuardsAndPartialSuccess(t *testing.T) {
 	if br.Results[4].OK || br.Results[4].ErrorCode != "not_found" {
 		t.Fatalf("expected target 4 (wrong host) error_code=not_found, got %+v", br.Results[4])
 	}
+	if !br.Results[5].OK {
+		t.Fatalf("expected target 5 (already on bob) ok=true without restarting, got %+v", br.Results[5])
+	}
+	if br.Results[6].OK || !br.Results[6].SkippedBusy {
+		t.Fatalf("expected target 6 (meta-only busy) skipped_busy=true, got %+v", br.Results[6])
+	}
+	mu.Lock()
+	gotRestarted := append([]string(nil), restartedPanes...)
+	mu.Unlock()
+	if len(gotRestarted) != 1 || gotRestarted[0] != paneIdle {
+		t.Fatalf("expected ONLY paneIdle restarted (not paneCurrent or paneMetaBusy), got %+v", gotRestarted)
+	}
 	// Verify target 0 rebound to Bob via agyPendingLaunch!
-	if email, ok := h.srv.agyPendingLaunch.lookup(aliceUser.ID, hostID, sidIdle, paneIdle, h.srv.agyQuota.now(), false); !ok || email != "bob@example.com" {
+	if email, _, ok := h.srv.agyPendingLaunch.lookup(aliceUser.ID, hostID, sidIdle, paneIdle, h.srv.agyQuota.now(), false); !ok || email != "bob@example.com" {
 		t.Fatalf("expected idle restarted session rebound to bob@example.com, got ok=%v email=%q", ok, email)
 	}
 
-	// 4. Now confirm restart_shared_server=true -> restarts shared server ONCE and restarts paneShared!
+	// 4a. Lazy shared-server restart: when restart_shared_server=true but NO eligible target
+	//     uses the shared server, sharedServerRestarts must remain 0!
+	rLazy := alice.do("POST", hostPath+"/agy-switch/batch-restart", map[string]any{
+		"restart_shared_server": true,
+		"targets": []map[string]any{
+			{"work_session_id": sessID, "pane": paneCurrent, "agy_sid": sidCurrent},
+		},
+	})
+	mustStatus(t, rLazy, http.StatusOK, "lazy shared server skip when unneeded")
+	if sharedServerRestarts.Load() != 0 {
+		t.Fatalf("expected 0 shared server restarts when no eligible shared-server target exists, got %d", sharedServerRestarts.Load())
+	}
+
+	// 4b. Now confirm restart_shared_server=true with paneShared -> restarts shared server ONCE and restarts paneShared!
 	rShared := alice.do("POST", hostPath+"/agy-switch/batch-restart", map[string]any{
 		"restart_shared_server": true,
 		"targets": []map[string]any{

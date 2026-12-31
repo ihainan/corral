@@ -85,6 +85,14 @@ func TestAgyAccountsStoreLifecycle(t *testing.T) {
 		t.Fatalf("expected single-account self-heal verified_since=1, got %+v", stHeal)
 	}
 
+	// Transition A -> signed_out -> B upgrades pre-signout unknown rows to A
+	// AND preserves verified_since > 1 even without subscription_snapshots for A.
+	const preSignOutSID = "88888888-8888-4888-8888-888888888888"
+	if err := s.UpsertAgySessionAccount(ctx, AgySessionAccount{
+		OwnerID: owner1, HostID: 10, SID: preSignOutSID, AuthPID: 600, StartTicks: 60, State: "unknown",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	now = now.Add(1 * time.Minute)
 	st4, err := s.UpsertAgyHostAuthState(ctx, owner1, 10, "", true, "")
 	if err != nil {
@@ -93,16 +101,35 @@ func TestAgyAccountsStoreLifecycle(t *testing.T) {
 	if !st4.SignedOut || st4.ActiveEmail != "" || st4.VerifiedSince != 0 {
 		t.Fatalf("expected signed_out state, got %+v", st4)
 	}
+	upgradedSO, err := s.GetAgySessionAccount(ctx, owner1, 10, preSignOutSID)
+	if err != nil || upgradedSO.State != "confirmed" || upgradedSO.AccountEmail != "bob@example.com" {
+		t.Fatalf("expected pre-signout unknown row upgraded to confirmed bob@example.com, got rec=%+v err=%v", upgradedSO, err)
+	}
 
-	// Transition from signed_out -> signed_in resets verified_since to now.
+	// Transition from signed_out -> signed_in (carol) resets verified_since to now,
+	// and repeating carol must NOT self-heal to 1 while confirmed bob session exists.
 	now = now.Add(1 * time.Minute)
-	st5, err := s.UpsertAgyHostAuthState(ctx, owner1, 10, "bob@example.com", false, "sig-b3")
+	st5, err := s.UpsertAgyHostAuthState(ctx, owner1, 10, "carol@example.com", false, "sig-c1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if st5.SignedOut || st5.VerifiedSince != now.Unix() {
 		t.Fatalf("expected signed_out->signed_in verified_since=%d, got %+v", now.Unix(), st5)
 	}
+	carolVerified := st5.VerifiedSince
+	if hasOther, err := s.HasOtherConfirmedAgySessionEmail(ctx, owner1, 10, "carol@example.com"); err != nil || !hasOther {
+		t.Fatalf("expected HasOtherConfirmedAgySessionEmail=true, got %v err=%v", hasOther, err)
+	}
+	now = now.Add(1 * time.Minute)
+	st5Repeat, err := s.UpsertAgyHostAuthState(ctx, owner1, 10, "carol@example.com", false, "sig-c2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st5Repeat.VerifiedSince != carolVerified {
+		t.Fatalf("expected verified_since=%d preserved (not self-healed to 1) while confirmed bob session exists, got %+v", carolVerified, st5Repeat)
+	}
+	_ = s.DeleteAgySessionAccount(ctx, owner1, 10, preSignOutSID)
+
 	// Sign out again so the ListAgyHostAuthStates assertion below matches.
 	now = now.Add(1 * time.Minute)
 	_, err = s.UpsertAgyHostAuthState(ctx, owner1, 10, "", true, "")

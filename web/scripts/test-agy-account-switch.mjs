@@ -183,9 +183,29 @@ const logic = await import(logicUrl)
     'must NOT offer shared server restart when selected sessions explicitly have shared_server === false',
   )
   assert.equal(
+    logic.shouldOfferSharedServerRestart(
+      [
+        {
+          work_session_id: 'ws-undef',
+          pane: '%9',
+          transport: 'herdr',
+          agy_sid: 'agy-undef',
+          title: 'Standalone omitted shared_server',
+          bound_account: 'old@example.com',
+          account_state: 'confirmed',
+          idle: true,
+        },
+      ],
+      { shared_server_running: true, shared_server_active_turns: 0 },
+    ),
+    false,
+    'must NOT offer shared server restart when shared_server is undefined even if preview.shared_server_running is true',
+  )
+  assert.equal(
     logic.shouldOfferSharedServerRestart([], { shared_server_running: true, shared_server_active_turns: 0 }),
     false,
   )
+  assert.equal(logic.AGY_SWITCH_BATCH_RESTART_TIMEOUT_MS, 130000, 'batch-restart client timeout must exceed 120s server budget')
 
   // Trouble detection
   assert.equal(logic.isAgyQuotaLimitTrouble({ kind: 'limit' }), true)
@@ -471,6 +491,93 @@ const logic = await import(logicUrl)
   )
   assert.match(htmlStage3Done, /已转为忙碌，已跳过/)
   assert.match(htmlStage3Done, />完成</)
+
+  // Stage 3 — batch-restart specific error codes (shared_server_restart_failed, host_account_changed, batch_timeout)
+  const batchErrMap = new Map([
+    [
+      'ws-1\0%1\0agy-1',
+      {
+        work_session_id: 'ws-1',
+        pane: '%1',
+        agy_sid: 'agy-1',
+        ok: false,
+        error_code: 'shared_server_restart_failed',
+      },
+    ],
+  ])
+  const htmlStage3SharedErr = renderToStaticMarkup(
+    React.createElement(AgyAccountSwitchBody, {
+      ...baseProps,
+      batchResults: batchErrMap,
+      flow: {
+        flow_id: 'flow-123',
+        phase: 'completed',
+        new_account: 'backup@example.com',
+        sessions: baseProps.preview.sessions,
+      },
+    }),
+  )
+  assert.match(htmlStage3SharedErr, /共享 agy server 重启失败/)
+
+  const htmlStage3HostChangedErr = renderToStaticMarkup(
+    React.createElement(AgyAccountSwitchBody, {
+      ...baseProps,
+      batchResults: new Map([
+        ['ws-1\0%1\0agy-1', { work_session_id: 'ws-1', pane: '%1', agy_sid: 'agy-1', ok: false, error_code: 'host_account_changed' }],
+      ]),
+      flow: {
+        flow_id: 'flow-123',
+        phase: 'completed',
+        new_account: 'backup@example.com',
+        sessions: baseProps.preview.sessions,
+      },
+    }),
+  )
+  assert.match(htmlStage3HostChangedErr, /主机账号已变化，已中止重启/)
+
+  const htmlStage3TimeoutErr = renderToStaticMarkup(
+    React.createElement(AgyAccountSwitchBody, {
+      ...baseProps,
+      batchResults: new Map([
+        ['ws-1\0%1\0agy-1', { work_session_id: 'ws-1', pane: '%1', agy_sid: 'agy-1', ok: false, error_code: 'batch_timeout' }],
+      ]),
+      flow: {
+        flow_id: 'flow-123',
+        phase: 'completed',
+        new_account: 'backup@example.com',
+        sessions: baseProps.preview.sessions,
+      },
+    }),
+  )
+  assert.match(htmlStage3TimeoutErr, /批量重启超时，已跳过剩余会话/)
+
+  // P2-5: completed phase with empty `sessions: []` or `sessions: undefined` MUST NOT fall back to `preview.sessions`
+  const htmlStage3EmptyList = renderToStaticMarkup(
+    React.createElement(AgyAccountSwitchBody, {
+      ...baseProps,
+      flow: {
+        flow_id: 'flow-123',
+        phase: 'completed',
+        new_account: 'backup@example.com',
+        sessions: [],
+      },
+    }),
+  )
+  assert.match(htmlStage3EmptyList, /当前没有需要重启的旧账号会话/)
+  assert.doesNotMatch(htmlStage3EmptyList, /Work A|Work B|一键重启所选会话/, 'completed phase with sessions: [] must not fall back to preview.sessions')
+
+  const htmlStage3UndefList = renderToStaticMarkup(
+    React.createElement(AgyAccountSwitchBody, {
+      ...baseProps,
+      flow: {
+        flow_id: 'flow-123',
+        phase: 'completed',
+        new_account: 'backup@example.com',
+      },
+    }),
+  )
+  assert.match(htmlStage3UndefList, /当前没有需要重启的旧账号会话/)
+  assert.doesNotMatch(htmlStage3UndefList, /Work A|Work B|一键重启所选会话/, 'completed phase with sessions: undefined must not fall back to preview.sessions')
 }
 
 // ============================================================================
@@ -576,6 +683,8 @@ const logic = await import(logicUrl)
   assert.match(convoSrc, /ev\.kind === 'limit' && agySwitch/, 'Conversation.tsx EventNote must show switch CTA on AGY limit event')
   assert.match(convoSrc, /convo-trouble-switch-btn/, 'Conversation.tsx must render compact switch CTA button')
   assert.match(dlgRaw, /keysInUse\(\) \|\| !isCoarse\(\)/, 'AgyAccountSwitchDialog must guard input auto-focus on coarse touch devices')
+  assert.match(dlgRaw, /expected_host_account:\s*flow\.new_account/, 'batch-restart must send expected_host_account')
+  assert.doesNotMatch(dlgRaw, /sessions \?\? preview\?\.sessions/, 'completed phase must never fall back to preview.sessions')
   assert.match(appCss, /@media \(pointer: coarse\), \(any-pointer: coarse\)[\s\S]*\.agy-switch-code-input\s*\{\s*font-size:\s*var\(--fs-input-touch\)/, 'app.css must enforce >= 16px touch font-size on code input')
 }
 

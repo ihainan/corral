@@ -380,7 +380,7 @@ AGY_CLI_DISABLE_AUTO_UPDATE=true exec agy login --status </dev/null 2>&1`
 func agyServerRestartCommand() string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 ` + agentSupplementPathBody + `
-command -v agy >/dev/null 2>&1 || exit 0
+command -v agy >/dev/null 2>&1 || exit 127
 AGY_CLI_DISABLE_AUTO_UPDATE=true exec agy server restart --force </dev/null >/dev/null 2>&1`
 	return "sh -c " + sshx.QuoteShell(script)
 }
@@ -500,6 +500,7 @@ type agyPendingLaunchStore struct {
 
 type agyPendingLaunch struct {
 	email     string
+	tokenSig  string
 	expiresAt time.Time
 }
 
@@ -511,12 +512,13 @@ func agyPendingPaneKey(ownerID, hostID int64, pane string) string {
 	return fmt.Sprintf("pane:%d\x00%d\x00%s", ownerID, hostID, strings.TrimSpace(pane))
 }
 
-func (p *agyPendingLaunchStore) set(ownerID, hostID int64, sid, pane, email string, now time.Time) {
+func (p *agyPendingLaunchStore) set(ownerID, hostID int64, sid, pane, email, tokenSig string, now time.Time) {
 	email = cleanAgyEmail(email)
 	if ownerID <= 0 || hostID <= 0 || email == "" {
 		return
 	}
 	exp := now.Add(agyPendingLaunchTTL)
+	entry := agyPendingLaunch{email: email, tokenSig: strings.TrimSpace(tokenSig), expiresAt: exp}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.entries == nil {
@@ -530,48 +532,48 @@ func (p *agyPendingLaunchStore) set(ownerID, hostID int64, sid, pane, email stri
 	sidTrim := strings.TrimSpace(sid)
 	paneTrim := strings.TrimSpace(pane)
 	if sidTrim != "" {
-		p.entries[agyPendingSIDKey(ownerID, hostID, sidTrim)] = agyPendingLaunch{email: email, expiresAt: exp}
+		p.entries[agyPendingSIDKey(ownerID, hostID, sidTrim)] = entry
 	} else if paneTrim != "" && paneTrim != persistACP {
-		p.entries[agyPendingPaneKey(ownerID, hostID, paneTrim)] = agyPendingLaunch{email: email, expiresAt: exp}
+		p.entries[agyPendingPaneKey(ownerID, hostID, paneTrim)] = entry
 	}
 }
 
-func (p *agyPendingLaunchStore) lookup(ownerID, hostID int64, sid, pane string, now time.Time, consume bool) (string, bool) {
+func (p *agyPendingLaunchStore) lookup(ownerID, hostID int64, sid, pane string, now time.Time, consume bool) (string, string, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(p.entries) == 0 {
-		return "", false
+		return "", "", false
 	}
-	tryKey := func(k string) (string, bool) {
+	tryKey := func(k string) (string, string, bool) {
 		e, ok := p.entries[k]
 		if !ok {
-			return "", false
+			return "", "", false
 		}
 		if now.After(e.expiresAt) {
 			delete(p.entries, k)
-			return "", false
+			return "", "", false
 		}
 		if consume {
 			delete(p.entries, k)
 		}
-		return e.email, true
+		return e.email, e.tokenSig, true
 	}
 	sidTrim := strings.TrimSpace(sid)
 	paneTrim := strings.TrimSpace(pane)
 	if sidTrim != "" {
-		if email, ok := tryKey(agyPendingSIDKey(ownerID, hostID, sidTrim)); ok {
+		if email, sig, ok := tryKey(agyPendingSIDKey(ownerID, hostID, sidTrim)); ok {
 			if consume && paneTrim != "" && paneTrim != persistACP {
 				delete(p.entries, agyPendingPaneKey(ownerID, hostID, paneTrim))
 			}
-			return email, true
+			return email, sig, true
 		}
 	}
 	if paneTrim != "" && paneTrim != persistACP {
-		if email, ok := tryKey(agyPendingPaneKey(ownerID, hostID, paneTrim)); ok {
-			return email, true
+		if email, sig, ok := tryKey(agyPendingPaneKey(ownerID, hostID, paneTrim)); ok {
+			return email, sig, true
 		}
 	}
-	return "", false
+	return "", "", false
 }
 
 // recordAgyLaunchBinding clears any stale old-PID binding for (ownerID, hostID, sid)
@@ -593,7 +595,7 @@ func (s *Server) recordAgyLaunchBinding(ctx context.Context, ownerID, hostID int
 	if err != nil || st == nil || st.SignedOut || st.ActiveEmail == "" {
 		return
 	}
-	s.agyPendingLaunch.set(ownerID, hostID, sid, pane, st.ActiveEmail, s.agyQuota.now())
+	s.agyPendingLaunch.set(ownerID, hostID, sid, pane, st.ActiveEmail, st.TokenSig, s.agyQuota.now())
 }
 
 func (s *Server) sshClientForAgySession(ctx context.Context, sess *term.Session) *ssh.Client {
@@ -822,21 +824,28 @@ func (s *Server) resolveAgySessionAccount(
 	}
 
 	// 1. Check pending Corral launch/restart binding.
-	if pendingEmail, ok := s.agyPendingLaunch.lookup(ownerID, hostID, sid, resolvedPane, now, authPID > 0); ok {
-		if s.store != nil {
-			_ = s.store.UpsertAgySessionAccount(ctx, store.AgySessionAccount{
-				OwnerID:      ownerID,
-				HostID:       hostID,
-				SID:          sid,
-				AuthPID:      authPID,
-				StartTicks:   startTicks,
-				AccountEmail: pendingEmail,
-				State:        "confirmed",
-				SharedServer: sharedServer,
-				UpdatedAt:    now.Unix(),
-			})
+	if pendingEmail, pendingSig, ok := s.agyPendingLaunch.lookup(ownerID, hostID, sid, resolvedPane, now, false); ok {
+		pendingUnverified := probe != nil && probe.TokenSig != "" && pendingSig != "" && probe.TokenSig != pendingSig &&
+			(hostAuth == nil || probe.TokenSig != hostAuth.TokenSig)
+		if !pendingUnverified {
+			if probe != nil && authPID > 0 {
+				_, _, _ = s.agyPendingLaunch.lookup(ownerID, hostID, sid, resolvedPane, now, true)
+				if s.store != nil {
+					_ = s.store.UpsertAgySessionAccount(ctx, store.AgySessionAccount{
+						OwnerID:      ownerID,
+						HostID:       hostID,
+						SID:          sid,
+						AuthPID:      authPID,
+						StartTicks:   startTicks,
+						AccountEmail: pendingEmail,
+						State:        "confirmed",
+						SharedServer: sharedServer,
+						UpdatedAt:    now.Unix(),
+					})
+				}
+			}
+			return "confirmed", pendingEmail, sharedServer
 		}
-		return "confirmed", pendingEmail, sharedServer
 	}
 
 	// 2. Check persisted agy_session_accounts row (ONLY sticky-return confirmed
@@ -880,7 +889,9 @@ func (s *Server) resolveAgySessionAccount(
 	tokenSigUnverified := probe != nil && probe.TokenSig != "" && hostAuth.TokenSig != "" && probe.TokenSig != hostAuth.TokenSig
 	if !hostAuth.SignedOut && activeEmail != "" && !tokenSigUnverified {
 		persistConfirmed := func() {
-			if s.store != nil && authPID > 0 {
+			// Persist permanent PID bindings ONLY when backed by a live probe
+			// (never on ?cached=1 where probe == nil and TokenSig is unchecked).
+			if s.store != nil && probe != nil && authPID > 0 {
 				_ = s.store.UpsertAgySessionAccount(ctx, store.AgySessionAccount{
 					OwnerID:      ownerID,
 					HostID:       hostID,
@@ -916,6 +927,9 @@ func (s *Server) resolveAgySessionAccount(
 func (s *Server) hasOtherRecordedAgyAccountForHost(ctx context.Context, ownerID, hostID int64, activeEmail string) bool {
 	if s == nil || s.store == nil || ownerID <= 0 {
 		return false
+	}
+	if hasSessOther, err := s.store.HasOtherConfirmedAgySessionEmail(ctx, ownerID, hostID, activeEmail); err == nil && hasSessOther {
+		return true
 	}
 	snaps, err := s.store.ListSubscriptionSnapshots(ctx, ownerID)
 	if err != nil {
@@ -1094,14 +1108,14 @@ func (s *Server) agySharedServerInfo(ctx context.Context, sess *term.Session, si
 // Antigravity CLI server.
 func (s *Server) restartAgySharedServer(ctx context.Context, sess *term.Session) error {
 	if s == nil || sess == nil {
-		return nil
+		return errors.New("session unavailable")
 	}
 	if s.restartOps != nil && s.restartOps.restartSharedServer != nil {
 		return s.restartOps.restartSharedServer(ctx, sess)
 	}
 	client := s.sshClientForAgySession(ctx, sess)
 	if client == nil {
-		return nil
+		return errors.New("ssh client unavailable")
 	}
 	rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
 	defer rcancel()

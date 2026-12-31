@@ -347,6 +347,7 @@ export function SubscriptionCard({
     item.provider === 'agy' ? (item.host_id > 0 ? item.host_id : (primaryHost?.hostId ?? 0)) : 0
   const switchHostName = primaryHost?.hostName || item.host_name || ''
   const canSwitchAgy = item.provider === 'agy' && switchHostId > 0 && !isOffline && Boolean(onSwitchAccount)
+  const canSwitchAgyInline = canSwitchAgy && !isAccountInactive
   const bgErrKey = !isUpdating ? subscriptionBackgroundErrorKey(item.refresh_error) : null
   const scopedWeekly = validWeeklyScoped(item.quota.weekly_scoped)
   const hasGroups = (item.quota.groups?.length ?? 0) > 0
@@ -395,10 +396,11 @@ export function SubscriptionCard({
             )}
           </div>
           <div className="subs-card-right">
-            {canSwitchAgy && (
+            {canSwitchAgyInline && (
               <button
                 type="button"
                 className="subs-switch-btn"
+                aria-label={t('agySwitch.switchAction')}
                 title={t('agySwitch.switchAction')}
                 onClick={() => onSwitchAccount!(switchHostId, switchHostName)}
               >

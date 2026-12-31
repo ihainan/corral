@@ -76,6 +76,12 @@ export interface AgyBatchRestartTarget {
   agy_sid: string
 }
 
+export interface AgyBatchRestartRequest {
+  targets: AgyBatchRestartTarget[]
+  restart_shared_server?: boolean
+  expected_host_account?: string
+}
+
 export interface AgyBatchRestartResult {
   work_session_id: string
   pane: string
@@ -92,7 +98,7 @@ export interface AgyBatchRestartResponse {
 
 export const AGY_SWITCH_POLL_INTERVAL_MS = 1500
 export const AGY_SWITCH_SUBMIT_TIMEOUT_MS = 30000
-export const AGY_SWITCH_BATCH_RESTART_TIMEOUT_MS = 60000
+export const AGY_SWITCH_BATCH_RESTART_TIMEOUT_MS = 130000
 
 export function isAgySwitchPollingPhase(phase?: AgySwitchFlowPhase): boolean {
   return phase === 'starting' || phase === 'verifying'
@@ -196,11 +202,7 @@ export function shouldOfferSharedServerRestart(
 ): boolean {
   if (selectedSessions.length === 0) return false
   if ((preview?.shared_server_active_turns ?? 0) > 0) return false
-  if (selectedSessions.some((s) => s.shared_server === true)) return true
-  if (preview?.shared_server_running === true && selectedSessions.every((s) => s.shared_server !== false)) {
-    return true
-  }
-  return false
+  return selectedSessions.some((s) => s.shared_server === true)
 }
 
 export interface QuotaRemainingPart {

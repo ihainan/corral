@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -53,7 +54,7 @@ type agySwitchCandidateSession struct {
 	TurnActive      bool   `json:"turn_active,omitempty"`
 	ActiveSubagents int    `json:"active_subagents,omitempty"`
 	BgCmds          int    `json:"bg_cmds,omitempty"`
-	SharedServer    bool   `json:"shared_server,omitempty"`
+	SharedServer    bool   `json:"shared_server"`
 }
 
 type agySwitchPreviewResponse struct {
@@ -73,16 +74,16 @@ type agySwitchPlanOption struct {
 }
 
 type agySwitchFlowState struct {
-	FlowID          string                      `json:"flow_id"`
-	Phase           string                      `json:"phase"` // "starting" | "awaiting_code" | "awaiting_plan" | "verifying" | "completed" | "failed" | "cancelled"
-	AuthURL         string                      `json:"auth_url,omitempty"`
-	Plans           []agySwitchPlanOption       `json:"plans,omitempty"`
-	PreviousAccount string                      `json:"previous_account,omitempty"`
-	NewAccount      string                      `json:"new_account,omitempty"`
-	Quota           *quotaInfo                  `json:"quota,omitempty"`
-	Sessions        []agySwitchCandidateSession `json:"sessions,omitempty"`
-	ErrorCode       string                      `json:"error_code,omitempty"`
-	ErrorMessage    string                      `json:"error_message,omitempty"`
+	FlowID          string                       `json:"flow_id"`
+	Phase           string                       `json:"phase"` // "starting" | "awaiting_code" | "awaiting_plan" | "verifying" | "completed" | "failed" | "cancelled"
+	AuthURL         string                       `json:"auth_url,omitempty"`
+	Plans           []agySwitchPlanOption        `json:"plans,omitempty"`
+	PreviousAccount string                       `json:"previous_account,omitempty"`
+	NewAccount      string                       `json:"new_account,omitempty"`
+	Quota           *quotaInfo                   `json:"quota,omitempty"`
+	Sessions        *[]agySwitchCandidateSession `json:"sessions,omitempty"`
+	ErrorCode       string                       `json:"error_code,omitempty"`
+	ErrorMessage    string                       `json:"error_message,omitempty"`
 }
 
 type agySwitchSubmitRequest struct {
@@ -104,6 +105,7 @@ type agyBatchRestartTarget struct {
 type agyBatchRestartRequest struct {
 	Targets             []agyBatchRestartTarget `json:"targets"`
 	RestartSharedServer bool                    `json:"restart_shared_server"`
+	ExpectedHostAccount string                  `json:"expected_host_account,omitempty"`
 }
 
 type agyBatchRestartResult struct {
@@ -157,7 +159,7 @@ type agySwitchTestOps struct {
 // antigravity-oauth-token* file, NEVER exposes a generic shell, and runs a
 // sys.stdin EOF watchdog thread that sends SIGTERM -> SIGKILL to -child_pid
 // immediately whenever stdin closes, times out, or receives {"cmd":"cancel"}.
-const agySwitchDriverPy = `import fcntl, json, os, pty, queue, re, select, signal, struct, subprocess, sys, termios, threading, time
+const agySwitchDriverPy = `import fcntl, json, os, pty, queue, re, select, signal, stat, struct, subprocess, sys, termios, threading, time
 from urllib.parse import parse_qs, urlparse
 
 ANSI_RE = re.compile(r'\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])')
@@ -349,11 +351,17 @@ def main():
         )
         set_child_pid(lp.pid)
         ldeadline = time.monotonic() + 15.0
+        timed_out = False
         while lp.poll() is None:
-            if cancelled.is_set() or time.monotonic() > ldeadline:
+            if cancelled.is_set():
+                kill_child_group()
+                break
+            if time.monotonic() > ldeadline:
+                timed_out = True
                 kill_child_group()
                 break
             time.sleep(0.05)
+        lrc = lp.poll()
         set_child_pid(0)
         try:
             if lp.stdout:
@@ -362,6 +370,24 @@ def main():
                 lp.stderr.close()
         except Exception:
             pass
+        if not cancelled.is_set() and (timed_out or lrc != 0):
+            base = os.path.join(os.path.expanduser('~'), '.gemini', 'antigravity-cli')
+            still_has_tok = False
+            for tn in (
+                'antigravity-oauth-token',
+                'antigravity-oauth-token-unified',
+                'antigravity-oauth-token-unified-session',
+            ):
+                try:
+                    st = os.lstat(os.path.join(base, tn))
+                    if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                        still_has_tok = True
+                        break
+                except Exception:
+                    pass
+            if still_has_tok:
+                emit({'type': 'error', 'code': 'logout_failed', 'message': 'agy logout failed'})
+                return
     except FileNotFoundError:
         emit({'type': 'error', 'code': 'no_agy', 'message': 'Antigravity CLI (agy) is not installed on this host'})
         return
@@ -646,6 +672,7 @@ func randomAgySwitchFlowID() string {
 // sshAgySwitchDriver manages one live sshx.Exec channel running agySwitchDriverCommand.
 type sshAgySwitchDriver struct {
 	mu        sync.Mutex
+	pr        *io.PipeReader
 	pw        *io.PipeWriter
 	cancel    context.CancelFunc
 	closePipe func()
@@ -688,15 +715,15 @@ func (d *sshAgySwitchDriver) Close() error {
 		return nil
 	}
 	d.closed = true
-	pw := d.pw
+	pr := d.pr
 	cancel := d.cancel
 	closePipe := d.closePipe
 	d.mu.Unlock()
-	if pw != nil {
-		_, _ = pw.Write([]byte(`{"cmd":"cancel"}` + "\n"))
-	}
 	if closePipe != nil {
 		closePipe()
+	}
+	if pr != nil {
+		_ = pr.Close()
 	}
 	if cancel != nil {
 		cancel()
@@ -711,9 +738,13 @@ func launchSSHAgySwitchDriver(ctx context.Context, client *ssh.Client, onEvent f
 	runCtx, runCancel := context.WithCancel(ctx)
 	pr, pw := io.Pipe()
 	closePipe := sync.OnceFunc(func() { _ = pw.Close() })
-	stopAfter := context.AfterFunc(runCtx, closePipe)
+	stopAfter := context.AfterFunc(runCtx, func() {
+		closePipe()
+		_ = pr.Close()
+	})
 
 	drv := &sshAgySwitchDriver{
+		pr:        pr,
 		pw:        pw,
 		cancel:    runCancel,
 		closePipe: closePipe,
@@ -722,8 +753,9 @@ func launchSSHAgySwitchDriver(ctx context.Context, client *ssh.Client, onEvent f
 	go func() {
 		defer stopAfter()
 		defer closePipe()
+		defer func() { _ = pr.Close() }()
 		defer runCancel()
-		var terminalSeen bool
+		var terminalSeen atomic.Bool
 		_, err := sshx.Exec(runCtx, client, agySwitchDriverCommand(), agySwitchDriverOutMax, sshx.ExecOptions{
 			Stdin:       pr,
 			Interactive: true,
@@ -741,12 +773,12 @@ func launchSSHAgySwitchDriver(ctx context.Context, client *ssh.Client, onEvent f
 					closePipe()
 				}
 				if ev.Type == "done" || ev.Type == "error" {
-					terminalSeen = true
+					terminalSeen.Store(true)
 				}
 				onEvent(ev)
 			},
 		})
-		if !terminalSeen {
+		if !terminalSeen.Load() {
 			if runCtx.Err() != nil {
 				onEvent(agySwitchDriverEvent{Type: "error", Code: "cancelled", Message: "sign-in flow was cancelled"})
 			} else if err != nil {
@@ -763,24 +795,24 @@ func launchSSHAgySwitchDriver(ctx context.Context, client *ssh.Client, onEvent f
 // agySwitchFlow holds the state of one active or recently completed guided
 // Antigravity account switch flow for (ownerID, hostID).
 type agySwitchFlow struct {
-	mu          sync.Mutex
-	ownerID     int64
-	hostID      int64
-	hostName    string
-	sess        *term.Session
-	state       agySwitchFlowState
-	driver      agySwitchDriverHandle
-	ctx         context.Context
-	cancelCtx   context.CancelFunc
-	createdAt   time.Time
-	expiresAt   time.Time
-	endedAt     time.Time
-	notifyCh    chan struct{}
-	secretCode  string // in-memory ONLY for scrubbing error output; never serialized or logged
-	finalizing  bool
-	auditOnce   sync.Once
-	auditReq    *http.Request
-	server      *Server
+	mu         sync.Mutex
+	ownerID    int64
+	hostID     int64
+	hostName   string
+	sess       *term.Session
+	state      agySwitchFlowState
+	driver     agySwitchDriverHandle
+	ctx        context.Context
+	cancelCtx  context.CancelFunc
+	createdAt  time.Time
+	expiresAt  time.Time
+	endedAt    time.Time
+	notifyCh   chan struct{}
+	secretCode string // in-memory ONLY for scrubbing error output; never serialized or logged
+	finalizing bool
+	auditOnce  sync.Once
+	auditReq   *http.Request
+	server     *Server
 }
 
 func (f *agySwitchFlow) broadcastLocked() {
@@ -797,8 +829,10 @@ func (f *agySwitchFlow) snapshot() agySwitchFlowState {
 	if len(f.state.Plans) > 0 {
 		cp.Plans = append([]agySwitchPlanOption(nil), f.state.Plans...)
 	}
-	if len(f.state.Sessions) > 0 {
-		cp.Sessions = append([]agySwitchCandidateSession(nil), f.state.Sessions...)
+	if f.state.Sessions != nil {
+		sCopy := make([]agySwitchCandidateSession, len(*f.state.Sessions))
+		copy(sCopy, *f.state.Sessions)
+		cp.Sessions = &sCopy
 	}
 	if f.state.Quota != nil {
 		qcp := *f.state.Quota
@@ -1049,7 +1083,8 @@ func (f *agySwitchFlow) finalizeSuccess() {
 	f.state.Plans = nil
 	f.state.NewAccount = newAccount
 	f.state.Quota = fetchedQuota
-	f.state.Sessions = sessions
+	sessionsCopy := sessions
+	f.state.Sessions = &sessionsCopy
 	f.state.ErrorCode = ""
 	f.state.ErrorMessage = ""
 	f.endedAt = time.Now()
@@ -1803,38 +1838,37 @@ func (s *Server) apiAgySwitchBatchRestart(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), restartActionTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), 2*restartActionTimeout)
 	defer cancel()
 
-	// Refuse the entire batch if the host is currently signed out.
+	// Verify the host is signed in to an identifiable account (and matches
+	// expected_host_account if provided) before touching any session.
 	s.agyAuthProbe.invalidateHost(u.ID, h.ID)
 	hostProbe, hostAuth := s.probeAgyHostAuthForSwitch(ctx, hostSess, "", 0, true)
 	if (hostAuth != nil && hostAuth.SignedOut) || (hostProbe != nil && hostProbe.TokenSig == "signed_out") {
 		writeError(w, http.StatusConflict, "signed_out", "Antigravity CLI is currently signed out on this host")
 		return
 	}
-
-	sharedServerRestarted := false
-	if b.RestartSharedServer {
-		sharedActiveTurns := 0
-		if hostProbe != nil && hostProbe.SharedActiveTurns > 0 {
-			sharedActiveTurns = hostProbe.SharedActiveTurns
-		}
-		if s.restartOps != nil && s.restartOps.agySharedServerInfo != nil {
-			_, shTurns := s.restartOps.agySharedServerInfo(ctx, hostSess, "")
-			if shTurns > sharedActiveTurns {
-				sharedActiveTurns = shTurns
-			}
-		}
-		if sharedActiveTurns == 0 {
-			if err := s.restartAgySharedServer(ctx, hostSess); err == nil {
-				sharedServerRestarted = true
-			}
-		}
+	hostActiveEmail := ""
+	if hostAuth != nil {
+		hostActiveEmail = cleanAgyEmail(hostAuth.ActiveEmail)
+	}
+	if hostAuth == nil || hostActiveEmail == "" {
+		writeError(w, http.StatusConflict, "account_unknown", "could not determine the signed-in Antigravity account on this host")
+		return
+	}
+	if expected := cleanAgyEmail(b.ExpectedHostAccount); expected != "" && !strings.EqualFold(hostActiveEmail, expected) {
+		writeError(w, http.StatusConflict, "host_account_changed", "host Antigravity account has changed since confirmation")
+		return
 	}
 
+	sharedServerAttempted := false
+	sharedServerRestarted := false
+	sharedServerRestartFailed := false
+	useRealBudget := s.restartOps == nil || s.restartOps.graceTimeout == 0
+
 	results := make([]agyBatchRestartResult, 0, len(b.Targets))
-	for _, t := range b.Targets {
+	for i, t := range b.Targets {
 		workSessID := strings.TrimSpace(t.WorkSessionID)
 		pane := strings.TrimSpace(t.Pane)
 		agySID := strings.TrimSpace(t.AgySID)
@@ -1848,6 +1882,26 @@ func (s *Server) apiAgySwitchBatchRestart(w http.ResponseWriter, r *http.Request
 			res.ErrorMessage = "invalid work_session_id or agy_sid"
 			results = append(results, res)
 			continue
+		}
+
+		// Budget and host-auth drift checks before starting subsequent targets.
+		if i > 0 {
+			if dl, ok := ctx.Deadline(); useRealBudget && ok && time.Until(dl) < 20*time.Second {
+				res.ErrorCode = "batch_timeout"
+				res.ErrorMessage = "batch time budget exhausted before restarting this session"
+				results = append(results, res)
+				continue
+			}
+			if s.store != nil {
+				if curAuth, aerr := s.store.GetAgyHostAuthState(ctx, u.ID, h.ID); aerr == nil && curAuth != nil {
+					if curAuth.SignedOut || !strings.EqualFold(cleanAgyEmail(curAuth.ActiveEmail), hostActiveEmail) {
+						res.ErrorCode = "host_account_changed"
+						res.ErrorMessage = "host Antigravity account changed during batch restart"
+						results = append(results, res)
+						continue
+					}
+				}
+			}
 		}
 
 		sess, err := s.resolveWorkSession(u.ID, workSessID)
@@ -1867,26 +1921,67 @@ func (s *Server) apiAgySwitchBatchRestart(w http.ResponseWriter, r *http.Request
 		} else {
 			sessProbe, _ = s.probeAgyHostAuth(ctx, sess, agySID, hintPID, false)
 		}
-		acctState, _, sharedServer := s.resolveAgySessionAccount(ctx, sess, agySID, resolvedPane, sessProbe, hostAuth)
+		acctState, boundEmail, sharedServer := s.resolveAgySessionAccount(ctx, sess, agySID, resolvedPane, sessProbe, hostAuth)
 		if acctState != "confirmed" {
 			res.ErrorCode = "unknown_account"
 			res.ErrorMessage = "session account identity is unknown; automatic restart skipped"
 			results = append(results, res)
 			continue
 		}
+		// If the session is already confirmed on the host's active account, skip
+		// restarting it and report OK.
+		if strings.EqualFold(boundEmail, hostActiveEmail) {
+			res.OK = true
+			results = append(results, res)
+			continue
+		}
 
-		// Extra strict check 2: skip sessions attached to a shared server
-		// unless the shared server was restarted up front.
+		// Extra strict check 2: lazily handle shared server only when an eligible
+		// target actually attaches to the shared server.
 		if s.restartOps != nil && s.restartOps.agySharedServerInfo != nil {
 			if sh, _ := s.restartOps.agySharedServerInfo(ctx, sess, agySID); sh {
 				sharedServer = true
 			}
 		}
-		if sharedServer && !sharedServerRestarted {
-			res.ErrorCode = "shared_server"
-			res.ErrorMessage = "session uses a shared agy server that was not restarted"
-			results = append(results, res)
-			continue
+		if sharedServer {
+			if !b.RestartSharedServer {
+				res.ErrorCode = "shared_server"
+				res.ErrorMessage = "session uses a shared agy server that was not restarted"
+				results = append(results, res)
+				continue
+			}
+			if !sharedServerAttempted {
+				haveSharedProbe := hostProbe != nil || (s.restartOps != nil && s.restartOps.agySharedServerInfo != nil)
+				sharedActiveTurns := 0
+				if hostProbe != nil && hostProbe.SharedActiveTurns > 0 {
+					sharedActiveTurns = hostProbe.SharedActiveTurns
+				}
+				if s.restartOps != nil && s.restartOps.agySharedServerInfo != nil {
+					_, shTurns := s.restartOps.agySharedServerInfo(ctx, hostSess, "")
+					if shTurns > sharedActiveTurns {
+						sharedActiveTurns = shTurns
+					}
+				}
+				if !haveSharedProbe || sharedActiveTurns > 0 {
+					res.SkippedBusy = true
+					res.ErrorCode = "agent_busy_confirm"
+					res.ErrorMessage = "shared Antigravity server has active turns; automatic restart skipped"
+					results = append(results, res)
+					continue
+				}
+				sharedServerAttempted = true
+				if err := s.restartAgySharedServer(ctx, hostSess); err == nil {
+					sharedServerRestarted = true
+				} else {
+					sharedServerRestartFailed = true
+				}
+			}
+			if sharedServerRestartFailed || !sharedServerRestarted {
+				res.ErrorCode = "shared_server_restart_failed"
+				res.ErrorMessage = "failed to restart shared Antigravity server"
+				results = append(results, res)
+				continue
+			}
 		}
 
 		// Invoke the internal restart path with RequireIdle=true and RestartSharedServer=false.

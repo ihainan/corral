@@ -57,50 +57,50 @@ func TestRouteTableIsExplicit(t *testing.T) {
 	}
 	// Host-scoped routes added later are signed-in (and owner-checked by ownedHost).
 	signedIn := map[string]bool{
-		"GET /api/hosts/{id}/code":                         false,
-		"POST /api/hosts/{id}/code":                        false,
-		"POST /api/hosts/{id}/code/stop":                   false,
-		"GET /api/hosts/{id}/install-herdr":                false,
-		"POST /api/hosts/{id}/install-herdr":               false,
-		"GET /api/hosts/{id}/agy-switch/preview":           false,
-		"POST /api/hosts/{id}/agy-switch/start":            false,
-		"GET /api/hosts/{id}/agy-switch/status":            false,
-		"POST /api/hosts/{id}/agy-switch/submit":           false,
-		"POST /api/hosts/{id}/agy-switch/cancel":           false,
-		"POST /api/hosts/{id}/agy-switch/batch-restart":    false,
-		"GET /api/changelog":                               false,
-		"GET /api/corrald/readme":                          false,
-		"GET /api/corrald/changelog":                       false,
-		"POST /api/corrald/changelog/seen":                 false,
-		"GET /api/corrald/notices":                         false,
-		"POST /api/corrald/notices/seen":                   false,
-		"GET /api/corrald/hints":                           false,
-		"GET /api/events/ws":                               false,
-		"GET /api/hosts/{id}/corrald":                      false,
-		"POST /api/hosts/{id}/corrald/hint/shown":          false,
-		"POST /api/hosts/{id}/corrald/hint/dismiss":        false,
-		"POST /api/hosts/{id}/corrald/install":             false,
-		"POST /api/hosts/{id}/corrald/cancel":              false,
-		"POST /api/hosts/{id}/corrald/pause":               false,
-		"POST /api/hosts/{id}/corrald/resume":              false,
-		"POST /api/hosts/{id}/corrald/remove":              false,
-		"POST /api/hosts/{id}/corrald/update":              false,
-		"POST /api/hosts/{id}/corrald/retry":               false,
-		"GET /api/sessions/{id}/files/html":                false,
-		"GET /api/sessions/{id}/files/svg":                 false,
-		"GET /api/sessions/{id}/pane-env":                  false,
-		"POST /api/sessions/{id}/pane-env/reveal":          false,
-		"GET /api/subscriptions":                           false,
-		"POST /api/subscriptions/refresh":                  false,
-		"POST /api/subscriptions/hidden":                   false,
+		"GET /api/hosts/{id}/code":                             false,
+		"POST /api/hosts/{id}/code":                            false,
+		"POST /api/hosts/{id}/code/stop":                       false,
+		"GET /api/hosts/{id}/install-herdr":                    false,
+		"POST /api/hosts/{id}/install-herdr":                   false,
+		"GET /api/hosts/{id}/agy-switch/preview":               false,
+		"POST /api/hosts/{id}/agy-switch/start":                false,
+		"GET /api/hosts/{id}/agy-switch/status":                false,
+		"POST /api/hosts/{id}/agy-switch/submit":               false,
+		"POST /api/hosts/{id}/agy-switch/cancel":               false,
+		"POST /api/hosts/{id}/agy-switch/batch-restart":        false,
+		"GET /api/changelog":                                   false,
+		"GET /api/corrald/readme":                              false,
+		"GET /api/corrald/changelog":                           false,
+		"POST /api/corrald/changelog/seen":                     false,
+		"GET /api/corrald/notices":                             false,
+		"POST /api/corrald/notices/seen":                       false,
+		"GET /api/corrald/hints":                               false,
+		"GET /api/events/ws":                                   false,
+		"GET /api/hosts/{id}/corrald":                          false,
+		"POST /api/hosts/{id}/corrald/hint/shown":              false,
+		"POST /api/hosts/{id}/corrald/hint/dismiss":            false,
+		"POST /api/hosts/{id}/corrald/install":                 false,
+		"POST /api/hosts/{id}/corrald/cancel":                  false,
+		"POST /api/hosts/{id}/corrald/pause":                   false,
+		"POST /api/hosts/{id}/corrald/resume":                  false,
+		"POST /api/hosts/{id}/corrald/remove":                  false,
+		"POST /api/hosts/{id}/corrald/update":                  false,
+		"POST /api/hosts/{id}/corrald/retry":                   false,
+		"GET /api/sessions/{id}/files/html":                    false,
+		"GET /api/sessions/{id}/files/svg":                     false,
+		"GET /api/sessions/{id}/pane-env":                      false,
+		"POST /api/sessions/{id}/pane-env/reveal":              false,
+		"GET /api/subscriptions":                               false,
+		"POST /api/subscriptions/refresh":                      false,
+		"POST /api/subscriptions/hidden":                       false,
 		"POST /api/sessions/{id}/conversation/permission":      false,
 		"POST /api/sessions/{id}/conversation/skip-update":     false,
 		"POST /api/sessions/{id}/conversation/agy-account-ack": false,
-		"GET /api/sessions/{id}/git/worktrees":             false,
-		"POST /api/sessions/{id}/agents/restart":           false,
-		"GET /api/hosts/{id}/files":                        false,
-		"POST /api/hosts/{id}/files/mkdir":                 false,
-		"GET /api/hosts/{id}/git/worktrees":                false,
+		"GET /api/sessions/{id}/git/worktrees":                 false,
+		"POST /api/sessions/{id}/agents/restart":               false,
+		"GET /api/hosts/{id}/files":                            false,
+		"POST /api/hosts/{id}/files/mkdir":                     false,
+		"GET /api/hosts/{id}/git/worktrees":                    false,
 	}
 	for _, r := range h.srv.Routes() {
 		if _, ok := signedIn[r.Method+" "+r.Pattern]; ok {
@@ -588,13 +588,13 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 		"web/convo_agy_model.go: _, werr := sshx.Exec(ctx2, sess.Client(), agySettingsWriteCommand(now, fixed), 4096, sshx.ExecOptions{Stdin: bytes.NewReader(fixed), Interactive: true, AwaitSlot: 2 * time.Second})":                                                                           true, // fixed CAS restore of ~/.gemini/antigravity-cli/settings.json top-level model key; arguments are hex sha256 digests and byte length
 		"web/convo_agy_model.go: _, err = sshx.Exec(ctx, sess.Client(), cmd, sendOut, sshx.ExecOptions{Stdin: strings.NewReader(slashCmd), Interactive: true, AwaitSlot: pressSlotWait(\"model\")})":                                                                                             true, // convoGatedCommand with afree:<digest> gate sending validated /model <id> or /effort <level> on stdin
 		"web/convo_agy_model.go: scrRes, serr := sshx.Exec(pctx, sess.Client(), agyScreenForSession(sess, pane, socket), 512<<10, sshx.ExecOptions{Interactive: true})":                                                                                                                          true, // fixed script polling live agy status bar after /model or /effort verifying tmux #{pid}+#{session_id}+#{pane_id} atomically before/after capture-pane
-		"web/convo_quota.go: res, err := sshx.Exec(ctx, client, agyQuotaCommand(), quotaReadMax, sshx.ExecOptions{})":                                                                                                                                                                          true, // fixed read-only command running unmodified agy login --status (when oauth token file exists), agy usage / -p /usage and -p /credits --output-format json in parallel on demand, gated by 15-min per-account gateway memory and ~/.cache/corral/agy-usage-asked* host markers (max 3 distinct accounts/host/15m); never reads token contents; nothing of the request in it
-		"web/convo_quota.go: _, _ = sshx.Exec(cctx, client, agyQuotaClearMarkerForHashCommand(h), 256, sshx.ExecOptions{})":                                                                                                                                                                   true, // fixed cleanup removing only Corral's own ~/.cache/corral/agy-usage-asked.<hexHash> marker (strictly validated 16-hex SHA-256 prefix) after a timed-out or unparseable fetch; refuses symlinks and non-owned dirs
-		"web/convo_quota.go: _, _ = sshx.Exec(cctx, client, agyQuotaClearMarkerCommand(), 256, sshx.ExecOptions{})":                                                                                                                                                                           true, // fixed cleanup removing only Corral's own ~/.cache/corral/agy-usage-asked marker after a timed-out or unparseable fetch; nothing of the request in it
-		"web/convo_agy_account.go: res, err := sshx.Exec(pctx, client, agyHostAuthProbeCommand(sid, hintPID), agyAuthProbeOutMax, sshx.ExecOptions{})":                                                                                                                                        true, // fixed read-only python3 -I (with POSIX sh fallback) metadata probe: calls ONLY os.lstat (size+mtime, never opens or reads contents) on ~/.gemini/antigravity-cli/antigravity-oauth-token* and inspects current user's /proc for agy session/shared-server PID + start_ticks; validated UUID sid and numeric hintPID shell-quoted; output capped at 4 KiB
-		"web/convo_agy_account.go: lres, lerr := sshx.Exec(lctx, client, agyLoginStatusCommand(), agyLoginStatusOutMax, sshx.ExecOptions{})":                                                                                                                                                  true, // fixed read-only command running Antigravity CLI's public `AGY_CLI_DISABLE_AUTO_UPDATE=true agy login --status` when token_sig changes (debounced 15s) or on explicit agy-account-ack; never reads credential files directly; output capped at 4 KiB
-		"web/convo_agy_account.go: _, err := sshx.Exec(rctx, client, agyServerRestartCommand(), 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                       true, // fixed allowlisted command `AGY_CLI_DISABLE_AUTO_UPDATE=true agy server restart --force` invoked ONLY when the user explicitly confirms restart_shared_server=true on POST /api/sessions/{id}/agents/restart; zero user input
-		"web/agy_account_switch.go: _, err := sshx.Exec(runCtx, client, agySwitchDriverCommand(), agySwitchDriverOutMax, sshx.ExecOptions{":                                                                                                                                                   true, // fixed zero-user-arg python3 -I driver running ONLY `AGY_CLI_DISABLE_AUTO_UPDATE=true agy logout` and `agy login --no-browser` inside pty.openpty()+os.setsid() with sys.stdin EOF process-group cleanup watchdog; OAuth code passed exclusively on stdin JSON pipe (never argv/logs), auth_url strictly validated to https://*.google.com, never touches antigravity-oauth-token* files
+		"web/convo_quota.go: res, err := sshx.Exec(ctx, client, agyQuotaCommand(), quotaReadMax, sshx.ExecOptions{})":                                                                                                                                                                            true, // fixed read-only command running unmodified agy login --status (when oauth token file exists), agy usage / -p /usage and -p /credits --output-format json in parallel on demand, gated by 15-min per-account gateway memory and ~/.cache/corral/agy-usage-asked* host markers (max 3 distinct accounts/host/15m); never reads token contents; nothing of the request in it
+		"web/convo_quota.go: _, _ = sshx.Exec(cctx, client, agyQuotaClearMarkerForHashCommand(h), 256, sshx.ExecOptions{})":                                                                                                                                                                      true, // fixed cleanup removing only Corral's own ~/.cache/corral/agy-usage-asked.<hexHash> marker (strictly validated 16-hex SHA-256 prefix) after a timed-out or unparseable fetch; refuses symlinks and non-owned dirs
+		"web/convo_quota.go: _, _ = sshx.Exec(cctx, client, agyQuotaClearMarkerCommand(), 256, sshx.ExecOptions{})":                                                                                                                                                                              true, // fixed cleanup removing only Corral's own ~/.cache/corral/agy-usage-asked marker after a timed-out or unparseable fetch; nothing of the request in it
+		"web/convo_agy_account.go: res, err := sshx.Exec(pctx, client, agyHostAuthProbeCommand(sid, hintPID), agyAuthProbeOutMax, sshx.ExecOptions{})":                                                                                                                                           true, // fixed read-only python3 -I (with POSIX sh fallback) metadata probe: calls ONLY os.lstat (size+mtime, never opens or reads contents) on ~/.gemini/antigravity-cli/antigravity-oauth-token* and inspects current user's /proc for agy session/shared-server PID + start_ticks; validated UUID sid and numeric hintPID shell-quoted; output capped at 4 KiB
+		"web/convo_agy_account.go: lres, lerr := sshx.Exec(lctx, client, agyLoginStatusCommand(), agyLoginStatusOutMax, sshx.ExecOptions{})":                                                                                                                                                     true, // fixed read-only command running Antigravity CLI's public `AGY_CLI_DISABLE_AUTO_UPDATE=true agy login --status` when token_sig changes (debounced 15s) or on explicit agy-account-ack; never reads credential files directly; output capped at 4 KiB
+		"web/convo_agy_account.go: _, err := sshx.Exec(rctx, client, agyServerRestartCommand(), 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                          true, // fixed allowlisted command `AGY_CLI_DISABLE_AUTO_UPDATE=true agy server restart --force` invoked ONLY when the user explicitly confirms restart_shared_server=true on POST /api/sessions/{id}/agents/restart; zero user input
+		"web/agy_account_switch.go: _, err := sshx.Exec(runCtx, client, agySwitchDriverCommand(), agySwitchDriverOutMax, sshx.ExecOptions{":                                                                                                                                                      true, // fixed zero-user-arg python3 -I driver running ONLY `AGY_CLI_DISABLE_AUTO_UPDATE=true agy logout` and `agy login --no-browser` inside pty.openpty()+os.setsid() with sys.stdin EOF process-group cleanup watchdog; OAuth code passed exclusively on stdin JSON pipe (never argv/logs), auth_url strictly validated to https://*.google.com, never touches antigravity-oauth-token* files
 		"web/convo_quota.go: res, err := sshx.Exec(ctx, sess.Client(), claudeAuthStatusCommand(), claudeAuthStatusMax, sshx.ExecOptions{})":                                                                                                                                                      true, // fixed read-only command running Claude Code's public `claude auth status`; prints non-secret subscription status JSON, nothing of the request in it
 		"web/convo_quota.go: res, err := sshx.Exec(ctx, sess.Client(), claudeLogoutCheckCommand(), claudeAuthStatusMax, sshx.ExecOptions{})":                                                                                                                                                     true, // fixed read-only command running Claude Code's public `claude auth status` only when ~/.claude.json or ~/.claude exists; prints non-secret subscription status JSON to prune explicitly logged-out hosts, nothing of the request in it
 		"web/convo_agy_input.go: res, serr := sshx.Exec(ctx, sess.Client(), agyColorScreenForSession(sess, pane, socket), opts.MaxBytes, sshx.ExecOptions{":                                                                                                                                      true, // unified readAgyColorScreenWithColsOpts fallback: fixed read-only agyColorScreenForSession verifying tmux #{pid}+#{session_id}+#{pane_id} atomically before/after capture-pane (or herdr recent/visible ANSI); mode, validated pane id and discovery socket quoted; nothing typed
