@@ -856,22 +856,20 @@ func TestAgySingleAccountLongRunningSessionHealsFromUnknownAndCached(t *testing.
 		OwnerID: aliceUser.ID, HostID: hostID, SID: sidLong, AuthPID: 8800, StartTicks: 12345, State: "unknown", UpdatedAt: t0.Unix(),
 	})
 
-	// 1. Even on ?cached=1 (probe==nil), long-running single-account session must resolve as
-	//    confirmed fujigao20@gmail.com (NEVER Unbound, NEVER self-listed in OtherAccounts!).
-	rCached := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+sidLong+"&agent=agy&cached=1", nil)
-	mustStatus(t, rCached, http.StatusOK, "cached quota on single-account host")
-	var qCached quotaInfo
-	if err := json.Unmarshal(rCached.Body, &qCached); err != nil {
+	// 1. On cold ?cached=1 (no cached probe & stale unknown row), return unknown
+	//    so the frontend triggers one live probe to verify login_flag_mtime.
+	rCachedCold := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+sidLong+"&agent=agy&cached=1", nil)
+	mustStatus(t, rCachedCold, http.StatusOK, "cold cached quota returns unknown before live probe")
+	var qCachedCold quotaInfo
+	if err := json.Unmarshal(rCachedCold.Body, &qCachedCold); err != nil {
 		t.Fatal(err)
 	}
-	if !qCached.Known || qCached.AccountState != "confirmed" || qCached.Account != "fujigao20@gmail.com" || qCached.AccountMismatch {
-		t.Fatalf("expected confirmed fujigao20@gmail.com on ?cached=1, got %+v", qCached)
-	}
-	if len(qCached.OtherAccounts) != 0 {
-		t.Fatalf("expected 0 other_accounts (must not self-list active account), got %+v", qCached.OtherAccounts)
+	if qCachedCold.AccountState != "unknown" {
+		t.Fatalf("expected unknown on cold ?cached=1 before live probe, got %+v", qCachedCold)
 	}
 
-	// 2. Live quota call heals the DB row from "unknown" to "confirmed" despite MaxTokenMtime > ProcStartUnix!
+	// 2. Live quota call heals the DB row from "unknown" to "confirmed" (source="probe")
+	//    despite MaxTokenMtime > ProcStartUnix (no login_flag_mtime pre-login violation)!
 	rLive := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+sidLong+"&agent=agy", nil)
 	mustStatus(t, rLive, http.StatusOK, "live quota heals long-running session")
 	var qLive quotaInfo
@@ -882,8 +880,22 @@ func TestAgySingleAccountLongRunningSessionHealsFromUnknownAndCached(t *testing.
 		t.Fatalf("expected confirmed fujigao20@gmail.com on live fetch, got %+v", qLive)
 	}
 	rec, err := h.store.GetAgySessionAccount(context.Background(), aliceUser.ID, hostID, sidLong)
-	if err != nil || rec.State != "confirmed" || rec.AccountEmail != "fujigao20@gmail.com" {
-		t.Fatalf("expected persisted session row healed to confirmed, got rec=%+v err=%v", rec, err)
+	if err != nil || rec.State != "confirmed" || rec.AccountEmail != "fujigao20@gmail.com" || rec.Source != "probe" {
+		t.Fatalf("expected persisted session row healed to confirmed (source=probe), got rec=%+v err=%v", rec, err)
+	}
+
+	// 3. Subsequent ?cached=1 immediately returns confirmed fujigao20@gmail.com with 0 OtherAccounts!
+	rCachedWarm := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+sidLong+"&agent=agy&cached=1", nil)
+	mustStatus(t, rCachedWarm, http.StatusOK, "warm cached quota on single-account host")
+	var qCachedWarm quotaInfo
+	if err := json.Unmarshal(rCachedWarm.Body, &qCachedWarm); err != nil {
+		t.Fatal(err)
+	}
+	if !qCachedWarm.Known || qCachedWarm.AccountState != "confirmed" || qCachedWarm.Account != "fujigao20@gmail.com" || qCachedWarm.AccountMismatch {
+		t.Fatalf("expected confirmed fujigao20@gmail.com on warm ?cached=1, got %+v", qCachedWarm)
+	}
+	if len(qCachedWarm.OtherAccounts) != 0 {
+		t.Fatalf("expected 0 other_accounts (must not self-list active account), got %+v", qCachedWarm.OtherAccounts)
 	}
 }
 
@@ -955,13 +967,12 @@ func TestAgyHardeningPendingACPPaneUnverifiedSigAndMissingEmailQuota(t *testing.
 		StartTicks:    777,
 		ProcStartUnix: now.Unix(),
 	}
-	state, email, _ := h.srv.resolveAgySessionAccount(context.Background(), sess, sidB, "w1:p9", changedProbe, staleAuth)
+	state, email, _, _ := h.srv.resolveAgySessionAccount(context.Background(), sess, sidB, "w1:p9", changedProbe, staleAuth)
 	if state != "unknown" || email != "" {
 		t.Fatalf("expected unknown when TokenSig changed and login --status failed, got state=%q email=%q", state, email)
 	}
 
-	// 2b. ?cached=1 (probe==nil) returns confirmed for display WITHOUT locking an unprobed PID
-	//     in SQLite, so a later unverified TokenSig change still evaluates to unknown.
+	// 2b. Cold ?cached=1 (probe==nil) returns unknown and NEVER locks an unprobed PID in SQLite.
 	const sidCached = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 	stCached := h.srv.convos.get(sess.ID + "\x00w1:p10")
 	stCached.mu.Lock()
@@ -970,9 +981,9 @@ func TestAgyHardeningPendingACPPaneUnverifiedSigAndMissingEmailQuota(t *testing.
 	stCached.bind = &convoBind{PID: 9998, Start: 888, Session: sidCached}
 	stCached.mu.Unlock()
 	stCached.done()
-	cState, cEmail, _ := h.srv.resolveAgySessionAccount(context.Background(), sess, sidCached, "w1:p10", nil, staleAuth)
-	if cState != "confirmed" || cEmail != "alice@example.com" {
-		t.Fatalf("expected cached display confirmed alice@example.com, got state=%q email=%q", cState, cEmail)
+	cState, cEmail, _, _ := h.srv.resolveAgySessionAccount(context.Background(), sess, sidCached, "w1:p10", nil, staleAuth)
+	if cState != "unknown" || cEmail != "" {
+		t.Fatalf("expected cold cached probe==nil to return unknown (defer to live probe), got state=%q email=%q", cState, cEmail)
 	}
 	if rec, err := h.store.GetAgySessionAccount(context.Background(), aliceUser.ID, hostID, sidCached); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("?cached=1 (probe==nil) must NOT persist permanent PID binding to SQLite, got rec=%+v err=%v", rec, err)
@@ -986,14 +997,14 @@ func TestAgyHardeningPendingACPPaneUnverifiedSigAndMissingEmailQuota(t *testing.
 		StartTicks:    888,
 		ProcStartUnix: now.Unix(),
 	}
-	uState, uEmail, _ := h.srv.resolveAgySessionAccount(context.Background(), sess, sidCached, "w1:p10", changedCachedProbe, staleAuth)
+	uState, uEmail, _, _ := h.srv.resolveAgySessionAccount(context.Background(), sess, sidCached, "w1:p10", changedCachedProbe, staleAuth)
 	if uState != "unknown" || uEmail != "" {
 		t.Fatalf("expected unknown after unverified TokenSig change (not locked by ?cached=1), got state=%q email=%q", uState, uEmail)
 	}
 
 	// 2c. Pending launch binding with mismatched unverified TokenSig must NOT confirm.
 	h.srv.agyPendingLaunch.set(aliceUser.ID, hostID, sidCached, "w1:p10", "alice@example.com", "old-token-sig", now)
-	pState, pEmail, _ := h.srv.resolveAgySessionAccount(context.Background(), sess, sidCached, "w1:p10", changedCachedProbe, staleAuth)
+	pState, pEmail, _, _ := h.srv.resolveAgySessionAccount(context.Background(), sess, sidCached, "w1:p10", changedCachedProbe, staleAuth)
 	if pState != "unknown" || pEmail != "" {
 		t.Fatalf("expected pending launch with unverified TokenSig mismatch to stay unknown, got state=%q email=%q", pState, pEmail)
 	}
@@ -1002,5 +1013,316 @@ func TestAgyHardeningPendingACPPaneUnverifiedSigAndMissingEmailQuota(t *testing.
 	_, _, _, ferr := h.srv.fetchAgyQuotaHost(context.Background(), sess, "acct:alice@example.com")
 	if ferr == nil {
 		t.Fatal("expected error when explicit acct:<email> requested but quota response had no verified email")
+	}
+}
+
+func TestAgyLoginFlagMtimePreLoginBoundaryAndSelfEviction(t *testing.T) {
+	// 1. Verify agyHostAuthProbeCommand stats 0-byte antigravity-oauth-token-unified-session
+	//    for login_flag_mtime (both python3 and fallback POSIX sh), while ignoring an
+	//    orphaned 0-byte session flag when no non-empty token file exists.
+	home := t.TempDir()
+	agyDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(agyDir, "installation_id"), []byte("inst-flag\n"), 0o600)
+	flagPath := filepath.Join(agyDir, "antigravity-oauth-token-unified-session")
+	tokPath := filepath.Join(agyDir, "antigravity-oauth-token-unified")
+
+	loginTime := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	refreshTime := loginTime.Add(2 * time.Hour)
+
+	// Orphaned 0-byte -session file alone must still report signed_out & login_flag_mtime=0.
+	if err := os.WriteFile(flagPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(flagPath, loginTime, loginTime)
+	outOrphan, err := exec.Command("sh", "-c", agyHostAuthProbeCommand("", 0)).Output()
+	_ = outOrphan
+	cOrphan := exec.Command("sh", "-c", agyHostAuthProbeCommand("", 0))
+	cOrphan.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+	outOrphan, err = cOrphan.Output()
+	if err != nil {
+		t.Fatalf("orphan probe failed: %v", err)
+	}
+	var prOrphan agyHostProbeResult
+	if err := json.Unmarshal(bytes.TrimSpace(outOrphan), &prOrphan); err != nil {
+		t.Fatalf("parse orphan probe: %v (%s)", err, outOrphan)
+	}
+	if prOrphan.TokenSig != "signed_out" || prOrphan.LoginFlagMtime != 0 {
+		t.Fatalf("orphaned 0-byte flag without token must be signed_out, got %+v", prOrphan)
+	}
+
+	// Now add non-empty unified token refreshed 2h after login, keeping 0-byte flag at loginTime.
+	if err := os.WriteFile(tokPath, []byte("opaque-refreshed-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(tokPath, refreshTime, refreshTime)
+
+	cPy := exec.Command("sh", "-c", agyHostAuthProbeCommand("", 0))
+	cPy.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+	outPy, err := cPy.Output()
+	if err != nil {
+		t.Fatalf("python3 probe failed: %v", err)
+	}
+	var prPy agyHostProbeResult
+	if err := json.Unmarshal(bytes.TrimSpace(outPy), &prPy); err != nil {
+		t.Fatalf("parse python3 probe: %v (%s)", err, outPy)
+	}
+	if prPy.LoginFlagMtime != loginTime.Unix() || prPy.MaxTokenMtime != refreshTime.Unix() || !strings.Contains(prPy.TokenSig, "antigravity-oauth-token-unified-session:0:") {
+		t.Fatalf("unexpected python3 login_flag_mtime probe: %+v", prPy)
+	}
+
+	// Also verify fallback POSIX sh branch (no python3 in PATH).
+	noPyBin := t.TempDir()
+	for _, tool := range []string{"stat", "sh"} {
+		if p, lerr := exec.LookPath(tool); lerr == nil {
+			_ = os.Symlink(p, filepath.Join(noPyBin, tool))
+		}
+	}
+	cSh := exec.Command("/bin/sh", "-c", agyHostAuthProbeCommand("", 0))
+	cSh.Env = []string{"HOME=" + home, "PATH=" + noPyBin}
+	outSh, err := cSh.Output()
+	if err != nil {
+		t.Fatalf("fallback sh probe failed: %v", err)
+	}
+	var prSh agyHostProbeResult
+	if err := json.Unmarshal(bytes.TrimSpace(outSh), &prSh); err != nil {
+		t.Fatalf("parse fallback sh probe: %v (%s)", err, outSh)
+	}
+	if prSh.LoginFlagMtime != loginTime.Unix() || prSh.MaxTokenMtime != refreshTime.Unix() || !strings.Contains(prSh.TokenSig, "antigravity-oauth-token-unified-session:0:") {
+		t.Fatalf("unexpected fallback sh login_flag_mtime probe: %+v", prSh)
+	}
+
+	// 2. End-to-end HTTP test: post-login session confirms fujigao20@gmail.com despite
+	//    MaxTokenMtime > procStartUnix, while pre-login session on the SAME single-account
+	//    host is NOT falsely bound (AccountState=="unknown", PreLogin==true) AND evicts
+	//    a legacy pre-0067 Source=="" confirmed row!
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	aliceUser, err := h.store.UserByName(context.Background(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tNow := refreshTime.Add(10 * time.Minute)
+	h.srv.agyQuota.nowFn = func() time.Time { return tNow }
+	h.store.SetClock(func() time.Time { return tNow })
+
+	const (
+		sidPostLogin = "11111111-aaaa-4111-8111-111111111111"
+		sidPreLogin  = "22222222-bbbb-4222-8222-222222222222"
+	)
+
+	tokSig := fmt.Sprintf("antigravity-oauth-token-unified:22:%d,antigravity-oauth-token-unified-session:0:%d", refreshTime.Unix(), loginTime.Unix())
+	srv := h.sshServer(t.TempDir())
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		return func(ch ssh.Channel) {
+			var out []byte
+			switch {
+			case strings.Contains(cmd, "antigravity-oauth-token-unified-session") && strings.Contains(cmd, "login_flag_mtime"):
+				pr := agyHostProbeResult{
+					DirExists:      true,
+					Initialized:    true,
+					TokenSig:       tokSig,
+					MaxTokenMtime:  refreshTime.Unix(),
+					LoginFlagMtime: loginTime.Unix(),
+				}
+				if strings.Contains(cmd, sidPreLogin) {
+					pr.AuthPID = 5100
+					pr.StartTicks = 100
+					pr.ProcStartUnix = loginTime.Add(-30 * time.Minute).Unix()
+				} else {
+					pr.AuthPID = 5200
+					pr.StartTicks = 200
+					pr.ProcStartUnix = loginTime.Add(10 * time.Second).Unix()
+				}
+				out, _ = json.Marshal(pr)
+			case strings.Contains(cmd, "agy login --status") && !strings.Contains(cmd, "agy-usage-asked"):
+				out = []byte("Signed in as fujigao20@gmail.com\n")
+			case strings.Contains(cmd, "agy-usage-asked"):
+				reset := tNow.Add(4 * time.Hour).UTC().Format(time.RFC3339)
+				out = []byte(fmt.Sprintf(
+					`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"g-5h","window":"5h","remaining_fraction":0.67,"reset_time":%q}]}]}}}`+"\n"+
+						`{"status":"SUCCESS","command":{"name":"account","data":{"email":"fujigao20@gmail.com"}}}`+"\n",
+					reset,
+				))
+			}
+			if len(out) > 0 {
+				_, _ = ch.Write(out)
+			}
+			_ = ch.CloseWrite()
+			_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+		}
+	})
+
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "flag-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create host")
+	hostID := int64(rHost.json()["id"].(float64))
+	rSess := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, rSess, http.StatusCreated, "open session")
+	sessID := rSess.json()["id"].(string)
+
+	// Seed a legacy false pre-0067 binding (Source: "") for sidPreLogin -> fujigao20@gmail.com.
+	_, _ = h.store.UpsertAgyHostAuthState(context.Background(), aliceUser.ID, hostID, "fujigao20@gmail.com", false, tokSig)
+	_ = h.store.UpsertAgySessionAccount(context.Background(), store.AgySessionAccount{
+		OwnerID: aliceUser.ID, HostID: hostID, SID: sidPreLogin, AuthPID: 5100, StartTicks: 100,
+		AccountEmail: "fujigao20@gmail.com", State: "confirmed", Source: "", UpdatedAt: tNow.Unix(),
+	})
+
+	// Cold ?cached=1 must NOT trust legacy Source=="" row.
+	rPreCached := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+sidPreLogin+"&agent=agy&cached=1", nil)
+	mustStatus(t, rPreCached, http.StatusOK, "cold cached pre-login")
+	var qPreCached quotaInfo
+	_ = json.Unmarshal(rPreCached.Body, &qPreCached)
+	if qPreCached.AccountState != "unknown" {
+		t.Fatalf("cold ?cached=1 must not sticky-return legacy source='' row, got %+v", qPreCached)
+	}
+
+	// Live probe on sidPreLogin evicts the false DB row and returns unknown + pre_login=true!
+	rPreLive := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+sidPreLogin+"&agent=agy", nil)
+	mustStatus(t, rPreLive, http.StatusOK, "live pre-login")
+	var qPreLive quotaInfo
+	_ = json.Unmarshal(rPreLive.Body, &qPreLive)
+	if qPreLive.AccountState != "unknown" || !qPreLive.PreLogin || qPreLive.Account != "" {
+		t.Fatalf("expected unknown + pre_login=true for pre-login session, got %+v", qPreLive)
+	}
+	if _, err := h.store.GetAgySessionAccount(context.Background(), aliceUser.ID, hostID, sidPreLogin); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected false pre-0067 binding evicted from DB, got err=%v", err)
+	}
+
+	// Live probe on sidPostLogin (started 10s after login, even though token refreshed 2h later)
+	// confirms fujigao20@gmail.com with Source=="probe" and PreLogin==false!
+	rPostLive := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+sidPostLogin+"&agent=agy", nil)
+	mustStatus(t, rPostLive, http.StatusOK, "live post-login")
+	var qPostLive quotaInfo
+	_ = json.Unmarshal(rPostLive.Body, &qPostLive)
+	if !qPostLive.Known || qPostLive.AccountState != "confirmed" || qPostLive.Account != "fujigao20@gmail.com" || qPostLive.PreLogin {
+		t.Fatalf("expected confirmed fujigao20@gmail.com for post-login session, got %+v", qPostLive)
+	}
+	postRec, err := h.store.GetAgySessionAccount(context.Background(), aliceUser.ID, hostID, sidPostLogin)
+	if err != nil || postRec.State != "confirmed" || postRec.Source != "probe" {
+		t.Fatalf("expected post-login row persisted with source='probe', got rec=%+v err=%v", postRec, err)
+	}
+}
+
+func TestAgyModelsQuotaScreenParserAndPassiveBind(t *testing.T) {
+	now := time.Date(2026, 12, 31, 5, 4, 30, 0, time.UTC)
+	screen := `
+╵ Models & Quota
+
+  Account: ihainan.ai@gmail.com
+
+  GEMINI MODELS
+    Models within this group: Gemini Neon, Gemini Carbon
+
+    Weekly Limit Remaining
+      [████░░░░░░░░░░░] 6.70%
+      Refreshes in 1d 21h 17m
+
+    Five Hour Limit Remaining
+      [██████████████░] 97.59%
+      Refreshes in 17m
+
+  CLAUDE AND GPT MODELS
+    Models within this group: Claude Opus 5.5, Claude Sonnet 5.5
+
+    Weekly Limit Remaining
+      [███████████████] 100.00%
+    (1-18 of 33 lines)
+`
+	email, parsedQ, matched := parseAgyModelsQuotaScreen(screen, now)
+	if !matched || email != "ihainan.ai@gmail.com" || !parsedQ.Known || len(parsedQ.Groups) != 2 {
+		t.Fatalf("unexpected parseAgyModelsQuotaScreen: matched=%v email=%q q=%+v", matched, email, parsedQ)
+	}
+	g0 := parsedQ.Groups[0]
+	if g0.Name != "Gemini Models" || g0.Weekly == nil || g0.Weekly.Used != 93.3 || g0.FiveHour == nil || g0.FiveHour.Used != 2.4 {
+		t.Fatalf("unexpected Gemini group: %+v (w=%+v 5h=%+v)", g0, g0.Weekly, g0.FiveHour)
+	}
+	wantWeeklyReset := ((now.Unix() + 1*86400 + 21*3600 + 17*60) / 60) * 60
+	want5hReset := ((now.Unix() + 17*60) / 60) * 60
+	if g0.Weekly.ResetsAt != wantWeeklyReset || g0.FiveHour.ResetsAt != want5hReset {
+		t.Fatalf("unexpected reset times: weekly=%d (want %d) 5h=%d (want %d)", g0.Weekly.ResetsAt, wantWeeklyReset, g0.FiveHour.ResetsAt, want5hReset)
+	}
+	g1 := parsedQ.Groups[1]
+	if g1.Name != "Claude and GPT models" || g1.Weekly == nil || g1.Weekly.Used != 0 || g1.FiveHour != nil {
+		t.Fatalf("unexpected Claude/GPT group: %+v (w=%+v 5h=%+v)", g1, g1.Weekly, g1.FiveHour)
+	}
+
+	// Verify observeAgyModelsQuotaScreen binds Source="screen", non-destructively merges
+	// with existing snapshot (preserving Plan & scrolled-off 5h bucket), and flips
+	// AccountMismatch=true on /conversation/quota when host is signed into fujigao20@gmail.com!
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	aliceUser, err := h.store.UserByName(context.Background(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.srv.agyQuota.nowFn = func() time.Time { return now }
+	h.store.SetClock(func() time.Time { return now })
+
+	srv := h.sshServer(t.TempDir())
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "screen-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create host")
+	hostID := int64(rHost.json()["id"].(float64))
+	rSess := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, rSess, http.StatusCreated, "open session")
+	sessID := rSess.json()["id"].(string)
+	sess, err := h.terms.Get(aliceUser.ID, sessID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const sidOld = "33333333-cccc-4333-8333-333333333333"
+	// Host is currently signed in as fujigao20@gmail.com.
+	_, _ = h.store.UpsertAgyHostAuthState(context.Background(), aliceUser.ID, hostID, "fujigao20@gmail.com", false, "sig-fuji")
+	// Pre-seed ihainan.ai@gmail.com snapshot with Plan and Claude/GPT 5h bucket (scrolled off screen).
+	_ = h.srv.recordSubscriptionSnapshot(aliceUser.ID, "agy", "acct:ihainan.ai@gmail.com", "ihainan.ai@gmail.com", hostID, "screen-box", quotaInfo{
+		Known:     true,
+		UpdatedAt: now.Add(-30 * time.Minute).Unix(),
+		Plan:      "Google AI Pro",
+		Account:   "ihainan.ai@gmail.com",
+		Groups: []quotaGroup{
+			{Name: "Claude and GPT models", FiveHour: &quotaWindow{Used: 12.5, ResetsAt: now.Add(2 * time.Hour).Unix()}},
+		},
+	})
+
+	obsEmail, mergedQ, ok := h.srv.observeAgyModelsQuotaScreen(context.Background(), sess, sidOld, "w1:p1", 6100, 300, screen)
+	if !ok || obsEmail != "ihainan.ai@gmail.com" || mergedQ == nil || mergedQ.Plan != "Google AI Pro" {
+		t.Fatalf("unexpected observeAgyModelsQuotaScreen: ok=%v email=%q q=%+v", ok, obsEmail, mergedQ)
+	}
+	// Verify scrolled-off Claude/GPT 5h bucket was preserved alongside newly parsed Weekly 0%!
+	var claudeGrp *quotaGroup
+	for i := range mergedQ.Groups {
+		if mergedQ.Groups[i].Name == "Claude and GPT models" {
+			claudeGrp = &mergedQ.Groups[i]
+		}
+	}
+	if claudeGrp == nil || claudeGrp.FiveHour == nil || claudeGrp.FiveHour.Used != 12.5 || claudeGrp.Weekly == nil || claudeGrp.Weekly.Used != 0 {
+		t.Fatalf("expected non-destructive merge preserving 5h=12.5%% and updating weekly=0%%, got %+v", claudeGrp)
+	}
+
+	rec, err := h.store.GetAgySessionAccount(context.Background(), aliceUser.ID, hostID, sidOld)
+	if err != nil || rec.State != "confirmed" || rec.AccountEmail != "ihainan.ai@gmail.com" || rec.Source != "screen" {
+		t.Fatalf("expected persisted source='screen' binding to ihainan.ai@gmail.com, got rec=%+v err=%v", rec, err)
+	}
+
+	// Verify ?cached=1 now immediately reports ihainan.ai@gmail.com with AccountMismatch=true!
+	rQ := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+sidOld+"&agent=agy&cached=1", nil)
+	mustStatus(t, rQ, http.StatusOK, "cached quota after screen bind")
+	var gotQ quotaInfo
+	if err := json.Unmarshal(rQ.Body, &gotQ); err != nil {
+		t.Fatal(err)
+	}
+	if !gotQ.Known || gotQ.AccountState != "confirmed" || gotQ.Account != "ihainan.ai@gmail.com" || gotQ.HostAccount != "fujigao20@gmail.com" || !gotQ.AccountMismatch {
+		t.Fatalf("expected confirmed ihainan.ai@gmail.com with account_mismatch=true against fujigao20@gmail.com, got %+v", gotQ)
 	}
 }

@@ -1328,7 +1328,7 @@ func (s *Server) listAgySwitchCandidateSessions(
 			} else if sess.State() == term.StateRunning && s.sshClientForAgySession(ctx, sess) != nil {
 				sessProbe, _ = s.probeAgyHostAuth(ctx, sess, sid, hintPID, false)
 			}
-			accountState, boundAccount, sharedServer = s.resolveAgySessionAccount(ctx, sess, sid, resolvedPane, sessProbe, hostAuth)
+			accountState, boundAccount, sharedServer, _ = s.resolveAgySessionAccount(ctx, sess, sid, resolvedPane, sessProbe, hostAuth)
 			if sessProbe != nil && sessProbe.SharedActiveTurns > sessSharedTurns {
 				sessSharedTurns = sessProbe.SharedActiveTurns
 			}
@@ -1935,7 +1935,7 @@ func (s *Server) apiAgySwitchBatchRestart(w http.ResponseWriter, r *http.Request
 		if latestHostAuth != nil {
 			effHostAuth = latestHostAuth
 		}
-		acctState, boundEmail, sharedServer := s.resolveAgySessionAccount(ctx, sess, agySID, resolvedPane, sessProbe, effHostAuth)
+		acctState, boundEmail, sharedServer, _ := s.resolveAgySessionAccount(ctx, sess, agySID, resolvedPane, sessProbe, effHostAuth)
 		if acctState != "confirmed" {
 			res.ErrorCode = "unknown_account"
 			res.ErrorMessage = "session account identity is unknown; automatic restart skipped"

@@ -4955,6 +4955,9 @@ func (s *Server) agyWaits(ctx context.Context, sess *term.Session, st *convoStat
 	paneCols := s.agyPaneCols(sess, b.Pane)
 	waits := err == nil && agyScreenAsksWithCols(screen, paneCols)
 	if err == nil {
+		if b != nil && b.Session != "" && strings.Contains(screen, "Models & Quota") {
+			s.observeAgyModelsQuotaScreen(rctx, sess, b.Session, b.Pane, b.PID, b.Start, screen)
+		}
 		var queued []convo.Queued
 		if !waits {
 			queued = agyQueuedOnScreenWithCols(screen, paneCols)
@@ -5036,6 +5039,9 @@ func (s *Server) agyScreenMode(ctx context.Context, sess *term.Session, st *conv
 	defer cancel()
 	scr, ok := s.readFreshAgentScreen(rctx, sess, b)
 	if ok && scr != "" {
+		if b.Session != "" && strings.Contains(scr, "Models & Quota") {
+			s.observeAgyModelsQuotaScreen(rctx, sess, b.Session, b.Pane, b.PID, b.Start, scr)
+		}
 		if m := agyModeOnScreen(scr); m != "" {
 			st.agyMode, st.agyModeAt, st.agyModeFor = m, now, who
 			return m

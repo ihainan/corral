@@ -31,6 +31,7 @@ type AgySessionAccount struct {
 	AccountEmail string
 	State        string // "confirmed" | "unknown"
 	SharedServer bool
+	Source       string // "" | "probe" | "launch" | "ack" | "screen" | "transition"
 	UpdatedAt    int64
 }
 
@@ -126,7 +127,7 @@ func (s *Store) UpsertAgyHostAuthState(ctx context.Context, ownerID, hostID int6
 		if hasPrev && prevSignedOutInt == 0 && prevEmail != "" {
 			if _, uerr := tx.ExecContext(ctx,
 				`UPDATE agy_session_accounts
-				 SET state = 'confirmed', account_email = ?, updated_at = ?
+				 SET state = 'confirmed', account_email = ?, source = 'transition', updated_at = ?
 				 WHERE owner_id = ? AND host_id = ? AND state = 'unknown'`,
 				prevEmail, now, ownerID, hostID,
 			); uerr != nil {
@@ -172,7 +173,7 @@ func (s *Store) UpsertAgyHostAuthState(ctx context.Context, ownerID, hostID int6
 			if prevSignedOutInt == 0 && prevEmail != "" {
 				if _, uerr := tx.ExecContext(ctx,
 					`UPDATE agy_session_accounts
-					 SET state = 'confirmed', account_email = ?, updated_at = ?
+					 SET state = 'confirmed', account_email = ?, source = 'transition', updated_at = ?
 					 WHERE owner_id = ? AND host_id = ? AND state = 'unknown'`,
 					prevEmail, now, ownerID, hostID,
 				); uerr != nil {
@@ -231,11 +232,11 @@ func (s *Store) GetAgySessionAccount(ctx context.Context, ownerID, hostID int64,
 	var rec AgySessionAccount
 	var sharedInt int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT owner_id, host_id, sid, auth_pid, start_ticks, account_email, state, shared_server, updated_at
+		`SELECT owner_id, host_id, sid, auth_pid, start_ticks, account_email, state, shared_server, source, updated_at
 		 FROM agy_session_accounts
 		 WHERE owner_id = ? AND host_id = ? AND sid = ?`,
 		ownerID, hostID, sid,
-	).Scan(&rec.OwnerID, &rec.HostID, &rec.SID, &rec.AuthPID, &rec.StartTicks, &rec.AccountEmail, &rec.State, &sharedInt, &rec.UpdatedAt)
+	).Scan(&rec.OwnerID, &rec.HostID, &rec.SID, &rec.AuthPID, &rec.StartTicks, &rec.AccountEmail, &rec.State, &sharedInt, &rec.Source, &rec.UpdatedAt)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -256,6 +257,7 @@ func (s *Store) UpsertAgySessionAccount(ctx context.Context, rec AgySessionAccou
 	} else {
 		rec.AccountEmail = strings.TrimSpace(rec.AccountEmail)
 	}
+	rec.Source = strings.TrimSpace(rec.Source)
 	if rec.UpdatedAt <= 0 {
 		rec.UpdatedAt = s.unix()
 	}
@@ -264,16 +266,17 @@ func (s *Store) UpsertAgySessionAccount(ctx context.Context, rec AgySessionAccou
 		sharedInt = 1
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO agy_session_accounts (owner_id, host_id, sid, auth_pid, start_ticks, account_email, state, shared_server, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO agy_session_accounts (owner_id, host_id, sid, auth_pid, start_ticks, account_email, state, shared_server, source, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(owner_id, host_id, sid) DO UPDATE SET
 		   auth_pid = excluded.auth_pid,
 		   start_ticks = excluded.start_ticks,
 		   account_email = excluded.account_email,
 		   state = excluded.state,
 		   shared_server = excluded.shared_server,
+		   source = excluded.source,
 		   updated_at = excluded.updated_at`,
-		rec.OwnerID, rec.HostID, rec.SID, rec.AuthPID, rec.StartTicks, rec.AccountEmail, rec.State, sharedInt, rec.UpdatedAt,
+		rec.OwnerID, rec.HostID, rec.SID, rec.AuthPID, rec.StartTicks, rec.AccountEmail, rec.State, sharedInt, rec.Source, rec.UpdatedAt,
 	)
 	return err
 }

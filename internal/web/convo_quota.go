@@ -87,6 +87,7 @@ type quotaInfo struct {
 	HostAccount      string                 `json:"host_account,omitempty"`     // host's current signed-in agy email
 	HostSignedOut    bool                   `json:"host_signed_out,omitempty"`  // true when host agy CLI is signed out
 	AccountMismatch  bool                   `json:"account_mismatch,omitempty"` // true ONLY when confirmed & host differs or signed out
+	PreLogin         bool                   `json:"pre_login,omitempty"`        // true when agy process started before host's current login flag mtime
 	SharedServer     bool                   `json:"shared_server,omitempty"`    // true when session is attached to shared `agy server`
 	AccountCount     int                    `json:"account_count,omitempty"`    // count of visible non-hidden agy snapshots for this user
 	OtherAccounts    []agyOtherAccountQuota `json:"other_accounts,omitempty"`   // up to 5 other visible agy snapshots for this user

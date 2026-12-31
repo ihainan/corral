@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
 	"sort"
@@ -18,6 +19,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
@@ -103,6 +105,7 @@ type agyHostProbeResult struct {
 	Initialized       bool   `json:"initialized"`
 	TokenSig          string `json:"token_sig"`
 	MaxTokenMtime     int64  `json:"max_token_mtime"`
+	LoginFlagMtime    int64  `json:"login_flag_mtime"`
 	AuthPID           int64  `json:"auth_pid"`
 	StartTicks        int64  `json:"start_ticks"`
 	ProcStartUnix     int64  `json:"proc_start_unix"`
@@ -125,6 +128,7 @@ res = {
     'initialized': False,
     'token_sig': '',
     'max_token_mtime': 0,
+    'login_flag_mtime': 0,
     'auth_pid': 0,
     'start_ticks': 0,
     'proc_start_unix': 0,
@@ -147,7 +151,6 @@ res['initialized'] = bool(init)
 tok_names = (
     'antigravity-oauth-token',
     'antigravity-oauth-token-unified',
-    'antigravity-oauth-token-unified-session',
 )
 sig_parts = []
 max_mt = 0
@@ -164,6 +167,16 @@ for name in tok_names:
         pass
 
 if sig_parts:
+    flag_name = 'antigravity-oauth-token-unified-session'
+    fp = os.path.join(base, flag_name)
+    try:
+        fst = os.lstat(fp)
+        if stat.S_ISREG(fst.st_mode):
+            fmt = int(fst.st_mtime)
+            sig_parts.append(f'{flag_name}:{fst.st_size}:{fmt}')
+            res['login_flag_mtime'] = fmt
+    except Exception:
+        pass
     res['token_sig'] = ','.join(sig_parts)
     res['max_token_mtime'] = max_mt
 elif init:
@@ -338,14 +351,15 @@ func agyHostAuthProbeCommand(sid string, hintPID int64) string {
 	q := sshx.QuoteShell
 	fallbackSh := `base="$HOME/.gemini/antigravity-cli"
 if [ ! -d "$base" ]; then
-  printf '{"dir_exists":false,"initialized":false,"token_sig":"","max_token_mtime":0,"auth_pid":0,"start_ticks":0,"proc_start_unix":0,"shared_server":false,"shared_active_turns":0}\n'
+  printf '{"dir_exists":false,"initialized":false,"token_sig":"","max_token_mtime":0,"login_flag_mtime":0,"auth_pid":0,"start_ticks":0,"proc_start_unix":0,"shared_server":false,"shared_active_turns":0}\n'
   exit 0
 fi
 init=false
 if [ -d "$base/conversations" ] || [ -f "$base/installation_id" ] || [ -d "$base/brain" ]; then init=true; fi
 sig=
 max_mt=0
-for n in antigravity-oauth-token antigravity-oauth-token-unified antigravity-oauth-token-unified-session; do
+flag_mt=0
+for n in antigravity-oauth-token antigravity-oauth-token-unified; do
   p="$base/$n"
   if [ ! -L "$p" ] && [ -f "$p" ] && [ -s "$p" ]; then
     sz=$(stat -c %s "$p" 2>/dev/null || stat -f %z "$p" 2>/dev/null || echo 1)
@@ -355,8 +369,20 @@ for n in antigravity-oauth-token antigravity-oauth-token-unified antigravity-oau
     [ -n "$sig" ] && sig="$sig,$n:$sz:$mt" || sig="$n:$sz:$mt"
   fi
 done
-if [ -z "$sig" ] && [ "$init" = true ]; then sig=signed_out; fi
-printf '{"dir_exists":true,"initialized":%s,"token_sig":"%s","max_token_mtime":%s,"auth_pid":0,"start_ticks":0,"proc_start_unix":0,"shared_server":false,"shared_active_turns":0}\n' "$init" "$sig" "$max_mt"`
+if [ -n "$sig" ]; then
+  fn=antigravity-oauth-token-unified-session
+  fp="$base/$fn"
+  if [ ! -L "$fp" ] && [ -f "$fp" ]; then
+    fsz=$(stat -c %s "$fp" 2>/dev/null || stat -f %z "$fp" 2>/dev/null || echo 0)
+    fmt=$(stat -c %Y "$fp" 2>/dev/null || stat -f %m "$fp" 2>/dev/null || echo 0)
+    case "$fmt" in ''|*[!0-9]*) fmt=0;; esac
+    flag_mt=$fmt
+    sig="$sig,$fn:$fsz:$fmt"
+  fi
+elif [ "$init" = true ]; then
+  sig=signed_out
+fi
+printf '{"dir_exists":true,"initialized":%s,"token_sig":"%s","max_token_mtime":%s,"login_flag_mtime":%s,"auth_pid":0,"start_ticks":0,"proc_start_unix":0,"shared_server":false,"shared_active_turns":0}\n' "$init" "$sig" "$max_mt" "$flag_mt"`
 	script := `if command -v python3 >/dev/null 2>&1; then
   exec python3 -I -c ` + q(agyHostAuthProbePy) + ` "$1" "$2"
 fi
@@ -800,9 +826,9 @@ func (s *Server) resolveAgySessionAccount(
 	sid, pane string,
 	probe *agyHostProbeResult,
 	hostAuth *store.AgyHostAuthState,
-) (state, boundEmail string, sharedServer bool) {
+) (state, boundEmail string, sharedServer, preLogin bool) {
 	if s == nil || sess == nil || sess.OwnerID <= 0 || sess.HostID <= 0 {
-		return "unknown", "", false
+		return "unknown", "", false, false
 	}
 	ownerID, hostID := sess.OwnerID, sess.HostID
 	now := s.agyQuota.now()
@@ -823,6 +849,8 @@ func (s *Server) resolveAgySessionAccount(
 		procStartUnix = hintStartUnix
 	}
 
+	preLogin = probe != nil && probe.LoginFlagMtime > 0 && procStartUnix > 0 && procStartUnix < probe.LoginFlagMtime-2
+
 	// 1. Check pending Corral launch/restart binding.
 	if pendingEmail, pendingSig, ok := s.agyPendingLaunch.lookup(ownerID, hostID, sid, resolvedPane, now, false); ok {
 		pendingUnverified := probe != nil && probe.TokenSig != "" && pendingSig != "" && probe.TokenSig != pendingSig &&
@@ -840,28 +868,36 @@ func (s *Server) resolveAgySessionAccount(
 						AccountEmail: pendingEmail,
 						State:        "confirmed",
 						SharedServer: sharedServer,
+						Source:       "launch",
 						UpdatedAt:    now.Unix(),
 					})
 				}
 			}
-			return "confirmed", pendingEmail, sharedServer
+			return "confirmed", pendingEmail, sharedServer, false
 		}
 	}
 
 	// 2. Check persisted agy_session_accounts row (ONLY sticky-return confirmed
-	//    rows with a valid email; never sticky-return "unknown" rows).
+	//    rows with a valid email; never sticky-return "unknown" rows, and evict
+	//    false pre-0067 / probe bindings when the process predates login_flag_mtime).
 	if s.store != nil {
 		if existing, err := s.store.GetAgySessionAccount(ctx, ownerID, hostID, sid); err == nil && existing != nil {
 			existingEmail := cleanAgyEmail(existing.AccountEmail)
 			if existing.State == "confirmed" && existingEmail != "" {
-				if authPID > 0 {
+				if probe != nil && preLogin && (existing.Source == "" || existing.Source == "probe") &&
+					hostAuth != nil && !hostAuth.SignedOut && strings.EqualFold(existingEmail, cleanAgyEmail(hostAuth.ActiveEmail)) {
+					_ = s.store.DeleteAgySessionAccount(ctx, ownerID, hostID, sid)
+				} else if probe == nil && existing.Source == "" {
+					// Legacy pre-0067 row without verified source: wait for a live probe
+					// so login_flag_mtime can be checked before trusting it.
+				} else if authPID > 0 {
 					if existing.AuthPID == authPID && (startTicks == 0 || existing.StartTicks == 0 || existing.StartTicks == startTicks) {
 						if sharedServer && !existing.SharedServer {
 							existing.SharedServer = true
 							existing.UpdatedAt = now.Unix()
 							_ = s.store.UpsertAgySessionAccount(ctx, *existing)
 						}
-						return "confirmed", existingEmail, sharedServer || existing.SharedServer
+						return "confirmed", existingEmail, sharedServer || existing.SharedServer, preLogin
 					}
 					if existing.AuthPID == 0 {
 						if probe != nil {
@@ -871,29 +907,37 @@ func (s *Server) resolveAgySessionAccount(
 							existing.UpdatedAt = now.Unix()
 							_ = s.store.UpsertAgySessionAccount(ctx, *existing)
 						}
-						return "confirmed", existingEmail, sharedServer || existing.SharedServer
+						return "confirmed", existingEmail, sharedServer || existing.SharedServer, preLogin
 					}
 					// PID or start_ticks changed (user restarted agy externally): fall through to rule 3.
 				} else {
-					return "confirmed", existingEmail, sharedServer || existing.SharedServer
+					return "confirmed", existingEmail, sharedServer || existing.SharedServer, preLogin
 				}
 			}
 		}
 	}
 
 	// 3. New or changed (authPID, startTicks) or cold start.
+	// On cold ?cached=1 (probe == nil), do not guess from single-account baseline;
+	// let the frontend trigger one live probe to check login_flag_mtime & /usage screen.
+	if probe == nil {
+		return "unknown", "", sharedServer, false
+	}
 	if hostAuth == nil {
-		return "unknown", "", sharedServer
+		return "unknown", "", sharedServer, preLogin
+	}
+	if preLogin {
+		// Process started strictly before the host's current login_flag_mtime:
+		// never auto-confirm onto the post-login host account!
+		return "unknown", "", sharedServer, true
 	}
 	activeEmail := cleanAgyEmail(hostAuth.ActiveEmail)
 	// If the token file changed on disk and `agy login --status` failed to verify
 	// the new token_sig, never auto-confirm a brand-new PID onto the stale email.
-	tokenSigUnverified := probe != nil && probe.TokenSig != "" && hostAuth.TokenSig != "" && probe.TokenSig != hostAuth.TokenSig
+	tokenSigUnverified := probe.TokenSig != "" && hostAuth.TokenSig != "" && probe.TokenSig != hostAuth.TokenSig
 	if !hostAuth.SignedOut && activeEmail != "" && !tokenSigUnverified {
 		persistConfirmed := func() {
-			// Persist permanent PID bindings ONLY when backed by a live probe
-			// (never on ?cached=1 where probe == nil and TokenSig is unchecked).
-			if s.store != nil && probe != nil && authPID > 0 {
+			if s.store != nil && authPID > 0 && (procStartUnix > 0 || probe.LoginFlagMtime == 0) {
 				_ = s.store.UpsertAgySessionAccount(ctx, store.AgySessionAccount{
 					OwnerID:      ownerID,
 					HostID:       hostID,
@@ -903,27 +947,27 @@ func (s *Server) resolveAgySessionAccount(
 					AccountEmail: activeEmail,
 					State:        "confirmed",
 					SharedServer: sharedServer,
+					Source:       "probe",
 					UpdatedAt:    now.Unix(),
 				})
 			}
 		}
-		// Single-account or initial baseline host (verified_since == 1): bind
-		// immediately even for long-running sessions or ?cached=1 (probe == nil).
+		// Single-account or initial baseline host (verified_since == 1), post-login:
 		if !s.hasOtherRecordedAgyAccountForHost(ctx, ownerID, hostID, activeEmail) || hostAuth.VerifiedSince == 1 {
 			persistConfirmed()
-			return "confirmed", activeEmail, sharedServer
+			return "confirmed", activeEmail, sharedServer, false
 		}
 		// Multi-account host after a real switch (verified_since > 1): confirm
 		// only processes that started after the verified switch timestamp.
 		if hostAuth.VerifiedSince > 1 && procStartUnix > 0 && procStartUnix >= hostAuth.VerifiedSince-2 {
 			persistConfirmed()
-			return "confirmed", activeEmail, sharedServer
+			return "confirmed", activeEmail, sharedServer, false
 		}
 	}
 
 	// Cold start on a multi-account host before a real switch, signed out, or
 	// unverified token_sig: return unknown without persisting sticky unknown rows.
-	return "unknown", "", sharedServer
+	return "unknown", "", sharedServer, preLogin
 }
 
 func (s *Server) hasOtherRecordedAgyAccountForHost(ctx context.Context, ownerID, hostID int64, activeEmail string) bool {
@@ -1195,6 +1239,7 @@ func (s *Server) apiConversationAgyAccountAck(w http.ResponseWriter, r *http.Req
 			AccountEmail: email,
 			State:        "confirmed",
 			SharedServer: sharedServer,
+			Source:       "ack",
 			UpdatedAt:    s.agyQuota.now().Unix(),
 		}); err != nil {
 			s.internalError(w, r, err)
@@ -1212,6 +1257,344 @@ func (s *Server) apiConversationAgyAccountAck(w http.ResponseWriter, r *http.Req
 	})
 }
 
+var (
+	agyScreenANSIRE        = regexp.MustCompile(`\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])`)
+	agyScreenAccountRE     = regexp.MustCompile(`(?i)\bAccount:\s*([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})`)
+	agyScreenGroupHeaderRE = regexp.MustCompile(`^[A-Z0-9][A-Z0-9 /&-]+\s+MODELS$`)
+	agyScreenPctRE         = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)\s*%`)
+	agyScreenRefreshPartRE = regexp.MustCompile(`(\d+)\s*([dhms])`)
+)
+
+func stripAgyScreenBoxLine(line string) string {
+	s := agyScreenANSIRE.ReplaceAllString(line, "")
+	return strings.Trim(s, " \t\r\n│┃╎╵╷▏▎▍▌▋▊▉─━┌┐└┘├┤┬┴┼╭╮╰╯")
+}
+
+func formatAgyScreenGroupName(raw string) string {
+	up := strings.Join(strings.Fields(strings.ToUpper(strings.TrimSpace(raw))), " ")
+	switch up {
+	case "GEMINI MODELS":
+		return "Gemini Models"
+	case "CLAUDE AND GPT MODELS":
+		return "Claude and GPT models"
+	}
+	words := strings.Fields(up)
+	for i, w := range words {
+		switch w {
+		case "GPT", "AI":
+			words[i] = w
+		case "AND", "OF", "OR":
+			if i > 0 {
+				words[i] = strings.ToLower(w)
+				continue
+			}
+			words[i] = "And"
+		default:
+			if len(w) > 1 {
+				words[i] = w[:1] + strings.ToLower(w[1:])
+			}
+		}
+	}
+	return strings.Join(words, " ")
+}
+
+// parseAgyModelsQuotaScreen parses Antigravity CLI's TUI `/usage` ("Models & Quota")
+// overlay from plain or ANSI terminal output without touching any credential files.
+func parseAgyModelsQuotaScreen(plain string, now time.Time) (email string, q quotaInfo, matched bool) {
+	if !strings.Contains(plain, "Models & Quota") {
+		return "", quotaInfo{}, false
+	}
+	norm := strings.ReplaceAll(strings.ReplaceAll(plain, "\r\n", "\n"), "\r", "\n")
+	rawLines := strings.Split(norm, "\n")
+
+	startIdx := -1
+	for i, ln := range rawLines {
+		clean := stripAgyScreenBoxLine(ln)
+		if strings.Contains(clean, "Models & Quota") {
+			startIdx = i + 1
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return "", quotaInfo{}, false
+	}
+
+	var groups []*quotaGroup
+	groupByName := map[string]*quotaGroup{}
+	var curGroup *quotaGroup
+	curBucket := "" // "weekly" | "5h"
+	var lastWin *quotaWindow
+
+	for i := startIdx; i < len(rawLines); i++ {
+		clean := stripAgyScreenBoxLine(rawLines[i])
+		if clean == "" {
+			continue
+		}
+		if m := agyScreenAccountRE.FindStringSubmatch(clean); len(m) >= 2 {
+			if e := cleanAgyEmail(m[1]); e != "" {
+				email = e
+			}
+			continue
+		}
+		if agyScreenGroupHeaderRE.MatchString(clean) {
+			name := formatAgyScreenGroupName(clean)
+			if existing, ok := groupByName[strings.ToLower(name)]; ok {
+				curGroup = existing
+			} else {
+				g := &quotaGroup{Name: name}
+				groups = append(groups, g)
+				groupByName[strings.ToLower(name)] = g
+				curGroup = g
+			}
+			curBucket = ""
+			lastWin = nil
+			continue
+		}
+		if curGroup == nil {
+			continue
+		}
+		low := strings.ToLower(clean)
+		if strings.Contains(low, "weekly limit remaining") {
+			curBucket = "weekly"
+			lastWin = nil
+			continue
+		}
+		if strings.Contains(low, "five hour limit remaining") || strings.Contains(low, "5 hour limit remaining") {
+			curBucket = "5h"
+			lastWin = nil
+			continue
+		}
+		if strings.Contains(low, "disabled") && curBucket != "" {
+			curBucket = ""
+			lastWin = nil
+			continue
+		}
+		if curBucket != "" {
+			if m := agyScreenPctRE.FindStringSubmatch(clean); len(m) >= 2 {
+				if rem, err := strconv.ParseFloat(m[1], 64); err == nil && !math.IsNaN(rem) && !math.IsInf(rem, 0) {
+					if rem < 0 {
+						rem = 0
+					} else if rem > 100 {
+						rem = 100
+					}
+					used := math.Round((100-rem)*10) / 10
+					if used < 0 {
+						used = 0
+					} else if used > 100 {
+						used = 100
+					}
+					w := &quotaWindow{Used: used}
+					switch curBucket {
+					case "weekly":
+						curGroup.Weekly = w
+					case "5h":
+						curGroup.FiveHour = w
+					}
+					lastWin = w
+					curBucket = ""
+				}
+				continue
+			}
+		}
+		if lastWin != nil && strings.Contains(low, "refreshes in") {
+			parts := agyScreenRefreshPartRE.FindAllStringSubmatch(low, -1)
+			var deltaSec int64
+			for _, p := range parts {
+				if len(p) < 3 {
+					continue
+				}
+				v, err := strconv.ParseInt(p[1], 10, 64)
+				if err != nil || v < 0 {
+					continue
+				}
+				switch p[2] {
+				case "d":
+					deltaSec += v * 86400
+				case "h":
+					deltaSec += v * 3600
+				case "m":
+					deltaSec += v * 60
+				case "s":
+					deltaSec += v
+				}
+			}
+			if deltaSec > 0 {
+				lastWin.ResetsAt = ((now.Unix() + deltaSec) / 60) * 60
+			}
+			lastWin = nil
+		}
+	}
+
+	for _, g := range groups {
+		if g.FiveHour != nil || g.Weekly != nil {
+			q.Groups = append(q.Groups, *g)
+		}
+	}
+	if len(q.Groups) > 0 {
+		q.Known = true
+		q.UpdatedAt = now.Unix()
+	}
+	if email != "" {
+		q.Account = email
+	}
+	return email, q, true
+}
+
+func mergeAgyScreenQuota(existing, parsed quotaInfo, email string, now time.Time) quotaInfo {
+	merged := existing
+	merged.Groups = append([]quotaGroup(nil), existing.Groups...)
+	for i := range merged.Groups {
+		if merged.Groups[i].FiveHour != nil {
+			cp := *merged.Groups[i].FiveHour
+			merged.Groups[i].FiveHour = &cp
+		}
+		if merged.Groups[i].Weekly != nil {
+			cp := *merged.Groups[i].Weekly
+			merged.Groups[i].Weekly = &cp
+		}
+	}
+	for _, pg := range parsed.Groups {
+		foundIdx := -1
+		for i := range merged.Groups {
+			if strings.EqualFold(merged.Groups[i].Name, pg.Name) {
+				foundIdx = i
+				break
+			}
+		}
+		if foundIdx < 0 {
+			merged.Groups = append(merged.Groups, pg)
+			continue
+		}
+		eg := &merged.Groups[foundIdx]
+		if pg.FiveHour != nil {
+			w := *pg.FiveHour
+			if w.ResetsAt == 0 && eg.FiveHour != nil && eg.FiveHour.ResetsAt > now.Unix() {
+				w.ResetsAt = eg.FiveHour.ResetsAt
+			}
+			eg.FiveHour = &w
+		}
+		if pg.Weekly != nil {
+			w := *pg.Weekly
+			if w.ResetsAt == 0 && eg.Weekly != nil && eg.Weekly.ResetsAt > now.Unix() {
+				w.ResetsAt = eg.Weekly.ResetsAt
+			}
+			eg.Weekly = &w
+		}
+	}
+	merged.Known = len(merged.Groups) > 0 || existing.Known
+	merged.Account = email
+	merged.UpdatedAt = now.Unix()
+	return merged
+}
+
+// observeAgyModelsQuotaScreen passively extracts account identity and quota
+// from Antigravity CLI's open `/usage` ("Models & Quota") TUI overlay,
+// authoritatively binding the session (`source = "screen"`) and merging any
+// visible quota groups into the account's snapshot without clobbering scrolled
+// lines or existing plan/credits metadata.
+func (s *Server) observeAgyModelsQuotaScreen(
+	ctx context.Context,
+	sess *term.Session,
+	sid, pane string,
+	authPID, startTicks int64,
+	plain string,
+) (boundEmail string, mergedQuota *quotaInfo, ok bool) {
+	if s == nil || sess == nil || sess.OwnerID <= 0 || sess.HostID <= 0 || !convoUUID.MatchString(sid) {
+		return "", nil, false
+	}
+	now := s.agyQuota.now()
+	parsedEmail, parsedQ, matched := parseAgyModelsQuotaScreen(plain, now)
+	if !matched {
+		return "", nil, false
+	}
+
+	email := cleanAgyEmail(parsedEmail)
+	var existingRec *store.AgySessionAccount
+	if s.store != nil {
+		if rec, err := s.store.GetAgySessionAccount(ctx, sess.OwnerID, sess.HostID, sid); err == nil && rec != nil {
+			existingRec = rec
+		}
+	}
+	if email == "" && existingRec != nil && existingRec.State == "confirmed" {
+		email = cleanAgyEmail(existingRec.AccountEmail)
+	}
+	if email == "" {
+		return "", nil, false
+	}
+
+	sharedServer := false
+	if existingRec != nil {
+		sharedServer = existingRec.SharedServer
+		if authPID == 0 && existingRec.AuthPID > 0 {
+			authPID = existingRec.AuthPID
+			startTicks = existingRec.StartTicks
+		}
+	}
+	if s.store != nil {
+		_ = s.store.UpsertAgySessionAccount(ctx, store.AgySessionAccount{
+			OwnerID:      sess.OwnerID,
+			HostID:       sess.HostID,
+			SID:          sid,
+			AuthPID:      authPID,
+			StartTicks:   startTicks,
+			AccountEmail: email,
+			State:        "confirmed",
+			SharedServer: sharedServer,
+			Source:       "screen",
+			UpdatedAt:    now.Unix(),
+		})
+	}
+
+	if len(parsedQ.Groups) > 0 {
+		acctKey := agyAccountKey(email)
+		existingQ := s.cachedAgyQuotaForAccount(ctx, sess.OwnerID, sess.HostID, acctKey)
+		merged := mergeAgyScreenQuota(existingQ, parsedQ, email, now)
+		_ = s.recordSubscriptionSnapshot(sess.OwnerID, "agy", acctKey, email, sess.HostID, sess.HostName, merged)
+		s.agyQuota.recordResult(agyQuotaCacheKey(sess.OwnerID, sess.HostID, acctKey), merged, now)
+		mergedQuota = &merged
+	}
+	return email, mergedQuota, true
+}
+
+func (s *Server) readAgyPlainScreenForQuota(ctx context.Context, sess *term.Session, pane string) string {
+	if s == nil || sess == nil || pane == "" || sess.CurrentPersistence() == persistACP || sess.Client() == nil {
+		return ""
+	}
+	pctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	if sess.CurrentPersistence() == store.PersistHerdr {
+		socket := s.herdrSocks.get(sess.ID)
+		if socket == "" {
+			return ""
+		}
+		if c, err := herdr.DialWait(pctx, sess.Client(), socket, 1500*time.Millisecond); err == nil {
+			scr, rerr := c.ReadPaneSource(pctx, pane, "recent", 90)
+			_ = c.Close()
+			if rerr == nil && scr != "" {
+				return scr
+			}
+			if c2, derr := herdr.DialWait(pctx, sess.Client(), socket, 1500*time.Millisecond); derr == nil {
+				scr2, rerr2 := c2.ReadPane(pctx, pane, 0)
+				_ = c2.Close()
+				if rerr2 == nil && scr2 != "" {
+					return scr2
+				}
+			}
+		}
+		if raw, err := s.execAgyPlainScreen(pctx, sess, pane, socket); err == nil && len(raw) > 0 {
+			return string(raw)
+		}
+		return ""
+	}
+	if sess.CurrentPersistence() == store.PersistTmux {
+		if raw, err := s.execAgyPlainScreen(pctx, sess, pane, ""); err == nil && len(raw) > 0 {
+			return string(raw)
+		}
+	}
+	return ""
+}
+
 func (s *Server) apiConversationQuotaAgy(w http.ResponseWriter, r *http.Request, sess *term.Session, sid string) {
 	pane := strings.TrimSpace(r.URL.Query().Get("pane"))
 	if r.URL.Query().Get("cached") == "1" {
@@ -1222,7 +1605,15 @@ func (s *Server) apiConversationQuotaAgy(w http.ResponseWriter, r *http.Request,
 				hostAuth = st
 			}
 		}
-		state, boundEmail, sharedServer := s.resolveAgySessionAccount(ctx, sess, sid, pane, nil, hostAuth)
+		var cachedProbe *agyHostProbeResult
+		now := s.agyQuota.now()
+		hostKey := fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID)
+		if cp, ok := s.agyAuthProbe.getCachedProbe(hostKey+"\x00"+strings.ToLower(sid), now); ok {
+			cachedProbe = &cp
+		} else if cp, ok := s.agyAuthProbe.getCachedProbe(hostKey, now); ok {
+			cachedProbe = &cp
+		}
+		state, boundEmail, sharedServer, preLogin := s.resolveAgySessionAccount(ctx, sess, sid, pane, cachedProbe, hostAuth)
 		var hostEmail string
 		var hostSignedOut bool
 		if hostAuth != nil {
@@ -1244,6 +1635,7 @@ func (s *Server) apiConversationQuotaAgy(w http.ResponseWriter, r *http.Request,
 		q.HostAccount = hostEmail
 		q.HostSignedOut = hostSignedOut
 		q.SharedServer = sharedServer
+		q.PreLogin = preLogin
 		q.AccountMismatch = computeAgyAccountMismatch(&q)
 		s.populateAgyOtherAccounts(ctx, sess.OwnerID, &q)
 		writeJSON(w, http.StatusOK, q)
@@ -1253,15 +1645,35 @@ func (s *Server) apiConversationQuotaAgy(w http.ResponseWriter, r *http.Request,
 	ctx, cancel := context.WithTimeout(r.Context(), s.agyQuota.limit()+5*time.Second)
 	defer cancel()
 
-	hintPID, _, _, resolvedPane := s.resolveAgySessionPIDHint(sess, sid, pane)
+	hintPID, hintTicks, _, resolvedPane := s.resolveAgySessionPIDHint(sess, sid, pane)
 	probe, hostAuth := s.probeAgyHostAuth(ctx, sess, sid, hintPID, false)
-	state, boundEmail, sharedServer := s.resolveAgySessionAccount(ctx, sess, sid, resolvedPane, probe, hostAuth)
+	state, boundEmail, sharedServer, preLogin := s.resolveAgySessionAccount(ctx, sess, sid, resolvedPane, probe, hostAuth)
 
 	var hostEmail string
 	var hostSignedOut bool
 	if hostAuth != nil {
 		hostEmail = cleanAgyEmail(hostAuth.ActiveEmail)
 		hostSignedOut = hostAuth.SignedOut
+	}
+
+	// Passively inspect the live pane screen if `/usage` ("Models & Quota") is
+	// currently open, so pre-login / unknown / mismatched sessions bind immediately.
+	var screenQuota *quotaInfo
+	if sess.CurrentPersistence() != persistACP && resolvedPane != "" &&
+		(state == "unknown" || preLogin || (hostEmail != "" && !strings.EqualFold(boundEmail, hostEmail))) {
+		if scr := s.readAgyPlainScreenForQuota(ctx, sess, resolvedPane); scr != "" && strings.Contains(scr, "Models & Quota") {
+			authPID, startTicks := hintPID, hintTicks
+			if probe != nil && probe.AuthPID > 0 {
+				authPID = probe.AuthPID
+				startTicks = probe.StartTicks
+			}
+			if obsEmail, obsQ, obsOK := s.observeAgyModelsQuotaScreen(ctx, sess, sid, resolvedPane, authPID, startTicks, scr); obsOK && obsEmail != "" {
+				state = "confirmed"
+				boundEmail = obsEmail
+				preLogin = false
+				screenQuota = obsQ
+			}
+		}
 	}
 
 	// Legacy mode (no email parsed from login --status and not signed out, e.g.
@@ -1315,6 +1727,8 @@ func (s *Server) apiConversationQuotaAgy(w http.ResponseWriter, r *http.Request,
 				} else if fetchedQ.Known {
 					q = fetchedQ
 					q.ReadFailed = true
+				} else if screenQuota != nil && screenQuota.Known {
+					q = *screenQuota
 				} else {
 					writeError(w, http.StatusBadGateway, "no_quota", "Antigravity's quota could not be read")
 					return
@@ -1324,8 +1738,12 @@ func (s *Server) apiConversationQuotaAgy(w http.ResponseWriter, r *http.Request,
 			}
 		} else {
 			// Bound account differs from host's current account (or host is signed out):
-			// serve ONLY boundEmail's own stored snapshot as the primary quota.
-			q = s.cachedAgyQuotaForAccount(ctx, sess.OwnerID, sess.HostID, boundKey)
+			// serve ONLY boundEmail's own stored snapshot (or freshly observed screen quota).
+			if screenQuota != nil && screenQuota.Known {
+				q = *screenQuota
+			} else {
+				q = s.cachedAgyQuotaForAccount(ctx, sess.OwnerID, sess.HostID, boundKey)
+			}
 			if !hostSignedOut && hostEmail != "" {
 				s.startAgyQuotaAsyncForAccount(ctx, sess, agyAccountKey(hostEmail))
 			}
@@ -1335,13 +1753,14 @@ func (s *Server) apiConversationQuotaAgy(w http.ResponseWriter, r *http.Request,
 		q.HostAccount = hostEmail
 		q.HostSignedOut = hostSignedOut
 		q.SharedServer = sharedServer
+		q.PreLogin = preLogin
 		q.AccountMismatch = computeAgyAccountMismatch(&q)
 		s.populateAgyOtherAccounts(ctx, sess.OwnerID, &q)
 		writeJSON(w, http.StatusOK, q)
 		return
 	}
 
-	// Unknown session account in multi-account environment: never guess or alarm.
+	// Unknown session account (pre-login or multi-account cold start): never guess or alarm.
 	if !hostSignedOut && hostEmail != "" {
 		s.startAgyQuotaAsyncForAccount(ctx, sess, agyAccountKey(hostEmail))
 	}
@@ -1351,6 +1770,7 @@ func (s *Server) apiConversationQuotaAgy(w http.ResponseWriter, r *http.Request,
 		HostAccount:     hostEmail,
 		HostSignedOut:   hostSignedOut,
 		AccountMismatch: false,
+		PreLogin:        preLogin,
 		SharedServer:    sharedServer,
 	}
 	s.populateAgyOtherAccounts(ctx, sess.OwnerID, &q)

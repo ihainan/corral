@@ -127,6 +127,7 @@ export interface QuotaSyncStateLike {
   read_failed?: boolean
   account?: string
   account_state?: 'confirmed' | 'unknown'
+  pre_login?: boolean
   host_account?: string
   host_signed_out?: boolean
   account_mismatch?: boolean
@@ -200,6 +201,7 @@ export function mergeQuotaSeen<Q extends QuotaSyncStateLike>(
     !!inObj &&
     (normAcct(wasEffective?.account) !== normAcct(inObj.account) ||
       (wasEffective?.account_state ?? '') !== (inObj.account_state ?? '') ||
+      Boolean(wasEffective?.pre_login) !== Boolean(inObj.pre_login) ||
       inObj.account_state === 'unknown' ||
       Boolean(wasEffective?.account_mismatch) !== Boolean(inObj.account_mismatch) ||
       normAcct(wasEffective?.host_account) !== normAcct(inObj.host_account) ||
@@ -423,13 +425,16 @@ export function shouldShowAgyChipAccountPrefix(
 }
 
 // Render the Antigravity QuotaChip even when no quota windows exist if there is
-// an account mismatch or an unbound pre-tracking session with host account info.
+// an account mismatch or an unbound pre-tracking / pre-login session.
 export function shouldRenderAgyChipWithoutWindows(
-  q?: Pick<QuotaSyncStateLike, 'account_mismatch' | 'account_state' | 'host_account' | 'host_signed_out'>,
+  q?: Pick<QuotaSyncStateLike, 'account_mismatch' | 'account_state' | 'pre_login' | 'host_account' | 'host_signed_out'>,
 ): boolean {
   if (!q) return false
   if (q.account_mismatch === true) return true
-  if (q.account_state === 'unknown' && (Boolean(q.host_account?.trim()) || Boolean(q.host_signed_out))) {
+  if (
+    q.account_state === 'unknown' &&
+    (Boolean(q.pre_login) || Boolean(q.host_account?.trim()) || Boolean(q.host_signed_out))
+  ) {
     return true
   }
   return false
@@ -440,9 +445,10 @@ export function agyMismatchDismissKey(
   account?: string | null,
   hostAccount?: string | null,
   hostSignedOut?: boolean,
+  preLogin?: boolean,
 ): string {
   const s = (session ?? '').trim()
-  const a = (account ?? '').trim().toLowerCase()
+  const a = (account ?? '').trim().toLowerCase() || (preLogin ? 'pre_login' : '')
   const h = hostSignedOut ? 'signed_out' : (hostAccount ?? '').trim().toLowerCase()
   return `${s}\0${a}\0${h}`
 }
@@ -456,18 +462,21 @@ export interface RestartBusyConfirmExtra {
 }
 
 export const AGY_UNKNOWN_PROBE_COOLDOWN_MS = 60_000
+export const AGY_PRELOGIN_PROBE_COOLDOWN_MS = 15_000
 
-// Allows one non-cached /proc binding probe per session tab (with 60s cooldown)
-// when `?cached=1` returns `account_state === 'unknown'`, independent of the
-// host-wide 15-minute quota live-refresh throttle.
+// Allows one non-cached /proc binding probe per session tab (with 60s cooldown,
+// or 15s for pre_login sessions waiting for passive `/usage` detection),
+// independent of the host-wide 15-minute quota live-refresh throttle.
 export function shouldProbeUnknownAgyBinding(
-  q: Pick<QuotaSyncStateLike, 'account_state'> | 'failed' | undefined,
+  q: Pick<QuotaSyncStateLike, 'account_state' | 'pre_login'> | 'failed' | undefined,
   lastProbedAtMs: number | undefined,
   nowMs: number,
-  cooldownMs = AGY_UNKNOWN_PROBE_COOLDOWN_MS,
+  cooldownMs?: number,
 ): boolean {
   if (!q || q === 'failed' || q.account_state !== 'unknown') return false
-  if (lastProbedAtMs && nowMs - lastProbedAtMs < cooldownMs) return false
+  const effectiveCooldown =
+    cooldownMs ?? (q.pre_login ? AGY_PRELOGIN_PROBE_COOLDOWN_MS : AGY_UNKNOWN_PROBE_COOLDOWN_MS)
+  if (lastProbedAtMs && nowMs - lastProbedAtMs < effectiveCooldown) return false
   return true
 }
 

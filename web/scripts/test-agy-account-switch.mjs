@@ -376,7 +376,7 @@ const logic = await import(logicUrl)
   // Stage 1 — Preview
   const htmlStage1 = renderToStaticMarkup(React.createElement(AgyAccountSwitchBody, baseProps))
   assert.match(htmlStage1, /old@example\.com/)
-  assert.match(htmlStage1, /其他已记录账号额度参考/)
+  assert.match(htmlStage1, /其他已记录账户额度参考/)
   assert.match(htmlStage1, /backup@example\.com/)
   assert.match(htmlStage1, /Google AI Ultra/)
   assert.match(htmlStage1, /已到重置时间/)
@@ -462,7 +462,7 @@ const logic = await import(logicUrl)
   assert.match(htmlStage3, /2 个子智能体运行中/)
   assert.match(htmlStage3, /1 个后台命令/)
   assert.match(htmlStage3, /为防止中断任务已自动跳过/)
-  assert.match(htmlStage3, /另有 1 个会话启动早于账号记录/)
+  assert.match(htmlStage3, /另有 1 个会话启动早于账户记录/)
 
   // Stage 3 — after batch-restart results
   const batchMap = new Map([
@@ -533,7 +533,7 @@ const logic = await import(logicUrl)
       },
     }),
   )
-  assert.match(htmlStage3HostChangedErr, /主机账号已变化，已中止重启/)
+  assert.match(htmlStage3HostChangedErr, /主机账户已变化，已中止重启/)
 
   const htmlStage3TimeoutErr = renderToStaticMarkup(
     React.createElement(AgyAccountSwitchBody, {
@@ -563,7 +563,7 @@ const logic = await import(logicUrl)
       },
     }),
   )
-  assert.match(htmlStage3EmptyList, /当前没有需要重启的旧账号会话/)
+  assert.match(htmlStage3EmptyList, /当前没有需要重启的旧账户会话/)
   assert.doesNotMatch(htmlStage3EmptyList, /Work A|Work B|一键重启所选会话/, 'completed phase with sessions: [] must not fall back to preview.sessions')
 
   const htmlStage3UndefList = renderToStaticMarkup(
@@ -576,7 +576,7 @@ const logic = await import(logicUrl)
       },
     }),
   )
-  assert.match(htmlStage3UndefList, /当前没有需要重启的旧账号会话/)
+  assert.match(htmlStage3UndefList, /当前没有需要重启的旧账户会话/)
   assert.doesNotMatch(htmlStage3UndefList, /Work A|Work B|一键重启所选会话/, 'completed phase with sessions: undefined must not fall back to preview.sessions')
 }
 
@@ -639,7 +639,7 @@ const logic = await import(logicUrl)
     }),
   )
   assert.match(htmlAgyPop, /wb-quota-pop-switch/, 'AGY QuotaChipPopover must render Switch account button in footer')
-  assert.match(htmlAgyPop, /切换账号/)
+  assert.match(htmlAgyPop, /切换账户/)
 
   const htmlClaudePop = renderToStaticMarkup(
     React.createElement(QuotaChipPopover, {

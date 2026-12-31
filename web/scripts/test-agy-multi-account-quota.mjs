@@ -163,11 +163,20 @@ const subsMod = await import(subsUrl)
   assert.equal(mergedUnfetchedC.entry.q.account, 'c@example.com')
   assert.equal(mergedUnfetchedC.entry.last, undefined)
 
-  // Unknown-account auto-probe helper (60s per-session cooldown, independent of host-wide 15m throttle)
+  // Unknown-account auto-probe helper (60s per-session cooldown, or 15s for pre_login sessions)
   assert.equal(qp.shouldProbeUnknownAgyBinding({ account_state: 'unknown' }, undefined, 100_000), true)
   assert.equal(qp.shouldProbeUnknownAgyBinding({ account_state: 'unknown' }, 70_000, 100_000), false)
   assert.equal(qp.shouldProbeUnknownAgyBinding({ account_state: 'unknown' }, 30_000, 100_000), true)
+  assert.equal(qp.shouldProbeUnknownAgyBinding({ account_state: 'unknown', pre_login: true }, 90_000, 100_000), false)
+  assert.equal(qp.shouldProbeUnknownAgyBinding({ account_state: 'unknown', pre_login: true }, 80_000, 100_000), true)
   assert.equal(qp.shouldProbeUnknownAgyBinding({ account_state: 'confirmed' }, undefined, 100_000), false)
+
+  // Pre-login chip visibility & dismiss key
+  assert.equal(qp.shouldRenderAgyChipWithoutWindows({ account_state: 'unknown', pre_login: true }), true)
+  assert.equal(
+    qp.agyMismatchDismissKey('sess-1', '', 'New@Example.com', false, true),
+    'sess-1\0pre_login\0new@example.com',
+  )
 
   // pendingAutoRestart expectedHostAccount guard
   assert.equal(
@@ -349,7 +358,7 @@ const subsMod = await import(subsUrl)
   )
 
   const now = 1_700_200_000
-  // 3a. Unknown pre-tracking session with host_account shows note, Bind-to-host + Restart CTAs, "主机已记录账号" header, and no leaked globalSubs label.
+  // 3a. Unknown pre-tracking session with host_account shows note, Bind-to-host + Restart CTAs, "主机已记录账户" header, and no leaked globalSubs label.
   const htmlUnknown = renderToStaticMarkup(
     React.createElement(popMod.QuotaChipPopover, {
       popRef: { current: null },
@@ -389,13 +398,50 @@ const subsMod = await import(subsUrl)
     }),
   )
   assert.doesNotMatch(htmlUnknown, /other@example\.com/, 'must not leak unrelated globalSubs account')
-  assert.match(htmlUnknown, /当前会话启动早于账号记录（主机当前登录：active@example\.com），可绑定为当前账号或重启会话/)
+  assert.match(htmlUnknown, /当前会话启动早于账户记录（主机当前登录：active@example\.com），可绑定为当前账户或重启会话/)
   assert.match(htmlUnknown, /绑定为 active@example\.com/)
   assert.match(htmlUnknown, /重启会话/)
-  assert.match(htmlUnknown, /主机已记录账号/)
-  assert.doesNotMatch(htmlUnknown, /其他已记录账号/, 'unknown session popover must say 主机已记录账号, not 其他已记录账号')
-  assert.equal(zh.get('quota.agyUnknownChip'), '账号待确认')
+  assert.match(htmlUnknown, /主机已记录账户/)
+  assert.doesNotMatch(htmlUnknown, /其他已记录账户/, 'unknown session popover must say 主机已记录账户, not 其他已记录账户')
+  assert.equal(zh.get('quota.agyUnknownChip'), '账户待确认')
   assert.equal(en.get('quota.agyUnknownChip'), 'Verify account')
+  assert.equal(zh.get('quota.agyPreLoginChip'), '登录前旧会话')
+  assert.equal(en.get('quota.agyPreLoginChip'), 'Pre-login session')
+
+  // 3a-prelogin. Pre-login session (account_state='unknown' && pre_login=true) shows /usage guidance with Bind + Restart CTAs.
+  const htmlPreLogin = renderToStaticMarkup(
+    React.createElement(popMod.QuotaChipPopover, {
+      popRef: { current: null },
+      popPos: { left: 12, bottom: 40 },
+      agentProgram: 'antigravity',
+      agentName: 'Antigravity',
+      activeProvider: 'agy',
+      hostId: 7,
+      codex: false,
+      shown: undefined,
+      rawQuota: {
+        known: false,
+        account_state: 'unknown',
+        pre_login: true,
+        host_account: 'active@example.com',
+      },
+      globalSubs,
+      failed: false,
+      at: undefined,
+      now,
+      lang: 'zh-CN',
+      quotaMode: 'remaining',
+      setQuotaMode: () => {},
+      refreshing: false,
+      refreshNow: () => {},
+      onRestartSession: () => {},
+      onBindToHost: () => {},
+      onClose: () => {},
+    }),
+  )
+  assert.match(htmlPreLogin, /此会话启动于主机登录 active@example\.com 之前，终端内执行 \/usage 可自动识别其旧账户与剩余额度。/)
+  assert.match(htmlPreLogin, /绑定为 active@example\.com/)
+  assert.match(htmlPreLogin, /重启会话/)
 
   // 3b. Account mismatch with other_accounts renders mismatch callout, restart CTA, active badge, and honest past-reset copy.
   const htmlMismatch = renderToStaticMarkup(
@@ -455,8 +501,8 @@ const subsMod = await import(subsUrl)
     }),
   )
   assert.match(htmlMismatch, /此会话仍绑定 old@example\.com · 主机已切换至 new@example\.com/)
-  assert.match(htmlMismatch, /重启以切换账号/)
-  assert.match(htmlMismatch, /其他已记录账号/)
+  assert.match(htmlMismatch, /重启以切换账户/)
+  assert.match(htmlMismatch, /其他已记录账户/)
   assert.match(htmlMismatch, /new@example\.com/)
   assert.match(htmlMismatch, /主机当前登录/)
   assert.match(htmlMismatch, /stale@example\.com/)
@@ -499,7 +545,7 @@ const subsMod = await import(subsUrl)
     }),
   )
   assert.match(htmlSignedOut, /主机已退出登录/)
-  assert.doesNotMatch(htmlSignedOut, /重启以切换账号/, 'must not encourage restart while host is signed out')
+  assert.doesNotMatch(htmlSignedOut, /重启以切换账户/, 'must not encourage restart while host is signed out')
 }
 
 // ============================================================================
@@ -566,7 +612,10 @@ const subsMod = await import(subsUrl)
   assert.match(convoSrc, /err\.code === 'agent_busy_confirm'/, 'Conversation.tsx must open busy-guard modal on 409 agent_busy_confirm')
   assert.match(convoSrc, /restart_shared_server/, 'Conversation.tsx must support restart_shared_server option')
   assert.match(convoSrc, /pendingAutoRestart/, 'Conversation.tsx must support queued auto-restart when idle')
-  assert.match(convoSrc, /wb-quota\.is-mismatch|isAgyMismatch \? ' is-mismatch'/, 'QuotaChip must apply .is-mismatch warning class')
+  assert.match(convoSrc, /wb-quota\.is-mismatch|(?:isAgyMismatch|isAgyWarnChip) \? ' is-mismatch'/, 'QuotaChip must apply .is-mismatch warning class')
+  assert.match(convoSrc, /quota\.agyPreLoginChip/, 'QuotaChip must render pre-login chip label when account_state=unknown and pre_login=true')
+  assert.match(convoSrc, /convo\.agyAcct\.preLogin/, 'Conversation.tsx must render pre-login warning banner')
+  assert.match(convoSrc, /AGY_PRELOGIN_PROBE_COOLDOWN_MS/, 'Conversation.tsx must run 15s passive /usage re-probe for pre-login sessions')
   assert.match(termCss, /html\.kb-open \.agents-chat :is\([^)]*\.convo-agy-acct-banner\)/, 'terminal.css must hide mismatch banner when phone keyboard is open')
   assert.match(appCss, /\.wb-quota\.is-mismatch\s*\{/, 'app.css must style .wb-quota.is-mismatch')
   assert.match(appCss, /\.subs-badge\.is-inactive\s*\{/, 'app.css must style .subs-badge.is-inactive')

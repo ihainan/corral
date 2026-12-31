@@ -410,6 +410,7 @@ export interface ConvoQuota {
   five_hour?: ConvoQuotaWindow
   weekly?: ConvoQuotaWindow
   account_state?: 'confirmed' | 'unknown'
+  pre_login?: boolean
   host_account?: string
   host_signed_out?: boolean
   account_mismatch?: boolean

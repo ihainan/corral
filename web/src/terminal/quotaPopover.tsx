@@ -58,6 +58,7 @@ export interface QuotaPopoverData {
   credits?: SubQuotaCredits
   read_failed?: boolean
   account_state?: 'confirmed' | 'unknown'
+  pre_login?: boolean
   host_account?: string
   host_signed_out?: boolean
   account_mismatch?: boolean
@@ -375,6 +376,7 @@ export function QuotaChipPopover({
     rawQuota?.account_state,
   )
   const isAgyUnknown = activeProvider === 'agy' && rawQuota?.account_state === 'unknown'
+  const isAgyPreLogin = isAgyUnknown && rawQuota?.pre_login === true
   const isAgyMismatch = activeProvider === 'agy' && rawQuota?.account_mismatch === true
   const otherAccounts = activeProvider === 'agy' ? rawQuota?.other_accounts ?? [] : []
   const groups = rawQuota?.groups
@@ -447,7 +449,9 @@ export function QuotaChipPopover({
           <div className="wb-quota-pop-note">
             <span>
               {rawQuota.host_account
-                ? t('quota.agyUnknownHostNote', { host: rawQuota.host_account })
+                ? t(isAgyPreLogin ? 'quota.agyPreLoginHostNote' : 'quota.agyUnknownHostNote', {
+                    host: rawQuota.host_account,
+                  })
                 : t('quota.agyUnknownSignedOutNote')}
             </span>
             {rawQuota.host_account && !rawQuota.host_signed_out && (onBindToHost || onRestartSession) && (

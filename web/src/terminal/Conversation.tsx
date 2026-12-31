@@ -99,6 +99,7 @@ import {
   type QuotaDisplayMode,
 } from './quotaDisplay'
 import {
+  AGY_PRELOGIN_PROBE_COOLDOWN_MS,
   agyMismatchDismissKey,
   buildSyncedQuotaEntry,
   clearLatestSyncedQuota,
@@ -4314,12 +4315,20 @@ export function ConversationView({
       ? agyQuotaSeen.q
       : agyQuotaSeen?.last
   const agyMismatch = Boolean(agyQuotaOf && agyRawQuota?.account_mismatch)
+  const agyPreLogin = Boolean(agyQuotaOf && agyRawQuota?.account_state === 'unknown' && agyRawQuota?.pre_login === true)
+  const agyShowBanner = agyMismatch || agyPreLogin
   const agyHostSignedOut = Boolean(agyRawQuota?.host_signed_out)
   const agyHostAccount = (agyRawQuota?.host_account ?? '').trim()
   const agySessionAccount = (agyRawQuota?.account ?? '').trim()
   const agyDismissKey =
-    agyMismatch && agyQuotaOf
-      ? agyMismatchDismissKey(agyQuotaOf.session, agySessionAccount, agyHostAccount, agyHostSignedOut)
+    agyShowBanner && agyQuotaOf
+      ? agyMismatchDismissKey(
+          agyQuotaOf.session,
+          agySessionAccount,
+          agyHostAccount,
+          agyHostSignedOut,
+          agyPreLogin && !agyMismatch,
+        )
       : ''
   const [dismissedAgyMismatches, setDismissedAgyMismatches] = useState<ReadonlySet<string>>(() => new Set())
   const [agyRestarting, setAgyRestarting] = useState(false)
@@ -4339,18 +4348,59 @@ export function ConversationView({
   const agyHostStateRef = useRef({
     hostAccount: agyHostAccount,
     signedOut: agyHostSignedOut,
-    mismatch: agyMismatch,
+    mismatch: agyShowBanner,
   })
   agyHostStateRef.current = {
     hostAccount: agyHostAccount,
     signedOut: agyHostSignedOut,
-    mismatch: agyMismatch,
+    mismatch: agyShowBanner,
   }
 
   useEffect(() => {
     setAgyBusyModal(null)
     setPendingAutoRestart((cur) => (cur && cur.key === agyQuotaKey ? cur : null))
   }, [agyQuotaKey])
+
+  // Fast passive `/usage` detection re-probe while a pre-login session has unknown binding:
+  // re-probes every 15s while visible (backend reads the local PTY screen buffer without hitting
+  // Google's 15m CLI quota cooldown), and immediately on returning from Terminal -> Conversation.
+  useEffect(() => {
+    if (!agyPreLogin || !active || !agyQuotaOf || !agyQuotaKey) return
+    let alive = true
+    const probe = () => {
+      if (!alive || document.hidden) return
+      const nowMs = Date.now()
+      const latestQ = quotaSeen.get(agyQuotaKey)?.q ?? agyRawQuota
+      if (!shouldProbeUnknownAgyBinding(latestQ, agyUnknownLiveProbedAt.get(agyQuotaKey), nowMs)) return
+      noteAgyUnknownLiveProbedAt(agyQuotaKey, nowMs)
+      void askQuota(agyQuotaOf.sid, agyQuotaOf.session, agyQuotaKey, 'agy', false, true).then((v) => {
+        noteAgyChipCacheCheckedAt(agyQuotaKey, Date.now())
+        if (alive) setAgyQuotaSeen(v)
+      })
+    }
+    const timer = window.setInterval(probe, AGY_PRELOGIN_PROBE_COOLDOWN_MS)
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+    }
+  }, [agyPreLogin, active, agyQuotaOf?.sid, agyQuotaOf?.session, agyQuotaKey, agyRawQuota])
+
+  const prevTermForAgyPreLoginRef = useRef(termShown)
+  useEffect(() => {
+    const wasInTerm = prevTermForAgyPreLoginRef.current
+    prevTermForAgyPreLoginRef.current = termShown
+    if (!wasInTerm || termShown || !agyPreLogin || !agyQuotaOf || !agyQuotaKey || document.hidden) return
+    let alive = true
+    agyUnknownLiveProbedAt.delete(agyQuotaKey)
+    noteAgyUnknownLiveProbedAt(agyQuotaKey, Date.now())
+    void askQuota(agyQuotaOf.sid, agyQuotaOf.session, agyQuotaKey, 'agy', false, true).then((v) => {
+      noteAgyChipCacheCheckedAt(agyQuotaKey, Date.now())
+      if (alive) setAgyQuotaSeen(v)
+    })
+    return () => {
+      alive = false
+    }
+  }, [termShown, agyPreLogin, agyQuotaOf?.sid, agyQuotaOf?.session, agyQuotaKey])
 
   const refreshAgyQuotaAfterAction = useCallback(
     (sid: string, session: string, key: string, hostId?: number) => {
@@ -4519,7 +4569,7 @@ export function ConversationView({
         expectedHostAccount: pendingAutoRestart.expectedHostAccount,
         currentHostAccount: agyHostAccount,
         hostSignedOut: agyHostSignedOut,
-        mismatch: agyMismatch,
+        mismatch: agyShowBanner,
       })
     ) {
       setPendingAutoRestart(null)
@@ -4563,7 +4613,7 @@ export function ConversationView({
       cancelled = true
       if (timerId) window.clearTimeout(timerId)
     }
-  }, [pendingAutoRestart, agyQuotaKey, agyHostAccount, agyMismatch, agyHostSignedOut, agyLocallyIdle, agyRestarting])
+  }, [pendingAutoRestart, agyQuotaKey, agyHostAccount, agyShowBanner, agyHostSignedOut, agyLocallyIdle, agyRestarting])
 
   const onRestartAgySession = useMemo(() => {
     if (!agyQuotaOf || agyHostSignedOut) return undefined
@@ -5338,7 +5388,7 @@ export function ConversationView({
             </div>
           )
         }
-        if (!agyMismatch || (agyDismissKey && dismissedAgyMismatches.has(agyDismissKey))) return null
+        if (!agyShowBanner || (agyDismissKey && dismissedAgyMismatches.has(agyDismissKey))) return null
         const dismissNow = () => {
           if (!agyDismissKey) return
           setDismissedAgyMismatches((prev) => {
@@ -5373,7 +5423,9 @@ export function ConversationView({
               <TriangleAlert size={14} strokeWidth={1.9} />
             </span>
             <span className="convo-agy-acct-text">
-              {t('convo.agyAcct.switched', { old: agySessionAccount || '—', next: agyHostAccount })}
+              {agyPreLogin && !agyMismatch
+                ? t('convo.agyAcct.preLogin', { host: agyHostAccount })
+                : t('convo.agyAcct.switched', { old: agySessionAccount || '—', next: agyHostAccount })}
             </span>
             <span className="convo-agy-acct-acts">
               <button
@@ -8558,6 +8610,7 @@ interface Quota {
   credits?: SubQuotaCredits
   read_failed?: boolean
   account_state?: 'confirmed' | 'unknown'
+  pre_login?: boolean
   host_account?: string
   host_signed_out?: boolean
   account_mismatch?: boolean
@@ -9301,6 +9354,7 @@ export function QuotaChip({
     }
   }, [key, hostId]) // eslint-disable-line react-hooks/exhaustive-deps
   const failed = !codex && (seen?.q === 'failed' || (seen !== undefined && !!seen.q.read_failed))
+  const activeProvider: ActiveQuotaProvider = codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'agy' : 'claude'
   const rawQuota = !codex && seen
     ? seen.q === 'failed'
       ? seen.last
@@ -9308,10 +9362,11 @@ export function QuotaChip({
         ? seen.q
         : undefined
     : undefined
-  const shown = codex ? of.said : rawQuota?.known ? rawQuota : undefined
+  const isAgyPreLogin = activeProvider === 'agy' && rawQuota?.account_state === 'unknown' && rawQuota?.pre_login === true
+  const shown = codex ? of.said : rawQuota?.known && !isAgyPreLogin ? rawQuota : undefined
   const now = Date.now() / 1000
   // (agy's by model family: of each window, the family that has used the most.)
-  const groups = rawQuota?.known ? rawQuota.groups : undefined
+  const groups = rawQuota?.known && !isAgyPreLogin ? rawQuota.groups : undefined
   const multiGroup = (groups?.length ?? 0) > 1
   const most = (pick: (g: QuotaGroup) => ConvoQuotaWindow | undefined) => {
     // (One past its reset counts as 0: so said, not left out — 11-23; active windows beat expired ones on 0% ties.)
@@ -9338,8 +9393,8 @@ export function QuotaChip({
       quotaWindowCapturedAt(w!.at, shown?.updated_at),
       groupName,
     ] as const)
-  const activeProvider: ActiveQuotaProvider = codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'agy' : 'claude'
   const isAgyMismatch = activeProvider === 'agy' && rawQuota?.account_mismatch === true
+  const isAgyWarnChip = isAgyMismatch || isAgyPreLogin
   const agyAccountPrefix =
     activeProvider === 'agy' && shouldShowAgyChipAccountPrefix(rawQuota)
       ? formatShortAccountPrefix(rawQuota?.account)
@@ -9375,7 +9430,9 @@ export function QuotaChip({
       ? rawQuota?.host_signed_out
         ? t('quota.agySignedOutChip')
         : t('quota.agyMismatchChip')
-      : t('quota.agyUnknownChip')
+      : isAgyPreLogin
+        ? t('quota.agyPreLoginChip')
+        : t('quota.agyUnknownChip')
     : ''
   const agentProgram = codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'antigravity' : 'claude'
   const agentName = agentProgram === 'codex' ? 'Codex' : agentProgram === 'antigravity' ? 'Antigravity' : 'Claude'
@@ -9417,11 +9474,11 @@ export function QuotaChip({
   return (
     <span className="wb-quota-wrap" ref={wrapRef}>
       <StatusItem title={title} ariaLabel={ariaSummary} onClick={() => setPopOpen((v) => !v)}>
-        <span className={'wb-quota' + (failed ? ' is-stale' : '') + (isAgyMismatch ? ' is-mismatch' : '')}>
+        <span className={'wb-quota' + (failed ? ' is-stale' : '') + (isAgyWarnChip ? ' is-mismatch' : '')}>
           <span className="wb-quota-ico" aria-hidden="true">
             <AgentIcon program={agentProgram} size={12} bare />
           </span>
-          {isAgyMismatch && (
+          {isAgyWarnChip && (
             <span className="wb-quota-mismatch-badge" aria-hidden="true">
               <TriangleAlert size={11} strokeWidth={2} />
             </span>
@@ -9445,7 +9502,7 @@ export function QuotaChip({
               {Boolean(agyAccountPrefix) && (
                 <span className="wb-quota-win-sep" aria-hidden="true">·</span>
               )}
-              <span className={'wb-quota-win-quiet' + (isAgyMismatch ? ' is-warn' : '')}>
+              <span className={'wb-quota-win-quiet' + (isAgyWarnChip ? ' is-warn' : '')}>
                 {fallbackChipLabel}
               </span>
             </>
