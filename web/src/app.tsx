@@ -16,7 +16,9 @@ import { hasActiveDownloads } from './saveFile'
 import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer, usePrefs } from './prefs'
 import { isAgentsWorkbenchPath, isHostsListPath, primaryNavHref, resolveRootTarget, type DefaultHome } from './routePolicy'
 import { isRouterTraversalPending, isServerRoute, match, navigate, onNavigate, safeNextPath, useHash, usePath } from './router'
-import { BackButton, BrandMark, clearAllToasts, Confirm, onClearToasts, ToastProvider, useToast } from './components/ui'
+import { BackButton, BrandMark, clearAllToasts, Confirm, Dialog, onClearToasts, ToastProvider, useToast } from './components/ui'
+import { LazyDialogSlot, lazyRetry } from './components/lazyDialog'
+import { OPEN_AGY_ACCOUNT_SWITCH, type AgyAccountSwitchRequest } from './terminal/agyAccountSwitchModal'
 import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
 import { APP_CHANGELOG_OPEN_EVENT, ChangelogDialog, openAppChangelog, type AppChangelogOpenDetail } from './components/ChangelogDialog'
 import { InPageAlerts } from './components/InPageAlerts'
@@ -386,6 +388,7 @@ export function App() {
         <PageTitleSync path={path} signedIn={Boolean(activeUserId)} />
         {activeUserId && <WaitingTitleSync />}
         {activeUserId && <SettingsModalHost />}
+        {activeUserId && <AgyAccountSwitchHost />}
         {activeUserId && <PaletteHost />}
         {activeUserId && <NewAgentShortcutHost />}
         {route(path, boot, me, tabs, prefs.defaultHome)}
@@ -567,6 +570,42 @@ function NewAgentShortcutHost() {
   }, [toast])
 
   return null
+}
+
+const LazyAgyAccountSwitchDialog = lazyRetry(() =>
+  import('./terminal/AgyAccountSwitchDialog').then((m) => ({ default: m.AgyAccountSwitchDialog })),
+)
+
+function AgyAccountSwitchHost() {
+  const [req, setReq] = useState<(AgyAccountSwitchRequest & { nonce: number }) | null>(null)
+  useEffect(() => {
+    const onOpen = (e: Event) => {
+      const detail = (e as CustomEvent<AgyAccountSwitchRequest>).detail
+      if (!detail || !Number.isFinite(detail.hostId) || detail.hostId <= 0) return
+      setReq((prev) => ({ ...detail, nonce: (prev?.nonce ?? 0) + 1 }))
+    }
+    const offAuth = onAuthChange(() => setReq(null))
+    window.addEventListener(OPEN_AGY_ACCOUNT_SWITCH, onOpen)
+    return () => {
+      window.removeEventListener(OPEN_AGY_ACCOUNT_SWITCH, onOpen)
+      offAuth()
+    }
+  }, [])
+  if (!req) return null
+  return (
+    <LazyDialogSlot
+      key={req.nonce}
+      reset={LazyAgyAccountSwitchDialog.reset}
+      onError={() => setReq(null)}
+      fallback={
+        <Dialog title={t('agySwitch.title')} onClose={() => setReq(null)}>
+          <p className="loading">{t('common.loading')}</p>
+        </Dialog>
+      }
+    >
+      <LazyAgyAccountSwitchDialog request={req} onClose={() => setReq(null)} />
+    </LazyDialogSlot>
+  )
 }
 
 function SettingsModalHost() {

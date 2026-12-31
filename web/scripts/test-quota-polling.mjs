@@ -534,6 +534,7 @@ qp.clearLatestSyncedQuota()
       onSubscriptionQuotaInvalidate,
       onSubscriptionQuotaSync,
       shouldApplyQuotaSync,
+      shouldPreserveQuotaLast,
     } from '${qpDataUrl}';
     const api = (...args) => globalThis.__QP_RUNTIME_API__(...args);
     const onAuthChange = (fn) => globalThis.__QP_RUNTIME_AUTH__(fn);
@@ -1042,6 +1043,8 @@ assert.equal((i18nSrc.match(/'convo\.ask\.waiting':/g) ?? []).length, 2, 'convo.
       onSubscriptionQuotaSync,
       pickMostUsedQuotaWindow,
       shouldApplyQuotaSync,
+      shouldPreserveQuotaLast,
+      shouldProbeUnknownAgyBinding,
       shouldFetchAgyChipCache,
       shouldRenderAgyChipWithoutWindows,
       shouldShowAgyChipAccountPrefix,

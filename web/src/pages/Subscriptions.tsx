@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
-import { AlertTriangle, ChevronRight, Copy, Eye, EyeOff, Gauge, Info, RefreshCw } from 'lucide-react'
+import { AlertTriangle, ArrowLeftRight, ChevronRight, Copy, Eye, EyeOff, Gauge, Info, RefreshCw } from 'lucide-react'
 import { api, ApiError, authGen, errorText, onAuthChange, type Host } from '../api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { useConnect } from '../connect'
@@ -7,6 +7,7 @@ import { formatDateTime, getLang, t } from '../i18n'
 import { navigate } from '../router'
 import { BackButton, EmptyState, LoadError, MenuLayer, copyText, useToast, type MenuItem } from '../components/ui'
 import { AgentIcon } from '../terminal/agentIcons'
+import { AGY_ACCOUNT_SWITCH_COMPLETED, openAgyAccountSwitchModal } from '../terminal/agyAccountSwitchModal'
 import { emitSubscriptionQuotaInvalidate, quotaPlanLabel } from '../terminal/quotaPlan'
 import { whenText } from './pageText'
 import {
@@ -295,6 +296,7 @@ export function SubscriptionCard({
   onRefresh,
   onOpenHost,
   onHide,
+  onSwitchAccount,
   onContextMenu,
 }: {
   item: SubscriptionItem
@@ -307,6 +309,7 @@ export function SubscriptionCard({
   onRefresh: (item: SubscriptionItem) => void
   onOpenHost: (hostId: number) => void
   onHide?: (item: SubscriptionItem) => void
+  onSwitchAccount?: (hostId: number, hostName: string) => void
   onContextMenu?: (e: ReactMouseEvent<HTMLElement>) => void
 }) {
   const lang = getLang()
@@ -340,6 +343,10 @@ export function SubscriptionCard({
   const isAccountInactive = isSubscriptionAccountInactive(item)
   const isActiveAgyOnHost = item.provider === 'agy' && item.active_on_host === true && multiAgyAccounts
   const isOffline = !isAccountInactive && item.refresh_reason === 'host_offline'
+  const switchHostId =
+    item.provider === 'agy' ? (item.host_id > 0 ? item.host_id : (primaryHost?.hostId ?? 0)) : 0
+  const switchHostName = primaryHost?.hostName || item.host_name || ''
+  const canSwitchAgy = item.provider === 'agy' && switchHostId > 0 && !isOffline && Boolean(onSwitchAccount)
   const bgErrKey = !isUpdating ? subscriptionBackgroundErrorKey(item.refresh_error) : null
   const scopedWeekly = validWeeklyScoped(item.quota.weekly_scoped)
   const hasGroups = (item.quota.groups?.length ?? 0) > 0
@@ -371,12 +378,7 @@ export function SubscriptionCard({
 
   return (
     <article
-      className={
-        'subs-card' +
-        (stale ? ' is-stale' : '') +
-        (unfetched ? ' is-unfetched' : '') +
-        (isAccountInactive ? ' is-inactive' : '')
-      }
+      className={'subs-card' + (stale ? ' is-stale' : '') + (unfetched ? ' is-unfetched' : '') + (isAccountInactive ? ' is-inactive' : '')}
       onContextMenu={onContextMenu}
     >
       <header className="subs-card-head">
@@ -393,6 +395,17 @@ export function SubscriptionCard({
             )}
           </div>
           <div className="subs-card-right">
+            {canSwitchAgy && (
+              <button
+                type="button"
+                className="subs-switch-btn"
+                title={t('agySwitch.switchAction')}
+                onClick={() => onSwitchAccount!(switchHostId, switchHostName)}
+              >
+                <ArrowLeftRight size={12} aria-hidden="true" />
+                <span>{t('agySwitch.switchAction')}</span>
+              </button>
+            )}
             {item.can_refresh && (
               <div className="subs-act">
                 <button
@@ -883,6 +896,28 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
     }
   }, [reload])
 
+  // Reload subscriptions list whenever an Antigravity account switch completes or cancels.
+  useEffect(() => {
+    const onSwitchCompleted = () => {
+      void reload()
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener(AGY_ACCOUNT_SWITCH_COMPLETED, onSwitchCompleted)
+      return () => window.removeEventListener(AGY_ACCOUNT_SWITCH_COMPLETED, onSwitchCompleted)
+    }
+  }, [reload])
+
+  const onSwitchAccount = useCallback(
+    (hostId: number, hostName: string) => {
+      openAgyAccountSwitchModal({
+        hostId,
+        hostName: hostName || undefined,
+        onCompleted: () => void reload(),
+      })
+    },
+    [reload],
+  )
+
   // Poll GET /api/subscriptions every 3s while any entry is updating in the
   // background (capped at 40s, paused while hidden, stopped on unmount).
   useEffect(() => {
@@ -1327,6 +1362,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
                     onRefresh={onRefresh}
                     onOpenHost={onOpenHost}
                     onHide={onHide}
+                    onSwitchAccount={onSwitchAccount}
                     onContextMenu={(e) => {
                       if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
                       e.preventDefault()
@@ -1462,6 +1498,11 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
           !!it.refreshing ||
           refreshCooldownRemaining(it.next_refresh_at, nowSec) > 0
         const menuTitle = subscriptionDisplayName(it)
+        const ctxPrimaryHost = subscriptionPrimaryHost(it)
+        const ctxSwitchHostId =
+          it.provider === 'agy' ? (it.host_id > 0 ? it.host_id : (ctxPrimaryHost?.hostId ?? 0)) : 0
+        const ctxSwitchHostName = ctxPrimaryHost?.hostName || it.host_name || ''
+        const ctxIsOffline = !isSubscriptionAccountInactive(it) && it.refresh_reason === 'host_offline'
         return (
           <MenuLayer
             label={menuTitle}
@@ -1471,6 +1512,13 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
             sheet={false}
             trigger={() => ctxMenu.trigger}
             items={[
+              !it.hidden && it.provider === 'agy' && ctxSwitchHostId > 0 && !ctxIsOffline
+                ? {
+                    label: t('agySwitch.switchAction'),
+                    icon: <ArrowLeftRight size={16} />,
+                    onSelect: () => onSwitchAccount(ctxSwitchHostId, ctxSwitchHostName),
+                  }
+                : null,
               !it.hidden && it.can_refresh
                 ? {
                     label: t('subs.refresh'),

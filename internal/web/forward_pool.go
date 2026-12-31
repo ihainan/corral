@@ -636,6 +636,7 @@ func (s *Server) Close() {
 		s.files.shutdown()
 		s.code.shutdown()
 		s.herdrInstall.shutdown()
+		s.agySwitches.shutdown()
 		s.fwd.shutdown()
 		s.picks.shutdown()
 		s.replyRefusals.shutdown()

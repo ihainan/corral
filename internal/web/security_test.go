@@ -62,6 +62,12 @@ func TestRouteTableIsExplicit(t *testing.T) {
 		"POST /api/hosts/{id}/code/stop":                   false,
 		"GET /api/hosts/{id}/install-herdr":                false,
 		"POST /api/hosts/{id}/install-herdr":               false,
+		"GET /api/hosts/{id}/agy-switch/preview":           false,
+		"POST /api/hosts/{id}/agy-switch/start":            false,
+		"GET /api/hosts/{id}/agy-switch/status":            false,
+		"POST /api/hosts/{id}/agy-switch/submit":           false,
+		"POST /api/hosts/{id}/agy-switch/cancel":           false,
+		"POST /api/hosts/{id}/agy-switch/batch-restart":    false,
 		"GET /api/changelog":                               false,
 		"GET /api/corrald/readme":                          false,
 		"GET /api/corrald/changelog":                       false,
@@ -155,6 +161,12 @@ func TestCrossUserAccessIsNotFound(t *testing.T) {
 		{"DELETE", hostPath + "/hostkey", nil},
 		{"GET", hostPath + "/install-herdr", nil},
 		{"POST", hostPath + "/install-herdr", nil},
+		{"GET", hostPath + "/agy-switch/preview", nil},
+		{"POST", hostPath + "/agy-switch/start", nil},
+		{"GET", hostPath + "/agy-switch/status?flow_id=0123456789abcdef0123456789abcdef", nil},
+		{"POST", hostPath + "/agy-switch/submit", map[string]any{"flow_id": "0123456789abcdef0123456789abcdef", "code": "abc"}},
+		{"POST", hostPath + "/agy-switch/cancel", map[string]any{"flow_id": "0123456789abcdef0123456789abcdef"}},
+		{"POST", hostPath + "/agy-switch/batch-restart", map[string]any{"targets": []map[string]any{{"work_session_id": sessID, "pane": "w1:p1", "agy_sid": "11111111-1111-4111-8111-111111111111"}}}},
 		{"GET", hostPath + "/corrald", nil},
 		{"GET", hostPath + "/files", nil},
 		{"POST", hostPath + "/files/mkdir", map[string]any{"dir": "/tmp", "name": "x"}},
@@ -582,6 +594,7 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 		"web/convo_agy_account.go: res, err := sshx.Exec(pctx, client, agyHostAuthProbeCommand(sid, hintPID), agyAuthProbeOutMax, sshx.ExecOptions{})":                                                                                                                                        true, // fixed read-only python3 -I (with POSIX sh fallback) metadata probe: calls ONLY os.lstat (size+mtime, never opens or reads contents) on ~/.gemini/antigravity-cli/antigravity-oauth-token* and inspects current user's /proc for agy session/shared-server PID + start_ticks; validated UUID sid and numeric hintPID shell-quoted; output capped at 4 KiB
 		"web/convo_agy_account.go: lres, lerr := sshx.Exec(lctx, client, agyLoginStatusCommand(), agyLoginStatusOutMax, sshx.ExecOptions{})":                                                                                                                                                  true, // fixed read-only command running Antigravity CLI's public `AGY_CLI_DISABLE_AUTO_UPDATE=true agy login --status` when token_sig changes (debounced 15s) or on explicit agy-account-ack; never reads credential files directly; output capped at 4 KiB
 		"web/convo_agy_account.go: _, err := sshx.Exec(rctx, client, agyServerRestartCommand(), 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                       true, // fixed allowlisted command `AGY_CLI_DISABLE_AUTO_UPDATE=true agy server restart --force` invoked ONLY when the user explicitly confirms restart_shared_server=true on POST /api/sessions/{id}/agents/restart; zero user input
+		"web/agy_account_switch.go: _, err := sshx.Exec(runCtx, client, agySwitchDriverCommand(), agySwitchDriverOutMax, sshx.ExecOptions{":                                                                                                                                                   true, // fixed zero-user-arg python3 -I driver running ONLY `AGY_CLI_DISABLE_AUTO_UPDATE=true agy logout` and `agy login --no-browser` inside pty.openpty()+os.setsid() with sys.stdin EOF process-group cleanup watchdog; OAuth code passed exclusively on stdin JSON pipe (never argv/logs), auth_url strictly validated to https://*.google.com, never touches antigravity-oauth-token* files
 		"web/convo_quota.go: res, err := sshx.Exec(ctx, sess.Client(), claudeAuthStatusCommand(), claudeAuthStatusMax, sshx.ExecOptions{})":                                                                                                                                                      true, // fixed read-only command running Claude Code's public `claude auth status`; prints non-secret subscription status JSON, nothing of the request in it
 		"web/convo_quota.go: res, err := sshx.Exec(ctx, sess.Client(), claudeLogoutCheckCommand(), claudeAuthStatusMax, sshx.ExecOptions{})":                                                                                                                                                     true, // fixed read-only command running Claude Code's public `claude auth status` only when ~/.claude.json or ~/.claude exists; prints non-secret subscription status JSON to prune explicitly logged-out hosts, nothing of the request in it
 		"web/convo_agy_input.go: res, serr := sshx.Exec(ctx, sess.Client(), agyColorScreenForSession(sess, pane, socket), opts.MaxBytes, sshx.ExecOptions{":                                                                                                                                      true, // unified readAgyColorScreenWithColsOpts fallback: fixed read-only agyColorScreenForSession verifying tmux #{pid}+#{session_id}+#{pane_id} atomically before/after capture-pane (or herdr recent/visible ANSI); mode, validated pane id and discovery socket quoted; nothing typed

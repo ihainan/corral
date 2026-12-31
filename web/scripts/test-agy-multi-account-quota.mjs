@@ -133,6 +133,72 @@ const subsMod = await import(subsUrl)
   const rejectedOlder = qp.mergeQuotaSeen(acctB, olderSameAcct, 6, { enforceTimestampMonotonicity: true })
   assert.equal(rejectedOlder.changed, false, 'older snapshot for the exact same account and state must still be rejected')
   assert.equal(rejectedOlder.entry.q.updated_at, 200)
+
+  // Switching from Account B (known, cachedOnly: false) to an unfetched Account C (known: false, cachedOnly: true)
+  // MUST succeed and clear Account B's cached quota windows (`last`).
+  const unfetchedAcctC = {
+    at: T * 1000 + 5000,
+    q: {
+      known: false,
+      account: 'c@example.com',
+      account_state: 'confirmed',
+      account_mismatch: false,
+    },
+    last: undefined,
+    lastAt: undefined,
+    cachedOnly: true,
+  }
+  assert.equal(
+    qp.shouldPreserveQuotaLast(acctB.last, unfetchedAcctC.q, true),
+    false,
+    'must not preserve old account cached quota windows when account changes to an unfetched account',
+  )
+  assert.equal(
+    qp.shouldPreserveQuotaLast(acctB.last, { known: false, account: 'B@EXAMPLE.COM', account_state: 'confirmed' }, true),
+    true,
+    'same account cachedOnly miss may preserve last',
+  )
+  const mergedUnfetchedC = qp.mergeQuotaSeen(acctB, unfetchedAcctC, 7, { enforceTimestampMonotonicity: true })
+  assert.equal(mergedUnfetchedC.changed, true, 'account switch to unfetched account must overwrite previous account entry')
+  assert.equal(mergedUnfetchedC.entry.q.account, 'c@example.com')
+  assert.equal(mergedUnfetchedC.entry.last, undefined)
+
+  // Unknown-account auto-probe helper (60s per-session cooldown, independent of host-wide 15m throttle)
+  assert.equal(qp.shouldProbeUnknownAgyBinding({ account_state: 'unknown' }, undefined, 100_000), true)
+  assert.equal(qp.shouldProbeUnknownAgyBinding({ account_state: 'unknown' }, 70_000, 100_000), false)
+  assert.equal(qp.shouldProbeUnknownAgyBinding({ account_state: 'unknown' }, 30_000, 100_000), true)
+  assert.equal(qp.shouldProbeUnknownAgyBinding({ account_state: 'confirmed' }, undefined, 100_000), false)
+
+  // pendingAutoRestart expectedHostAccount guard
+  assert.equal(
+    qp.shouldProceedPendingAutoRestart({
+      expectedHostAccount: 'New@Example.com',
+      currentHostAccount: 'new@example.com',
+      hostSignedOut: false,
+      mismatch: true,
+    }),
+    true,
+  )
+  assert.equal(
+    qp.shouldProceedPendingAutoRestart({
+      expectedHostAccount: 'new@example.com',
+      currentHostAccount: 'third@example.com',
+      hostSignedOut: false,
+      mismatch: true,
+    }),
+    false,
+    'must abort queued auto-restart if host switched to a different third account',
+  )
+  assert.equal(
+    qp.shouldProceedPendingAutoRestart({
+      expectedHostAccount: 'new@example.com',
+      currentHostAccount: 'new@example.com',
+      hostSignedOut: true,
+      mismatch: true,
+    }),
+    false,
+    'must abort queued auto-restart if host signed out',
+  )
 }
 
 // ============================================================================
@@ -225,10 +291,12 @@ const subsMod = await import(subsUrl)
     const React = globalThis.__TEST_REACT__;
     const Icon = (p) => React.createElement('svg', { 'data-icon': p.name || 'ic' });
     export const AlertTriangle = Icon;
+    export const ArrowLeftRight = Icon;
     export const ArrowUpRight = Icon;
     export const RotateCw = Icon;
   `)
   const settingsStubUrl = toDataUrl(`export const openSettingsModal = () => {};`)
+  const agySwitchStubUrl = toDataUrl(`export const openAgyAccountSwitchModal = () => {};`)
   const agentIconsStubUrl = toDataUrl(`
     const React = globalThis.__TEST_REACT__;
     export const AgentIcon = () => React.createElement('span', { className: 'stub-agent-icon' });
@@ -241,6 +309,7 @@ const subsMod = await import(subsUrl)
     .replace(/'lucide-react'/g, JSON.stringify(lucideStubUrl))
     .replace(/'\.\.\/i18n'/g, JSON.stringify(zhI18nUrl))
     .replace(/'\.\.\/pages\/settingsModal'/g, JSON.stringify(settingsStubUrl))
+    .replace(/'\.\/agyAccountSwitchModal'/g, JSON.stringify(agySwitchStubUrl))
     .replace(/'\.\/agentIcons'/g, JSON.stringify(agentIconsStubUrl))
     .replace(/'\.\/convoTime'/g, JSON.stringify(convoTimeStubUrl))
     .replace(/'\.\/quotaPlan'/g, JSON.stringify(quotaPlanUrl))
@@ -280,7 +349,7 @@ const subsMod = await import(subsUrl)
   )
 
   const now = 1_700_200_000
-  // 3a. Unknown pre-tracking session with host_account shows note and no leaked globalSubs label.
+  // 3a. Unknown pre-tracking session with host_account shows note, Bind-to-host + Restart CTAs, "主机已记录账号" header, and no leaked globalSubs label.
   const htmlUnknown = renderToStaticMarkup(
     React.createElement(popMod.QuotaChipPopover, {
       popRef: { current: null },
@@ -295,6 +364,15 @@ const subsMod = await import(subsUrl)
         known: false,
         account_state: 'unknown',
         host_account: 'active@example.com',
+        other_accounts: [
+          {
+            account: 'active@example.com',
+            plan: 'Google AI Ultra',
+            active_on_host: true,
+            updated_at: now - 30,
+            groups: [{ name: 'Gemini Models', five_hour: { used: 10, resets_at: now + 3600 } }],
+          },
+        ],
       },
       globalSubs,
       failed: false,
@@ -306,12 +384,18 @@ const subsMod = await import(subsUrl)
       refreshing: false,
       refreshNow: () => {},
       onRestartSession: () => {},
+      onBindToHost: () => {},
       onClose: () => {},
     }),
   )
   assert.doesNotMatch(htmlUnknown, /other@example\.com/, 'must not leak unrelated globalSubs account')
-  assert.match(htmlUnknown, /当前会话启动早于账号记录（主机当前登录：active@example\.com），重启会话可绑定新账号/)
-  assert.match(htmlUnknown, /重启以切换账号/)
+  assert.match(htmlUnknown, /当前会话启动早于账号记录（主机当前登录：active@example\.com），可绑定为当前账号或重启会话/)
+  assert.match(htmlUnknown, /绑定为 active@example\.com/)
+  assert.match(htmlUnknown, /重启会话/)
+  assert.match(htmlUnknown, /主机已记录账号/)
+  assert.doesNotMatch(htmlUnknown, /其他已记录账号/, 'unknown session popover must say 主机已记录账号, not 其他已记录账号')
+  assert.equal(zh.get('quota.agyUnknownChip'), '账号待确认')
+  assert.equal(en.get('quota.agyUnknownChip'), 'Verify account')
 
   // 3b. Account mismatch with other_accounts renders mismatch callout, restart CTA, active badge, and honest past-reset copy.
   const htmlMismatch = renderToStaticMarkup(
@@ -475,6 +559,9 @@ const subsMod = await import(subsUrl)
 
   assert.match(convoSrc, /convo-agy-acct-banner/, 'Conversation.tsx must render AGY account mismatch banner')
   assert.match(convoSrc, /conversation\/agy-account-ack/, 'Conversation.tsx must call agy-account-ack endpoint')
+  assert.match(convoSrc, /shouldProbeUnknownAgyBinding/, 'Conversation.tsx must auto-probe unknown AGY binding per session')
+  assert.match(convoSrc, /shouldPreserveQuotaLast/, 'Conversation.tsx askQuota must clear stale last when account changes to unfetched account')
+  assert.match(convoSrc, /shouldProceedPendingAutoRestart/, 'Conversation.tsx pendingAutoRestart must verify expectedHostAccount before firing')
   assert.match(convoSrc, /!isAcpConvo && \(\s*<button[^>]*onClick=\{\(\) => void handleAgyAccountAck\(\)\}/, 'ackInTerminal button must only show in Terminal/PTY mode, not ACP')
   assert.match(convoSrc, /err\.code === 'agent_busy_confirm'/, 'Conversation.tsx must open busy-guard modal on 409 agent_busy_confirm')
   assert.match(convoSrc, /restart_shared_server/, 'Conversation.tsx must support restart_shared_server option')

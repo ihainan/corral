@@ -123,10 +123,41 @@ func (s *Store) UpsertAgyHostAuthState(ctx context.Context, ownerID, hostID int6
 
 	var verifiedSince int64
 	if !signedOut && email != "" {
-		if hasPrev && prevSignedOutInt == 0 && strings.EqualFold(prevEmail, email) && prevVerifiedSince > 0 {
+		if !hasPrev || (prevEmail == "" && prevSignedOutInt == 0) {
+			// Initial baseline discovery (no account transition observed): use epoch baseline 1.
+			verifiedSince = 1
+		} else if prevSignedOutInt == 0 && strings.EqualFold(prevEmail, email) {
+			// Same account still active: preserve verified_since, and self-heal
+			// existing single-account deployments back to baseline 1.
 			verifiedSince = prevVerifiedSince
+			if verifiedSince <= 0 {
+				verifiedSince = 1
+			}
+			if verifiedSince > 1 {
+				var otherCount int
+				acctKey := "acct:" + strings.ToLower(email)
+				if qerr := tx.QueryRowContext(ctx,
+					`SELECT COUNT(DISTINCT account_key)
+					 FROM subscription_snapshots
+					 WHERE owner_id = ? AND provider = 'agy' AND account_key LIKE 'acct:%' AND account_key != ?`,
+					ownerID, acctKey,
+				).Scan(&otherCount); qerr == nil && otherCount == 0 {
+					verifiedSince = 1
+				}
+			}
 		} else {
+			// Real account transition (signed_out -> signed_in or Account A -> Account B).
 			verifiedSince = now
+			if prevSignedOutInt == 0 && prevEmail != "" {
+				if _, uerr := tx.ExecContext(ctx,
+					`UPDATE agy_session_accounts
+					 SET state = 'confirmed', account_email = ?, updated_at = ?
+					 WHERE owner_id = ? AND host_id = ? AND state = 'unknown'`,
+					prevEmail, now, ownerID, hostID,
+				); uerr != nil {
+					return nil, uerr
+				}
+			}
 		}
 	}
 

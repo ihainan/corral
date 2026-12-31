@@ -172,6 +172,8 @@ type Server struct {
 	agyQuota                 agyQuotaCache                                                                                    // on-demand Antigravity quota cache & 15-min throttle (no background polling)
 	agyAuthProbe             agyAuthProbeTracker                                                                              // debounced lightweight host token/proc auth probes for multi-account agy
 	agyPendingLaunch         agyPendingLaunchStore                                                                            // short-lived (90s) launch/restart account bindings for agy sessions
+	agySwitches              agySwitchManager                                                                                 // constrained in-browser agy login --no-browser switch flows
+	agySwitchOps             *agySwitchTestOps                                                                                // optional test-only seams for agy account switch
 	codexQuotaSeen           codexQuotaRecorded                                                                               // deduplicates passive Codex rollout quota writes to SQLite
 	devinQuota               devinQuotaTracker                                                                                // throttles & singleflights Devin local cache reads per (owner, host)
 	opencodeRefresh          openCodeRefreshTracker                                                                           // singleflights OpenCode quota fetches per (owner, host)
@@ -382,6 +384,7 @@ func New(d Deps) *Server {
 		s.closeUserForwards(userID)
 		s.forgetUserCode(userID)
 		s.forgetUserHerdrInstall(userID)
+		s.agySwitches.cancelUser(userID)
 		s.corraldHints.forgetUser(userID)
 		s.permHooks.forgetUser(userID)
 		s.ocBridgeNudge.forgetUser(userID)
@@ -507,6 +510,12 @@ func (s *Server) registerRoutes() {
 	s.handle("PUT /api/hosts/{id}/install-hints", SignedIn, s.apiSetHostInstallHints)
 	s.handle("GET /api/hosts/{id}/install-herdr", SignedIn, s.apiGetHerdrInstall)
 	s.handle("POST /api/hosts/{id}/install-herdr", SignedIn, s.apiInstallHerdr)
+	s.handle("GET /api/hosts/{id}/agy-switch/preview", SignedIn, s.apiAgySwitchPreview)
+	s.handle("POST /api/hosts/{id}/agy-switch/start", SignedIn, s.apiAgySwitchStart)
+	s.handle("GET /api/hosts/{id}/agy-switch/status", SignedIn, s.apiAgySwitchStatus)
+	s.handle("POST /api/hosts/{id}/agy-switch/submit", SignedIn, s.apiAgySwitchSubmit)
+	s.handle("POST /api/hosts/{id}/agy-switch/cancel", SignedIn, s.apiAgySwitchCancel)
+	s.handle("POST /api/hosts/{id}/agy-switch/batch-restart", SignedIn, s.apiAgySwitchBatchRestart)
 
 	s.handle("GET /api/credentials", SignedIn, s.apiListCredentials)
 	s.handle("POST /api/credentials", SignedIn, s.apiCreateCredential)

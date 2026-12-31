@@ -931,18 +931,10 @@ func (s *Server) unbindConvoPIDForRestart(sess *term.Session, pane string) {
 	}
 }
 
-// checkAgyRestartIdleGuard inspects active turns, pending permissions, active
-// subagents, running background tasks, and shared `agy server` attachment when
-// the caller passes `require_idle: true` on an Antigravity restart.
-func (s *Server) checkAgyRestartIdleGuard(ctx context.Context, sess *term.Session, pane, sid string, restartSharedServer bool) (bool, map[string]any) {
-	var (
-		turnActive              bool
-		pendingPerms            int
-		activeSubagents         int
-		bgCmds                  int
-		sharedServer            bool
-		sharedServerActiveTurns int
-	)
+// inspectAgySessionBusyState checks active turns, pending permissions, active
+// subagents, and running background tasks for an Antigravity session.
+func (s *Server) inspectAgySessionBusyState(ctx context.Context, sess *term.Session, pane, sid string) (turnActive bool, activeSubagents, bgCmds int) {
+	pendingPerms := 0
 	inspectConvo := func(st *convoState) {
 		if st == nil {
 			return
@@ -1002,13 +994,26 @@ func (s *Server) checkAgyRestartIdleGuard(ctx context.Context, sess *term.Sessio
 		}
 	}
 
+	return turnActive || pendingPerms > 0, activeSubagents, bgCmds
+}
+
+// checkAgyRestartIdleGuard inspects active turns, pending permissions, active
+// subagents, running background tasks, and shared `agy server` attachment when
+// the caller passes `require_idle: true` on an Antigravity restart.
+func (s *Server) checkAgyRestartIdleGuard(ctx context.Context, sess *term.Session, pane, sid string, restartSharedServer bool) (bool, map[string]any) {
+	turnActive, activeSubagents, bgCmds := s.inspectAgySessionBusyState(ctx, sess, pane, sid)
+	var (
+		sharedServer            bool
+		sharedServerActiveTurns int
+	)
+
 	if !restartSharedServer {
 		sharedServer, sharedServerActiveTurns = s.agySharedServerInfo(ctx, sess, sid)
 	}
 
-	if turnActive || pendingPerms > 0 || activeSubagents > 0 || bgCmds > 0 || (sharedServer && !restartSharedServer) {
+	if turnActive || activeSubagents > 0 || bgCmds > 0 || (sharedServer && !restartSharedServer) {
 		return true, map[string]any{
-			"turn_active":                turnActive || pendingPerms > 0,
+			"turn_active":                turnActive,
 			"active_subagents":           activeSubagents,
 			"bg_cmds":                    bgCmds,
 			"shared_server":              sharedServer,
@@ -1016,6 +1021,15 @@ func (s *Server) checkAgyRestartIdleGuard(ctx context.Context, sess *term.Sessio
 		}
 	}
 	return false, nil
+}
+
+type restartAgentRequest struct {
+	Pane                   string `json:"pane"`
+	Kind                   string `json:"kind"`
+	Session                string `json:"session"`
+	RequireIdle            bool   `json:"require_idle"`
+	RestartSharedServer    bool   `json:"restart_shared_server"`
+	sharedServerPreRestart bool
 }
 
 // POST /api/sessions/{id}/agents/restart
@@ -1030,17 +1044,17 @@ func (s *Server) apiRestartAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var b struct {
-		Pane                string `json:"pane"`
-		Kind                string `json:"kind"`
-		Session             string `json:"session"`
-		RequireIdle         bool   `json:"require_idle"`
-		RestartSharedServer bool   `json:"restart_shared_server"`
-	}
+	var b restartAgentRequest
 	if err := readJSON(r, &b); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), restartActionTimeout)
+	defer cancel()
+	s.restartAgentForSession(ctx, w, r, sess, b)
+}
+
+func (s *Server) restartAgentForSession(ctx context.Context, w http.ResponseWriter, r *http.Request, sess *term.Session, b restartAgentRequest) {
 	b.Pane = strings.TrimSpace(b.Pane)
 	b.Kind = strings.TrimSpace(b.Kind)
 	b.Session = strings.TrimSpace(b.Session)
@@ -1049,9 +1063,7 @@ func (s *Server) apiRestartAgent(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_request", "invalid pane id for ACP session")
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), restartActionTimeout)
-		defer cancel()
-		s.restartAgyACPAgent(ctx, w, r, sess, b.RequireIdle, b.RestartSharedServer)
+		s.restartAgyACPAgent(ctx, w, r, sess, b.RequireIdle, b.RestartSharedServer, b.sharedServerPreRestart)
 		return
 	}
 	if b.Pane == "" {
@@ -1074,9 +1086,6 @@ func (s *Server) apiRestartAgent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), restartActionTimeout)
-	defer cancel()
-
 	if sess.CurrentPersistence() == "tmux" || restartTmuxPaneRE.MatchString(b.Pane) {
 		if sess.CurrentPersistence() != "tmux" {
 			writeError(w, http.StatusBadRequest, "bad_request", "invalid pane id for this session")
@@ -1090,7 +1099,7 @@ func (s *Server) apiRestartAgent(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "not_running", "this session is not running")
 			return
 		}
-		s.restartTmuxAgent(ctx, w, r, sess, b.Pane, reqKind, b.Session, b.RequireIdle, b.RestartSharedServer)
+		s.restartTmuxAgent(ctx, w, r, sess, b.Pane, reqKind, b.Session, b.RequireIdle, b.RestartSharedServer, b.sharedServerPreRestart)
 		return
 	}
 
@@ -1110,10 +1119,10 @@ func (s *Server) apiRestartAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.restartHerdrAgent(ctx, w, r, sess, socket, b.Pane, reqKind, b.Session, b.RequireIdle, b.RestartSharedServer)
+	s.restartHerdrAgent(ctx, w, r, sess, socket, b.Pane, reqKind, b.Session, b.RequireIdle, b.RestartSharedServer, b.sharedServerPreRestart)
 }
 
-func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, reqKind, reqSession string, requireIdle, restartSharedServer bool) {
+func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, reqKind, reqSession string, requireIdle, restartSharedServer, sharedServerPreRestart bool) {
 	ops := s.restartOps
 	getSnap := func(cctx context.Context) (*herdr.Snapshot, error) {
 		if ops != nil && ops.herdrSnapshot != nil {
@@ -1356,7 +1365,7 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 
 	if kind == "agy" {
 		if requireIdle {
-			if busy, extra := s.checkAgyRestartIdleGuard(ctx, sess, pane, resumeID, restartSharedServer); busy {
+			if busy, extra := s.checkAgyRestartIdleGuard(ctx, sess, pane, resumeID, restartSharedServer || sharedServerPreRestart); busy {
 				writeErrorExtra(w, http.StatusConflict, "agent_busy_confirm",
 					"Antigravity session has active work or uses a shared CLI server; confirm before restarting",
 					extra)
@@ -1364,7 +1373,10 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 			}
 		}
 		if restartSharedServer {
-			_ = s.restartAgySharedServer(ctx, sess)
+			if err := s.restartAgySharedServer(ctx, sess); err != nil {
+				writeError(w, http.StatusBadGateway, "shared_server_restart_failed", "could not restart shared Antigravity CLI server")
+				return
+			}
 		}
 	}
 
@@ -1607,7 +1619,7 @@ func herdrRestartPrepLine(targetCwd, shellCwd, kind string, how agentStart) stri
 	return strings.Join(prepParts, "; ")
 }
 
-func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r *http.Request, sess *term.Session, pane, reqKind, reqSession string, requireIdle, restartSharedServer bool) {
+func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r *http.Request, sess *term.Session, pane, reqKind, reqSession string, requireIdle, restartSharedServer, sharedServerPreRestart bool) {
 	ops := s.restartOps
 	paneAg, _, hasPane := s.tmuxWatch.paneSummaryInfo(sess.ID, pane)
 	var convoAgent, convoSID string
@@ -1735,7 +1747,7 @@ func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r 
 
 	if kind == "agy" {
 		if requireIdle {
-			if busy, extra := s.checkAgyRestartIdleGuard(ctx, sess, pane, resumeID, restartSharedServer); busy {
+			if busy, extra := s.checkAgyRestartIdleGuard(ctx, sess, pane, resumeID, restartSharedServer || sharedServerPreRestart); busy {
 				writeErrorExtra(w, http.StatusConflict, "agent_busy_confirm",
 					"Antigravity session has active work or uses a shared CLI server; confirm before restarting",
 					extra)
@@ -1743,7 +1755,10 @@ func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r 
 			}
 		}
 		if restartSharedServer {
-			_ = s.restartAgySharedServer(ctx, sess)
+			if err := s.restartAgySharedServer(ctx, sess); err != nil {
+				writeError(w, http.StatusBadGateway, "shared_server_restart_failed", "could not restart shared Antigravity CLI server")
+				return
+			}
 		}
 	}
 

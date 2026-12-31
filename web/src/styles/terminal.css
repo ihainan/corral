@@ -3773,6 +3773,23 @@ button.gch-ut:hover { background: var(--term-hover); }
 .convo-trouble-said { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--term-fg-2); font-size: 13px; }
 .convo-trouble-cut { color: var(--term-fg-3); }
 .convo-trouble .link-btn { margin-top: 2px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
+.convo-trouble-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 6px; }
+.convo-trouble-acts .link-btn { margin-top: 0; }
+.convo-trouble-switch-btn {
+  position: relative; display: inline-flex; align-items: center; gap: 4px; flex: none;
+  padding: 2px 8px; border-radius: var(--r-sm);
+  border: 1px solid color-mix(in srgb, var(--term-warn-text) 40%, var(--term-line));
+  background: var(--term-chrome); color: var(--term-fg);
+  font: inherit; font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
+  cursor: pointer; white-space: nowrap;
+}
+.convo-trouble-switch-btn svg { color: var(--term-fg-2); margin-top: 0; }
+.convo-trouble-switch-btn:hover { background: var(--term-hover); border-color: var(--term-warn-text); }
+.convo-trouble-switch-btn:focus-visible { outline: 2px solid var(--term-accent, var(--accent)); outline-offset: 1px; }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .convo-trouble-switch-btn { min-height: 36px; padding: 0 10px; }
+  .convo-trouble-switch-btn::after { content: ''; position: absolute; left: -4px; right: -4px; top: -4px; bottom: -4px; }
+}
 
 /* Answering in the thread: the question, its choices, a line of text */
 .convo-ask {

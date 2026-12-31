@@ -1,7 +1,8 @@
 import type { RefObject } from 'react'
-import { AlertTriangle, ArrowUpRight, RotateCw } from 'lucide-react'
+import { AlertTriangle, ArrowLeftRight, ArrowUpRight, RotateCw } from 'lucide-react'
 import { getLang, relTime, t, type I18nKey } from '../i18n'
 import { openSettingsModal } from '../pages/settingsModal'
+import { openAgyAccountSwitchModal } from './agyAccountSwitchModal'
 import { AgentIcon, ModelGlyph } from './agentIcons'
 import type { ConvoQuota, ConvoQuotaWindow } from './conversation'
 import { hhmm } from './convoTime'
@@ -325,6 +326,7 @@ export function QuotaChipPopover({
   agentName,
   activeProvider,
   hostId,
+  currentAgySid,
   codex,
   shown,
   rawQuota,
@@ -338,6 +340,7 @@ export function QuotaChipPopover({
   refreshing,
   refreshNow,
   onRestartSession,
+  onBindToHost,
   onClose,
 }: {
   popRef: RefObject<HTMLDivElement | null>
@@ -346,6 +349,7 @@ export function QuotaChipPopover({
   agentName: string
   activeProvider: QuotaPopoverProvider
   hostId?: number
+  currentAgySid?: string
   codex: boolean
   shown?: ConvoQuota | QuotaPopoverData
   rawQuota?: QuotaPopoverData
@@ -359,6 +363,7 @@ export function QuotaChipPopover({
   refreshing: boolean
   refreshNow: () => void
   onRestartSession?: () => void
+  onBindToHost?: () => void
   onClose: () => void
 }) {
   const planLabel = quotaPlanLabel(shown?.plan)
@@ -445,17 +450,33 @@ export function QuotaChipPopover({
                 ? t('quota.agyUnknownHostNote', { host: rawQuota.host_account })
                 : t('quota.agyUnknownSignedOutNote')}
             </span>
-            {rawQuota.host_account && !rawQuota.host_signed_out && onRestartSession && (
-              <button
-                type="button"
-                className="wb-quota-pop-mismatch-act"
-                onClick={() => {
-                  onClose()
-                  onRestartSession()
-                }}
-              >
-                {t('quota.restartToSwitch')}
-              </button>
+            {rawQuota.host_account && !rawQuota.host_signed_out && (onBindToHost || onRestartSession) && (
+              <div className="wb-quota-pop-note-acts">
+                {onBindToHost && (
+                  <button
+                    type="button"
+                    className="wb-quota-pop-bind-act"
+                    onClick={() => {
+                      onClose()
+                      onBindToHost()
+                    }}
+                  >
+                    {t('quota.bindToHost', { host: rawQuota.host_account })}
+                  </button>
+                )}
+                {onRestartSession && (
+                  <button
+                    type="button"
+                    className="wb-quota-pop-mismatch-act"
+                    onClick={() => {
+                      onClose()
+                      onRestartSession()
+                    }}
+                  >
+                    {t('quota.restartSession')}
+                  </button>
+                )}
+              </div>
             )}
           </div>
         )}
@@ -598,7 +619,9 @@ export function QuotaChipPopover({
 
       {otherAccounts.length > 0 && (
         <div className="wb-quota-pop-others">
-          <div className="wb-quota-pop-others-title">{t('quota.otherAccounts')}</div>
+          <div className="wb-quota-pop-others-title">
+            {t(isAgyUnknown ? 'quota.recordedAccounts' : 'quota.otherAccounts')}
+          </div>
           <div className="wb-quota-pop-others-list">
             {otherAccounts.map((other) => {
               const otherPlan = quotaPlanLabel(other.plan)
@@ -640,17 +663,32 @@ export function QuotaChipPopover({
         ) : (
           <span />
         )}
-        <button
-          type="button"
-          className="wb-quota-pop-manage"
-          onClick={() => {
-            onClose()
-            openSettingsModal('subscriptions')
-          }}
-        >
-          <span>{t('nav.subscriptions')}</span>
-          <ArrowUpRight size={12} aria-hidden="true" />
-        </button>
+        <div className="wb-quota-pop-foot-acts">
+          {activeProvider === 'agy' && hostId && hostId > 0 && (
+            <button
+              type="button"
+              className="wb-quota-pop-switch"
+              onClick={() => {
+                onClose()
+                openAgyAccountSwitchModal({ hostId, currentAgySid })
+              }}
+            >
+              <ArrowLeftRight size={12} aria-hidden="true" />
+              <span>{t('agySwitch.switchAction')}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="wb-quota-pop-manage"
+            onClick={() => {
+              onClose()
+              openSettingsModal('subscriptions')
+            }}
+          >
+            <span>{t('nav.subscriptions')}</span>
+            <ArrowUpRight size={12} aria-hidden="true" />
+          </button>
+        </div>
       </div>
     </div>
   )

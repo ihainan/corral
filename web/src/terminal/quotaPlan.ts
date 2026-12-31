@@ -231,6 +231,7 @@ export function mergeQuotaSeen<Q extends QuotaSyncStateLike>(
     if (
       incoming.cachedOnly &&
       !was.cachedOnly &&
+      !accountStateChanged &&
       incoming.q !== 'failed' &&
       !incoming.q.known &&
       incoming.q.account_state !== 'unknown'
@@ -452,6 +453,53 @@ export interface RestartBusyConfirmExtra {
   bg_cmds?: number
   shared_server?: boolean
   shared_server_active_turns?: number
+}
+
+export const AGY_UNKNOWN_PROBE_COOLDOWN_MS = 60_000
+
+// Allows one non-cached /proc binding probe per session tab (with 60s cooldown)
+// when `?cached=1` returns `account_state === 'unknown'`, independent of the
+// host-wide 15-minute quota live-refresh throttle.
+export function shouldProbeUnknownAgyBinding(
+  q: Pick<QuotaSyncStateLike, 'account_state'> | 'failed' | undefined,
+  lastProbedAtMs: number | undefined,
+  nowMs: number,
+  cooldownMs = AGY_UNKNOWN_PROBE_COOLDOWN_MS,
+): boolean {
+  if (!q || q === 'failed' || q.account_state !== 'unknown') return false
+  if (lastProbedAtMs && nowMs - lastProbedAtMs < cooldownMs) return false
+  return true
+}
+
+// Never retain Account A's cached quota snapshot (`last`) when a response arrives
+// with `known: false` for a different (unfetched) Account B or `account_state: 'unknown'`.
+export function shouldPreserveQuotaLast(
+  prevLast: Pick<QuotaSyncStateLike, 'account'> | undefined,
+  incoming: Pick<QuotaSyncStateLike, 'known' | 'account' | 'account_state'>,
+  cachedOnly: boolean,
+): boolean {
+  if (!cachedOnly) return false
+  if (incoming.account_state === 'unknown') return false
+  const inAcct = (incoming.account ?? '').trim().toLowerCase()
+  const prevAcct = (prevLast?.account ?? '').trim().toLowerCase()
+  if (inAcct && inAcct !== prevAcct) return false
+  return true
+}
+
+// Verifies before firing a queued "wait until idle to restart" action that the
+// host is still signed in to the same expected account the user confirmed.
+export function shouldProceedPendingAutoRestart(opts: {
+  expectedHostAccount?: string | null
+  currentHostAccount?: string | null
+  hostSignedOut?: boolean
+  mismatch?: boolean
+}): boolean {
+  if (!opts.mismatch || opts.hostSignedOut) return false
+  const expected = (opts.expectedHostAccount ?? '').trim().toLowerCase()
+  const current = (opts.currentHostAccount ?? '').trim().toLowerCase()
+  if (!current) return false
+  if (expected && current !== expected) return false
+  return true
 }
 
 export function parseRestartBusyConfirmExtra(extra: unknown): RestartBusyConfirmExtra {

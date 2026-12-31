@@ -1675,6 +1675,10 @@ func (s *Server) fetchAgyQuotaHost(ctx context.Context, sess *term.Session, expe
 				return quotaInfo{}, false, time.Time{}, errSubscriptionAccountChanged
 			}
 		} else {
+			if expectedAccountKey != "" && strings.HasPrefix(expectedAccountKey, "acct:") {
+				s.clearAgyQuotaHostMarker(sess, expectedEmail)
+				return quotaInfo{}, false, time.Time{}, errors.New("could not verify Antigravity account for quota response")
+			}
 			s.recordSubscriptionSnapshot(sess.OwnerID, "agy", fmt.Sprintf("host:%d", sess.HostID), "", sess.HostID, sess.HostName, q)
 			if s.store != nil && sess.OwnerID > 0 && sess.HostID > 0 {
 				rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)

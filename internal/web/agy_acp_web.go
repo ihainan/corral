@@ -1381,7 +1381,7 @@ func (s *Server) closeACPSessionHTTP(w http.ResponseWriter, r *http.Request, own
 
 // restartAgyACPAgent cleanly closes the running ACP worker and spawns a fresh
 // `corrald agy-acp-worker --detach --resume <sid>` preserving cwd/model/mode/effort/sandbox/label.
-func (s *Server) restartAgyACPAgent(ctx context.Context, w http.ResponseWriter, r *http.Request, sess *term.Session, requireIdle, restartSharedServer bool) {
+func (s *Server) restartAgyACPAgent(ctx context.Context, w http.ResponseWriter, r *http.Request, sess *term.Session, requireIdle, restartSharedServer, sharedServerPreRestart bool) {
 	acpSID := ""
 	if sess.IdentityTuple != nil {
 		acpSID = strings.TrimSpace(sess.IdentityTuple.SessionID)
@@ -1391,7 +1391,7 @@ func (s *Server) restartAgyACPAgent(ctx context.Context, w http.ResponseWriter, 
 		return
 	}
 	if requireIdle {
-		if busy, extra := s.checkAgyRestartIdleGuard(ctx, sess, persistACP, acpSID, restartSharedServer); busy {
+		if busy, extra := s.checkAgyRestartIdleGuard(ctx, sess, persistACP, acpSID, restartSharedServer || sharedServerPreRestart); busy {
 			writeErrorExtra(w, http.StatusConflict, "agent_busy_confirm",
 				"Antigravity session has active work or uses a shared CLI server; confirm before restarting",
 				extra)
@@ -1399,7 +1399,10 @@ func (s *Server) restartAgyACPAgent(ctx context.Context, w http.ResponseWriter, 
 		}
 	}
 	if restartSharedServer {
-		_ = s.restartAgySharedServer(ctx, sess)
+		if err := s.restartAgySharedServer(ctx, sess); err != nil {
+			writeError(w, http.StatusBadGateway, "shared_server_restart_failed", "could not restart shared Antigravity CLI server")
+			return
+		}
 	}
 	var snap proto.AgyACPSessionSnap
 	if s.corrald != nil {
@@ -1417,10 +1420,27 @@ func (s *Server) restartAgyACPAgent(ctx context.Context, w http.ResponseWriter, 
 	}
 
 	if s.corrald != nil {
-		if _, err := s.corrald.AgyACPClose(ctx, sess.OwnerID, sess.HostID, proto.AgyACPCloseParams{
+		closeParams := proto.AgyACPCloseParams{
 			SID:         acpSID,
-			ForceCancel: true,
-		}); err != nil {
+			ForceCancel: !requireIdle,
+			RequireIdle: requireIdle,
+		}
+		if requireIdle {
+			closeParams.ExpectedInstance = snap.WorkerInstanceID
+		}
+		if _, err := s.corrald.AgyACPClose(ctx, sess.OwnerID, sess.HostID, closeParams); err != nil {
+			if requireIdle && isAgyACPBusyErr(err) {
+				writeErrorExtra(w, http.StatusConflict, "agent_busy_confirm",
+					"Antigravity session has active work or uses a shared CLI server; confirm before restarting",
+					map[string]any{
+						"turn_active":                true,
+						"active_subagents":           0,
+						"bg_cmds":                    0,
+						"shared_server":              false,
+						"shared_server_active_turns": 0,
+					})
+				return
+			}
 			writeError(w, http.StatusBadGateway, "restart_failed", "could not close running ACP worker before restart")
 			return
 		}

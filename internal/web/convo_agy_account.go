@@ -380,7 +380,8 @@ AGY_CLI_DISABLE_AUTO_UPDATE=true exec agy login --status </dev/null 2>&1`
 func agyServerRestartCommand() string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 ` + agentSupplementPathBody + `
-AGY_CLI_DISABLE_AUTO_UPDATE=true agy server restart --force </dev/null >/dev/null 2>&1 || true`
+command -v agy >/dev/null 2>&1 || exit 0
+AGY_CLI_DISABLE_AUTO_UPDATE=true exec agy server restart --force </dev/null >/dev/null 2>&1`
 	return "sh -c " + sshx.QuoteShell(script)
 }
 
@@ -526,11 +527,12 @@ func (p *agyPendingLaunchStore) set(ownerID, hostID int64, sid, pane, email stri
 			delete(p.entries, k)
 		}
 	}
-	if strings.TrimSpace(sid) != "" {
-		p.entries[agyPendingSIDKey(ownerID, hostID, sid)] = agyPendingLaunch{email: email, expiresAt: exp}
-	}
-	if strings.TrimSpace(pane) != "" {
-		p.entries[agyPendingPaneKey(ownerID, hostID, pane)] = agyPendingLaunch{email: email, expiresAt: exp}
+	sidTrim := strings.TrimSpace(sid)
+	paneTrim := strings.TrimSpace(pane)
+	if sidTrim != "" {
+		p.entries[agyPendingSIDKey(ownerID, hostID, sidTrim)] = agyPendingLaunch{email: email, expiresAt: exp}
+	} else if paneTrim != "" && paneTrim != persistACP {
+		p.entries[agyPendingPaneKey(ownerID, hostID, paneTrim)] = agyPendingLaunch{email: email, expiresAt: exp}
 	}
 }
 
@@ -554,16 +556,18 @@ func (p *agyPendingLaunchStore) lookup(ownerID, hostID int64, sid, pane string, 
 		}
 		return e.email, true
 	}
-	if strings.TrimSpace(sid) != "" {
-		if email, ok := tryKey(agyPendingSIDKey(ownerID, hostID, sid)); ok {
-			if consume && strings.TrimSpace(pane) != "" {
-				delete(p.entries, agyPendingPaneKey(ownerID, hostID, pane))
+	sidTrim := strings.TrimSpace(sid)
+	paneTrim := strings.TrimSpace(pane)
+	if sidTrim != "" {
+		if email, ok := tryKey(agyPendingSIDKey(ownerID, hostID, sidTrim)); ok {
+			if consume && paneTrim != "" && paneTrim != persistACP {
+				delete(p.entries, agyPendingPaneKey(ownerID, hostID, paneTrim))
 			}
 			return email, true
 		}
 	}
-	if strings.TrimSpace(pane) != "" {
-		if email, ok := tryKey(agyPendingPaneKey(ownerID, hostID, pane)); ok {
+	if paneTrim != "" && paneTrim != persistACP {
+		if email, ok := tryKey(agyPendingPaneKey(ownerID, hostID, paneTrim)); ok {
 			return email, true
 		}
 	}
@@ -835,29 +839,33 @@ func (s *Server) resolveAgySessionAccount(
 		return "confirmed", pendingEmail, sharedServer
 	}
 
-	// 2. Check persisted agy_session_accounts row.
+	// 2. Check persisted agy_session_accounts row (ONLY sticky-return confirmed
+	//    rows with a valid email; never sticky-return "unknown" rows).
 	if s.store != nil {
 		if existing, err := s.store.GetAgySessionAccount(ctx, ownerID, hostID, sid); err == nil && existing != nil {
-			if authPID > 0 {
-				if existing.AuthPID == authPID && (startTicks == 0 || existing.StartTicks == 0 || existing.StartTicks == startTicks) {
-					if sharedServer && !existing.SharedServer {
-						existing.SharedServer = true
+			existingEmail := cleanAgyEmail(existing.AccountEmail)
+			if existing.State == "confirmed" && existingEmail != "" {
+				if authPID > 0 {
+					if existing.AuthPID == authPID && (startTicks == 0 || existing.StartTicks == 0 || existing.StartTicks == startTicks) {
+						if sharedServer && !existing.SharedServer {
+							existing.SharedServer = true
+							existing.UpdatedAt = now.Unix()
+							_ = s.store.UpsertAgySessionAccount(ctx, *existing)
+						}
+						return "confirmed", existingEmail, sharedServer || existing.SharedServer
+					}
+					if existing.AuthPID == 0 {
+						existing.AuthPID = authPID
+						existing.StartTicks = startTicks
+						existing.SharedServer = sharedServer
 						existing.UpdatedAt = now.Unix()
 						_ = s.store.UpsertAgySessionAccount(ctx, *existing)
+						return "confirmed", existingEmail, sharedServer
 					}
-					return existing.State, existing.AccountEmail, sharedServer || existing.SharedServer
+					// PID or start_ticks changed (user restarted agy externally): fall through to rule 3.
+				} else {
+					return "confirmed", existingEmail, sharedServer || existing.SharedServer
 				}
-				if existing.AuthPID == 0 && existing.State == "confirmed" && existing.AccountEmail != "" {
-					existing.AuthPID = authPID
-					existing.StartTicks = startTicks
-					existing.SharedServer = sharedServer
-					existing.UpdatedAt = now.Unix()
-					_ = s.store.UpsertAgySessionAccount(ctx, *existing)
-					return existing.State, existing.AccountEmail, sharedServer
-				}
-				// PID or start_ticks changed (user restarted agy externally): fall through to rule 3.
-			} else {
-				return existing.State, existing.AccountEmail, sharedServer || existing.SharedServer
 			}
 		}
 	}
@@ -867,9 +875,12 @@ func (s *Server) resolveAgySessionAccount(
 		return "unknown", "", sharedServer
 	}
 	activeEmail := cleanAgyEmail(hostAuth.ActiveEmail)
-	if !hostAuth.SignedOut && activeEmail != "" {
-		if hostAuth.VerifiedSince > 0 && procStartUnix > 0 && procStartUnix >= hostAuth.VerifiedSince-2 {
-			if s.store != nil {
+	// If the token file changed on disk and `agy login --status` failed to verify
+	// the new token_sig, never auto-confirm a brand-new PID onto the stale email.
+	tokenSigUnverified := probe != nil && probe.TokenSig != "" && hostAuth.TokenSig != "" && probe.TokenSig != hostAuth.TokenSig
+	if !hostAuth.SignedOut && activeEmail != "" && !tokenSigUnverified {
+		persistConfirmed := func() {
+			if s.store != nil && authPID > 0 {
 				_ = s.store.UpsertAgySessionAccount(ctx, store.AgySessionAccount{
 					OwnerID:      ownerID,
 					HostID:       hostID,
@@ -882,56 +893,37 @@ func (s *Server) resolveAgySessionAccount(
 					UpdatedAt:    now.Unix(),
 				})
 			}
+		}
+		// Single-account or initial baseline host (verified_since == 1): bind
+		// immediately even for long-running sessions or ?cached=1 (probe == nil).
+		if !s.hasOtherRecordedAgyAccountForHost(ctx, ownerID, hostID, activeEmail) || hostAuth.VerifiedSince == 1 {
+			persistConfirmed()
 			return "confirmed", activeEmail, sharedServer
 		}
-		if probe != nil && probe.MaxTokenMtime > 0 && procStartUnix > 0 && procStartUnix >= probe.MaxTokenMtime-2 {
-			if s.countRecordedAgyAccountsForHost(ctx, ownerID, hostID) <= 1 {
-				if s.store != nil {
-					_ = s.store.UpsertAgySessionAccount(ctx, store.AgySessionAccount{
-						OwnerID:      ownerID,
-						HostID:       hostID,
-						SID:          sid,
-						AuthPID:      authPID,
-						StartTicks:   startTicks,
-						AccountEmail: activeEmail,
-						State:        "confirmed",
-						SharedServer: sharedServer,
-						UpdatedAt:    now.Unix(),
-					})
-				}
-				return "confirmed", activeEmail, sharedServer
-			}
+		// Multi-account host after a real switch (verified_since > 1): confirm
+		// only processes that started after the verified switch timestamp.
+		if hostAuth.VerifiedSince > 1 && procStartUnix > 0 && procStartUnix >= hostAuth.VerifiedSince-2 {
+			persistConfirmed()
+			return "confirmed", activeEmail, sharedServer
 		}
 	}
 
-	// Cold start before verified_since / token mtime or signed out: persist unknown and never guess.
-	if s.store != nil && authPID > 0 {
-		_ = s.store.UpsertAgySessionAccount(ctx, store.AgySessionAccount{
-			OwnerID:      ownerID,
-			HostID:       hostID,
-			SID:          sid,
-			AuthPID:      authPID,
-			StartTicks:   startTicks,
-			AccountEmail: "",
-			State:        "unknown",
-			SharedServer: sharedServer,
-			UpdatedAt:    now.Unix(),
-		})
-	}
+	// Cold start on a multi-account host before a real switch, signed out, or
+	// unverified token_sig: return unknown without persisting sticky unknown rows.
 	return "unknown", "", sharedServer
 }
 
-func (s *Server) countRecordedAgyAccountsForHost(ctx context.Context, ownerID, hostID int64) int {
+func (s *Server) hasOtherRecordedAgyAccountForHost(ctx context.Context, ownerID, hostID int64, activeEmail string) bool {
 	if s == nil || s.store == nil || ownerID <= 0 {
-		return 0
+		return false
 	}
 	snaps, err := s.store.ListSubscriptionSnapshots(ctx, ownerID)
 	if err != nil {
-		return 0
+		return false
 	}
-	count := 0
+	activeLower := strings.ToLower(cleanAgyEmail(activeEmail))
 	for _, sn := range snaps {
-		if sn.Provider != "agy" {
+		if sn.Provider != "agy" || !strings.HasPrefix(sn.AccountKey, "acct:") {
 			continue
 		}
 		matchesHost := sn.HostID == hostID
@@ -943,11 +935,15 @@ func (s *Server) countRecordedAgyAccountsForHost(ctx context.Context, ownerID, h
 				}
 			}
 		}
-		if matchesHost {
-			count++
+		if !matchesHost {
+			continue
+		}
+		snapEmail := strings.ToLower(agyEmailFromAccountKey(sn.AccountKey))
+		if snapEmail != "" && snapEmail != activeLower {
+			return true
 		}
 	}
-	return count
+	return false
 }
 
 // agySnapshotActiveState computes whether an email-keyed agy snapshot is active

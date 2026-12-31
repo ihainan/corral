@@ -1036,6 +1036,7 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     const React = globalThis.__SUBS_TEST_REACT__
     const icon = (name) => (props) => React.createElement('svg', { ...props, 'data-icon': name })
     export const AlertTriangle = icon('AlertTriangle')
+    export const ArrowLeftRight = icon('ArrowLeftRight')
     export const ChevronLeft = icon('ChevronLeft')
     export const ChevronRight = icon('ChevronRight')
     export const Copy = icon('Copy')
@@ -1044,6 +1045,10 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     export const Gauge = icon('Gauge')
     export const Info = icon('Info')
     export const RefreshCw = icon('RefreshCw')
+  `)
+  const agySwitchModalStubUrl = toModUrl(`
+    export const AGY_ACCOUNT_SWITCH_COMPLETED = 'corral.agyAccountSwitchCompleted'
+    export const openAgyAccountSwitchModal = () => {}
   `)
   const agentIconStubUrl = toModUrl(`
     const React = globalThis.__SUBS_TEST_REACT__
@@ -1106,6 +1111,7 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
       "'../router'": `'${routerStubUrl}'`,
       "'../components/ui'": `'${uiStubUrl}'`,
       "'../terminal/agentIcons'": `'${agentIconStubUrl}'`,
+      "'../terminal/agyAccountSwitchModal'": `'${agySwitchModalStubUrl}'`,
       "'../terminal/quotaPlan'": `'${quotaPlanUrl}'`,
       "'./pageText'": `'${pageTextUrl}'`,
       "'../paletteLogic'": `'${paletteLogicUrl}'`,
@@ -2320,6 +2326,7 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
         "'../router'": `'${routerStubUrl}'`,
         "'../components/ui'": `'${uiStubUrl}'`,
         "'../terminal/agentIcons'": `'${agentIconStubUrl}'`,
+        "'../terminal/agyAccountSwitchModal'": `'${agySwitchModalStubUrl}'`,
         "'../terminal/quotaPlan'": `'${quotaPlanUrl}'`,
         "'./pageText'": `'${pageTextUrl}'`,
         "'../paletteLogic'": `'${paletteLogicUrl}'`,
