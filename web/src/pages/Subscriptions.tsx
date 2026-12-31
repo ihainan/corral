@@ -7,7 +7,7 @@ import { formatDateTime, getLang, t } from '../i18n'
 import { navigate } from '../router'
 import { BackButton, EmptyState, LoadError, MenuLayer, copyText, useToast, type MenuItem } from '../components/ui'
 import { AgentIcon } from '../terminal/agentIcons'
-import { emitSubscriptionQuotaInvalidate, emitSubscriptionQuotaSync, quotaPlanLabel } from '../terminal/quotaPlan'
+import { emitSubscriptionQuotaInvalidate, quotaPlanLabel } from '../terminal/quotaPlan'
 import { whenText } from './pageText'
 import {
   consumePendingPaletteAction,
@@ -29,6 +29,7 @@ import {
   formatRefreshWaitButton,
   formatResetCountdown,
   hasRefreshingSubscriptions,
+  isSubscriptionAccountInactive,
   isSubscriptionStale,
   isSubscriptionUnfetched,
   mergeSubscriptionItems,
@@ -72,6 +73,7 @@ function WindowRow({
   capturedAt,
   nowSec,
   stale,
+  inactive = false,
 }: {
   label: string
   kind: ForecastWindowKind
@@ -79,6 +81,7 @@ function WindowRow({
   capturedAt: number
   nowSec: number
   stale: boolean
+  inactive?: boolean
 }) {
   const lang = getLang()
   const st = subscriptionWindowState(win, nowSec, stale)
@@ -94,8 +97,13 @@ function WindowRow({
   let detail: string
   let fullTitle: string
   if (mode === 'expired') {
-    detail = t('subs.windowCompactReset')
-    fullTitle = t('subs.windowReset', { n: st.usedPct })
+    if (inactive) {
+      detail = t('subs.windowPastResetShort')
+      fullTitle = t('subs.windowInactiveExpiredNote')
+    } else {
+      detail = t('subs.windowCompactReset')
+      fullTitle = t('subs.windowReset', { n: st.usedPct })
+    }
   } else if (mode === 'stale') {
     detail = `${st.usedPct}%`
     fullTitle = t('subs.windowUsedStale', { n: st.usedPct })
@@ -111,7 +119,12 @@ function WindowRow({
   const toneCls = tone ? ` is-${tone}` : ''
   const showProj = !st.expired && fc.status !== 'none' && fc.barEndPct !== undefined && fc.barEndPct > rawUsed
   const forecastText = formatForecastSummary(fc, nowSec, lang)
-  const secondaryNote = mode === 'expired' ? t('subs.windowExpiredNote', { n: st.usedPct }) : null
+  const secondaryNote =
+    mode === 'expired'
+      ? inactive
+        ? t('subs.windowInactiveExpiredNote')
+        : t('subs.windowExpiredNote', { n: st.usedPct })
+      : null
   return (
     <div className="subs-win">
       <div className="subs-win-row">
@@ -278,6 +291,7 @@ export function SubscriptionCard({
   otherRefreshing = false,
   openingHost,
   hiding = false,
+  multiAgyAccounts = false,
   onRefresh,
   onOpenHost,
   onHide,
@@ -289,6 +303,7 @@ export function SubscriptionCard({
   otherRefreshing?: boolean
   openingHost: boolean
   hiding?: boolean
+  multiAgyAccounts?: boolean
   onRefresh: (item: SubscriptionItem) => void
   onOpenHost: (hostId: number) => void
   onHide?: (item: SubscriptionItem) => void
@@ -322,7 +337,9 @@ export function SubscriptionCard({
       : refreshBtn.labelKind === 'cooldown'
         ? formatRefreshWaitButton(cooldownLeft, lang)
         : t('subs.refresh')
-  const isOffline = item.refresh_reason === 'host_offline'
+  const isAccountInactive = isSubscriptionAccountInactive(item)
+  const isActiveAgyOnHost = item.provider === 'agy' && item.active_on_host === true && multiAgyAccounts
+  const isOffline = !isAccountInactive && item.refresh_reason === 'host_offline'
   const bgErrKey = !isUpdating ? subscriptionBackgroundErrorKey(item.refresh_error) : null
   const scopedWeekly = validWeeklyScoped(item.quota.weekly_scoped)
   const hasGroups = (item.quota.groups?.length ?? 0) > 0
@@ -350,11 +367,16 @@ export function SubscriptionCard({
   const metaTitle = [sourceFull, updatedTitle ? t('subs.updatedAt', { at: updatedTitle }) : ''].filter(Boolean).join(' · ')
 
   const showCooldown = item.can_refresh && refreshBtn.labelKind === 'cooldown' && cooldownLeft > 0
-  const showSubRight = stale || unfetched || showCooldown || isUpdating || !!freshnessText
+  const showSubRight = stale || unfetched || isAccountInactive || isActiveAgyOnHost || showCooldown || isUpdating || !!freshnessText
 
   return (
     <article
-      className={'subs-card' + (stale ? ' is-stale' : '') + (unfetched ? ' is-unfetched' : '')}
+      className={
+        'subs-card' +
+        (stale ? ' is-stale' : '') +
+        (unfetched ? ' is-unfetched' : '') +
+        (isAccountInactive ? ' is-inactive' : '')
+      }
       onContextMenu={onContextMenu}
     >
       <header className="subs-card-head">
@@ -434,6 +456,12 @@ export function SubscriptionCard({
           </div>
           {showSubRight && (
             <div className="subs-sub-right">
+              {isActiveAgyOnHost && <span className="subs-badge is-active-host">{t('subs.activeOnHost')}</span>}
+              {isAccountInactive && (
+                <span className="subs-badge is-inactive" title={t('subs.accountInactiveHint')}>
+                  {t('subs.accountInactive')}
+                </span>
+              )}
               {stale && (
                 <span className="subs-badge is-stale" title={t('subs.staleHint')}>
                   <AlertTriangle size={11} aria-hidden="true" />
@@ -476,6 +504,7 @@ export function SubscriptionCard({
                   capturedAt={quotaWindowCapturedAt(g.five_hour.at, item.updated_at)}
                   nowSec={nowSec}
                   stale={!unfetched && isSubscriptionStale(quotaWindowCapturedAt(g.five_hour.at, item.updated_at), nowSec)}
+                  inactive={isAccountInactive}
                 />
               )}
               {g.weekly && (
@@ -486,6 +515,7 @@ export function SubscriptionCard({
                   capturedAt={quotaWindowCapturedAt(g.weekly.at, item.updated_at)}
                   nowSec={nowSec}
                   stale={!unfetched && isSubscriptionStale(quotaWindowCapturedAt(g.weekly.at, item.updated_at), nowSec)}
+                  inactive={isAccountInactive}
                 />
               )}
             </div>
@@ -503,6 +533,7 @@ export function SubscriptionCard({
                   !unfetched &&
                   isSubscriptionStale(quotaWindowCapturedAt(item.quota.five_hour.at, item.updated_at), nowSec)
                 }
+                inactive={isAccountInactive}
               />
             )}
             {item.quota.daily && (
@@ -515,6 +546,7 @@ export function SubscriptionCard({
                 stale={
                   !unfetched && isSubscriptionStale(quotaWindowCapturedAt(item.quota.daily.at, item.updated_at), nowSec)
                 }
+                inactive={isAccountInactive}
               />
             )}
             {item.quota.weekly && (
@@ -527,6 +559,7 @@ export function SubscriptionCard({
                 stale={
                   !unfetched && isSubscriptionStale(quotaWindowCapturedAt(item.quota.weekly.at, item.updated_at), nowSec)
                 }
+                inactive={isAccountInactive}
               />
             )}
             {scopedWeekly.length > 0 && (
@@ -624,30 +657,12 @@ function syncSubscriptionItemsToQuotaBar(list: readonly SubscriptionItem[]) {
     if (!item.quota?.known) continue
     const updatedAt = Math.max(item.quota.updated_at ?? 0, item.updated_at ?? 0)
     if (updatedAt <= 0) continue
-    if (item.provider === 'agy') {
-      // Antigravity subscriptions are strictly host-scoped (`account_key: "host:<host_id>"`),
-      // so `item.host_id` unambiguously identifies that single host's current quota.
-      if (item.host_id > 0) {
-        emitSubscriptionQuotaSync({
-          provider: 'agy',
-          host_id: item.host_id,
-          updated_at: updatedAt,
-          quota: {
-            known: true,
-            updated_at: updatedAt,
-            plan: item.quota.plan || item.plan,
-            five_hour: item.quota.five_hour,
-            weekly: item.quota.weekly,
-            groups: item.quota.groups,
-          },
-        })
-      }
-      continue
-    }
-    if (item.provider === 'claude') {
-      // Claude `item.hosts` retains historical host associations across account switches:
-      // never push another account's payload directly into a host's status bar; emit a
-      // cache-invalidation signal so mounted views re-fetch their host's actual current account.
+    if (item.provider === 'agy' || item.provider === 'claude') {
+      // Both Antigravity and Claude can have multiple accounts on the same host
+      // (and `item.hosts` retains historical associations across account switches):
+      // never push one account's payload directly into another session's status bar.
+      // Emit a cache-invalidation signal so each open conversation re-fetches its
+      // own session-bound cached quota snapshot.
       const hostIds = new Set<number>()
       if (item.host_id > 0) hostIds.add(item.host_id)
       for (const h of item.hosts ?? []) {
@@ -655,7 +670,7 @@ function syncSubscriptionItemsToQuotaBar(list: readonly SubscriptionItem[]) {
       }
       for (const hid of hostIds) {
         emitSubscriptionQuotaInvalidate({
-          provider: 'claude',
+          provider: item.provider,
           host_id: hid,
           updated_at: updatedAt,
         })
@@ -896,6 +911,10 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
 
   const sorted = useMemo(() => (items ? sortSubscriptions(items) : []), [items])
   const visibleItems = useMemo(() => sorted.filter((it) => !it.hidden), [sorted])
+  const multiAgyAccounts = useMemo(
+    () => visibleItems.filter((it) => it.provider === 'agy').length >= 2,
+    [visibleItems],
+  )
   const hiddenItems = useMemo(() => sorted.filter((it) => !!it.hidden), [sorted])
   const refreshable = useMemo(() => refreshableSubscriptions(visibleItems, nowSec), [visibleItems, nowSec])
 
@@ -1304,6 +1323,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
                     otherRefreshing={refreshingKey !== '' && refreshingKey !== itemKey}
                     openingHost={targetHostId > 0 && (openingHostId === targetHostId || busyHost === targetHostId)}
                     hiding={!!togglingKeys[itemKey]}
+                    multiAgyAccounts={multiAgyAccounts}
                     onRefresh={onRefresh}
                     onOpenHost={onOpenHost}
                     onHide={onHide}

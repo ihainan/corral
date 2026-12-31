@@ -1,12 +1,12 @@
 import type { RefObject } from 'react'
-import { ArrowUpRight, RotateCw } from 'lucide-react'
+import { AlertTriangle, ArrowUpRight, RotateCw } from 'lucide-react'
 import { getLang, relTime, t, type I18nKey } from '../i18n'
 import { openSettingsModal } from '../pages/settingsModal'
 import { AgentIcon, ModelGlyph } from './agentIcons'
 import type { ConvoQuota, ConvoQuotaWindow } from './conversation'
 import { hhmm } from './convoTime'
 import type { QuotaDisplayMode } from './quotaDisplay'
-import { quotaPlanLabel, quotaTitleText } from './quotaPlan'
+import { pickMostUsedQuotaWindow, quotaPlanLabel, quotaTitleText } from './quotaPlan'
 import {
   dedupedSubscriptionAccountLabel,
   effectiveWindowTone,
@@ -34,6 +34,14 @@ export interface QuotaPopoverGroup {
   weekly?: ConvoQuotaWindow
 }
 
+export interface AgyOtherAccountQuota {
+  account: string
+  plan?: string
+  active_on_host?: boolean
+  updated_at?: number
+  groups?: QuotaPopoverGroup[]
+}
+
 export interface QuotaPopoverData {
   known: boolean
   updated_at?: number
@@ -48,6 +56,13 @@ export interface QuotaPopoverData {
   groups?: QuotaPopoverGroup[]
   credits?: SubQuotaCredits
   read_failed?: boolean
+  account_state?: 'confirmed' | 'unknown'
+  host_account?: string
+  host_signed_out?: boolean
+  account_mismatch?: boolean
+  shared_server?: boolean
+  account_count?: number
+  other_accounts?: AgyOtherAccountQuota[]
 }
 
 export interface GlobalQuotaWinSummary {
@@ -157,12 +172,14 @@ export function QuotaModeToggle({
   )
 }
 
-function resolveQuotaAccountLabel(
+export function resolveQuotaAccountLabel(
   shownAccount: string | undefined,
   provider: QuotaPopoverProvider,
   hostId: number | undefined,
   globalSubs: SubscriptionItem[] | null,
+  accountState?: 'confirmed' | 'unknown',
 ): string {
+  if (provider === 'agy' && accountState === 'unknown') return ''
   const matched = globalSubs?.find(
     (item) =>
       item.provider === provider &&
@@ -176,8 +193,41 @@ function resolveQuotaAccountLabel(
     }
     return direct
   }
+  if (provider === 'agy') return ''
   if (!matched) return ''
   return dedupedSubscriptionAccountLabel(matched, subscriptionHostsSummary(matched))
+}
+
+function formatOtherAccountSummary(
+  other: AgyOtherAccountQuota,
+  now: number,
+  quotaMode: QuotaDisplayMode,
+): string {
+  const five = pickMostUsedQuotaWindow(other.groups, (g) => g.five_hour, now)
+  const weekly = pickMostUsedQuotaWindow(other.groups, (g) => g.weekly, now)
+  const parts: string[] = []
+  const fmtWin = (kind: 'five_hour' | 'weekly', w: ConvoQuotaWindow | undefined) => {
+    if (!w) return
+    const expired = w.resets_at > 0 && w.resets_at <= now
+    if (expired) {
+      if (!other.active_on_host) {
+        parts.push(`${t(kind === 'five_hour' ? 'quota.fiveHour' : 'quota.weekly')} ${t('quota.pastResetShort')}`)
+      } else {
+        parts.push(t(kind === 'five_hour' ? 'wb.quotaResetFiveHour' : 'wb.quotaResetWeekly'))
+      }
+      return
+    }
+    const used = Math.round(Math.max(0, Math.min(100, w.used)))
+    const rem = Math.max(0, Math.min(100, 100 - used))
+    parts.push(
+      quotaMode === 'remaining'
+        ? t(kind === 'five_hour' ? 'wb.quotaRemainingFiveHour' : 'wb.quotaRemainingWeekly', { n: rem })
+        : t(kind === 'five_hour' ? 'wb.quotaUsedFiveHour' : 'wb.quotaUsedWeekly', { n: used }),
+    )
+  }
+  fmtWin('five_hour', five)
+  fmtWin('weekly', weekly)
+  return parts.length > 0 ? parts.join(' · ') : t('subs.noWindows')
 }
 
 function QuotaPopWindowRow({
@@ -287,6 +337,7 @@ export function QuotaChipPopover({
   setQuotaMode,
   refreshing,
   refreshNow,
+  onRestartSession,
   onClose,
 }: {
   popRef: RefObject<HTMLDivElement | null>
@@ -307,10 +358,20 @@ export function QuotaChipPopover({
   setQuotaMode: (next: QuotaDisplayMode) => void
   refreshing: boolean
   refreshNow: () => void
+  onRestartSession?: () => void
   onClose: () => void
 }) {
   const planLabel = quotaPlanLabel(shown?.plan)
-  const accountLabel = resolveQuotaAccountLabel(shown?.account, activeProvider, hostId, globalSubs)
+  const accountLabel = resolveQuotaAccountLabel(
+    shown?.account,
+    activeProvider,
+    hostId,
+    globalSubs,
+    rawQuota?.account_state,
+  )
+  const isAgyUnknown = activeProvider === 'agy' && rawQuota?.account_state === 'unknown'
+  const isAgyMismatch = activeProvider === 'agy' && rawQuota?.account_mismatch === true
+  const otherAccounts = activeProvider === 'agy' ? rawQuota?.other_accounts ?? [] : []
   const groups = rawQuota?.groups
   const hasGroups = !!(groups && groups.length > 0)
   const scopedWeekly = hasGroups ? [] : validWeeklyScoped(rawQuota?.weekly_scoped)
@@ -320,6 +381,7 @@ export function QuotaChipPopover({
     ['quota.weekly', 'weekly', shown?.weekly],
     ['quota.monthly', 'monthly', rawQuota?.monthly],
   ]
+  const hasFlatWindows = flatWindows.some(([, , w]) => !!w)
   const remCredits =
     typeof shown?.remaining_credits === 'number' &&
     Number.isFinite(shown.remaining_credits) &&
@@ -376,6 +438,56 @@ export function QuotaChipPopover({
             {accountLabel}
           </div>
         )}
+        {isAgyUnknown && (rawQuota?.host_account || rawQuota?.host_signed_out) && (
+          <div className="wb-quota-pop-note">
+            <span>
+              {rawQuota.host_account
+                ? t('quota.agyUnknownHostNote', { host: rawQuota.host_account })
+                : t('quota.agyUnknownSignedOutNote')}
+            </span>
+            {rawQuota.host_account && !rawQuota.host_signed_out && onRestartSession && (
+              <button
+                type="button"
+                className="wb-quota-pop-mismatch-act"
+                onClick={() => {
+                  onClose()
+                  onRestartSession()
+                }}
+              >
+                {t('quota.restartToSwitch')}
+              </button>
+            )}
+          </div>
+        )}
+        {isAgyMismatch && (
+          <div className="wb-quota-pop-mismatch" role="status">
+            <div className="wb-quota-pop-mismatch-row">
+              <AlertTriangle size={13} className="wb-quota-pop-mismatch-ic" aria-hidden="true" />
+              <span className="wb-quota-pop-mismatch-text">
+                {!rawQuota?.host_signed_out && rawQuota?.host_account
+                  ? t('quota.agyMismatchSwitched', {
+                      sessionAcct: accountLabel || rawQuota.account || '',
+                      hostAcct: rawQuota.host_account,
+                    })
+                  : accountLabel || rawQuota?.account
+                    ? t('quota.agyMismatchSignedOut', { sessionAcct: accountLabel || rawQuota?.account || '' })
+                    : t('quota.agyMismatchSignedOutBare')}
+              </span>
+            </div>
+            {!rawQuota?.host_signed_out && rawQuota?.host_account && onRestartSession && (
+              <button
+                type="button"
+                className="wb-quota-pop-mismatch-act"
+                onClick={() => {
+                  onClose()
+                  onRestartSession()
+                }}
+              >
+                {t('quota.restartToSwitch')}
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {hasGroups ? (
@@ -416,26 +528,28 @@ export function QuotaChipPopover({
             )
           })}
         </div>
-      ) : (
+      ) : hasFlatWindows || scopedWeekly.length > 0 ? (
         <>
-          <div className="wb-quota-pop-rows">
-            {flatWindows.map(([nameKey, kind, w]) =>
-              !w ? null : (
-                <QuotaPopWindowRow
-                  key={kind}
-                  label={t(nameKey)}
-                  kind={kind}
-                  used={w.used}
-                  end={w.resets_at}
-                  winAt={quotaWindowCapturedAt(w.at, shown?.updated_at)}
-                  now={now}
-                  failed={failed}
-                  lang={lang}
-                  quotaMode={quotaMode}
-                />
-              ),
-            )}
-          </div>
+          {hasFlatWindows && (
+            <div className="wb-quota-pop-rows">
+              {flatWindows.map(([nameKey, kind, w]) =>
+                !w ? null : (
+                  <QuotaPopWindowRow
+                    key={kind}
+                    label={t(nameKey)}
+                    kind={kind}
+                    used={w.used}
+                    end={w.resets_at}
+                    winAt={quotaWindowCapturedAt(w.at, shown?.updated_at)}
+                    now={now}
+                    failed={failed}
+                    lang={lang}
+                    quotaMode={quotaMode}
+                  />
+                ),
+              )}
+            </div>
+          )}
           {scopedWeekly.length > 0 && (
             <div className="wb-quota-pop-scoped">
               {scopedWeekly.map((sc) => (
@@ -458,7 +572,7 @@ export function QuotaChipPopover({
             </div>
           )}
         </>
-      )}
+      ) : null}
 
       {remCredits !== undefined ? (
         <div className="wb-quota-pop-credits">
@@ -480,6 +594,38 @@ export function QuotaChipPopover({
             <span className="wb-quota-pop-credits-val">{formatCreditsAmount(spendCredits)}</span>
           </div>
         )
+      )}
+
+      {otherAccounts.length > 0 && (
+        <div className="wb-quota-pop-others">
+          <div className="wb-quota-pop-others-title">{t('quota.otherAccounts')}</div>
+          <div className="wb-quota-pop-others-list">
+            {otherAccounts.map((other) => {
+              const otherPlan = quotaPlanLabel(other.plan)
+              const summary = formatOtherAccountSummary(other, now, quotaMode)
+              return (
+                <div key={other.account} className="wb-quota-pop-other">
+                  <div className="wb-quota-pop-other-top">
+                    <span className="wb-quota-pop-other-acct" title={other.account}>
+                      {other.account}
+                    </span>
+                    <span className="wb-quota-pop-other-badges">
+                      {other.active_on_host && (
+                        <span className="wb-quota-pop-other-active">{t('quota.activeOnHostBadge')}</span>
+                      )}
+                      {otherPlan && (
+                        <span className="wb-quota-pop-plan" title={otherPlan}>
+                          {otherPlan}
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                  <div className="wb-quota-pop-other-sum">{summary}</div>
+                </div>
+              )
+            })}
+          </div>
+        </div>
       )}
 
       <div className="wb-quota-pop-foot">

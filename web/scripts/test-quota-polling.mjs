@@ -279,7 +279,7 @@ off()
 assert.equal(received.length, 1, 'older emit and non-agy direct payload sync must be ignored')
 assert.equal(qp.getLatestSyncedQuota('agy', 42)?.updated_at, 2000)
 
-// P1-1: Claude invalidation pub-sub emits once per newer updated_at per host and deduplicates repeats.
+// P1-1: Claude & multi-account AGY invalidation pub-sub emits once per newer updated_at per (provider, host) and deduplicates repeats.
 const invalidated = []
 const offInv = qp.onSubscriptionQuotaInvalidate((ev) => invalidated.push(ev))
 qp.emitSubscriptionQuotaInvalidate({ provider: 'claude', host_id: 11, updated_at: 3000 })
@@ -287,14 +287,19 @@ qp.emitSubscriptionQuotaInvalidate({ provider: 'claude', host_id: 11, updated_at
 qp.emitSubscriptionQuotaInvalidate({ provider: 'claude', host_id: 11, updated_at: 2900 })
 qp.emitSubscriptionQuotaInvalidate({ provider: 'claude', host_id: 11, updated_at: 3060 })
 qp.emitSubscriptionQuotaInvalidate({ provider: 'agy', host_id: 11, updated_at: 4000 })
+qp.emitSubscriptionQuotaInvalidate({ provider: 'agy', host_id: 11, updated_at: 3900 })
+qp.emitSubscriptionQuotaInvalidate({ provider: 'agy', host_id: 11, updated_at: 4060 })
+qp.emitSubscriptionQuotaInvalidate({ provider: 'codex', host_id: 11, updated_at: 5000 })
 offInv()
 assert.deepEqual(
   invalidated,
   [
     { provider: 'claude', host_id: 11, updated_at: 3000 },
     { provider: 'claude', host_id: 11, updated_at: 3060 },
+    { provider: 'agy', host_id: 11, updated_at: 4000 },
+    { provider: 'agy', host_id: 11, updated_at: 4060 },
   ],
-  'claude invalidation must fire only on strictly newer updated_at for claude',
+  'invalidation must fire only on strictly newer updated_at for claude and agy',
 )
 qp.clearLatestSyncedQuota()
 
@@ -1028,7 +1033,9 @@ assert.equal((i18nSrc.match(/'convo\.ask\.waiting':/g) ?? []).length, 2, 'convo.
     import {
       buildSyncedQuotaEntry,
       clearLatestSyncedQuota,
+      emitSubscriptionQuotaInvalidate,
       emitSubscriptionQuotaSync,
+      formatShortAccountPrefix,
       getLatestSyncedQuota,
       mergeQuotaSeen,
       onSubscriptionQuotaInvalidate,
@@ -1036,8 +1043,11 @@ assert.equal((i18nSrc.match(/'convo\.ask\.waiting':/g) ?? []).length, 2, 'convo.
       pickMostUsedQuotaWindow,
       shouldApplyQuotaSync,
       shouldFetchAgyChipCache,
+      shouldRenderAgyChipWithoutWindows,
+      shouldShowAgyChipAccountPrefix,
       shouldTriggerWatchedAgyLiveRefresh,
     } from '${qpDataUrl}';
+    const TriangleAlert = () => null;
     const React = globalThis.__P12_REACT__;
     const { useState, useEffect, useLayoutEffect, useRef } = globalThis.__P12_HOOKS__;
     const createPortal = (node) => node;

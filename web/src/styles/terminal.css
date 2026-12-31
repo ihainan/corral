@@ -8705,6 +8705,95 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   outline: none;
   box-shadow: inset 0 0 0 2px var(--term-accent-text);
 }
+.convo-agy-acct-banner {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 14px;
+  border: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--term-warn-text) 28%, var(--term-line));
+  background: color-mix(in srgb, var(--term-warn-text) 10%, var(--term-chrome));
+  color: var(--term-fg);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+}
+.convo-agy-acct-banner.is-queued {
+  border-bottom-color: color-mix(in srgb, var(--term-accent-text) 28%, var(--term-line));
+  background: color-mix(in srgb, var(--term-accent-text) 10%, var(--term-chrome));
+}
+.convo-agy-acct-banner.is-signed-out {
+  border-bottom-color: var(--term-line);
+  background: color-mix(in srgb, var(--term-warn-text) 8%, var(--term-chrome));
+}
+.convo-agy-acct-ic {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--term-warn-text);
+}
+.convo-agy-acct-banner.is-queued .convo-agy-acct-ic {
+  color: var(--term-accent-text);
+}
+.convo-agy-acct-text {
+  flex: 1 1 200px;
+  min-width: 0;
+  word-break: break-word;
+}
+.convo-agy-acct-acts {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+.convo-agy-acct-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 10px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--term-line);
+  background: var(--term-chrome);
+  color: var(--term-fg);
+  font: inherit;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.convo-agy-acct-btn:disabled { opacity: 0.55; cursor: default; }
+.convo-agy-acct-btn:hover:not(:disabled) { background: var(--term-hover); }
+.convo-agy-acct-btn:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--term-accent-text); }
+.convo-agy-acct-btn.is-primary {
+  font-weight: 600;
+  border-color: color-mix(in srgb, var(--term-warn-text) 45%, transparent);
+  background: color-mix(in srgb, var(--term-warn-text) 16%, var(--term-chrome));
+  color: var(--term-warn-text);
+}
+.convo-agy-acct-btn.is-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--term-warn-text) 24%, var(--term-chrome));
+}
+.convo-agy-acct-btn.is-dismiss {
+  border-color: transparent;
+  background: transparent;
+  color: var(--term-fg-3);
+  padding: 3px 6px;
+}
+.convo-agy-acct-btn.is-dismiss:hover:not(:disabled) {
+  color: var(--term-fg);
+  background: var(--term-hover);
+}
+@media (pointer: coarse) {
+  .convo-agy-acct-btn { min-height: 36px; padding: 6px 10px; }
+}
 
 .convo-ask-opt.is-sending {
   border-color: color-mix(in srgb, var(--term-accent-text) 45%, var(--term-line));
@@ -14794,7 +14883,7 @@ html.kb-open .new-agent-mascot-wrap {
 /* Collapse secondary top banners on phones when the virtual keyboard is open
    (ordered after .convo-lineage-bar, .convo-other-waiting, and .composer-env-footer). */
 @media (max-width: 759.98px) {
-  html.kb-open .agents-chat :is(.composer-env-footer, .convo-nudge, .convo-subbar, .convo-lineage-bar, .convo-other-waiting) {
+  html.kb-open .agents-chat :is(.composer-env-footer, .convo-nudge, .convo-subbar, .convo-lineage-bar, .convo-other-waiting, .convo-agy-acct-banner) {
     display: none;
   }
   html.kb-open .agents-chat .convo-subagent-waiting {

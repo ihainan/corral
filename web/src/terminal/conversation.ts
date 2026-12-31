@@ -395,6 +395,13 @@ export interface ConvoQuotaWindow {
   resets_at: number // unix seconds
   at?: number // when it was said (unix seconds)
 }
+export interface AgyOtherAccountQuota {
+  account: string
+  plan?: string
+  active_on_host?: boolean
+  updated_at?: number
+  groups?: { name: string; five_hour?: ConvoQuotaWindow; weekly?: ConvoQuotaWindow }[]
+}
 export interface ConvoQuota {
   updated_at?: number // when the older of its windows was said (unix seconds)
   plan?: string
@@ -402,6 +409,13 @@ export interface ConvoQuota {
   remaining_credits?: number
   five_hour?: ConvoQuotaWindow
   weekly?: ConvoQuotaWindow
+  account_state?: 'confirmed' | 'unknown'
+  host_account?: string
+  host_signed_out?: boolean
+  account_mismatch?: boolean
+  shared_server?: boolean
+  account_count?: number
+  other_accounts?: AgyOtherAccountQuota[]
 }
 
 // What a session used so far, as Claude Code's log last said it (running

@@ -4,7 +4,7 @@ import { createContext, Fragment, memo, useCallback, useContext, useEffect, useI
 import { createPortal } from 'react-dom'
 import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, ExternalLink, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitCompareArrows, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquare, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, Wrench, X } from 'lucide-react'
 import { effortName, getI18nRev, getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
-import { api, authGen, errorText, onAuthChange, type Forward } from '../api'
+import { api, ApiError, authGen, errorText, onAuthChange, type Forward } from '../api'
 import { useSession } from '../app'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/settingsModal'
@@ -79,7 +79,7 @@ import { shouldShowSwarmCard, SwarmCard } from './SwarmCard'
 import { deduplicateToolCalls, taskEventMeta, toolObjectIsCode, type FoldStepSummary } from './stepFormat'
 import { computeFolds } from './convoFolds'
 import type { CardActs, CardData } from './sessionCard'
-import type { Convo, ConvoAcpLive, ConvoAnswer, ConvoBind, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
+import type { AgyOtherAccountQuota, Convo, ConvoAcpLive, ConvoAnswer, ConvoBind, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
 import { agentName } from './askText'
 import { duration, hhmm, when } from './convoTime'
 import { category, clearSharedItemsCachePool, createItemsCache, describeEditsBadge, getOrCreateSessionItemsCache, getPartKey, isDeleteWithoutLines, isNote, items, ms, partTime, sameEdits, toolName, toolRunningVerbLabel, toolVerbLabel, underWay, verbOf, VERB_SAID, type Category, type Edits, type Item } from './convoItems'
@@ -97,20 +97,26 @@ import {
   type QuotaDisplayMode,
 } from './quotaDisplay'
 import {
+  agyMismatchDismissKey,
   buildSyncedQuotaEntry,
   clearLatestSyncedQuota,
-  emitSubscriptionQuotaSync,
+  emitSubscriptionQuotaInvalidate,
+  formatShortAccountPrefix,
   getLatestSyncedQuota,
   mergeQuotaSeen,
   onSubscriptionQuotaInvalidate,
   onSubscriptionQuotaSync,
+  parseRestartBusyConfirmExtra,
   pickMostUsedQuotaWindow,
   pickQuotaPlan,
   quotaPlanLabel,
   quotaTitleText,
   shouldApplyQuotaSync,
   shouldFetchAgyChipCache,
+  shouldRenderAgyChipWithoutWindows,
+  shouldShowAgyChipAccountPrefix,
   shouldTriggerWatchedAgyLiveRefresh,
+  type RestartBusyConfirmExtra,
   type SubscriptionQuotaSyncEvent,
   type SyncQuotaProvider,
 } from './quotaPlan'
@@ -4240,6 +4246,274 @@ export function ConversationView({
   const canSplitNow = !!lineageBar?.canSplit && (viewW === 0 || viewW >= SPLIT_MIN_W)
   const waitingChildren = selectWaitingConfirmedChildren(lineageChildren)
   const runningChildren = useMemo(() => selectRunningConfirmedChildren(lineageChildren), [lineageChildren])
+
+  const agyQuotaOf = quotaOf && !('codex' in quotaOf) && quotaOf.agent === 'agy' ? quotaOf : undefined
+  const agyQuotaKey = agyQuotaOf ? agyQuotaOf.sid + ' ' + agyQuotaOf.session + ' agy' : ''
+  const [agyQuotaSeen, setAgyQuotaSeen] = useState<QuotaSeen | undefined>(() =>
+    agyQuotaKey ? quotaSeen.get(agyQuotaKey) : undefined,
+  )
+  useEffect(() => {
+    if (!agyQuotaKey || !agyQuotaOf) {
+      setAgyQuotaSeen(undefined)
+      return
+    }
+    let live = true
+    const seeded = registerQuotaKeyMeta(agyQuotaKey, {
+      provider: 'agy',
+      hostId: agyQuotaOf.hostId,
+      sid: agyQuotaOf.sid,
+      session: agyQuotaOf.session,
+      agent: 'agy',
+    })
+    setAgyQuotaSeen(seeded ?? quotaSeen.get(agyQuotaKey))
+    const obs: QuotaObserver = {
+      key: agyQuotaKey,
+      sid: agyQuotaOf.sid,
+      session: agyQuotaOf.session,
+      agent: 'agy',
+      cachedOnly: true,
+      setSeen: (v) => live && setAgyQuotaSeen(v),
+    }
+    quotaObservers.add(obs)
+    if (active && !(inWb && kActive) && !document.hidden) {
+      const was = quotaSeen.get(agyQuotaKey)
+      const nowMs = Date.now()
+      if (!was || shouldFetchAgyChipCache(was, agyChipCacheCheckedAt.get(agyQuotaKey), nowMs, QUOTA_BAR_EVERY)) {
+        noteAgyChipCacheCheckedAt(agyQuotaKey, nowMs)
+        void askQuota(agyQuotaOf.sid, agyQuotaOf.session, agyQuotaKey, 'agy', true).then((v) => {
+          noteAgyChipCacheCheckedAt(agyQuotaKey, Date.now())
+          if (live) setAgyQuotaSeen(v)
+        })
+      }
+    }
+    return () => {
+      live = false
+      quotaObservers.delete(obs)
+    }
+  }, [agyQuotaKey, agyQuotaOf?.sid, agyQuotaOf?.session, agyQuotaOf?.hostId, active, inWb, kActive])
+
+  const agyRawQuota: Quota | undefined =
+    agyQuotaSeen && agyQuotaSeen.q !== 'failed'
+      ? agyQuotaSeen.q
+      : agyQuotaSeen?.last
+  const agyMismatch = Boolean(agyQuotaOf && agyRawQuota?.account_mismatch)
+  const agyHostSignedOut = Boolean(agyRawQuota?.host_signed_out)
+  const agyHostAccount = (agyRawQuota?.host_account ?? '').trim()
+  const agySessionAccount = (agyRawQuota?.account ?? '').trim()
+  const agyDismissKey =
+    agyMismatch && agyQuotaOf
+      ? agyMismatchDismissKey(agyQuotaOf.session, agySessionAccount, agyHostAccount, agyHostSignedOut)
+      : ''
+  const [dismissedAgyMismatches, setDismissedAgyMismatches] = useState<ReadonlySet<string>>(() => new Set())
+  const [agyRestarting, setAgyRestarting] = useState(false)
+  const [agyAcking, setAgyAcking] = useState(false)
+  const [agyBusyModal, setAgyBusyModal] = useState<{
+    extra: RestartBusyConfirmExtra
+    targetAccount: string
+    restartSharedServer: boolean
+  } | null>(null)
+  const [pendingAutoRestart, setPendingAutoRestart] = useState<{
+    key: string
+    targetAccount: string
+    restartSharedServer: boolean
+  } | null>(null)
+  const agyRestartingRef = useRef(false)
+
+  useEffect(() => {
+    setAgyBusyModal(null)
+    setPendingAutoRestart((cur) => (cur && cur.key === agyQuotaKey ? cur : null))
+  }, [agyQuotaKey])
+
+  const refreshAgyQuotaAfterAction = useCallback(
+    (sid: string, session: string, key: string, hostId?: number) => {
+      quotaInvalidatedFloorN.set(key, quotaN + 1)
+      if (quotaInvalidatedFloorN.size > 100) {
+        quotaInvalidatedFloorN.delete(quotaInvalidatedFloorN.keys().next().value!)
+      }
+      quotaAsked.delete(key)
+      quotaAsked.delete(key + ' cached')
+      agyChipCacheCheckedAt.delete(key)
+      const cur = quotaSeen.get(key)
+      if (cur) quotaSeen.set(key, { ...cur, at: 0 })
+      if (hostId && hostId > 0) {
+        emitSubscriptionQuotaInvalidate({
+          provider: 'agy',
+          host_id: hostId,
+          updated_at: Math.floor(Date.now() / 1000),
+          source_key: key,
+        })
+      }
+      void askQuota(sid, session, key, 'agy', true)
+    },
+    [],
+  )
+
+  const triggerAgyAccountRestart = useCallback(
+    async (opts: {
+      requireIdle: boolean
+      restartSharedServer?: boolean
+      autoTriggered?: boolean
+      targetAccountOverride?: string
+    }) => {
+      if (!agyQuotaOf || !convo.of || agyRestartingRef.current) return 'skipped' as const
+      const sid = agyQuotaOf.sid
+      const pane = convo.of.split(' ')[1] || convo.bind?.pane || ''
+      const session = agyQuotaOf.session
+      const key = agyQuotaKey
+      const hostId = agyQuotaOf.hostId
+      const targetAcct = opts.targetAccountOverride || agyHostAccount
+      agyRestartingRef.current = true
+      setAgyRestarting(true)
+      try {
+        await api(
+          'POST',
+          `/api/sessions/${encodeURIComponent(sid)}/agents/restart`,
+          {
+            ...(pane ? { pane } : {}),
+            kind: 'agy',
+            session,
+            require_idle: opts.requireIdle,
+            ...(opts.restartSharedServer !== undefined
+              ? { restart_shared_server: opts.restartSharedServer }
+              : {}),
+          },
+          { timeoutMs: 25000 },
+        )
+        setAgyBusyModal(null)
+        setPendingAutoRestart(null)
+        toast(
+          opts.autoTriggered && targetAcct
+            ? t('convo.agyAcct.autoRestarted', { acct: targetAcct })
+            : t('agent.restarted'),
+        )
+        refreshAgyQuotaAfterAction(sid, session, key, hostId)
+        convo.refresh()
+        return 'ok' as const
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409 && err.code === 'agent_busy_confirm') {
+          const extra = parseRestartBusyConfirmExtra(err.extra)
+          if (!opts.autoTriggered) {
+            const defaultRestartShared =
+              Boolean(extra.shared_server) && (extra.shared_server_active_turns ?? 0) === 0
+            setAgyBusyModal({
+              extra,
+              targetAccount: targetAcct,
+              restartSharedServer: defaultRestartShared,
+            })
+          }
+          return 'busy' as const
+        }
+        if (opts.autoTriggered) {
+          setPendingAutoRestart(null)
+        }
+        toast(errorText(err) || t('agent.restartFailed'), true)
+        return 'error' as const
+      } finally {
+        agyRestartingRef.current = false
+        setAgyRestarting(false)
+      }
+    },
+    [
+      agyQuotaOf,
+      agyQuotaKey,
+      agyHostAccount,
+      convo.of,
+      convo.bind?.pane,
+      convo.refresh,
+      refreshAgyQuotaAfterAction,
+      toast,
+    ],
+  )
+
+  const handleAgyAccountAck = useCallback(async () => {
+    if (!agyQuotaOf || !convo.of || agyAcking || isAcpConvo) return
+    const sid = agyQuotaOf.sid
+    const pane = convo.of.split(' ')[1] || convo.bind?.pane || ''
+    const session = agyQuotaOf.session
+    const key = agyQuotaKey
+    const hostId = agyQuotaOf.hostId
+    setAgyAcking(true)
+    try {
+      const res = await api<{ ok: boolean; account?: string }>(
+        'POST',
+        `/api/sessions/${encodeURIComponent(sid)}/conversation/agy-account-ack`,
+        {
+          session,
+          ...(pane ? { pane } : {}),
+          action: 'sync_to_host',
+        },
+        { timeoutMs: 15000 },
+      )
+      setPendingAutoRestart(null)
+      setAgyBusyModal(null)
+      toast(t('convo.agyAcct.ackSuccess', { acct: res.account || agyHostAccount }))
+      refreshAgyQuotaAfterAction(sid, session, key, hostId)
+    } catch (err) {
+      toast(errorText(err), true)
+    } finally {
+      setAgyAcking(false)
+    }
+  }, [
+    agyQuotaOf,
+    agyQuotaKey,
+    agyHostAccount,
+    agyAcking,
+    isAcpConvo,
+    convo.of,
+    convo.bind?.pane,
+    refreshAgyQuotaAfterAction,
+    toast,
+  ])
+
+  const agyLocallyIdle =
+    !working &&
+    convo.agentStatus !== 'busy' &&
+    runningChildren.length === 0 &&
+    bgSummary.live.length === 0 &&
+    runningItems.length === 0
+  const triggerAgyRestartRef = useRef(triggerAgyAccountRestart)
+  triggerAgyRestartRef.current = triggerAgyAccountRestart
+
+  useEffect(() => {
+    if (!pendingAutoRestart) return
+    if (!agyQuotaKey || pendingAutoRestart.key !== agyQuotaKey || !agyMismatch || agyHostSignedOut) {
+      setPendingAutoRestart(null)
+      return
+    }
+    if (!agyLocallyIdle || agyRestarting) return
+    let cancelled = false
+    let timerId = 0
+    const attempt = (delayMs: number) => {
+      timerId = window.setTimeout(() => {
+        if (cancelled) return
+        void triggerAgyRestartRef
+          .current({
+            requireIdle: true,
+            restartSharedServer: pendingAutoRestart.restartSharedServer ? true : undefined,
+            autoTriggered: true,
+            targetAccountOverride: pendingAutoRestart.targetAccount,
+          })
+          .then((outcome) => {
+            if (cancelled) return
+            if (outcome === 'busy') {
+              attempt(3000)
+            }
+          })
+      }, delayMs)
+    }
+    attempt(600)
+    return () => {
+      cancelled = true
+      if (timerId) window.clearTimeout(timerId)
+    }
+  }, [pendingAutoRestart, agyQuotaKey, agyMismatch, agyHostSignedOut, agyLocallyIdle, agyRestarting])
+
+  const onRestartAgySession = useMemo(() => {
+    if (!agyQuotaOf || agyHostSignedOut) return undefined
+    return () => {
+      void triggerAgyRestartRef.current({ requireIdle: true })
+    }
+  }, [agyQuotaOf, agyHostSignedOut])
   const parentChildSummary = summarizeParentChildStatus(effectiveStatus, lineageChildren)
   const childReceipts = useMemo(() => buildChildReceipts(lineageChildren), [lineageChildren])
   const [receiptsCollapsed, setReceiptsCollapsed] = useState(false)
@@ -4977,6 +5251,195 @@ export function ConversationView({
           </div>
         )
       })()}
+      {(() => {
+        if (!agyQuotaOf) return null
+        if (pendingAutoRestart && pendingAutoRestart.key === agyQuotaKey) {
+          return (
+            <div className="convo-agy-acct-banner is-queued" role="status">
+              <span className="convo-agy-acct-ic" aria-hidden="true">
+                <RotateCw size={14} className={agyRestarting ? 'spin' : undefined} />
+              </span>
+              <span className="convo-agy-acct-text">
+                {t('convo.agyAcct.queuedBanner', { next: pendingAutoRestart.targetAccount || agyHostAccount })}
+              </span>
+              <span className="convo-agy-acct-acts">
+                <button
+                  type="button"
+                  className="convo-agy-acct-btn is-subtle"
+                  disabled={agyRestarting}
+                  onClick={() => setPendingAutoRestart(null)}
+                >
+                  {t('convo.agyAcct.cancelQueue')}
+                </button>
+              </span>
+            </div>
+          )
+        }
+        if (!agyMismatch || (agyDismissKey && dismissedAgyMismatches.has(agyDismissKey))) return null
+        const dismissNow = () => {
+          if (!agyDismissKey) return
+          setDismissedAgyMismatches((prev) => {
+            const next = new Set(prev)
+            next.add(agyDismissKey)
+            return next
+          })
+        }
+        if (agyHostSignedOut) {
+          return (
+            <div className="convo-agy-acct-banner is-signed-out" role="status">
+              <span className="convo-agy-acct-ic" aria-hidden="true">
+                <TriangleAlert size={14} strokeWidth={1.9} />
+              </span>
+              <span className="convo-agy-acct-text">
+                {agySessionAccount
+                  ? t('convo.agyAcct.signedOut', { old: agySessionAccount })
+                  : t('convo.agyAcct.signedOutBare')}
+              </span>
+              <span className="convo-agy-acct-acts">
+                <button type="button" className="convo-agy-acct-btn is-subtle" onClick={dismissNow}>
+                  {t('convo.agyAcct.gotIt')}
+                </button>
+              </span>
+            </div>
+          )
+        }
+        if (!agyHostAccount) return null
+        return (
+          <div className="convo-agy-acct-banner" role="status">
+            <span className="convo-agy-acct-ic" aria-hidden="true">
+              <TriangleAlert size={14} strokeWidth={1.9} />
+            </span>
+            <span className="convo-agy-acct-text">
+              {t('convo.agyAcct.switched', { old: agySessionAccount || '—', next: agyHostAccount })}
+            </span>
+            <span className="convo-agy-acct-acts">
+              <button
+                type="button"
+                className="convo-agy-acct-btn is-primary"
+                disabled={agyRestarting || agyAcking}
+                aria-busy={agyRestarting || undefined}
+                onClick={() => void triggerAgyAccountRestart({ requireIdle: true })}
+              >
+                {agyRestarting ? t('convo.agyAcct.restarting') : t('convo.agyAcct.restartSwitch')}
+              </button>
+              {!isAcpConvo && (
+                <button
+                  type="button"
+                  className="convo-agy-acct-btn is-subtle"
+                  disabled={agyRestarting || agyAcking}
+                  onClick={() => void handleAgyAccountAck()}
+                >
+                  {t('convo.agyAcct.ackInTerminal')}
+                </button>
+              )}
+              <button
+                type="button"
+                className="convo-agy-acct-btn is-dismiss"
+                disabled={agyRestarting}
+                onClick={dismissNow}
+                aria-label={t('convo.agyAcct.dismissSwitch')}
+                title={t('convo.agyAcct.dismissSwitch')}
+              >
+                <span>{t('convo.agyAcct.dismissSwitch')}</span>
+                <X size={12} aria-hidden="true" />
+              </button>
+            </span>
+          </div>
+        )
+      })()}
+      {agyBusyModal && (() => {
+        const { extra, targetAccount, restartSharedServer } = agyBusyModal
+        const hasActiveLocalWork = Boolean(
+          extra.turn_active || (extra.active_subagents ?? 0) > 0 || (extra.bg_cmds ?? 0) > 0,
+        )
+        const sharedTurns = extra.shared_server_active_turns ?? 0
+        return (
+          <Dialog
+            title={t('convo.agyAcct.busyTitle')}
+            icon={<TriangleAlert size={16} />}
+            tone="warn"
+            compact
+            busy={agyRestarting}
+            className="agy-busy-guard-dialog"
+            onClose={() => setAgyBusyModal(null)}
+          >
+            <p className="hint">{t('convo.agyAcct.busyIntro')}</p>
+            <ul className="agy-busy-guard-list">
+              {extra.turn_active && <li>{t('convo.agyAcct.busyTurn')}</li>}
+              {(extra.active_subagents ?? 0) > 0 && (
+                <li>{t('convo.agyAcct.busySubagents', { n: extra.active_subagents! })}</li>
+              )}
+              {(extra.bg_cmds ?? 0) > 0 && <li>{t('convo.agyAcct.busyBgCmds', { n: extra.bg_cmds! })}</li>}
+              {extra.shared_server && <li>{t('convo.agyAcct.busySharedServer')}</li>}
+              {extra.shared_server && sharedTurns > 0 && (
+                <li>{t('convo.agyAcct.busySharedServerTurns', { n: sharedTurns })}</li>
+              )}
+            </ul>
+            {extra.shared_server && (
+              <div className="agy-busy-guard-shared">
+                <label className="agy-busy-guard-check">
+                  <input
+                    type="checkbox"
+                    checked={restartSharedServer}
+                    disabled={agyRestarting}
+                    onChange={(e) =>
+                      setAgyBusyModal((cur) => (cur ? { ...cur, restartSharedServer: e.target.checked } : null))
+                    }
+                  />
+                  <span>{t('convo.agyAcct.restartSharedCheck')}</span>
+                </label>
+                {sharedTurns > 0 && (
+                  <p className="agy-busy-guard-warn">{t('convo.agyAcct.restartSharedWarn', { n: sharedTurns })}</p>
+                )}
+              </div>
+            )}
+            <div className="dialog-actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={agyRestarting}
+                onClick={() => setAgyBusyModal(null)}
+              >
+                {t('common.cancel')}
+              </button>
+              {hasActiveLocalWork && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={agyRestarting}
+                  onClick={() => {
+                    if (agyQuotaKey) {
+                      setPendingAutoRestart({
+                        key: agyQuotaKey,
+                        targetAccount,
+                        restartSharedServer: Boolean(extra.shared_server && restartSharedServer),
+                      })
+                    }
+                    setAgyBusyModal(null)
+                  }}
+                >
+                  {t('convo.agyAcct.waitIdleBtn')}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={agyRestarting}
+                aria-busy={agyRestarting || undefined}
+                onClick={() =>
+                  void triggerAgyAccountRestart({
+                    requireIdle: false,
+                    restartSharedServer: extra.shared_server ? restartSharedServer : undefined,
+                    targetAccountOverride: targetAccount,
+                  })
+                }
+              >
+                {agyRestarting ? t('convo.agyAcct.restarting') : t('convo.agyAcct.forceRestartBtn')}
+              </button>
+            </div>
+          </Dialog>
+        )
+      })()}
       {card && sessionCardData && (
         <LazyDialogSlot
           reset={LazySessionCard.reset}
@@ -5506,7 +5969,7 @@ export function ConversationView({
       )}
       </div>
       {/* (The pane the keys go to says its cwd, branch and quota on the status bar — in its terminal view too.) */}
-      {inWb && kActive && wbSlot && createPortal(<StatusFacts runsRef={setRunsSlot} of={convo.status === 'ready' ? convo.of : undefined} meta={convo.status === 'ready' ? convo.meta : undefined} bind={convo.status === 'ready' ? convo.bind : undefined} gen={convo.gen} agentStatus={agent?.status} cwd={agent?.cwd} fallbackBranch={fallbackBranch} via={convo.bind?.via} auth={convo.bind?.auth} quota={convo.status === 'ready' ? quotaOf : undefined} />, wbSlot)}
+      {inWb && kActive && wbSlot && createPortal(<StatusFacts runsRef={setRunsSlot} of={convo.status === 'ready' ? convo.of : undefined} meta={convo.status === 'ready' ? convo.meta : undefined} bind={convo.status === 'ready' ? convo.bind : undefined} gen={convo.gen} agentStatus={agent?.status} cwd={agent?.cwd} fallbackBranch={fallbackBranch} via={convo.bind?.via} auth={convo.bind?.auth} quota={convo.status === 'ready' ? quotaOf : undefined} onRestartSession={convo.status === 'ready' ? onRestartAgySession : undefined} />, wbSlot)}
       </div>
       {splitShown && splitPane && (
         <>
@@ -8028,6 +8491,13 @@ interface Quota {
   groups?: QuotaGroup[]
   credits?: SubQuotaCredits
   read_failed?: boolean
+  account_state?: 'confirmed' | 'unknown'
+  host_account?: string
+  host_signed_out?: boolean
+  account_mismatch?: boolean
+  shared_server?: boolean
+  account_count?: number
+  other_accounts?: AgyOtherAccountQuota[]
 }
 // (Whence it is: a Claude Code or agy session's, read from the host; a Codex
 // session's, as its log said it: meta.quota.)
@@ -8099,6 +8569,10 @@ function noteAgyChipCacheCheckedAt(key: string, atMs: number) {
 function applySyncedQuotaToKey(key: string, ev: SubscriptionQuotaSyncEvent): QuotaSeen | undefined {
   if (ev.provider !== 'agy') return quotaSeen.get(key)
   const cur = quotaSeen.get(key)
+  const curQ = cur && cur.q !== 'failed' ? cur.q : cur?.last
+  const curAcct = (curQ?.account ?? '').trim().toLowerCase()
+  const evAcct = (ev.quota.account ?? '').trim().toLowerCase()
+  if (curAcct && evAcct && curAcct !== evAcct) return cur
   if (!shouldApplyQuotaSync(cur?.q, cur?.last, ev.updated_at)) return cur
   const incoming = buildSyncedQuotaEntry<Quota>(cur, ev, Date.now())
   const { entry, changed } = mergeQuotaSeen(cur, incoming, ++quotaN)
@@ -8162,23 +8636,25 @@ onSubscriptionQuotaSync((ev) => {
 })
 
 onSubscriptionQuotaInvalidate((ev) => {
-  if (ev.provider !== 'claude') return
+  if (ev.provider !== 'claude' && ev.provider !== 'agy') return
   const keysToCheck = new Set<string>([...quotaSeen.keys(), ...quotaKeyMeta.keys()])
   for (const obs of quotaObservers) keysToCheck.add(obs.key)
   for (const key of keysToCheck) {
+    if (ev.source_key && ev.source_key === key) continue
     const meta = quotaKeyMeta.get(key)
     const provider: SyncQuotaProvider = meta?.provider ?? (key.endsWith(' agy') ? 'agy' : 'claude')
-    if (provider !== 'claude') continue
+    if (provider !== ev.provider) continue
     const hostId = meta?.hostId
     if (hostId && hostId > 0 && hostId !== ev.host_id) continue
     const cur = quotaSeen.get(key)
-    if (cur && !shouldApplyQuotaSync(cur.q, cur.last, ev.updated_at)) continue
+    if (provider === 'claude' && cur && !shouldApplyQuotaSync(cur.q, cur.last, ev.updated_at)) continue
     // Invalidate before checking document.hidden so hidden tabs also drop any
     // in-flight pre-switch request and mark cached age stale immediately.
     quotaInvalidatedFloorN.set(key, quotaN + 1)
     if (quotaInvalidatedFloorN.size > 100) quotaInvalidatedFloorN.delete(quotaInvalidatedFloorN.keys().next().value!)
     quotaAsked.delete(key)
     quotaAsked.delete(key + ' cached')
+    agyChipCacheCheckedAt.delete(key)
     if (cur) {
       // Mark entry stale without overwriting its payload so a host switched to
       // another account re-fetches its own actual quota instead of showing another account's numbers.
@@ -8225,6 +8701,9 @@ function askQuota(sid: string, session: string, key: string, agent?: 'agy', cach
     if (changed) {
       quotaSeen.set(key, entry)
       if (quotaSeen.size > 50) quotaSeen.delete(quotaSeen.keys().next().value!)
+      for (const obs of quotaObservers) {
+        if (obs.key === key) obs.setSeen(entry)
+      }
     }
     return quotaSeen.get(key) ?? entry
   }
@@ -8235,13 +8714,14 @@ function askQuota(sid: string, session: string, key: string, agent?: 'agy', cach
       (q) => {
         const nowMs = Date.now()
         const capturedMs = q.updated_at && q.updated_at > 0 ? Math.min(q.updated_at * 1000, nowMs) : undefined
+        const preserveCachedLast = cachedOnly && q.account_state !== 'unknown'
         return keep({
           at: nowMs,
           q,
-          last: q.known ? q : cachedOnly ? quotaSeen.get(key)?.last : undefined,
+          last: q.known ? q : preserveCachedLast ? quotaSeen.get(key)?.last : undefined,
           lastAt: q.known
             ? capturedMs ?? (q.read_failed ? quotaSeen.get(key)?.lastAt : nowMs)
-            : cachedOnly
+            : preserveCachedLast
               ? quotaSeen.get(key)?.lastAt
               : undefined,
           cachedOnly,
@@ -8562,7 +9042,7 @@ function computeQuotaPopPos(anchor: HTMLElement | null): { left: number; bottom:
 }
 
 const QUOTA_BAR_EVERY = 5 * 60000
-export function QuotaChip({ of }: { of: QuotaOf }) {
+export function QuotaChip({ of, onRestartSession }: { of: QuotaOf; onRestartSession?: () => void }) {
   useRedraw(30000)
   const [quotaMode, setQuotaMode] = useQuotaDisplayMode()
   const codex = 'codex' in of
@@ -8669,11 +9149,11 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
             curHostId &&
             curHostId > 0
           ) {
-            emitSubscriptionQuotaSync({
+            emitSubscriptionQuotaInvalidate({
               provider: 'agy',
               host_id: curHostId,
               updated_at: liveV.q.updated_at,
-              quota: liveV.q,
+              source_key: key,
             })
           }
         })
@@ -8705,11 +9185,17 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     }
   }, [key, hostId]) // eslint-disable-line react-hooks/exhaustive-deps
   const failed = !codex && (seen?.q === 'failed' || (seen !== undefined && !!seen.q.read_failed))
-  const rawQuota = !codex && seen ? (seen.q === 'failed' ? seen.last : seen.q.known ? seen.q : undefined) : undefined
-  const shown = codex ? of.said : rawQuota
+  const rawQuota = !codex && seen
+    ? seen.q === 'failed'
+      ? seen.last
+      : seen.q.known || seen.q.account_state === 'unknown' || seen.q.account_mismatch
+        ? seen.q
+        : undefined
+    : undefined
+  const shown = codex ? of.said : rawQuota?.known ? rawQuota : undefined
   const now = Date.now() / 1000
   // (agy's by model family: of each window, the family that has used the most.)
-  const groups = rawQuota?.groups
+  const groups = rawQuota?.known ? rawQuota.groups : undefined
   const multiGroup = (groups?.length ?? 0) > 1
   const most = (pick: (g: QuotaGroup) => ConvoQuotaWindow | undefined) => {
     // (One past its reset counts as 0: so said, not left out — 11-23; active windows beat expired ones on 0% ties.)
@@ -8737,12 +9223,18 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
       groupName,
     ] as const)
   const activeProvider: ActiveQuotaProvider = codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'agy' : 'claude'
-  const hasWins = wins.length > 0
+  const isAgyMismatch = activeProvider === 'agy' && rawQuota?.account_mismatch === true
+  const agyAccountPrefix =
+    activeProvider === 'agy' && shouldShowAgyChipAccountPrefix(rawQuota)
+      ? formatShortAccountPrefix(rawQuota?.account)
+      : ''
+  const renderWithoutWindows = activeProvider === 'agy' && shouldRenderAgyChipWithoutWindows(rawQuota)
+  const hasChipContent = wins.length > 0 || renderWithoutWindows
   useEffect(() => {
-    if (!hasWins) return
+    if (!hasChipContent) return
     return registerActiveQuotaChip(activeProvider)
-  }, [hasWins, activeProvider])
-  if (!wins.length) return failed ? <StatusItem title={t('quota.failed')}>{t('wb.quotaNone')}</StatusItem> : null
+  }, [hasChipContent, activeProvider])
+  if (!hasChipContent) return failed ? <StatusItem title={t('quota.failed')}>{t('wb.quotaNone')}</StatusItem> : null
   const at = failed ? (seen?.lastAt ?? 0) / 1000 : shown?.updated_at
   const lang = getLang()
   const winViews = wins.map(([name, kind, used, end, winAt, groupName]) => {
@@ -8762,13 +9254,23 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     const resetText = !isExpired && end > now ? t('wb.quotaResetsIn', { d: untilShort(end - now) }) : ''
     return { name, used, end, tone, fcText, usedText, displayText, resetText, groupName }
   })
+  const fallbackChipLabel = !winViews.length
+    ? isAgyMismatch
+      ? rawQuota?.host_signed_out
+        ? t('quota.agySignedOutChip')
+        : t('quota.agyMismatchChip')
+      : t('quota.agyUnknownChip')
+    : ''
   const agentProgram = codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'antigravity' : 'claude'
   const agentName = agentProgram === 'codex' ? 'Codex' : agentProgram === 'antigravity' ? 'Antigravity' : 'Claude'
   const ariaSummary = [
     agentName,
-    winViews.map((w) => w.displayText).join(' · '),
+    agyAccountPrefix,
+    winViews.length > 0 ? winViews.map((w) => w.displayText).join(' · ') : fallbackChipLabel,
     ...winViews.map(({ usedText, resetText }) => (resetText ? `${usedText} · ${resetText}` : usedText)),
-  ].join(' · ')
+  ]
+    .filter(Boolean)
+    .join(' · ')
   const title = [
     quotaTitleText(t('quota.title'), shown?.plan),
     ariaSummary,
@@ -8786,11 +9288,11 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
       .then((v) => {
         setSeen(v)
         if (of.agent === 'agy' && v.q !== 'failed' && v.q.known && !v.q.read_failed && v.q.updated_at && hostId && hostId > 0) {
-          emitSubscriptionQuotaSync({
+          emitSubscriptionQuotaInvalidate({
             provider: 'agy',
             host_id: hostId,
             updated_at: v.q.updated_at,
-            quota: v.q,
+            source_key: key,
           })
         }
       })
@@ -8799,16 +9301,39 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
   return (
     <span className="wb-quota-wrap" ref={wrapRef}>
       <StatusItem title={title} ariaLabel={ariaSummary} onClick={() => setPopOpen((v) => !v)}>
-        <span className={'wb-quota' + (failed ? ' is-stale' : '')}>
+        <span className={'wb-quota' + (failed ? ' is-stale' : '') + (isAgyMismatch ? ' is-mismatch' : '')}>
           <span className="wb-quota-ico" aria-hidden="true">
             <AgentIcon program={agentProgram} size={12} bare />
           </span>
-          {winViews.map((w, idx) => (
-            <Fragment key={w.name}>
-              {idx > 0 && <span className="wb-quota-win-sep" aria-hidden="true">·</span>}
-              <span className={'wb-quota-win-quiet' + (w.tone ? ' is-' + w.tone : '')}>{w.displayText}</span>
-            </Fragment>
-          ))}
+          {isAgyMismatch && (
+            <span className="wb-quota-mismatch-badge" aria-hidden="true">
+              <TriangleAlert size={11} strokeWidth={2} />
+            </span>
+          )}
+          {agyAccountPrefix && (
+            <span className="wb-quota-acct" title={rawQuota?.account}>
+              {agyAccountPrefix}
+            </span>
+          )}
+          {winViews.length > 0 ? (
+            winViews.map((w, idx) => (
+              <Fragment key={w.name}>
+                {(idx > 0 || Boolean(agyAccountPrefix)) && (
+                  <span className="wb-quota-win-sep" aria-hidden="true">·</span>
+                )}
+                <span className={'wb-quota-win-quiet' + (w.tone ? ' is-' + w.tone : '')}>{w.displayText}</span>
+              </Fragment>
+            ))
+          ) : (
+            <>
+              {Boolean(agyAccountPrefix) && (
+                <span className="wb-quota-win-sep" aria-hidden="true">·</span>
+              )}
+              <span className={'wb-quota-win-quiet' + (isAgyMismatch ? ' is-warn' : '')}>
+                {fallbackChipLabel}
+              </span>
+            </>
+          )}
         </span>
       </StatusItem>
       {popOpen &&
@@ -8835,6 +9360,7 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
               setQuotaMode={setQuotaMode}
               refreshing={refreshing}
               refreshNow={refreshNow}
+              onRestartSession={onRestartSession}
               onClose={() => setPopOpen(false)}
             />
           </LazyDialogSlot>,
@@ -8902,11 +9428,14 @@ onAuthChange(() => {
 onSubscriptionQuotaSync((ev) => {
   if (!globalSubsCache || globalSubsCache.length === 0) return
   let changed = false
+  const evAcct = (ev.quota.account ?? '').trim().toLowerCase()
   const next = globalSubsCache.map((item) => {
     if (item.provider !== ev.provider) return item
     if (ev.host_id > 0 && item.host_id !== ev.host_id && !item.hosts?.some((h) => h.host_id === ev.host_id)) {
       return item
     }
+    const itemAcct = (item.quota.account || item.account_label || '').trim().toLowerCase()
+    if (evAcct && itemAcct && evAcct !== itemAcct) return item
     if (ev.updated_at > 0 && item.updated_at > ev.updated_at) return item
     changed = true
     return {
@@ -8929,6 +9458,10 @@ onSubscriptionQuotaSync((ev) => {
     globalSubsCache = next
     notifyGlobalSubs()
   }
+})
+
+onSubscriptionQuotaInvalidate(() => {
+  globalSubsFetchedAt = 0
 })
 
 function ensureGlobalSubsFetched() {
@@ -9489,7 +10022,7 @@ function useUpstream(
 
 // What the pane in front says on the workbench's status bar: its cwd, branch,
 // where its requests go, the subscription's quota.
-function StatusFacts({ runsRef, of, meta, bind, gen, agentStatus, cwd, fallbackBranch, via, auth, quota }: { runsRef?: (el: HTMLElement | null) => void; of?: string; meta?: ConvoMeta; bind?: ConvoBind; gen?: number; agentStatus?: string; cwd?: string; fallbackBranch?: string; via?: string; auth?: string; quota?: QuotaOf }) {
+function StatusFacts({ runsRef, of, meta, bind, gen, agentStatus, cwd, fallbackBranch, via, auth, quota, onRestartSession }: { runsRef?: (el: HTMLElement | null) => void; of?: string; meta?: ConvoMeta; bind?: ConvoBind; gen?: number; agentStatus?: string; cwd?: string; fallbackBranch?: string; via?: string; auth?: string; quota?: QuotaOf; onRestartSession?: () => void }) {
   const where = via || (auth === 'bedrock' ? 'Amazon Bedrock' : auth === 'vertex' ? 'Google Vertex AI' : '')
   const branch = meta?.branch || fallbackBranch
   const up = useUpstream(of, branch, bind, gen, agentStatus)
@@ -9568,7 +10101,7 @@ function StatusFacts({ runsRef, of, meta, bind, gen, agentStatus, cwd, fallbackB
           <span className="wb-via">{t('convo.via', { host: where })}</span>
         </StatusItem>
       )}
-      {quota && <QuotaChip key={'codex' in quota ? 'codex' : quota.sid + ' ' + quota.session} of={quota} />}
+      {quota && <QuotaChip key={'codex' in quota ? 'codex' : quota.sid + ' ' + quota.session} of={quota} onRestartSession={onRestartSession} />}
     </>
   )
 }

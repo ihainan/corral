@@ -1532,17 +1532,19 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     quotaPlanMod.clearLatestSyncedQuota()
 
     assert.deepEqual(
-      directSyncs.map((e) => ({ provider: e.provider, host_id: e.host_id, updated_at: e.updated_at })),
-      [{ provider: 'agy', host_id: 301, updated_at: curNowSec + 15 }],
-      'direct quota payload sync must emit ONLY for agy on item.host_id (never claude or historical hosts)',
+      directSyncs,
+      [],
+      'Subscriptions must not directly push payload syncs across multi-account claude or agy hosts',
     )
     assert.deepEqual(
-      claudeInvalidations.sort((a, b) => a.host_id - b.host_id),
+      claudeInvalidations.sort((a, b) => a.provider.localeCompare(b.provider) || a.host_id - b.host_id),
       [
+        { provider: 'agy', host_id: 301, updated_at: curNowSec + 15 },
+        { provider: 'agy', host_id: 399, updated_at: curNowSec + 15 },
         { provider: 'claude', host_id: 201, updated_at: curNowSec + 10 },
         { provider: 'claude', host_id: 202, updated_at: curNowSec + 10 },
       ],
-      'claude snapshots must emit host-scoped cache invalidation signals instead of direct payload overwrite',
+      'both agy and claude snapshots must emit host-scoped cache invalidation signals instead of direct payload overwrite',
     )
   }
 
@@ -2567,8 +2569,8 @@ assert.match(cssSrc, /\.subs-refresh-btn::after\s*\{[^}]*width:\s*44px;[^}]*heig
 assert.match(cssSrc, /\.subs-head-meta:not\(\.subs-updating\)\s*\{[^}]*display:\s*block;[^}]*text-overflow:\s*ellipsis/, 'non-updating .subs-head-meta must use display: block for clean ellipsis truncation')
 assert.match(cssSrc, /\.subs-head-meta\.subs-updating\s*\{[^}]*display:\s*inline-flex;/, 'updating .subs-head-meta must remain inline-flex for spinner alignment')
 assert.match(cssSrc, /\.wb-via\s*\{[^}]*text-decoration-style:\s*dashed/, 'clickable status bar via chip must have dashed underline')
-assert.match(pageSrc, /emitSubscriptionQuotaSync\(/, 'Subscriptions.tsx must sync fresh agy quota snapshots to QuotaChip')
-assert.match(pageSrc, /emitSubscriptionQuotaInvalidate\(/, 'Subscriptions.tsx must invalidate claude host caches instead of direct payload overwrite')
+assert.doesNotMatch(pageSrc, /emitSubscriptionQuotaSync\(/, 'Subscriptions.tsx must not directly clobber multi-account agy/claude QuotaChip payloads')
+assert.match(pageSrc, /emitSubscriptionQuotaInvalidate\(/, 'Subscriptions.tsx must invalidate agy and claude host caches instead of direct payload overwrite')
 assert.match(pageSrc, /title=\{t\('subs\.forecastTip'\)\}/, 'Subscriptions.tsx must render pace forecast tooltip')
 assert.match(pageSrc, /subs\.cooldownWaitAgy/, 'Subscriptions.tsx must explain 15-minute provider rate limit on agy cooldown')
 

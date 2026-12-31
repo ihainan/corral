@@ -210,9 +210,11 @@ type restartTestOps struct {
 	herdrKillGroup  func(ctx context.Context, sess *term.Session, shellPID, fgPGID int) error
 	herdrStartAgent func(ctx context.Context, sess *term.Session, socket, pane, name, kind string, how agentStart) (failed, busy bool, why string)
 	agyPlainScreen  func(ctx context.Context, sess *term.Session, socket, pane string) ([]byte, error)
-	tmuxInspectPane func(ctx context.Context, sess *term.Session, pane string) (*tmuxRestartPaneInspect, error)
-	tmuxRestartPane func(ctx context.Context, sess *term.Session, cmd string) ([]byte, error)
-	devinHookToken  string
+	tmuxInspectPane     func(ctx context.Context, sess *term.Session, pane string) (*tmuxRestartPaneInspect, error)
+	tmuxRestartPane     func(ctx context.Context, sess *term.Session, cmd string) ([]byte, error)
+	agySharedServerInfo func(ctx context.Context, sess *term.Session, sid string) (shared bool, activeTurns int)
+	restartSharedServer func(ctx context.Context, sess *term.Session) error
+	devinHookToken      string
 	devinHookSocket string
 	graceTimeout    time.Duration
 	pollInterval    time.Duration
@@ -731,7 +733,8 @@ func (s *Server) readLiveAgyScreenStatus(
 		statusInput = agyPaneColsPrefix + strconv.Itoa(paneCols) + "\n" + statusInput
 	}
 	scrModel, scrEffort = agyStatusModelEffort(statusInput)
-	modeDefaultAuth = hasANSI || scrModel != ""
+	inTxt, boxOK := agyInputTextWithCols(scrStr, paneCols)
+	modeDefaultAuth = scrModel != "" || (hasANSI && boxOK && strings.TrimSpace(inTxt) == "")
 	return scrModel, scrEffort, scrMode, modeDefaultAuth
 }
 
@@ -878,7 +881,10 @@ func (s *Server) resolveRestartKeptFlags(ctx context.Context, sess *term.Session
 
 	case "claude":
 		m := strings.TrimSpace(meta.Model)
-		if m != "" && isValidProcModel(m) && agentModelOK("claude", m) && restartSafeFlagValRE.MatchString(m) {
+		if m != "" && !isValidProcModel(m) {
+			m = claudeModelCLIArg(modelOpt{Label: m})
+		}
+		if m != "" && isValidProcModel(m) && agentModelOK("claude", m) {
 			kept = setRestartKeptFlag("claude", kept, "--model", m)
 		}
 		if eff := strings.ToLower(strings.TrimSpace(meta.Effort)); eff != "" && agentEffortOK("claude", eff) && restartSafeFlagValRE.MatchString(eff) {
@@ -925,6 +931,93 @@ func (s *Server) unbindConvoPIDForRestart(sess *term.Session, pane string) {
 	}
 }
 
+// checkAgyRestartIdleGuard inspects active turns, pending permissions, active
+// subagents, running background tasks, and shared `agy server` attachment when
+// the caller passes `require_idle: true` on an Antigravity restart.
+func (s *Server) checkAgyRestartIdleGuard(ctx context.Context, sess *term.Session, pane, sid string, restartSharedServer bool) (bool, map[string]any) {
+	var (
+		turnActive              bool
+		pendingPerms            int
+		activeSubagents         int
+		bgCmds                  int
+		sharedServer            bool
+		sharedServerActiveTurns int
+	)
+	inspectConvo := func(st *convoState) {
+		if st == nil {
+			return
+		}
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		if st.status == "busy" || strings.HasPrefix(st.status, "waiting:") {
+			turnActive = true
+		}
+		if st.parser != nil {
+			for _, run := range st.parser.Running() {
+				if run.Kind == "agent" {
+					activeSubagents++
+				} else {
+					bgCmds++
+				}
+			}
+		}
+	}
+	if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
+		inspectConvo(st)
+	} else if pane != "" && convoStateKey(sess, pane) != sess.ID+"\x00"+pane {
+		if st := s.convos.peek(sess.ID + "\x00" + pane); st != nil {
+			inspectConvo(st)
+		}
+	} else if sess.CurrentPersistence() == store.PersistTmux {
+		inspectConvo(s.convos.peek(sess.ID))
+	}
+
+	pctx := s.permSessionCtx(sess, pane)
+	if sess.CurrentPersistence() == persistACP && sid != "" {
+		pctx.AgyACPSessionID = sid
+	}
+	if reqs, _ := s.permHooks.matchAllForConversation(pctx, "", ""); len(reqs) > 0 {
+		pendingPerms += len(reqs)
+	}
+
+	if sess.CurrentPersistence() == persistACP && sid != "" {
+		if s.corrald != nil {
+			if snap, err := s.corrald.AgyACPGet(ctx, sess.OwnerID, sess.HostID, sid); err == nil && snap != nil {
+				if snap.Phase == "streaming" || snap.Phase == "draining" {
+					turnActive = true
+				}
+				if len(snap.PendingPermissions) > pendingPerms {
+					pendingPerms = len(snap.PendingPermissions)
+				}
+			}
+		} else if s.observer != nil {
+			if snap, ok := s.observer.GetACPSnap(sess.OwnerID, sess.HostID, sid); ok {
+				if snap.Phase == "streaming" || snap.Phase == "draining" {
+					turnActive = true
+				}
+				if len(snap.PendingPermissions) > pendingPerms {
+					pendingPerms = len(snap.PendingPermissions)
+				}
+			}
+		}
+	}
+
+	if !restartSharedServer {
+		sharedServer, sharedServerActiveTurns = s.agySharedServerInfo(ctx, sess, sid)
+	}
+
+	if turnActive || pendingPerms > 0 || activeSubagents > 0 || bgCmds > 0 || (sharedServer && !restartSharedServer) {
+		return true, map[string]any{
+			"turn_active":                turnActive || pendingPerms > 0,
+			"active_subagents":           activeSubagents,
+			"bg_cmds":                    bgCmds,
+			"shared_server":              sharedServer,
+			"shared_server_active_turns": sharedServerActiveTurns,
+		}
+	}
+	return false, nil
+}
+
 // POST /api/sessions/{id}/agents/restart
 // Restarts a live running agent CLI in place inside the exact same herdr or
 // tmux pane, picking up upgraded CLI binaries / auth state while resuming the
@@ -938,9 +1031,11 @@ func (s *Server) apiRestartAgent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var b struct {
-		Pane    string `json:"pane"`
-		Kind    string `json:"kind"`
-		Session string `json:"session"`
+		Pane                string `json:"pane"`
+		Kind                string `json:"kind"`
+		Session             string `json:"session"`
+		RequireIdle         bool   `json:"require_idle"`
+		RestartSharedServer bool   `json:"restart_shared_server"`
 	}
 	if err := readJSON(r, &b); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
@@ -956,7 +1051,7 @@ func (s *Server) apiRestartAgent(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), restartActionTimeout)
 		defer cancel()
-		s.restartAgyACPAgent(ctx, w, r, sess)
+		s.restartAgyACPAgent(ctx, w, r, sess, b.RequireIdle, b.RestartSharedServer)
 		return
 	}
 	if b.Pane == "" {
@@ -995,7 +1090,7 @@ func (s *Server) apiRestartAgent(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "not_running", "this session is not running")
 			return
 		}
-		s.restartTmuxAgent(ctx, w, r, sess, b.Pane, reqKind, b.Session)
+		s.restartTmuxAgent(ctx, w, r, sess, b.Pane, reqKind, b.Session, b.RequireIdle, b.RestartSharedServer)
 		return
 	}
 
@@ -1015,10 +1110,10 @@ func (s *Server) apiRestartAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.restartHerdrAgent(ctx, w, r, sess, socket, b.Pane, reqKind, b.Session)
+	s.restartHerdrAgent(ctx, w, r, sess, socket, b.Pane, reqKind, b.Session, b.RequireIdle, b.RestartSharedServer)
 }
 
-func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, reqKind, reqSession string) {
+func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, reqKind, reqSession string, requireIdle, restartSharedServer bool) {
 	ops := s.restartOps
 	getSnap := func(cctx context.Context) (*herdr.Snapshot, error) {
 		if ops != nil && ops.herdrSnapshot != nil {
@@ -1172,12 +1267,8 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 					matchedPID = fp.PID
 					initialAgentPID = int64(fp.PID)
 				}
-				if len(fp.Argv) > 0 {
-					fgArgv = fp.Argv
-				}
-				if fp.Cwd != "" {
-					fgCwd = fp.Cwd
-				}
+				fgArgv = fp.Argv
+				fgCwd = fp.Cwd
 			}
 		}
 	}
@@ -1261,6 +1352,20 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 	if resumeID == "" {
 		writeError(w, http.StatusConflict, "no_agent_session", "agent has no resumable session yet")
 		return
+	}
+
+	if kind == "agy" {
+		if requireIdle {
+			if busy, extra := s.checkAgyRestartIdleGuard(ctx, sess, pane, resumeID, restartSharedServer); busy {
+				writeErrorExtra(w, http.StatusConflict, "agent_busy_confirm",
+					"Antigravity session has active work or uses a shared CLI server; confirm before restarting",
+					extra)
+				return
+			}
+		}
+		if restartSharedServer {
+			_ = s.restartAgySharedServer(ctx, sess)
+		}
 	}
 
 	// Resolve target cwd and preserved CLI flags (before stopping the live agent).
@@ -1466,6 +1571,9 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 	if kind == "devin" && how.permHookLaunch != "" && ops == nil {
 		s.registerDevinLaunchBinding(ctx, sess, how, "herdr", socket, targetPane.WorkspaceID, pane, "", "", "", "", true)
 	}
+	if kind == "agy" {
+		s.recordAgyLaunchBinding(ctx, sess.OwnerID, sess.HostID, resumeID, pane)
+	}
 
 	s.herdrSocks.poke(sess.ID)
 	if s.observer != nil {
@@ -1499,7 +1607,7 @@ func herdrRestartPrepLine(targetCwd, shellCwd, kind string, how agentStart) stri
 	return strings.Join(prepParts, "; ")
 }
 
-func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r *http.Request, sess *term.Session, pane, reqKind, reqSession string) {
+func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r *http.Request, sess *term.Session, pane, reqKind, reqSession string, requireIdle, restartSharedServer bool) {
 	ops := s.restartOps
 	paneAg, _, hasPane := s.tmuxWatch.paneSummaryInfo(sess.ID, pane)
 	var convoAgent, convoSID string
@@ -1623,6 +1731,20 @@ func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r 
 	if resumeID == "" {
 		writeError(w, http.StatusConflict, "no_agent_session", "agent has no resumable session yet")
 		return
+	}
+
+	if kind == "agy" {
+		if requireIdle {
+			if busy, extra := s.checkAgyRestartIdleGuard(ctx, sess, pane, resumeID, restartSharedServer); busy {
+				writeErrorExtra(w, http.StatusConflict, "agent_busy_confirm",
+					"Antigravity session has active work or uses a shared CLI server; confirm before restarting",
+					extra)
+				return
+			}
+		}
+		if restartSharedServer {
+			_ = s.restartAgySharedServer(ctx, sess)
+		}
 	}
 
 	cwd := ""
@@ -1778,6 +1900,9 @@ func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r 
 
 	if kind == "devin" && how.permHookLaunch != "" && ops == nil {
 		s.registerDevinLaunchBinding(ctx, sess, how, "tmux", "", "", "", tmuxSock, tmuxName, tmuxSID, pane, true)
+	}
+	if kind == "agy" {
+		s.recordAgyLaunchBinding(ctx, sess.OwnerID, sess.HostID, resumeID, pane)
 	}
 
 	s.tmuxWatch.nudge(sess.ID)

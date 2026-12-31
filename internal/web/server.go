@@ -170,6 +170,8 @@ type Server struct {
 	quotaRuns                quotaRuns                                                                                        // when Claude Code was last asked for its quota (convo_quota.go)
 	claudePlan               claudePlanCache                                                                                  // cached Claude Code subscription tier from `claude auth status`
 	agyQuota                 agyQuotaCache                                                                                    // on-demand Antigravity quota cache & 15-min throttle (no background polling)
+	agyAuthProbe             agyAuthProbeTracker                                                                              // debounced lightweight host token/proc auth probes for multi-account agy
+	agyPendingLaunch         agyPendingLaunchStore                                                                            // short-lived (90s) launch/restart account bindings for agy sessions
 	codexQuotaSeen           codexQuotaRecorded                                                                               // deduplicates passive Codex rollout quota writes to SQLite
 	devinQuota               devinQuotaTracker                                                                                // throttles & singleflights Devin local cache reads per (owner, host)
 	opencodeRefresh          openCodeRefreshTracker                                                                           // singleflights OpenCode quota fetches per (owner, host)
@@ -579,6 +581,7 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/sessions/{id}/conversation/subagents", SignedIn, s.apiConversationSubagents)
 	s.handle("GET /api/sessions/{id}/conversation/turns", SignedIn, s.apiConversationTurns)
 	s.handle("GET /api/sessions/{id}/conversation/quota", SignedIn, s.apiConversationQuota)
+	s.handle("POST /api/sessions/{id}/conversation/agy-account-ack", SignedIn, s.apiConversationAgyAccountAck)
 	s.handle("GET /api/sessions/{id}/conversation/image", SignedIn, s.apiConversationImage)
 	s.handle("POST /api/hosts/{id}/agents", SignedIn, s.apiHostNewAgent)
 	s.handle("POST /api/sessions/{id}/agents", SignedIn, s.apiNewAgent)

@@ -936,6 +936,7 @@ func (s *Server) spawnAgyACPWorkerRemote(
 		// Pass existingClient only if caller owns a long-lived client (not a temporary one we're about to release).
 		obsSess = s.observer.UpsertACPSession(ownerID, hostID, h.Name, snap, existingClient)
 	}
+	s.recordAgyLaunchBinding(ctx, ownerID, hostID, sid, persistACP)
 	return &spawnACPResult{
 		ObsSess:     obsSess,
 		SID:         sid,
@@ -1380,7 +1381,7 @@ func (s *Server) closeACPSessionHTTP(w http.ResponseWriter, r *http.Request, own
 
 // restartAgyACPAgent cleanly closes the running ACP worker and spawns a fresh
 // `corrald agy-acp-worker --detach --resume <sid>` preserving cwd/model/mode/effort/sandbox/label.
-func (s *Server) restartAgyACPAgent(ctx context.Context, w http.ResponseWriter, r *http.Request, sess *term.Session) {
+func (s *Server) restartAgyACPAgent(ctx context.Context, w http.ResponseWriter, r *http.Request, sess *term.Session, requireIdle, restartSharedServer bool) {
 	acpSID := ""
 	if sess.IdentityTuple != nil {
 		acpSID = strings.TrimSpace(sess.IdentityTuple.SessionID)
@@ -1388,6 +1389,17 @@ func (s *Server) restartAgyACPAgent(ctx context.Context, w http.ResponseWriter, 
 	if acpSID == "" {
 		writeError(w, http.StatusNotFound, "not_found", "no such ACP session")
 		return
+	}
+	if requireIdle {
+		if busy, extra := s.checkAgyRestartIdleGuard(ctx, sess, persistACP, acpSID, restartSharedServer); busy {
+			writeErrorExtra(w, http.StatusConflict, "agent_busy_confirm",
+				"Antigravity session has active work or uses a shared CLI server; confirm before restarting",
+				extra)
+			return
+		}
+	}
+	if restartSharedServer {
+		_ = s.restartAgySharedServer(ctx, sess)
 	}
 	var snap proto.AgyACPSessionSnap
 	if s.corrald != nil {
@@ -1420,6 +1432,7 @@ func (s *Server) restartAgyACPAgent(ctx context.Context, w http.ResponseWriter, 
 		writeSpawnACPError(w, err)
 		return
 	}
+	s.recordAgyLaunchBinding(ctx, sess.OwnerID, sess.HostID, acpSID, persistACP)
 	s.audit(r, "agents.restart", sess.HostName, map[string]any{
 		"session":   sess.ID,
 		"kind":      "agy",

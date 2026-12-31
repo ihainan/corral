@@ -526,6 +526,13 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	if b.IntentID != "" {
 		s.recordNewAgentIntentFinish(ctx, u.ID, sess, b.IntentID, run, rec.status, rec.body.Bytes(), devinPrompt != "")
 	}
+	if b.Kind == "agy" && rec.status == http.StatusOK {
+		var launched struct {
+			Pane string `json:"pane"`
+		}
+		_ = json.Unmarshal(rec.body.Bytes(), &launched)
+		s.recordAgyLaunchBinding(ctx, u.ID, sess.HostID, b.Resume, launched.Pane)
+	}
 	clientLost := r.Context().Err() != nil
 	s.newAgents.finishRun(key, who, run, rec.status, rec.body.Bytes(), clientLost)
 	for k, v := range rec.header {

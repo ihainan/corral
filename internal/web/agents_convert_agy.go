@@ -352,11 +352,13 @@ func (s *Server) convertTerminalToACP(
 	}
 	if err != nil {
 		// Rollback safety: restart `agy --conversation <sid>` in the original terminal pane!
+		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
+		defer rbCancel()
 		var rbErr error
 		if s.convertOps != nil && s.convertOps.rollbackStart != nil {
-			rbErr = s.convertOps.rollbackStart(ctx, sess, pane, expectedSID, info)
+			rbErr = s.convertOps.rollbackStart(rbCtx, sess, pane, expectedSID, info)
 		} else {
-			rbErr = s.rollbackTerminalAgyStart(ctx, sess, pane, expectedSID, info, sandbox)
+			rbErr = s.rollbackTerminalAgyStart(rbCtx, sess, pane, expectedSID, info, sandbox)
 		}
 		var extra map[string]any
 		if rbErr != nil {
@@ -375,6 +377,7 @@ func (s *Server) convertTerminalToACP(
 	} else {
 		obsID = term.ObservedSessionID(term.ObservedIdentity{HostID: sess.HostID, MuxKind: persistACP, SessionID: expectedSID})
 	}
+	s.recordAgyLaunchBinding(ctx, u.ID, sess.HostID, expectedSID, persistACP)
 	s.audit(r, "agents.convert_mode", sess.HostName, map[string]any{
 		"from_session": sess.ID,
 		"to_session":   obsID,
@@ -562,6 +565,7 @@ func (s *Server) convertACPToTerminal(
 		return
 	}
 
+	s.recordAgyLaunchBinding(ctx, u.ID, sess.HostID, expectedSID, newPane)
 	s.audit(r, "agents.convert_mode", sess.HostName, map[string]any{
 		"from_session": sess.ID,
 		"to_session":   targetSess.ID,
@@ -695,19 +699,20 @@ func (s *Server) inspectTerminalAgyForConvert(ctx context.Context, sess *term.Se
 							if !matched || (fp.PID > 0 && (matchedPID == 0 || fp.PID < matchedPID)) {
 								matched = true
 								if fp.PID > 0 {
+									if info.PID != 0 && info.PID != int64(fp.PID) {
+										info.Start = 0
+									}
 									matchedPID = fp.PID
 									info.PID = int64(fp.PID)
 								}
 								if fp.Cwd != "" {
 									info.CWD = fp.Cwd
 								}
-								if len(fp.Argv) > 0 {
-									agyArgv = fp.Argv
-								}
+								agyArgv = fp.Argv
 							}
 						}
 					}
-					if len(agyArgv) > 0 {
+					if (matched || len(pi.ForegroundProcesses) == 1) && len(agyArgv) > 0 {
 						parseAgyArgvForConvert(agyArgv, info)
 					}
 				}
