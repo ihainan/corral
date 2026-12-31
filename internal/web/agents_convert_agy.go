@@ -114,6 +114,7 @@ type convertTerminalAgyInfo struct {
 // conversion without spawning real SSH/herdr/tmux processes. Nil in production.
 type convertAgyTestOps struct {
 	inspectTerminal func(ctx context.Context, sess *term.Session, pane string) (*convertTerminalAgyInfo, error)
+	agyPlainScreen  func(ctx context.Context, sess *term.Session, socket, pane string) ([]byte, error)
 	stopTerminal    func(ctx context.Context, sess *term.Session, pane string, info *convertTerminalAgyInfo) error
 	rollbackStart   func(ctx context.Context, sess *term.Session, pane string, sid string, info *convertTerminalAgyInfo) error
 	spawnACP        func(ctx context.Context, ownerID, hostID int64, dir, resumeSID, label, model, effort, mode string, sandbox bool) (*spawnACPResult, error)
@@ -677,6 +678,9 @@ func (s *Server) inspectTerminalAgyForConvert(ctx context.Context, sess *term.Se
 				if pi, perr := c.PaneProcessInfo(ctx, pane); perr == nil && pi != nil {
 					info.HerdrShellPID = pi.ShellPID
 					info.HerdrFgPGID = pi.ForegroundProcessGroupID
+					var agyArgv []string
+					var matchedPID int
+					var matched bool
 					for _, fp := range pi.ForegroundProcesses {
 						if info.PID == 0 && fp.PID > 0 {
 							info.PID = int64(fp.PID)
@@ -684,9 +688,27 @@ func (s *Server) inspectTerminalAgyForConvert(ctx context.Context, sess *term.Se
 						if info.CWD == "" && fp.Cwd != "" {
 							info.CWD = fp.Cwd
 						}
-						if len(fp.Argv) > 0 {
-							parseAgyArgvForConvert(fp.Argv, info)
+						if len(fp.Argv) > 0 && len(agyArgv) == 0 {
+							agyArgv = fp.Argv
 						}
+						if inferRestartKindFromProc(fp.Name, fp.Argv) == "agy" {
+							if !matched || (fp.PID > 0 && (matchedPID == 0 || fp.PID < matchedPID)) {
+								matched = true
+								if fp.PID > 0 {
+									matchedPID = fp.PID
+									info.PID = int64(fp.PID)
+								}
+								if fp.Cwd != "" {
+									info.CWD = fp.Cwd
+								}
+								if len(fp.Argv) > 0 {
+									agyArgv = fp.Argv
+								}
+							}
+						}
+					}
+					if len(agyArgv) > 0 {
+						parseAgyArgvForConvert(agyArgv, info)
 					}
 				}
 				_ = c.Close()
@@ -708,6 +730,56 @@ func (s *Server) inspectTerminalAgyForConvert(ctx context.Context, sess *term.Se
 			}
 			if len(argv) > 0 {
 				parseAgyArgvForConvert(argv, info)
+			}
+		}
+	}
+
+	// Read live agy terminal status bar BEFORE stopping the process so mid-session
+	// /model, /effort, or Shift+Tab mode switches (including on brand-new or idle
+	// sessions) are captured and override stale startup argv flags. Prefers ANSI
+	// color + live pane cols so narrow-terminal grey mode placeholders are detected.
+	var scrHook func(ctx context.Context, sess *term.Session, socket, pane string) ([]byte, error)
+	if s.convertOps != nil {
+		scrHook = s.convertOps.agyPlainScreen
+	}
+	scrModel, scrEffort, scrMode, modeDefaultAuth := s.readLiveAgyScreenStatus(ctx, sess, info.HerdrSocket, pane, scrHook, s.convertOps == nil)
+	if scrModel != "" {
+		info.Model = scrModel
+		info.Effort = scrEffort
+	} else if scrEffort != "" {
+		info.Effort = scrEffort
+	}
+	if strings.EqualFold(scrMode, "default") {
+		if modeDefaultAuth {
+			info.Mode = ""
+		}
+	} else if scrMode != "" {
+		if nm := uiModeToACP(scrMode); nm != "" {
+			info.Mode = nm
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(info.Mode), "default") {
+		info.Mode = ""
+	}
+
+	// Canonicalize display names (e.g. "Gemini Carbon" + "high") into real model
+	// IDs (e.g. "gemini-4-carbon-high") so session/set_model and rollback flags
+	// never receive raw UI display text.
+	if info.Model != "" || info.Effort != "" {
+		canonModel, canonEffort, noEffort := s.canonicalizeAgyModelEffort(ctx, sess, info.Model, info.Effort, s.convertOps == nil)
+		if canonModel != "" {
+			info.Model = canonModel
+			if noEffort {
+				info.Effort = ""
+			} else if canonEffort != "" {
+				info.Effort = canonEffort
+			}
+		} else {
+			if info.Model != "" && !agentModelOK("agy", info.Model) {
+				info.Model = ""
+			}
+			if canonEffort != "" {
+				info.Effort = canonEffort
 			}
 		}
 	}

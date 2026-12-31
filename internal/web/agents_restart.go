@@ -12,9 +12,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/devinhook"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
 
@@ -207,6 +209,7 @@ type restartTestOps struct {
 	herdrSendInput  func(ctx context.Context, sess *term.Session, socket, pane, text string, keys []string) error
 	herdrKillGroup  func(ctx context.Context, sess *term.Session, shellPID, fgPGID int) error
 	herdrStartAgent func(ctx context.Context, sess *term.Session, socket, pane, name, kind string, how agentStart) (failed, busy bool, why string)
+	agyPlainScreen  func(ctx context.Context, sess *term.Session, socket, pane string) ([]byte, error)
 	tmuxInspectPane func(ctx context.Context, sess *term.Session, pane string) (*tmuxRestartPaneInspect, error)
 	tmuxRestartPane func(ctx context.Context, sess *term.Session, cmd string) ([]byte, error)
 	devinHookToken  string
@@ -571,6 +574,334 @@ func extractRestartKeptFlags(kind string, argv []string) []string {
 	return kept
 }
 
+var claudeRestartPermModes = map[string]bool{
+	"default":           true,
+	"acceptEdits":       true,
+	"plan":              true,
+	"auto":              true,
+	"bypassPermissions": true,
+	"dontAsk":           true,
+}
+
+func isRestartKeptValFlag(kind, flag string) bool {
+	switch flag {
+	case "--permission-mode", "--model", "--effort", "--ask-for-approval", "--mode", "-c":
+		return true
+	case "--sandbox":
+		return kind == "codex"
+	default:
+		return false
+	}
+}
+
+func setRestartKeptFlag(kind string, flags []string, flag, val string) []string {
+	out := make([]string, 0, len(flags)+2)
+	replaced := false
+	for i := 0; i < len(flags); {
+		if isRestartKeptValFlag(kind, flags[i]) && i+1 < len(flags) {
+			if flags[i] == flag {
+				if !replaced {
+					out = append(out, flag, val)
+					replaced = true
+				}
+			} else {
+				out = append(out, flags[i], flags[i+1])
+			}
+			i += 2
+			continue
+		}
+		out = append(out, flags[i])
+		i++
+	}
+	if !replaced {
+		out = append(out, flag, val)
+	}
+	return out
+}
+
+func removeRestartKeptFlag(kind string, flags []string, flag string) []string {
+	if len(flags) == 0 {
+		return flags
+	}
+	out := make([]string, 0, len(flags))
+	for i := 0; i < len(flags); {
+		if isRestartKeptValFlag(kind, flags[i]) && i+1 < len(flags) {
+			if flags[i] != flag {
+				out = append(out, flags[i], flags[i+1])
+			}
+			i += 2
+			continue
+		}
+		if flags[i] != flag {
+			out = append(out, flags[i])
+		}
+		i++
+	}
+	return out
+}
+
+func setRestartCodexConfigFlag(flags []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(flags)+2)
+	replaced := false
+	for i := 0; i < len(flags); {
+		if isRestartKeptValFlag("codex", flags[i]) && i+1 < len(flags) {
+			if flags[i] == "-c" && strings.HasPrefix(flags[i+1], prefix) {
+				if !replaced {
+					out = append(out, "-c", prefix+value)
+					replaced = true
+				}
+			} else {
+				out = append(out, flags[i], flags[i+1])
+			}
+			i += 2
+			continue
+		}
+		out = append(out, flags[i])
+		i++
+	}
+	if !replaced {
+		out = append(out, "-c", prefix+value)
+	}
+	return out
+}
+
+func removeRestartCodexConfigFlag(flags []string, key string) []string {
+	if len(flags) == 0 {
+		return flags
+	}
+	prefix := key + "="
+	out := make([]string, 0, len(flags))
+	for i := 0; i < len(flags); {
+		if isRestartKeptValFlag("codex", flags[i]) && i+1 < len(flags) {
+			if flags[i] == "-c" && strings.HasPrefix(flags[i+1], prefix) {
+				i += 2
+				continue
+			}
+			out = append(out, flags[i], flags[i+1])
+			i += 2
+			continue
+		}
+		out = append(out, flags[i])
+		i++
+	}
+	return out
+}
+
+// readLiveAgyScreenStatus captures the live Antigravity pane screen (preferring
+// ANSI color + live pane cols so narrow-terminal grey mode placeholders like
+// "> auto mode: ..." are recognized, falling back to plain screen on error)
+// and parses the live model display name, effort, and mode.
+//
+// modeDefaultAuth reports whether a returned mode == "default" is authoritative
+// (safe to strip a stale --mode flag): true when the captured screen carried
+// ANSI SGR (so narrow-screen grey mode placeholders would have been detected)
+// OR the status bar model chip was visibly parsed (non-empty scrModel).
+func (s *Server) readLiveAgyScreenStatus(
+	ctx context.Context,
+	sess *term.Session,
+	socket, pane string,
+	testHook func(ctx context.Context, sess *term.Session, socket, pane string) ([]byte, error),
+	allowLive bool,
+) (scrModel, scrEffort, scrMode string, modeDefaultAuth bool) {
+	var raw []byte
+	var paneCols int
+	var err error
+	if testHook != nil {
+		raw, err = testHook(ctx, sess, socket, pane)
+	} else if allowLive && s != nil && sess != nil && sess.Client() != nil {
+		sctx, scancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		raw, paneCols, _, err = s.readAgyColorScreenWithCols(sctx, sess, pane, socket)
+		scancel()
+		if err != nil || len(raw) == 0 {
+			pctx, pcancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			raw, err = s.execAgyPlainScreen(pctx, sess, pane, socket)
+			pcancel()
+			paneCols = 0
+		}
+	}
+	if err != nil || len(raw) == 0 {
+		return "", "", "", false
+	}
+	scrStr := string(raw)
+	hasANSI := strings.Contains(scrStr, "\x1b[")
+	scrMode = agyModeOnScreenWithCols(scrStr, paneCols)
+	statusInput := scrStr
+	if paneCols >= 12 && !strings.HasPrefix(statusInput, agyPaneColsPrefix) {
+		statusInput = agyPaneColsPrefix + strconv.Itoa(paneCols) + "\n" + statusInput
+	}
+	scrModel, scrEffort = agyStatusModelEffort(statusInput)
+	modeDefaultAuth = hasANSI || scrModel != ""
+	return scrModel, scrEffort, scrMode, modeDefaultAuth
+}
+
+// canonicalizeAgyModelEffort resolves a raw Antigravity model (display name,
+// base ID, or variant ID) and effort into a canonical CLI variant ID and
+// normalized effort using the host's `agy models` catalog. noEffort is true
+// when the resolved catalog model explicitly has no effort variants (single
+// variant with empty effort) so callers can strip any stale --effort flag.
+func (s *Server) canonicalizeAgyModelEffort(ctx context.Context, sess *term.Session, rawModel, rawEffort string, allowFetch bool) (modelID, effort string, noEffort bool) {
+	rawModel = strings.TrimSpace(rawModel)
+	normEffort := agyNormalizeEffort(rawEffort)
+	if rawModel == "" {
+		return "", normEffort, false
+	}
+
+	var groups []agyModelGroup
+	if s != nil && sess != nil && sess.HostID > 0 {
+		if cached, _, ok := s.agyCachedModels(ctx, sess.HostID); ok {
+			groups = cached
+		} else if allowFetch && sess.Client() != nil {
+			mctx, mcancel := context.WithTimeout(ctx, 4*time.Second)
+			fetched, ferr := s.fetchAgyModels(mctx, sess, false)
+			mcancel()
+			if ferr == nil && len(fetched) > 0 {
+				groups = fetched
+			}
+		}
+	}
+
+	if len(groups) > 0 {
+		variant, _, found := resolveAgyModelID(groups, rawModel, normEffort, normEffort)
+		if !found && normEffort != "" {
+			// If the requested effort doesn't exist on the target model group,
+			// fall back to the group's default variant instead of losing the model.
+			variant, _, found = resolveAgyModelID(groups, rawModel, "", "")
+		}
+		if found && isAgyModelID(variant.id) {
+			singleNoEffort := false
+			for _, g := range groups {
+				for _, v := range g.variants {
+					if strings.EqualFold(v.id, variant.id) {
+						if len(g.variants) == 1 && v.effort == "" {
+							singleNoEffort = true
+						}
+						break
+					}
+				}
+			}
+			if singleNoEffort {
+				return variant.id, "", true
+			}
+			eff := variant.effort
+			if eff == "" {
+				eff = normEffort
+			}
+			return variant.id, eff, false
+		}
+	}
+
+	if isAgyModelID(rawModel) && agentModelOK("agy", rawModel) {
+		return rawModel, normEffort, false
+	}
+	return "", normEffort, false
+}
+
+// resolveRestartKeptFlags builds the preserved CLI flags for in-place agent
+// restart by merging initial process argv flags with live runtime state
+// (conversation metadata and, for Antigravity, the live terminal status bar
+// read before stopping the process).
+func (s *Server) resolveRestartKeptFlags(ctx context.Context, sess *term.Session, socket, pane, kind, resumeID string, fgArgv []string) []string {
+	kept := extractRestartKeptFlags(kind, fgArgv)
+
+	var meta convo.Meta
+	if s != nil && sess != nil {
+		st := s.convos.peek(convoStateKey(sess, pane))
+		if st == nil && sess.CurrentPersistence() == store.PersistTmux {
+			st = s.convos.peek(sess.ID)
+		}
+		if st != nil {
+			st.mu.Lock()
+			cAgent, cSID := st.agent, st.sid
+			if st.parser != nil && (cAgent == "" || cAgent == kind) && (resumeID == "" || cSID == "" || strings.EqualFold(cSID, resumeID)) {
+				meta = st.meta()
+			}
+			st.mu.Unlock()
+		}
+	}
+
+	switch kind {
+	case "agy":
+		ops := s.restartOps
+		var hook func(ctx context.Context, sess *term.Session, socket, pane string) ([]byte, error)
+		if ops != nil {
+			hook = ops.agyPlainScreen
+		}
+		scrModel, scrEffort, scrMode, modeDefaultAuth := s.readLiveAgyScreenStatus(ctx, sess, socket, pane, hook, ops == nil)
+
+		// Merge priority for Model & Effort: live screen > convo meta.
+		rawModel, rawEffort := "", ""
+		if scrModel != "" {
+			rawModel = scrModel
+			rawEffort = scrEffort
+		} else if meta.Model != "" {
+			rawModel = meta.Model
+			rawEffort = meta.Effort
+		} else if scrEffort != "" {
+			rawEffort = scrEffort
+		} else if meta.Effort != "" {
+			rawEffort = meta.Effort
+		}
+
+		modelID, effort, noEffort := s.canonicalizeAgyModelEffort(ctx, sess, rawModel, rawEffort, ops == nil)
+		if modelID != "" && agentModelOK("agy", modelID) && restartSafeFlagValRE.MatchString(modelID) {
+			kept = setRestartKeptFlag("agy", kept, "--model", modelID)
+			if noEffort {
+				kept = removeRestartKeptFlag("agy", kept, "--effort")
+			} else if effort != "" && agentEffortOK("agy", effort) && restartSafeFlagValRE.MatchString(effort) {
+				kept = setRestartKeptFlag("agy", kept, "--effort", effort)
+			}
+		} else if effort != "" && agentEffortOK("agy", effort) && restartSafeFlagValRE.MatchString(effort) {
+			kept = setRestartKeptFlag("agy", kept, "--effort", effort)
+		}
+
+		// Merge priority for Mode: live screen > convo meta.
+		// "default" means request-review mode (no --mode flag); strip any stale
+		// --mode only when "default" is authoritative (ANSI screen where narrow
+		// grey mode placeholders would be seen, visible model chip in footer, or
+		// explicit meta.Mode == "default").
+		liveMode := scrMode
+		defaultAuth := modeDefaultAuth
+		if liveMode == "" || (strings.EqualFold(liveMode, "default") && !defaultAuth) {
+			if mm := strings.TrimSpace(meta.Mode); mm != "" {
+				liveMode = mm
+				defaultAuth = true
+			} else if strings.EqualFold(liveMode, "default") && !defaultAuth {
+				liveMode = ""
+			}
+		}
+		if strings.EqualFold(liveMode, "default") && defaultAuth {
+			kept = removeRestartKeptFlag("agy", kept, "--mode")
+		} else if normMode := uiModeToACP(liveMode); normMode != "" && agentModeOK("agy", normMode) && restartSafeFlagValRE.MatchString(normMode) {
+			kept = setRestartKeptFlag("agy", kept, "--mode", normMode)
+		}
+
+	case "claude":
+		m := strings.TrimSpace(meta.Model)
+		if m != "" && isValidProcModel(m) && agentModelOK("claude", m) && restartSafeFlagValRE.MatchString(m) {
+			kept = setRestartKeptFlag("claude", kept, "--model", m)
+		}
+		if eff := strings.ToLower(strings.TrimSpace(meta.Effort)); eff != "" && agentEffortOK("claude", eff) && restartSafeFlagValRE.MatchString(eff) {
+			kept = setRestartKeptFlag("claude", kept, "--effort", eff)
+		}
+		if mode := strings.TrimSpace(meta.Mode); claudeRestartPermModes[mode] {
+			kept = setRestartKeptFlag("claude", kept, "--permission-mode", mode)
+		}
+
+	case "codex":
+		m := strings.TrimSpace(meta.Model)
+		if m != "" && isValidProcModel(m) && agentModelOK("codex", m) && restartSafeFlagValRE.MatchString(m) {
+			kept = removeRestartCodexConfigFlag(kept, "model")
+			kept = setRestartKeptFlag("codex", kept, "--model", m)
+		}
+		if eff := strings.ToLower(strings.TrimSpace(meta.Effort)); eff != "" && agentEffortOK("codex", eff) && restartSafeFlagValRE.MatchString(eff) {
+			kept = setRestartCodexConfigFlag(kept, "model_reasoning_effort", `"`+eff+`"`)
+		}
+	}
+
+	return kept
+}
+
 func (s *Server) unbindConvoPIDForRestart(sess *term.Session, pane string) {
 	if s == nil || sess == nil {
 		return
@@ -819,6 +1150,7 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 	var fgArgv []string
 	var fgCwd string
 	var procKind string
+	var matchedPID int
 	if procInfo.ShellPID > 1 && procInfo.ForegroundProcessGroupID > 1 && procInfo.ForegroundProcessGroupID != procInfo.ShellPID {
 		initialFgPGID = procInfo.ForegroundProcessGroupID
 		initialAgentPID = int64(procInfo.ForegroundProcessGroupID)
@@ -833,11 +1165,18 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 		if fp.PID > 0 && initialAgentPID == 0 {
 			initialAgentPID = int64(fp.PID)
 		}
-		if procKind == "" {
-			if k := inferRestartKindFromProc(fp.Name, fp.Argv); k != "" {
+		if k := inferRestartKindFromProc(fp.Name, fp.Argv); k != "" {
+			if procKind == "" || (fp.PID > 0 && (matchedPID == 0 || fp.PID < matchedPID)) {
 				procKind = k
 				if fp.PID > 0 {
+					matchedPID = fp.PID
 					initialAgentPID = int64(fp.PID)
+				}
+				if len(fp.Argv) > 0 {
+					fgArgv = fp.Argv
+				}
+				if fp.Cwd != "" {
+					fgCwd = fp.Cwd
 				}
 			}
 		}
@@ -924,13 +1263,13 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 		return
 	}
 
-	// Resolve target cwd and preserved CLI flags.
+	// Resolve target cwd and preserved CLI flags (before stopping the live agent).
 	targetCwd := fgCwd
 	if targetCwd == "" {
 		targetCwd = targetPane.WorkCwd()
 	}
 	shellCwd := targetPane.Cwd
-	keptFlags := extractRestartKeptFlags(kind, fgArgv)
+	keptFlags := s.resolveRestartKeptFlags(ctx, sess, socket, pane, kind, resumeID, fgArgv)
 
 	how := agentStart{
 		resume:     resumeID,
@@ -1295,10 +1634,11 @@ func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r 
 		cwd = inspected.PanePath
 	}
 
-	var keptFlags []string
+	var fgArgv []string
 	if inspected != nil && len(inspected.Argv) > 0 {
-		keptFlags = extractRestartKeptFlags(kind, inspected.Argv)
+		fgArgv = inspected.Argv
 	}
+	keptFlags := s.resolveRestartKeptFlags(ctx, sess, "", pane, kind, resumeID, fgArgv)
 
 	how := agentStart{
 		resume:     resumeID,
@@ -1773,8 +2113,8 @@ if not pane_dead and (pane_tty_rdev > 0 or pane_tty):
             try:
                 agent_cwd = os.readlink(pdir + '/cwd')
             except Exception:
-                pass
-        elif not agent_argv:
+                agent_cwd = ''
+        elif not agent_kind and not agent_argv:
             agent_pid = pid
             agent_argv = argv
             try:

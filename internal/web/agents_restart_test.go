@@ -1027,3 +1027,371 @@ func TestSeekTailForLargeLogAgyCodexPi(t *testing.T) {
 		t.Fatalf("pi seekTailForLargeLog title after tail Feed = %q, want %q", piSt.parser.Title(), "Pi 头部大日志标题")
 	}
 }
+
+func TestRestartPreservesLiveModelEffortModeAndFgProcAttribution(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	srv := h.sshServer(t.TempDir())
+
+	r := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+	})
+	mustStatus(t, r, 201, "create host")
+	hostID := int64(r.json()["id"].(float64))
+
+	r = admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, r, 201, "open session")
+	sessID := r.json()["id"].(string)
+
+	me := admin.do("GET", "/api/me", nil)
+	ownerID := int64(me.json()["id"].(float64))
+	sess, err := h.srv.resolveWorkSession(ownerID, sessID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.Persistence = store.PersistHerdr
+
+	const sock = "/tmp/herdr-live-flags.sock"
+	h.srv.herdrSocks.set(sessID, sock)
+	h.srv.herdrSocks.setExitScope(sessID, ownerID, hostID, "srv-live", "default")
+
+	// Seed agy models catalog cache for this hostID.
+	agyCatalog := parseAgyModels(strings.Join([]string{
+		"gemini-4-neon-low\tGemini Neon (Low)",
+		"gemini-4-neon-medium\tGemini Neon (Medium)",
+		"gemini-4-neon-high\tGemini Neon (High)",
+		"gemini-4-carbon-low\tGemini Carbon (Low)",
+		"gemini-4-carbon-medium\tGemini Carbon (Medium)",
+		"gemini-4-carbon-high\tGemini Carbon (High)",
+		"orchestrator-neon\tOrchestrator (Neon)",
+	}, "\n"))
+	h.srv.storeAgyModels(hostID, agyCatalog, time.Now())
+	t.Cleanup(func() {
+		agyModelsCacheMu.Lock()
+		delete(agyModelsCache, hostID)
+		agyModelsCacheMu.Unlock()
+	})
+
+	rule := strings.Repeat("─", 80)
+
+	runHerdrRestart := func(t *testing.T, pane, agentKind, sid string, fgProcs []herdr.ProcessEntry, screen string) (agentStart, string) {
+		t.Helper()
+		var mu sync.Mutex
+		var startedHow agentStart
+		var prepSent string
+		procCalls := 0
+		h.srv.restartOps = &restartTestOps{
+			graceTimeout: 300 * time.Millisecond,
+			pollInterval: 20 * time.Millisecond,
+			herdrSnapshot: func(_ context.Context, _ *term.Session, _ string) (*herdr.Snapshot, error) {
+				return &herdr.Snapshot{
+					Workspaces: []herdr.Workspace{{ID: "w1", Label: "AI"}},
+					Panes: []herdr.Pane{{
+						ID:            pane,
+						WorkspaceID:   "w1",
+						Agent:         agentKind,
+						Cwd:           "/home/alice/shell-cwd",
+						ForegroundCwd: "/home/alice/shell-cwd",
+						Label:         "ag-main",
+					}},
+					Agents: []herdr.Pane{{
+						ID:            pane,
+						WorkspaceID:   "w1",
+						Agent:         agentKind,
+						AgentStatus:   herdr.StatusIdle,
+						Cwd:           "/home/alice/shell-cwd",
+						ForegroundCwd: "/home/alice/shell-cwd",
+						Label:         "ag-main",
+					}},
+				}, nil
+			},
+			herdrProcInfo: func(_ context.Context, _ *term.Session, _, p string) (*herdr.PaneProcessInfoResult, error) {
+				mu.Lock()
+				procCalls++
+				call := procCalls
+				mu.Unlock()
+				if call == 1 {
+					return &herdr.PaneProcessInfoResult{
+						PaneID:                   p,
+						ShellPID:                 100,
+						ForegroundProcessGroupID: 200,
+						ForegroundProcesses:      fgProcs,
+					}, nil
+				}
+				return &herdr.PaneProcessInfoResult{
+					PaneID:                   p,
+					ShellPID:                 100,
+					ForegroundProcessGroupID: 100,
+				}, nil
+			},
+			agyPlainScreen: func(_ context.Context, _ *term.Session, _, _ string) ([]byte, error) {
+				return []byte(screen), nil
+			},
+			sendStopKeys: func(_ context.Context, _ *term.Session, _, _ string, _ []string) error {
+				return nil
+			},
+			herdrSendInput: func(_ context.Context, _ *term.Session, _, _, text string, _ []string) error {
+				mu.Lock()
+				prepSent = text
+				mu.Unlock()
+				return nil
+			},
+			herdrStartAgent: func(_ context.Context, _ *term.Session, _, _, _, _ string, how agentStart) (bool, bool, string) {
+				mu.Lock()
+				startedHow = how
+				mu.Unlock()
+				return false, false, ""
+			},
+		}
+		res := admin.do("POST", "/api/sessions/"+sessID+"/agents/restart", map[string]any{"pane": pane})
+		mustStatus(t, res, 200, "herdr restart "+pane)
+		return startedHow, prepSent
+	}
+
+	// 1. ForegroundProcesses[0] is language_server_linux_x64 and [1] is agy with flags + cwd.
+	t.Run("HerdrFgProcessAttributionPrefersMatchedAgent", func(t *testing.T) {
+		const sid = "7741b9ca-3d5d-448a-8418-1a8464f06401"
+		how, prep := runHerdrRestart(t, "w1:p1", "agy", sid, []herdr.ProcessEntry{
+			{
+				PID:  205,
+				Name: "language_server_linux_x64",
+				Argv: []string{"/opt/ls/language_server_linux_x64", "--stdio"},
+				Cwd:  "/tmp/wrong-ls-cwd",
+			},
+			{
+				PID:  200,
+				Name: "agy",
+				Argv: []string{"agy", "--conversation", sid, "--mode", "auto", "--model", "gemini-4-neon-high"},
+				Cwd:  "/home/alice/real-project",
+			},
+		}, "")
+		if how.resume != sid {
+			t.Fatalf("resume = %q, want %q", how.resume, sid)
+		}
+		if got := strings.Join(how.extraFlags, " "); got != "--mode auto --model gemini-4-neon-high" {
+			t.Fatalf("extraFlags = %q, want %q", got, "--mode auto --model gemini-4-neon-high")
+		}
+		if !strings.Contains(prep, "/home/alice/real-project") {
+			t.Fatalf("expected cd prep to matched agy cwd /home/alice/real-project, got %q", prep)
+		}
+	})
+
+	// 2. agy started with NO --model / --mode flags, switched mid-session via live screen
+	// ("plan · Gemini Carbon · high") -> restarted with canonical --model gemini-4-carbon-high --effort high --mode plan.
+	t.Run("AgySwitchedMidSessionFromNoFlags", func(t *testing.T) {
+		const sid = "7741b9ca-3d5d-448a-8418-1a8464f06402"
+		st := h.srv.convos.get(sessID + "\x00w1:p2")
+		st.mu.Lock()
+		st.agent = "agy"
+		st.sid = sid
+		st.mu.Unlock()
+		st.done()
+
+		scr := strings.Join([]string{
+			rule,
+			">",
+			rule,
+			"? for shortcuts                                    plan · Gemini Carbon · high",
+		}, "\n")
+		how, _ := runHerdrRestart(t, "w1:p2", "agy", sid, []herdr.ProcessEntry{
+			{PID: 210, Name: "agy", Argv: []string{"agy"}, Cwd: "/home/alice/shell-cwd"},
+		}, scr)
+		if got := strings.Join(how.extraFlags, " "); got != "--model gemini-4-carbon-high --effort high --mode plan" {
+			t.Fatalf("extraFlags = %q, want %q", got, "--model gemini-4-carbon-high --effort high --mode plan")
+		}
+	})
+
+	// 3. agy started with --model gemini-4-neon-high --effort high --mode plan, switched
+	// mid-session to "Orchestrator (Neon)" (no effort variants) and cycled back to "default" mode
+	// -> receives --model orchestrator-neon with stale --effort and stale --mode REMOVED!
+	t.Run("AgySwitchedToNoEffortModelAndDefaultModeStripsStaleFlags", func(t *testing.T) {
+		const sid = "7741b9ca-3d5d-448a-8418-1a8464f06403"
+		scr := strings.Join([]string{
+			rule,
+			">",
+			rule,
+			"? for shortcuts                                             Orchestrator (Neon)",
+		}, "\n")
+		how, _ := runHerdrRestart(t, "w1:p3", "agy", sid, []herdr.ProcessEntry{
+			{
+				PID:  220,
+				Name: "agy",
+				Argv: []string{"agy", "--conversation", sid, "--model", "gemini-4-neon-high", "--effort", "high", "--mode", "plan", "--sandbox"},
+				Cwd:  "/home/alice/shell-cwd",
+			},
+		}, scr)
+		if got := strings.Join(how.extraFlags, " "); got != "--model orchestrator-neon --sandbox" {
+			t.Fatalf("extraFlags = %q, want %q", got, "--model orchestrator-neon --sandbox")
+		}
+	})
+
+	// 4a. claude started with model A / effort medium / permission-mode default, switched mid-session
+	// (via st.meta()) to model B / effort high / acceptEdits -> restarted with updated flags.
+	t.Run("ClaudeMidSessionSwitchPreserved", func(t *testing.T) {
+		const sid = "11111111-2222-4333-8444-5555555555a1"
+		cp := convo.NewClaude()
+		cp.Feed([]byte(
+			`{"type":"user","uuid":"u1","sessionId":"` + sid + `","permissionMode":"acceptEdits","message":{"role":"user","content":"hi"}}` + "\n" +
+				`{"type":"assistant","uuid":"a1","sessionId":"` + sid + `","message":{"id":"m1","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}]}}` + "\n" +
+				`{"type":"user","uuid":"u2","sessionId":"` + sid + `","message":{"role":"user","content":"<local-command-stdout>Set model to ` + "`claude-opus-5-5`" + ` for this session only with ` + "`high`" + ` effort</local-command-stdout>"}}` + "\n",
+		))
+		st := h.srv.convos.get(sessID + "\x00w1:p4")
+		st.mu.Lock()
+		st.agent = "claude"
+		st.sid = sid
+		st.parser = cp
+		st.mu.Unlock()
+		st.done()
+
+		how, _ := runHerdrRestart(t, "w1:p4", "claude", sid, []herdr.ProcessEntry{
+			{
+				PID:  230,
+				Name: "claude",
+				Argv: []string{"claude", "--resume", sid, "--model", "claude-sonnet-5-5", "--effort", "medium", "--permission-mode", "default"},
+				Cwd:  "/home/alice/shell-cwd",
+			},
+		}, "")
+		if got := strings.Join(how.extraFlags, " "); got != "--model claude-opus-5-5 --effort high --permission-mode acceptEdits" {
+			t.Fatalf("claude extraFlags = %q, want %q", got, "--model claude-opus-5-5 --effort high --permission-mode acceptEdits")
+		}
+	})
+
+	// 4b. codex started with model A / effort medium / --sandbox read-only / other -c flags,
+	// switched mid-session (via st.meta()) to model B / effort high -> preserves --sandbox & other -c.
+	t.Run("CodexMidSessionSwitchPreservesSandboxAndOtherConfigFlags", func(t *testing.T) {
+		const sid = "11111111-2222-4333-8444-5555555555b2"
+		xp := convo.NewCodex()
+		xp.Feed([]byte(
+			`{"timestamp":"2026-12-30T00:00:00Z","type":"turn_context","payload":{"model":"gpt-6.3-astra","effort":"high"}}` + "\n",
+		))
+		st := h.srv.convos.get(sessID + "\x00w1:p5")
+		st.mu.Lock()
+		st.agent = "codex"
+		st.sid = sid
+		st.parser = xp
+		st.mu.Unlock()
+		st.done()
+
+		how, _ := runHerdrRestart(t, "w1:p5", "codex", sid, []herdr.ProcessEntry{
+			{
+				PID:  240,
+				Name: "codex",
+				Argv: []string{
+					"codex", "resume", sid,
+					"--sandbox", "read-only",
+					"-c", "sandbox_mode=read-only",
+					"-c", `model="gpt-5"`,
+					"-c", `model_reasoning_effort="medium"`,
+					"--model", "gpt-6.1-sol",
+				},
+				Cwd: "/home/alice/shell-cwd",
+			},
+		}, "")
+		want := `--sandbox read-only -c sandbox_mode=read-only -c model_reasoning_effort="high" --model gpt-6.3-astra`
+		if got := strings.Join(how.extraFlags, " "); got != want {
+			t.Fatalf("codex extraFlags = %q, want %q", got, want)
+		}
+	})
+
+	// 4d. Narrow-screen (<50 cols) agy:
+	// - Plain screen with "> auto mode: ..." and truncated footer (no ANSI, no model chip)
+	//   must NOT falsely strip --mode auto.
+	// - Color (ANSI) screen with grey "> auto mode: ..." recognizes "auto" even when
+	//   started without --mode.
+	t.Run("AgyNarrowScreenPlainDoesNotStripModeAndColorDetectsPlaceholder", func(t *testing.T) {
+		const sid = "7741b9ca-3d5d-448a-8418-1a8464f06404"
+		narrowRule := strings.Repeat("─", 44)
+		plainNarrow := strings.Join([]string{
+			narrowRule,
+			"> auto mode: ask anything",
+			narrowRule,
+			"? for shortcuts",
+		}, "\n")
+		howPlain, _ := runHerdrRestart(t, "w1:p6", "agy", sid, []herdr.ProcessEntry{
+			{
+				PID:  250,
+				Name: "agy",
+				Argv: []string{"agy", "--conversation", sid, "--mode", "auto", "--model", "gemini-4-neon-high"},
+				Cwd:  "/home/alice/shell-cwd",
+			},
+		}, plainNarrow)
+		if got := strings.Join(howPlain.extraFlags, " "); got != "--mode auto --model gemini-4-neon-high" {
+			t.Fatalf("plain narrow screen wrongly stripped --mode auto: got %q", got)
+		}
+
+		colorNarrow := strings.Join([]string{
+			"\x1b[90m" + narrowRule + "\x1b[0m",
+			"\x1b[94m>\x1b[39m \x1b[90mauto mode: ask anything\x1b[0m",
+			"\x1b[90m" + narrowRule + "\x1b[0m",
+			"? for shortcuts",
+		}, "\n")
+		howColor, _ := runHerdrRestart(t, "w1:p7", "agy", sid, []herdr.ProcessEntry{
+			{
+				PID:  251,
+				Name: "agy",
+				Argv: []string{"agy", "--conversation", sid},
+				Cwd:  "/home/alice/shell-cwd",
+			},
+		}, colorNarrow)
+		if got := strings.Join(howColor.extraFlags, " "); got != "--mode auto" {
+			t.Fatalf("color narrow screen placeholder = %q, want %q", got, "--mode auto")
+		}
+	})
+
+	// 4c. tmux restart path also applies live runtime model/effort overrides for codex.
+	t.Run("TmuxRestartAppliesLiveRuntimeOverrides", func(t *testing.T) {
+		const sid = "11111111-2222-4333-8444-5555555555c3"
+		sess.Persistence = store.PersistTmux
+		sess.SetTmuxSession("work-live")
+		sess.SetTmuxSessionID("$9")
+		t.Cleanup(func() { sess.Persistence = store.PersistHerdr })
+
+		xp := convo.NewCodex()
+		xp.Feed([]byte(
+			`{"timestamp":"2026-12-30T00:00:00Z","type":"turn_context","payload":{"model":"gpt-6.3-astra","effort":"high"}}` + "\n",
+		))
+		st := h.srv.convos.get(sessID + "\x00%9")
+		st.mu.Lock()
+		st.agent = "codex"
+		st.sid = sid
+		st.parser = xp
+		st.mu.Unlock()
+		st.done()
+
+		var gotCmd string
+		h.srv.restartOps = &restartTestOps{
+			tmuxInspectPane: func(_ context.Context, _ *term.Session, _ string) (*tmuxRestartPaneInspect, error) {
+				return &tmuxRestartPaneInspect{
+					Found:              true,
+					PanePID:            5100,
+					IsInteractiveShell: true,
+					FgPGID:             5200,
+					AgentPID:           5200,
+					AgentKind:          "codex",
+					FgNonShell:         true,
+					Argv:               []string{"codex", "resume", sid, "--sandbox", "read-only", "-c", "sandbox_mode=read-only", "-c", `model_reasoning_effort="medium"`, "--model", "gpt-6.1-sol"},
+					Cwd:                "/home/alice/AI",
+				}, nil
+			},
+			tmuxRestartPane: func(_ context.Context, _ *term.Session, cmd string) ([]byte, error) {
+				gotCmd = cmd
+				return []byte("restarted_shell\n"), nil
+			},
+		}
+		res := admin.do("POST", "/api/sessions/"+sessID+"/agents/restart", map[string]any{
+			"pane":    "%9",
+			"kind":    "codex",
+			"session": sid,
+		})
+		mustStatus(t, res, 200, "tmux restart codex")
+		for _, want := range []string{"gpt-6.3-astra", `model_reasoning_effort="high"`, "sandbox_mode=read-only", "--sandbox"} {
+			if !strings.Contains(gotCmd, want) {
+				t.Fatalf("tmux restart cmd missing %q: %s", want, gotCmd)
+			}
+		}
+		if strings.Contains(gotCmd, "gpt-6.1-sol") || strings.Contains(gotCmd, `model_reasoning_effort="medium"`) {
+			t.Fatalf("tmux restart cmd kept stale model/effort: %s", gotCmd)
+		}
+	})
+}

@@ -23,6 +23,7 @@ import (
 
 	"github.com/ihainan/corral/internal/auth"
 	"github.com/ihainan/corral/internal/config"
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/store"
@@ -1616,4 +1617,116 @@ func TestAgyACPRound3Fixes(t *testing.T) {
 			t.Fatalf("expected tmux session_id $42 when previously unbound, got %q", gotSID)
 		}
 	})
+}
+
+func TestInspectTerminalAgyForConvertLiveScreenAndCanonicalModel(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	srv := h.sshServer(t.TempDir())
+
+	r := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "conv-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+	})
+	mustStatus(t, r, 201, "create host")
+	hostID := int64(r.json()["id"].(float64))
+
+	r = admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, r, 201, "open session")
+	sessID := r.json()["id"].(string)
+
+	me := admin.do("GET", "/api/me", nil)
+	ownerID := int64(me.json()["id"].(float64))
+	sess, err := h.srv.resolveWorkSession(ownerID, sessID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.Persistence = store.PersistHerdr
+
+	agyCatalog := parseAgyModels(strings.Join([]string{
+		"gemini-4-neon-high\tGemini Neon (High)",
+		"gemini-4-carbon-low\tGemini Carbon (Low)",
+		"gemini-4-carbon-medium\tGemini Carbon (Medium)",
+		"gemini-4-carbon-high\tGemini Carbon (High)",
+		"orchestrator-neon\tOrchestrator (Neon)",
+	}, "\n"))
+	h.srv.storeAgyModels(hostID, agyCatalog, time.Now())
+	t.Cleanup(func() {
+		agyModelsCacheMu.Lock()
+		delete(agyModelsCache, hostID)
+		agyModelsCacheMu.Unlock()
+	})
+
+	rule := strings.Repeat("─", 80)
+
+	// 1. Live screen shows display name "Gemini Carbon" + "high" + "plan":
+	// inspectTerminalAgyForConvert must canonicalize to real model ID "gemini-4-carbon-high".
+	h.srv.convertOps = &convertAgyTestOps{
+		agyPlainScreen: func(_ context.Context, _ *term.Session, _, _ string) ([]byte, error) {
+			return []byte(strings.Join([]string{
+				rule,
+				">",
+				rule,
+				"? for shortcuts                                    plan · Gemini Carbon · high",
+			}, "\n")), nil
+		},
+	}
+	info, err := h.srv.inspectTerminalAgyForConvert(context.Background(), sess, "w1:p1")
+	if err != nil {
+		t.Fatalf("inspectTerminalAgyForConvert: %v", err)
+	}
+	if info.Model != "gemini-4-carbon-high" || info.Effort != "high" || info.Mode != "plan" {
+		t.Fatalf("got model=%q effort=%q mode=%q, want gemini-4-carbon-high / high / plan", info.Model, info.Effort, info.Mode)
+	}
+
+	// 2. Live screen shows "Orchestrator (Neon)" in default mode (no mode chip):
+	// must override stale meta model/effort/mode and clear Mode to "" (default) and Effort to "".
+	st := h.srv.convos.get(convoStateKey(sess, "w1:p2"))
+	ap := convo.NewAgy()
+	ap.Feed([]byte(`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high"}` + "\n"))
+	st.mu.Lock()
+	st.agent = "agy"
+	st.parser = ap
+	st.mu.Unlock()
+	st.done()
+
+	h.srv.convertOps = &convertAgyTestOps{
+		agyPlainScreen: func(_ context.Context, _ *term.Session, _, _ string) ([]byte, error) {
+			return []byte(strings.Join([]string{
+				rule,
+				">",
+				rule,
+				"? for shortcuts                                             Orchestrator (Neon)",
+			}, "\n")), nil
+		},
+	}
+	info2, err := h.srv.inspectTerminalAgyForConvert(context.Background(), sess, "w1:p2")
+	if err != nil {
+		t.Fatalf("inspectTerminalAgyForConvert default mode: %v", err)
+	}
+	if info2.Model != "orchestrator-neon" || info2.Effort != "" || info2.Mode != "" {
+		t.Fatalf("got model=%q effort=%q mode=%q, want orchestrator-neon / '' / ''", info2.Model, info2.Effort, info2.Mode)
+	}
+
+	// 3. Narrow screen (<50 cols) with ANSI grey placeholder "> auto mode: ..."
+	// detects "auto", whereas plain narrow screen without ANSI or model chip does
+	// NOT falsely clear an existing mode.
+	narrowRule := strings.Repeat("─", 44)
+	h.srv.convertOps = &convertAgyTestOps{
+		agyPlainScreen: func(_ context.Context, _ *term.Session, _, _ string) ([]byte, error) {
+			return []byte(strings.Join([]string{
+				"\x1b[90m" + narrowRule + "\x1b[0m",
+				"\x1b[94m>\x1b[39m \x1b[90mauto mode: ask anything\x1b[0m",
+				"\x1b[90m" + narrowRule + "\x1b[0m",
+				"? for shortcuts",
+			}, "\n")), nil
+		},
+	}
+	info3, err := h.srv.inspectTerminalAgyForConvert(context.Background(), sess, "w1:p3")
+	if err != nil {
+		t.Fatalf("inspectTerminalAgyForConvert narrow ANSI: %v", err)
+	}
+	if info3.Mode != "auto" {
+		t.Fatalf("narrow ANSI placeholder mode = %q, want auto", info3.Mode)
+	}
 }

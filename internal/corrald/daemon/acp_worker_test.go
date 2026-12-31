@@ -159,6 +159,9 @@ for raw in sys.stdin:
             },
         })
     elif method == "session/set_model":
+        if mode == "reject_unavailable_model" and params.get("modelId") not in ("model-default",):
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Model not available for current account"}})
+            continue
         send({"jsonrpc": "2.0", "id": req_id, "result": {"currentModelId": params.get("modelId", "")}})
     elif method == "session/set_mode":
         send({"jsonrpc": "2.0", "id": req_id, "result": {"currentModeId": params.get("modeId", "")}})
@@ -1073,4 +1076,65 @@ func TestUninstallAfterACPSessionRemovesOwnedACPStateAndTombstone(t *testing.T) 
 	}
 	// Cleanly uninstall at end so background daemon stops before t.TempDir cleanup.
 	_, _ = runCLI(t, installedBin, home, env, "uninstall", "--op", "36e01e033d43b3d6")
+}
+
+func TestAgyACPWorkerResumeFallbackWhenSetModelRejected(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping subprocess test in short mode")
+	}
+	bins := getTestBinaries(t)
+	if buildErr != nil {
+		t.Fatalf("build test binaries: %v", buildErr)
+	}
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	cwd := filepath.Join(tmp, "work")
+	stateDir := filepath.Join(tmp, "state")
+	sockDir := filepath.Join(tmp, "sock")
+	for _, d := range []string{home, cwd, stateDir, sockDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	logPath := filepath.Join(tmp, "agy-fallback.log")
+	fakeAgy := writeFakeAgyScript(t, tmp, logPath)
+
+	const sid = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+	cmd := exec.Command(bins.v1,
+		"agy-acp-worker",
+		"--detach",
+		"--agy-bin", fakeAgy,
+		"--home", home,
+		"--cwd", cwd,
+		"--state-dir", stateDir,
+		"--sock-dir", sockDir,
+		"--resume", sid,
+		"--model", "gemini-4-carbon-high",
+	)
+	cmd.Env = append(os.Environ(), "FAKE_AGY_MODE=reject_unavailable_model", "FAKE_AGY_SID="+sid)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("detach worker with unavailable model failed: %v\n%s", err, out)
+	}
+	kv := parseKVOutput(string(out))
+	if kv["result"] != "ok" || kv["sid"] != sid || kv["sock"] == "" {
+		t.Fatalf("unexpected worker output: %s", out)
+	}
+
+	conn := dialWorkerForTest(t, kv["sock"])
+	defer conn.Close()
+
+	var snap proto.AgyACPSessionSnap
+	if rpcErr := workerCallForTest(t, conn, 1, proto.AgyACPWorkerMethodGet, nil, &snap); rpcErr != nil {
+		t.Fatalf("get snap: %v", rpcErr)
+	}
+	if snap.CurrentModelID != "model-default" {
+		t.Fatalf("CurrentModelID = %q, want %q (actual fallback model from session/resume, not rejected cfg.model)", snap.CurrentModelID, "model-default")
+	}
+
+	var closeRes proto.AgyACPCloseResult
+	if rpcErr := workerCallForTest(t, conn, 2, proto.AgyACPWorkerMethodClose, proto.AgyACPCloseParams{SID: sid}, &closeRes); rpcErr != nil {
+		t.Fatalf("close worker: %v", rpcErr)
+	}
 }
