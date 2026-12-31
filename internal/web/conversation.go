@@ -6927,7 +6927,7 @@ esac
 # (Not read, it exits 8: no screen is not an empty one.)
 screen() {
   [ "$rd" -gt 0 ] || return 0
-  sleep 0.7
+  if [ "$kind" = agy ] || [ -n "$agy" ]; then sleep 0.12 2>/dev/null || sleep 1; else sleep 0.7; fi
   if [ "$mode" = tmux ]; then
     check_tmux_pane || exit 22
     s=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 8
@@ -11583,6 +11583,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		var paneCols int
 		var info agyBoxInfo
 		var box string
+		autoSkipTried := false
 		for sample := 0; ; sample++ {
 			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
 			var err error
@@ -11602,13 +11603,21 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				refuse(http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 				return
 			}
-			if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(cleanOut, paneCols); okSurvey {
-				ended.Done()
-				reason = "proactive_feedback"
-				writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
-					"survey_digest": sd,
-				})
-				return
+			if _, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(cleanOut, paneCols); okSurvey {
+				if !autoSkipTried && (what == "send" || what == "command" || what == "mode") {
+					autoSkipTried = true
+					if newRaw, newCols, skipped := s.autoSkipAgySurveyIfPresent(ctx, sess, b.Pane, socket, front.pid, front.start, front.sid, front.log, cleanOut, paneCols, &ended); skipped {
+						cleanOut, paneCols = newRaw, newCols
+					}
+				}
+				if sd2, _, _, stillSurvey := agyDetectFeedbackSurveyFromRaw(cleanOut, paneCols); stillSurvey {
+					ended.Done()
+					reason = "proactive_feedback"
+					writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
+						"survey_digest": sd2,
+					})
+					return
+				}
 			}
 			var boxed bool
 			info, boxed = agyBoxInspectWithCols(cleanOut, paneCols)

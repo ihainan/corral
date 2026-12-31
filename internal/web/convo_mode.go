@@ -150,11 +150,15 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 	agyBoxDig := ""
 	if agent == "agy" {
 		if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(scrOut, paneCols); okSurvey {
-			*outcome, *reason = "refused", "proactive_feedback"
-			writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
-				"survey_digest": sd,
-			})
-			return
+			if newRaw, newCols, skipped := s.autoSkipAgySurveyIfPresent(ctx, sess, pane, socket, pid, start, sid, "", scrOut, paneCols, &ended); skipped {
+				scrOut, paneCols = newRaw, newCols
+			} else {
+				*outcome, *reason = "refused", "proactive_feedback"
+				writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
+					"survey_digest": sd,
+				})
+				return
+			}
 		}
 		from := agyModeOnScreenWithCols(string(scrOut), paneCols)
 		if from == "" {

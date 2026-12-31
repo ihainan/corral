@@ -1476,7 +1476,7 @@ func corraldSupportsGate(cl *gw.Client, req gatedReq, lenSpec string, isCallGate
 			return false, true
 		}
 		if strings.HasPrefix(req.Gate, "afree:") || strings.HasPrefix(req.Gate, "abox:") {
-			if !hello.HasFeature(proto.FeatureAgyClassfixV4) || !hello.HasFeature(proto.FeatureAgySurveyGateV1) {
+			if !hello.HasFeature(proto.FeatureAgyClassfixV4) || !hello.HasFeature(proto.FeatureAgySurveyGateV1) || !hello.HasFeature(proto.FeatureAgyAutocompleteCursorV1) {
 				return false, true
 			}
 		}
@@ -1484,12 +1484,15 @@ func corraldSupportsGate(cl *gw.Client, req gatedReq, lenSpec string, isCallGate
 			return false, true
 		}
 		if strings.HasPrefix(req.Gate, "asurvey:") {
-			if !hello.HasFeature(proto.FeatureAgySurveyGateV1) {
+			if !hello.HasFeature(proto.FeatureAgySurveyGateV1) || !hello.HasFeature(proto.FeatureAgySurveySteadyV1) {
 				return false, true
 			}
 			if (len(req.Keys) != 1 || req.Keys[0] != "0") && !hello.HasFeature(proto.FeatureAgySurveyChoiceV2) {
 				return false, true
 			}
+		}
+		if strings.HasPrefix(req.Gate, "aescp:") && len(strings.TrimPrefix(req.Gate, "aescp:")) == 16 && !hello.HasFeature(proto.FeatureAgySurveySteadyV1) {
+			return false, true
 		}
 		if strings.HasPrefix(req.Gate, "atrust:") && !hello.HasFeature(proto.FeatureAgyTrustGateV1) {
 			return false, true

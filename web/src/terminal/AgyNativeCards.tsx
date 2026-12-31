@@ -235,10 +235,6 @@ export function AgyProactiveFeedbackCard({
   const inFlightRef = useRef(false)
   const mountedRef = useMountedRef()
 
-  useEffect(() => {
-    setError('')
-  }, [surveyDigest])
-
   const busy = busyChoice !== null
   const heading = t('agy.survey.title')
 

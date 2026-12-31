@@ -341,7 +341,6 @@ export function QuotaChipPopover({
   refreshing,
   refreshNow,
   onRestartSession,
-  onBindToHost,
   onClose,
 }: {
   popRef: RefObject<HTMLDivElement | null>
@@ -364,7 +363,6 @@ export function QuotaChipPopover({
   refreshing: boolean
   refreshNow: () => void
   onRestartSession?: () => void
-  onBindToHost?: () => void
   onClose: () => void
 }) {
   const planLabel = quotaPlanLabel(shown?.plan)
@@ -454,32 +452,18 @@ export function QuotaChipPopover({
                   })
                 : t('quota.agyUnknownSignedOutNote')}
             </span>
-            {rawQuota.host_account && !rawQuota.host_signed_out && (onBindToHost || onRestartSession) && (
+            {rawQuota.host_account && !rawQuota.host_signed_out && onRestartSession && (
               <div className="wb-quota-pop-note-acts">
-                {onBindToHost && (
-                  <button
-                    type="button"
-                    className="wb-quota-pop-bind-act"
-                    onClick={() => {
-                      onClose()
-                      onBindToHost()
-                    }}
-                  >
-                    {t('quota.bindToHost', { host: rawQuota.host_account })}
-                  </button>
-                )}
-                {onRestartSession && (
-                  <button
-                    type="button"
-                    className="wb-quota-pop-mismatch-act"
-                    onClick={() => {
-                      onClose()
-                      onRestartSession()
-                    }}
-                  >
-                    {t('quota.restartSession')}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className="wb-quota-pop-mismatch-act"
+                  onClick={() => {
+                    onClose()
+                    onRestartSession()
+                  }}
+                >
+                  {t('quota.restartSession')}
+                </button>
               </div>
             )}
           </div>
@@ -637,8 +621,10 @@ export function QuotaChipPopover({
                       {other.account}
                     </span>
                     <span className="wb-quota-pop-other-badges">
-                      {other.active_on_host && (
+                      {other.active_on_host ? (
                         <span className="wb-quota-pop-other-active">{t('quota.activeOnHostBadge')}</span>
+                      ) : (
+                        <span className="wb-quota-pop-plan">{t('subs.accountInactive')}</span>
                       )}
                       {otherPlan && (
                         <span className="wb-quota-pop-plan" title={otherPlan}>
@@ -672,6 +658,7 @@ export function QuotaChipPopover({
             <button
               type="button"
               className="wb-quota-pop-switch"
+              title={t('agySwitch.switchActionHint')}
               onClick={() => {
                 onClose()
                 openAgyAccountSwitchModal({ hostId, currentAgySid })

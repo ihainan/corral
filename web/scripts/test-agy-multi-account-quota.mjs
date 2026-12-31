@@ -358,7 +358,7 @@ const subsMod = await import(subsUrl)
   )
 
   const now = 1_700_200_000
-  // 3a. Unknown pre-tracking session with host_account shows note, Bind-to-host + Restart CTAs, "主机已记录账户" header, and no leaked globalSubs label.
+  // 3a. Unknown pre-tracking session with host_account shows note, Restart CTA ONLY (no Bind-to-host button), "主机已记录账户" header, and no leaked globalSubs label.
   const htmlUnknown = renderToStaticMarkup(
     React.createElement(popMod.QuotaChipPopover, {
       popRef: { current: null },
@@ -393,13 +393,12 @@ const subsMod = await import(subsUrl)
       refreshing: false,
       refreshNow: () => {},
       onRestartSession: () => {},
-      onBindToHost: () => {},
       onClose: () => {},
     }),
   )
   assert.doesNotMatch(htmlUnknown, /other@example\.com/, 'must not leak unrelated globalSubs account')
-  assert.match(htmlUnknown, /当前会话启动早于账户记录（主机当前登录：active@example\.com），可绑定为当前账户或重启会话/)
-  assert.match(htmlUnknown, /绑定为 active@example\.com/)
+  assert.match(htmlUnknown, /此会话启动早于账户记录（主机当前登录 active@example\.com）。重启会话即可生效该账户，或在终端运行 \/usage 识别当前账户。/)
+  assert.doesNotMatch(htmlUnknown, /绑定为 active@example\.com|wb-quota-pop-bind-act/, 'must NOT render misleading Bind-to-host button')
   assert.match(htmlUnknown, /重启会话/)
   assert.match(htmlUnknown, /主机已记录账户/)
   assert.doesNotMatch(htmlUnknown, /其他已记录账户/, 'unknown session popover must say 主机已记录账户, not 其他已记录账户')
@@ -407,8 +406,16 @@ const subsMod = await import(subsUrl)
   assert.equal(en.get('quota.agyUnknownChip'), 'Verify account')
   assert.equal(zh.get('quota.agyPreLoginChip'), '登录前旧会话')
   assert.equal(en.get('quota.agyPreLoginChip'), 'Pre-login session')
+  assert.equal(zh.get('convo.agyAcct.restartSwitch'), '重启会话')
+  assert.equal(en.get('convo.agyAcct.restartSwitch'), 'Restart session')
+  assert.equal(zh.get('quota.restartToSwitch'), '重启会话')
+  assert.equal(en.get('quota.restartToSwitch'), 'Restart session')
+  assert.equal(zh.get('agySwitch.switchAction'), '更换主机账户…')
+  assert.equal(en.get('agySwitch.switchAction'), 'Change host account…')
+  assert.equal(zh.get('agySwitch.title'), '更换主机 Antigravity 账户')
+  assert.equal(en.get('agySwitch.title'), 'Change host Antigravity account')
 
-  // 3a-prelogin. Pre-login session (account_state='unknown' && pre_login=true) shows /usage guidance with Bind + Restart CTAs.
+  // 3a-prelogin. Pre-login session (account_state='unknown' && pre_login=true) shows /usage guidance with Restart CTA only (no Bind-to-host).
   const htmlPreLogin = renderToStaticMarkup(
     React.createElement(popMod.QuotaChipPopover, {
       popRef: { current: null },
@@ -435,12 +442,11 @@ const subsMod = await import(subsUrl)
       refreshing: false,
       refreshNow: () => {},
       onRestartSession: () => {},
-      onBindToHost: () => {},
       onClose: () => {},
     }),
   )
-  assert.match(htmlPreLogin, /此会话启动于主机登录 active@example\.com 之前，终端内执行 \/usage 可自动识别其旧账户与剩余额度。/)
-  assert.match(htmlPreLogin, /绑定为 active@example\.com/)
+  assert.match(htmlPreLogin, /此会话启动于主机登录 active@example\.com 之前（重启会话即可生效 active@example\.com，或在终端运行 \/usage 读取旧账户额度）。/)
+  assert.doesNotMatch(htmlPreLogin, /绑定为 active@example\.com|wb-quota-pop-bind-act/, 'pre-login popover must NOT render Bind-to-host button')
   assert.match(htmlPreLogin, /重启会话/)
 
   // 3b. Account mismatch with other_accounts renders mismatch callout, restart CTA, active badge, and honest past-reset copy.
@@ -501,14 +507,16 @@ const subsMod = await import(subsUrl)
     }),
   )
   assert.match(htmlMismatch, /此会话仍绑定 old@example\.com · 主机已切换至 new@example\.com/)
-  assert.match(htmlMismatch, /重启以切换账户/)
+  assert.match(htmlMismatch, /class="wb-quota-pop-mismatch-act">重启会话<\/button>/)
   assert.match(htmlMismatch, /其他已记录账户/)
   assert.match(htmlMismatch, /new@example\.com/)
   assert.match(htmlMismatch, /主机当前登录/)
   assert.match(htmlMismatch, /stale@example\.com/)
+  assert.match(htmlMismatch, /未在主机登录/)
   assert.match(htmlMismatch, /已到重置时间/)
+  assert.match(htmlMismatch, /更换主机账户…/)
 
-  // 3c. Host signed out mismatch MUST NOT render Restart to switch button.
+  // 3c. Host signed out mismatch MUST NOT render Restart session button.
   const htmlSignedOut = renderToStaticMarkup(
     React.createElement(popMod.QuotaChipPopover, {
       popRef: { current: null },
@@ -545,7 +553,7 @@ const subsMod = await import(subsUrl)
     }),
   )
   assert.match(htmlSignedOut, /主机已退出登录/)
-  assert.doesNotMatch(htmlSignedOut, /重启以切换账户/, 'must not encourage restart while host is signed out')
+  assert.doesNotMatch(htmlSignedOut, /wb-quota-pop-mismatch-act/, 'must not encourage restart while host is signed out')
 }
 
 // ============================================================================
@@ -600,15 +608,16 @@ const subsMod = await import(subsUrl)
 // ============================================================================
 {
   const convoSrc = readSrc('../src/terminal/Conversation.tsx')
+  const popRawSrc = readSrc('../src/terminal/quotaPopover.tsx')
   const termCss = readSrc('../src/styles/terminal.css')
   const appCss = readSrc('../src/styles/app.css')
 
   assert.match(convoSrc, /convo-agy-acct-banner/, 'Conversation.tsx must render AGY account mismatch banner')
-  assert.match(convoSrc, /conversation\/agy-account-ack/, 'Conversation.tsx must call agy-account-ack endpoint')
+  assert.doesNotMatch(convoSrc, /convo\.agyAcct\.ackInTerminal|handleAgyAccountAck|conversation\/agy-account-ack/, 'Conversation.tsx must NOT render misleading Switched here / ackInTerminal button')
+  assert.doesNotMatch(popRawSrc, /quota\.bindToHost|onBindToHost|wb-quota-pop-bind-act/, 'quotaPopover.tsx must NOT render misleading Bind-to-host button')
   assert.match(convoSrc, /shouldProbeUnknownAgyBinding/, 'Conversation.tsx must auto-probe unknown AGY binding per session')
   assert.match(convoSrc, /shouldPreserveQuotaLast/, 'Conversation.tsx askQuota must clear stale last when account changes to unfetched account')
   assert.match(convoSrc, /shouldProceedPendingAutoRestart/, 'Conversation.tsx pendingAutoRestart must verify expectedHostAccount before firing')
-  assert.match(convoSrc, /!isAcpConvo && \(\s*<button[^>]*onClick=\{\(\) => void handleAgyAccountAck\(\)\}/, 'ackInTerminal button must only show in Terminal/PTY mode, not ACP')
   assert.match(convoSrc, /err\.code === 'agent_busy_confirm'/, 'Conversation.tsx must open busy-guard modal on 409 agent_busy_confirm')
   assert.match(convoSrc, /restart_shared_server/, 'Conversation.tsx must support restart_shared_server option')
   assert.match(convoSrc, /pendingAutoRestart/, 'Conversation.tsx must support queued auto-restart when idle')

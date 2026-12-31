@@ -200,6 +200,16 @@ const (
 	// accepts an explicit single choice key ("0", "1", "2", or "3") after
 	// double-read digest, upward anti-quote, and non-approval verification.
 	FeatureAgySurveyChoiceV2 = "agy_survey_choice_v2"
+	// FeatureAgySurveySteadyV1 indicates the daemon's agyScreenDigest16
+	// normalizes live-ticking ActiveItemsModel elapsed durations, parenthesized
+	// durations, bracketed wall-clock timer prefixes, and leading active-item
+	// spinner glyphs in parity with the gateway and SSH pipe.
+	FeatureAgySurveySteadyV1 = "agy_survey_steady_v1"
+	// FeatureAgyAutocompleteCursorV1 indicates the daemon recognizes column-0
+	// `> <suggestion>` cursor rows inside SuggestionModel autocomplete footers
+	// (when "tab complete" is present below) and broadened active-item footer
+	// spinner/clipped rows in parity with the gateway and SSH pipe.
+	FeatureAgyAutocompleteCursorV1 = "agy_autocomplete_cursor_v1"
 	// FeatureAgyTrustGateV1 indicates the daemon supports explicit
 	// atrust:<16-hex>:<trust|exit> startup confirmation gates for
 	// WorkspaceTrustModel using Up/Enter/Esc (never digits '1'/'2').
@@ -241,7 +251,7 @@ const (
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2, FeatureAgySurveyGateV1, FeatureAgySurveyChoiceV2, FeatureAgyTrustGateV1, FeatureAgyModeDigestV1, FeatureAgyStopStrictV1, FeatureAgyPanelGuardV1, FeatureAgyClassfixV3, FeatureAgyClassfixV4, FeatureRawBoxGate, FeatureAgyACP}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2, FeatureAgySurveyGateV1, FeatureAgySurveyChoiceV2, FeatureAgySurveySteadyV1, FeatureAgyAutocompleteCursorV1, FeatureAgyTrustGateV1, FeatureAgyModeDigestV1, FeatureAgyStopStrictV1, FeatureAgyPanelGuardV1, FeatureAgyClassfixV3, FeatureAgyClassfixV4, FeatureRawBoxGate, FeatureAgyACP}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

@@ -417,6 +417,116 @@ func collectAgyRowStrings(v any, out *strings.Builder) {
 	}
 }
 
+// autoSkipAgySurveyPollInterval controls the polling delay after auto-skipping
+// ProactiveFeedbackModel before a send, model/effort switch, or mode switch
+// (overridable in tests).
+var autoSkipAgySurveyPollInterval = 120 * time.Millisecond
+
+// autoSkipAgySurveyIfPresent checks whether rawAnsi currently displays
+// Antigravity CLI's ProactiveFeedbackModel survey. When safe (passing the exact
+// same transcript_full.jsonl anti-echo verification as
+// apiConversationAgyDismissSurvey), it submits "0" via the host-side
+// asurvey:<16-hex> gate and polls until the survey disappears and PromptModel
+// returns, so user actions proceed without bouncing to 409 proactive_feedback.
+func (s *Server) autoSkipAgySurveyIfPresent(
+	ctx context.Context,
+	sess *term.Session,
+	pane, socket string,
+	pid, start int64,
+	sid, logPath string,
+	rawAnsi []byte,
+	paneCols int,
+	ended *sync.WaitGroup,
+) (newRaw []byte, newCols int, skipped bool) {
+	sd, _, hasAssistantAbove, okSurvey := agyDetectFeedbackSurveyFromRaw(rawAnsi, paneCols)
+	if !okSurvey {
+		return rawAnsi, paneCols, false
+	}
+	sidOrZero := strings.TrimSpace(sid)
+	resolvedLog := strings.TrimSpace(logPath)
+	hasHistory := normalizeRealSID(sidOrZero) != ""
+	if hasAssistantAbove || hasHistory || resolvedLog != "" {
+		if resolvedLog == "" {
+			front, st, _, _ := s.locateAgyActionFront(ctx, sess, pane, socket, pid, start, sidOrZero)
+			if st != 0 || front == nil || strings.TrimSpace(front.log) == "" {
+				return rawAnsi, paneCols, false
+			}
+			resolvedLog = strings.TrimSpace(front.log)
+			if normalizeRealSID(sidOrZero) == "" && strings.TrimSpace(front.sid) != "" {
+				sidOrZero = strings.TrimSpace(front.sid)
+			}
+		}
+		tail, okTail := s.readAgyTranscriptTailBytes(ctx, sess, resolvedLog)
+		if !okTail || agyTranscriptContainsSurveyEcho(tail) {
+			return rawAnsi, paneCols, false
+		}
+	}
+	if sidOrZero == "" {
+		sidOrZero = convoNoSession
+	}
+	var releaseFn func()
+	if ended != nil {
+		ended.Add(1)
+		releaseFn = ended.Done
+	}
+	s.agyPressed(sess, pane)
+	defer s.agyPressed(sess, pane)
+	_, gerr := s.runGated(ctx, sess, gatedReq{
+		Gate:      "asurvey:" + sd,
+		Mode:      sess.CurrentPersistence(),
+		Session:   sess.CurrentTmuxSession(),
+		Pane:      pane,
+		Socket:    socket,
+		PID:       pid,
+		Start:     start,
+		SID:       sidOrZero,
+		LenSpec:   "keys",
+		Keys:      []string{"0"},
+		Read:      0,
+		MaxOut:    16 << 10,
+		Release:   releaseFn,
+		AwaitSlot: pressSlotWait("send"),
+		What:      "agy_auto_skip_survey",
+		Agent:     "agy",
+	})
+	if gerr != nil {
+		return rawAnsi, paneCols, false
+	}
+	s.notePaneInput(sess.ID, pane)
+
+	var lastNonSurvey []byte
+	lastNonSurveyCols := paneCols
+	for i := 0; i < 5; i++ {
+		if i > 0 && autoSkipAgySurveyPollInterval > 0 {
+			tm := time.NewTimer(autoSkipAgySurveyPollInterval)
+			select {
+			case <-ctx.Done():
+				tm.Stop()
+				return rawAnsi, paneCols, false
+			case <-tm.C:
+			}
+		}
+		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
+		clean, cols, _, rerr := s.readAgyColorScreenWithCols(sctx, sess, pane, socket)
+		scancel()
+		if rerr != nil {
+			continue
+		}
+		if _, _, _, stillSurvey := agyDetectFeedbackSurveyFromRaw(clean, cols); stillSurvey {
+			continue
+		}
+		lastNonSurvey = clean
+		lastNonSurveyCols = cols
+		if _, boxed := agyBoxInspectWithCols(clean, cols); boxed {
+			return clean, cols, true
+		}
+	}
+	if len(lastNonSurvey) > 0 {
+		return lastNonSurvey, lastNonSurveyCols, true
+	}
+	return rawAnsi, paneCols, false
+}
+
 // POST /api/sessions/{id}/conversation/agy-dismiss-survey
 // Explicitly submits a choice ("1" Good / "2" Fine / "3" Bad / "0" Skip;
 // empty defaults to "0") on Antigravity CLI's ProactiveFeedbackModel survey
@@ -508,7 +618,7 @@ func (s *Server) apiConversationAgyDismissSurvey(w http.ResponseWriter, r *http.
 		return
 	}
 	sd, _, hasAssistantAbove, okSurvey := agyDetectFeedbackSurveyFromRaw(cleanOut, paneCols)
-	if !okSurvey || sd != req.SurveyDigest {
+	if !okSurvey {
 		writeError(w, http.StatusConflict, "screen_changed", "the experience survey is no longer displayed or changed; refresh before retrying")
 		return
 	}
@@ -544,7 +654,7 @@ func (s *Server) apiConversationAgyDismissSurvey(w http.ResponseWriter, r *http.
 	s.agyPressed(sess, req.Pane)
 	defer s.agyPressed(sess, req.Pane)
 	_, gerr := s.runGated(ctx, sess, gatedReq{
-		Gate:      "asurvey:" + req.SurveyDigest,
+		Gate:      "asurvey:" + sd,
 		Mode:      sess.CurrentPersistence(),
 		Session:   sess.CurrentTmuxSession(),
 		Pane:      req.Pane,

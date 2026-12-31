@@ -42,6 +42,7 @@ import { PictureDialog } from '../terminal/picture'
 import { useCompletion } from '../terminal/Completion'
 import { SchemeDialog } from '../terminal/SchemePicker'
 import { ShortcutPanel, lastPanelPage } from '../terminal/ShortcutPanel'
+import { createHoverMouseCoalescer, isNoButtonHoverMouseReport } from '../terminal/termViewKeep'
 import { createTmuxPrefixRefresher, type TmuxPrefixRefresher, type TmuxPrefixResponse } from '../terminal/tmuxPrefixRefresh'
 import { panelPages, type Shortcut } from '../terminal/shortcuts'
 import { isHerdrClaudeFocused, terminalCtrlEnterBytes } from '../terminal/sendNowKeys'
@@ -1770,6 +1771,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       }
       for (const t of ['keydown', 'keyup', 'beforeinput', 'input', 'compositionstart', 'compositionupdate', 'compositionend']) ta.addEventListener(t, describe, true)
     }
+    const hoverCoalescer = createHoverMouseCoalescer((hoverData) => out(hoverData))
     const dataSub = term.onData((data) => {
       // Input methods that space Latin text from Chinese (WeType, Sogou, on
       // macOS too) still take the last committed Chinese as what precedes,
@@ -1780,6 +1782,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       imeLog?.('→ sent ' + JSON.stringify(data))
       const typed = typedChar !== null && data === typedChar && !composing
       const fromUser = onUserInput ? userData : !isTerminalReply(data)
+      const isHover = isNoButtonHoverMouseReport(data)
       if (fromUser && !isMouseReport(data) && !isWheelReport(data)) lastKey.current = Date.now()
       typedChar = null
       userData = false
@@ -1787,13 +1790,19 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       // stale; while another viewer's size is shown, that viewer answers.
       if (!fromUser && (replaying || following)) return
       // Typing, pasting or clicking here takes the terminal over; scrolling
-      // with the wheel only scrolls, at the size being shown. A click on a
-      // scaled-down grid lands elsewhere than it looks, so it only takes over.
-      if (fromUser && !isWheelReport(data)) {
+      // with the wheel or moving the mouse without a button held does not. A
+      // click on a scaled-down grid lands elsewhere than it looks, so it only
+      // takes over.
+      if (fromUser && !isWheelReport(data) && !isHover) {
         const scaledClick = following && scale < 1 && isMouseReport(data)
         takeOverRef.current()
         if (scaledClick) return
       }
+      if (fromUser && isHover && !latched()) {
+        hoverCoalescer.pushHover(data)
+        return
+      }
+      hoverCoalescer.flushBeforeNonHover()
       if (typed && latched()) {
         out(applyMods(data, activeMods()))
         releaseOnce()
@@ -1803,6 +1812,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     })
     // Mouse reports in the default encoding come here; they are the user's.
     const binSub = term.onBinary((data) => {
+      hoverCoalescer.flushBeforeNonHover()
       if (!isWheelReport(data)) {
         const scaledClick = following && scale < 1
         takeOverRef.current()
@@ -2041,6 +2051,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       bellSub.dispose()
       for (const s of noticeSubs) s.dispose()
       kbSubs.forEach((d) => d.dispose())
+      hoverCoalescer.dispose()
       userSub?.dispose()
       binSub.dispose()
       resizeSub.dispose()

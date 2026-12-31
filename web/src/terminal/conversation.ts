@@ -1184,7 +1184,7 @@ function convoFromKept(key: string, was: Kept): Convo {
   }
 }
 
-export function useConversation(sessionId: string, enabled: boolean, pane: string | undefined, hostId?: number): Convo {
+export function useConversation(sessionId: string, enabled: boolean, pane: string | undefined, hostId?: number, slowPoll = false): Convo {
   const initKey = enabled ? keyOf(sessionId, pane) : ''
   const initKept = initKey ? kept.get(initKey) : undefined
   const hydratedRef = useRef<{ key: string; kept: Kept } | null>(initKept ? { key: initKey, kept: initKept } : null)
@@ -1194,6 +1194,8 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
   const effectiveHostId = hostId ?? knownSession(sessionId)?.host_id
   const hostIdRef = useRef<number | undefined>(effectiveHostId)
   hostIdRef.current = effectiveHostId
+  const slowPollRef = useRef(slowPoll)
+  slowPollRef.current = slowPoll
   const poke = useRef<() => void>(() => {})
   const lastOk = useRef(initKept?.at ?? 0) // (ms) the last answer, whatever it brought
   // The part before asked for (by the reading of its gen), until an answer to that came.
@@ -1409,6 +1411,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
           lastLocating = false
           next = convoNextPollDelay({ covered, active: lastActive, more: lastMore })
           if (wantOlder.current !== null) next = 0 // (asked for meanwhile)
+          else if (slowPollRef.current) next = Math.max(next, 12000)
         }
         completed = true
       } catch (e) {
@@ -1460,7 +1463,8 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
     })
     const offPushState = onPushStateChange(() => {
       if (stopped || document.hidden || ctl || timer === undefined || lastError) return
-      const want = lastLocating ? POLL : convoNextPollDelay({ covered: isPushHostCovered(currentHostId()), active: lastActive, more: lastMore })
+      const baseWant = lastLocating ? POLL : convoNextPollDelay({ covered: isPushHostCovered(currentHostId()), active: lastActive, more: lastMore })
+      const want = !lastLocating && slowPollRef.current ? Math.max(baseWant, 12000) : baseWant
       if (scheduledMs !== null && want !== scheduledMs) {
         schedule(want, 'poll')
       }
@@ -1575,6 +1579,15 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
     if (was === null) return
     poke.current()
   }, [pane])
+
+  const prevSlowPollRef = useRef(slowPoll)
+  useEffect(() => {
+    const was = prevSlowPollRef.current
+    prevSlowPollRef.current = slowPoll
+    if (was && !slowPoll) {
+      pokeNow.current()
+    }
+  }, [slowPoll])
 
   const loadOlder = useCallback(() => {
     if (wantOlder.current !== null) return

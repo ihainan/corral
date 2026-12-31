@@ -141,7 +141,8 @@ assert.equal(shouldShowToolbarTerminalButton({ canTermView: false, splitShown: f
 assert.equal(shouldShowToolbarTerminalButton({ canTermView: true, splitShown: false, hasOnFull: true }), false)
 assert.equal(shouldShowToolbarTerminalButton({ canTermView: true, splitShown: true, hasOnFull: true }), true)
 assert.equal(shouldShowToolbarTerminalButton({ canTermView: true, splitShown: true, hasOnFull: false }), false)
-assert.match(convoSrc, /\{?\(!canTermView \|\| splitShown\) && dockTerminal\?\.onFull && \(/)
+assert.match(convoSrc, /\{canTermView && \(!splitShown \|\| termShown\) && \(/)
+assert.match(convoSrc, /\{!isAcpConvo && \(!canTermView \|\| \(splitShown && !termShown\)\) && dockTerminal\?\.onFull && \(/)
 
 // ---------------------------------------------------------------------------
 // #2 Auto-clear sendErr and modelSwitchErr on recovery

@@ -91,7 +91,7 @@ import type { CodexRewind, LinkPane, RenameTarget, RewindTarget } from '../termi
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
 import { agentWho, ChimeCounter, chime, countsOf } from '../terminal/chime'
-import { AgentList, AgentSidePane, BROADCAST_AGENTS, GlobalQuotaOverviewChip, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerHiddenCtx, ComposerModelSlot, ConversationView, WB_SIDE_DRAWER_EVENT, glanceOf, holdSideScroll, readConvoSideFolded, showConvoSidebar, waitKindOfKept, writeConvoSideFolded, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
+import { AgentList, AgentSidePane, BROADCAST_AGENTS, GlobalQuotaOverviewChip, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerHiddenCtx, ComposerModelSlot, ConversationView, WB_SIDE_DRAWER_EVENT, glanceOf, holdSideScroll, isInlineTermViewShown, readConvoSideFolded, setInlineTermViewShown, showConvoSidebar, subscribeInlineTermViews, waitKindOfKept, writeConvoSideFolded, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
 import type { BroadcastTargetOption } from '../terminal/BroadcastDialog'
 import {
   broadcastIdentityFromBind,
@@ -7724,7 +7724,15 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
   const herdr = latestSession.persistence === 'herdr'
   const isStandaloneExited = !!cur.s.standalone_exited
   const isExitedRow = isStandaloneExited || (exitedAgentsOn && !!cur.row?.a.exited)
-  const rawConvo = useConversation(isExitedRow ? '' : sid, active && !isExitedRow, isExitedRow ? undefined : cur.pane, cur.s.host_id)
+  const [curInlineTermShown, setCurInlineTermShown] = useState(
+    () => cur.s.persistence === 'herdr' && isInlineTermViewShown(cur.key),
+  )
+  useEffect(() => {
+    const sync = () => setCurInlineTermShown(cur.s.persistence === 'herdr' && isInlineTermViewShown(cur.key))
+    sync()
+    return subscribeInlineTermViews(sync)
+  }, [cur.s.persistence, cur.key])
+  const rawConvo = useConversation(isExitedRow ? '' : sid, active && !isExitedRow, isExitedRow ? undefined : cur.pane, cur.s.host_id, curInlineTermShown)
   const convo = useMemo(
     () =>
       isExitedRow
@@ -8472,6 +8480,23 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
   const interruptOfThisNow = useRef(ofThis)
   interruptOfThisNow.current = ofThis
   const interruptPressBodyNow = useRef<() => Record<string, unknown>>(() => ({}))
+  const openCurInlineTermView = (): boolean => {
+    if (
+      cur.s.persistence !== 'herdr' ||
+      isAcpSessionLike(cur.s, convo.bind) ||
+      !liveFor(convo.bind?.agent) ||
+      !convo.bind ||
+      !convo.of
+    ) {
+      return false
+    }
+    setSendErr((c) => (c && c.bind === bindKey ? null : c))
+    setModelSwitchErr((c) => (c && c.bind === bindKey ? null : c))
+    setLiveOf(null)
+    setBlocker((b) => (b && b.bind === bindKey ? { ...b, mode: 'dismissed' } : b))
+    setInlineTermViewShown(cur.key, true)
+    return true
+  }
   const applyLive = (code: string | undefined, agentKind?: string, extra?: Record<string, unknown> | ScreenBlocker): { action?: ToastAction; decision: ReturnType<typeof decideLiveTerminal> } => {
     const extraObj = extra as Record<string, unknown> | undefined
     const draftText = typeof extraObj?.draft === 'string' ? extraObj.draft : undefined
@@ -8607,6 +8632,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
         action: {
           label: t('convo.showTerminal'),
           run: () => {
+            if ((agentKind ?? convo.bind?.agent) === 'agy' && openCurInlineTermView()) return
             setSendErr((cur) => (cur && cur.bind === bindKey ? null : cur))
             setModelSwitchErr((cur) => (cur && cur.bind === bindKey ? null : cur))
             if (activeBlockerNow.current && activeBlockerNow.current.bind === bindKey) {
@@ -10099,6 +10125,103 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
     )
     settleAgyBlocker(startBind, () => mountedVisible.current && alive.current && authGen() === startAccount && bindKeyNow.current === startBind)
   }
+  // Quiet post-turn proactive survey detection for Antigravity CLI:
+  // when a turn finishes in Chat view, probe panel-screen once after 700ms so
+  // the 4-button rating card surfaces without waiting for a failed send.
+  const applyLiveRef = useRef(applyLive)
+  applyLiveRef.current = applyLive
+  const curInlineTermShownRef = useRef(curInlineTermShown)
+  curInlineTermShownRef.current = curInlineTermShown
+  const prevWorkingForSurveyRef = useRef<{ bind: string; working: boolean }>({ bind: bindKey, working })
+  const postTurnSurveyCancelRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => postTurnSurveyCancelRef.current?.(), [])
+  useEffect(() => {
+    const prev = prevWorkingForSurveyRef.current
+    prevWorkingForSurveyRef.current = { bind: bindKey, working }
+    const sameBind = prev.bind === bindKey
+    if (!sameBind || working || !active || curInlineTermShown || panelOpen || waits || activeBlocker) {
+      postTurnSurveyCancelRef.current?.()
+      postTurnSurveyCancelRef.current = null
+    }
+    const b = convo.bind
+    if (
+      !sameBind ||
+      !prev.working ||
+      working ||
+      !active ||
+      document.hidden ||
+      !b ||
+      b.agent !== 'agy' ||
+      isAcpSessionLike(cur.s, b) ||
+      curInlineTermShown ||
+      panelOpen ||
+      waits ||
+      activeBlocker
+    ) {
+      return
+    }
+    postTurnSurveyCancelRef.current?.()
+    const account = authGen()
+    const probeBind = bindKey
+    const body = { pane: b.pane, pid: b.pid, start: b.start, session: b.session }
+    let cancelled = false
+    let ctl: AbortController | null = null
+    const timer = setTimeout(() => {
+      if (
+        cancelled ||
+        !alive.current ||
+        document.hidden ||
+        authGen() !== account ||
+        bindKeyNow.current !== probeBind ||
+        curInlineTermShownRef.current ||
+        liveUiNow.current.panelOpen ||
+        liveUiNow.current.waits ||
+        activeBlockerNow.current
+      ) {
+        return
+      }
+      const nextCtl = new AbortController()
+      ctl = nextCtl
+      void api<{ blocker?: ScreenBlocker }>(
+        'POST',
+        `/api/sessions/${sid}/conversation/panel-screen`,
+        body,
+        { timeoutMs: 8000, signal: nextCtl.signal },
+      ).then(
+        (res) => {
+          if (ctl === nextCtl) ctl = null
+          if (
+            cancelled ||
+            !alive.current ||
+            document.hidden ||
+            authGen() !== account ||
+            bindKeyNow.current !== probeBind ||
+            curInlineTermShownRef.current ||
+            liveUiNow.current.panelOpen ||
+            liveUiNow.current.waits ||
+            activeBlockerNow.current
+          ) {
+            return
+          }
+          const nb = normalizeScreenBlocker(res)
+          if (nb?.code === 'proactive_feedback') {
+            applyLiveRef.current('proactive_feedback', 'agy', nb)
+          }
+        },
+        () => {
+          if (ctl === nextCtl) ctl = null
+        },
+      )
+    }, 700)
+    const cancel = () => {
+      cancelled = true
+      clearTimeout(timer)
+      ctl?.abort()
+      ctl = null
+    }
+    postTurnSurveyCancelRef.current = cancel
+  }, [working, bindKey, active, curInlineTermShown, panelOpen, waits, activeBlocker, sid, convo.bind, cur.s])
+
   useEffect(() => {
     if (shouldClearLiveTerminal({ waits, panelOpen })) {
       if (liveOf === bindKey) setLiveOf(null)
@@ -11053,7 +11176,13 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
           const liveHint =
             liveRes?.action ??
             (e instanceof ApiError && needsTerminalActionOnSendError(e.code)
-              ? { label: t(isAcpSessionLike(cur.s, convo.bind) ? 'convo.convertToTerminalAndOpen' : 'convo.showTerminal'), run: openTerminal }
+              ? {
+                  label: t(isAcpSessionLike(cur.s, convo.bind) ? 'convo.convertToTerminalAndOpen' : 'convo.showTerminal'),
+                  run: () => {
+                    if ((b.agent ?? convo.bind?.agent) === 'agy' && openCurInlineTermView()) return
+                    openTerminal()
+                  },
+                }
               : undefined)
           // Whether it went is not known (the gateway lost the host on the way,
           // or the answer was lost on its way here): it is looked for as one
@@ -12826,6 +12955,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       onSend={sendFromComposer}
       onPress={press}
       onOpenTerminal={openTerminal}
+      onOpenInlineTermView={openCurInlineTermView}
       onCloseDialog={closeDialog}
       onSetBlockerMode={(targetMode) => setBlocker((cur) => (cur && cur.bind === bindKey ? { ...cur, mode: targetMode } : cur))}
       onOpenLive={() => setLiveOf(bindKey)}
@@ -12976,7 +13106,14 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       inlinePanel={panelOpen || showInlineLive}
       // (herdr's only: its pane's terminal is had live, tmux's not — review of c2ae00c.)
       viewOf={cur.s.persistence === 'herdr' ? cur.key : undefined}
-      onLook={!isCurAcp && liveFor(convo.bind?.agent) && convo.bind ? () => setLiveOf(bindKey) : undefined}
+      onLook={
+        !isCurAcp && liveFor(convo.bind?.agent) && convo.bind
+          ? () => {
+              if (convo.bind?.agent === 'agy' && openCurInlineTermView()) return
+              setLiveOf(bindKey)
+            }
+          : undefined
+      }
       acpMode={
         curAgyConvert.visible
           ? (() => {
@@ -13539,6 +13676,7 @@ interface ComposerBoxProps {
   onSend: (rawText: string, queue?: true) => void
   onPress: (what: 'stop' | 'now') => void
   onOpenTerminal: () => void
+  onOpenInlineTermView?: () => boolean
   onCloseDialog: () => void
   onSetBlockerMode: (mode: 'draft_card' | 'survey_card' | 'trust_card' | 'terminal') => void
   onOpenLive: () => void
@@ -13642,6 +13780,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     onSend,
     onPress,
     onOpenTerminal,
+    onOpenInlineTermView,
     onCloseDialog,
     onSetBlockerMode,
     onOpenLive,
@@ -14291,7 +14430,10 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           onClearAndSend={onClearDraftAndSend}
           onSend={() => onActOnDraft('send')}
           onClear={() => onActOnDraft('clear')}
-          onTerminal={() => onSetBlockerMode('terminal')}
+          onTerminal={() => {
+            if (convoBindAgent === 'agy' && herdr && onOpenInlineTermView?.()) return
+            onSetBlockerMode('terminal')
+          }}
           onClose={onDismissBlocker}
         />
       )}
@@ -14299,7 +14441,10 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
         <AgyProactiveFeedbackCard
           surveyDigest={activeBlocker.surveyDigest}
           onSubmitChoice={onDismissAgySurvey}
-          onOpenTerminal={onOpenTerminal}
+          onOpenTerminal={() => {
+            if (convoBindAgent === 'agy' && herdr && onOpenInlineTermView?.()) return
+            onOpenTerminal()
+          }}
           onRefresh={onLiveSettled}
           aboveComposer
         />
@@ -14310,7 +14455,10 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           workspacePath={activeBlocker.workspacePath}
           trustDigest={activeBlocker.trustDigest}
           onSubmit={onSubmitAgyTrust}
-          onOpenTerminal={onOpenTerminal}
+          onOpenTerminal={() => {
+            if (convoBindAgent === 'agy' && herdr && onOpenInlineTermView?.()) return
+            onOpenTerminal()
+          }}
           onRefresh={onLiveSettled}
           aboveComposer
         />

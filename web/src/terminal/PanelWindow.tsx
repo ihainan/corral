@@ -602,6 +602,11 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   // PaneTerminal so queued keys are never dropped and cannot strand ANSI polling
   // if the live PTY later falls back.
   const usePty = wantPty && !!loadedPane && !hasPendingKeys
+  // In standalone full Terminal Mode (live.main), avoid firing a wasted SSH
+  // `panel-screen` exec while the PaneTerminal JS chunk is loading — it would
+  // contend with `/pane-ws` for SSH session channels. If the chunk fails to
+  // load (`ptyFailed = true`), `wantPty` becomes false and ANSI polling resumes.
+  const skipAnsiPoll = usePty || (!!live?.main && wantPty && !hasPendingKeys)
   useEffect(() => {
     if (!canPty || ptyFailed || loadedPane) return
     let live = true
@@ -624,7 +629,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
     const timer = setTimeout(() => setLookGaveUp(true), NOTICE_LOOK_MS)
     return () => clearTimeout(timer)
   }, [waitingLook])
-  const waitingFirstScreen = active && !usePty && !loaded && !lost && !initialWaitExpired
+  const waitingFirstScreen = active && !skipAnsiPoll && !loaded && !lost && !initialWaitExpired
   useEffect(() => {
     if (!waitingFirstScreen) return
     const timer = setTimeout(() => setInitialWaitExpired(true), INITIAL_LOAD_TIMEOUT_MS)
@@ -632,9 +637,10 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   }, [waitingFirstScreen])
 
   // Read over and over while it is open and seen; skipped whenever the live
-  // WebSocket PTY (PaneTerminal) is handling the terminal directly.
+  // WebSocket PTY (PaneTerminal) is handling the terminal directly (or loading
+  // its JS chunk for standalone full Terminal Mode).
   useEffect(() => {
-    if (usePty) return
+    if (skipAnsiPoll) return
     const a = at.current
     a.alive = true
     if (!a.pumping && a.queue.length > 0) {
@@ -659,7 +665,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
       kept.gone(() => void (a.alive = false))
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [read, usePty])
+  }, [read, skipAnsiPoll])
   useEffect(() => {
     // (A panel opened on purpose takes the keys. The terminal shown by itself
     // does not: what is being typed in the box goes on going there, a key in

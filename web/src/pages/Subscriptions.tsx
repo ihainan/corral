@@ -401,7 +401,7 @@ export function SubscriptionCard({
                 type="button"
                 className="subs-switch-btn"
                 aria-label={t('agySwitch.switchAction')}
-                title={t('agySwitch.switchAction')}
+                title={t('agySwitch.switchActionHint')}
                 onClick={() => onSwitchAccount!(switchHostId, switchHostName)}
               >
                 <ArrowLeftRight size={12} aria-hidden="true" />

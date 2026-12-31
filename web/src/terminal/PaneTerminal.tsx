@@ -30,7 +30,17 @@ import { handleTerminalCopyShortcut } from './copyShortcut'
 import { fitToEdge } from './fit'
 import { terminalCtrlEnterBytes } from './sendNowKeys'
 import { remeasureTerminalOnFontLoad } from './termFont'
-import { createTerminalKeyGate, isTerminalBeforeInput, measurePtyBlankTrim, paneFocusAction, shouldResizePty, type TermDims } from './termViewKeep'
+import {
+  createHoverMouseCoalescer,
+  createTerminalKeyGate,
+  isNoButtonHoverMouseReport,
+  isTerminalBeforeInput,
+  isTerminalMouseOrFocusReport,
+  measurePtyBlankTrim,
+  paneFocusAction,
+  shouldResizePty,
+  type TermDims,
+} from './termViewKeep'
 import { shouldBlockAlternateWheel } from './wheelPolicy'
 
 const FONT_STACK = "'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', monospace"
@@ -174,7 +184,7 @@ export function PaneTerminal({
       for (let off = 0; off < encoded.byteLength; off += MAX_INPUT_CHUNK) {
         ws.send(encoded.subarray(off, Math.min(off + MAX_INPUT_CHUNK, encoded.byteLength)))
       }
-      if (actionKind === 'input' && (s.includes('\r') || s.includes('\x1b') || s.includes('\x03') || s.includes('\x7f') || s.includes('\x18\x13') || (s.length === 1 && /^[1-9yYnN ]$/.test(s)))) scheduleSettle()
+      if (actionKind === 'input' && !liveRef.current?.main && !isTerminalMouseOrFocusReport(s) && (s.includes('\r') || s.includes('\x1b') || s.includes('\x03') || s.includes('\x7f') || s.includes('\x18\x13') || (s.length === 1 && /^[1-9yYnN ]$/.test(s)))) scheduleSettle()
     },
     [scheduleSettle],
   )
@@ -297,6 +307,7 @@ export function PaneTerminal({
     }
 
     const keyGate = createTerminalKeyGate()
+    const hoverCoalescer = createHoverMouseCoalescer((hoverData) => sendBytesRef.current(hoverData))
     term.attachCustomKeyEventHandler((e) => {
       if (
         handleTerminalCopyShortcut(e, {
@@ -334,6 +345,7 @@ export function PaneTerminal({
           e.preventDefault()
           e.stopPropagation()
           onInputRef.current?.()
+          hoverCoalescer.flushBeforeNonHover()
           sendBytesRef.current(sendNowBytes)
           return false
         }
@@ -342,6 +354,7 @@ export function PaneTerminal({
         e.preventDefault()
         e.stopPropagation()
         onInputRef.current?.()
+        hoverCoalescer.flushBeforeNonHover()
         sendBytesRef.current('\x1b\r')
         return false
       }
@@ -380,8 +393,15 @@ export function PaneTerminal({
       const isAuto = isTerminalAutoReplyPayload(data)
       if (!canTransmitPaneAction(leaseRef.current, isAuto ? 'auto_reply' : 'input')) {
         keyGate.reset()
+        hoverCoalescer.flushBeforeNonHover()
         return
       }
+      if (isNoButtonHoverMouseReport(data)) {
+        if (agentRef.current === 'agy') return
+        hoverCoalescer.pushHover(data)
+        return
+      }
+      hoverCoalescer.flushBeforeNonHover()
       if (keyGate.consume()) onInputRef.current?.()
       sendBytesRef.current(data)
     })
@@ -672,6 +692,7 @@ export function PaneTerminal({
       resizeSub?.dispose()
       selectionSub?.dispose()
       keyGate.reset()
+      hoverCoalescer.dispose()
       dataSub.dispose()
       osc52Sub.dispose()
       osc4Sub.dispose()
@@ -786,9 +807,18 @@ export function PaneTerminal({
       openFallbackTimer = undefined
     }
 
+    let ackTimer: ReturnType<typeof setTimeout> | undefined
+    const clearAckTimer = () => {
+      if (ackTimer !== undefined) {
+        clearTimeout(ackTimer)
+        ackTimer = undefined
+      }
+    }
+
     const flushAck = (force = false) => {
       if (ackPending <= 0 || ws.readyState !== WebSocket.OPEN) return
       if (!force && ackPending < ACK_BATCH_BYTES) return
+      clearAckTimer()
       const n = ackPending
       ackPending = 0
       ws.send(JSON.stringify({ t: 'ack', n }))
@@ -852,11 +882,15 @@ export function PaneTerminal({
           tRef.write(bytes, () => {
             if (!alive) return
             ackPending += len
-            flushAck(len >= ACK_BATCH_BYTES || ackPending >= ACK_BATCH_BYTES)
+            if (len >= ACK_BATCH_BYTES || ackPending >= ACK_BATCH_BYTES) {
+              flushAck(true)
+            } else if (ackTimer === undefined) {
+              ackTimer = setTimeout(() => {
+                ackTimer = undefined
+                if (alive) flushAck(true)
+              }, 50)
+            }
           })
-          if (len < ACK_BATCH_BYTES) {
-            setTimeout(() => alive && flushAck(true), 50)
-          }
         } else {
           ackPending += len
           flushAck(true)
@@ -911,6 +945,7 @@ export function PaneTerminal({
     ws.onclose = () => {
       if (!alive) return
       clearPong()
+      clearAckTimer()
       if (terminalError) return
       if (!opened) {
         triggerFallback()
@@ -927,6 +962,7 @@ export function PaneTerminal({
       clearInterval(ping)
       clearPong()
       clearOpenFallback()
+      clearAckTimer()
       lastSentSizeRef.current = null
       if (wsRef.current === ws) wsRef.current = null
       try {

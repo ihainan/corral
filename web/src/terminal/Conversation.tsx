@@ -28,7 +28,7 @@ import { useCorraldSideBanner } from '../components/CorraldHintBanner'
 import { saveFile } from '../saveFile'
 import { StatusItem, usePhoneScreen, useWorkbench } from '../workbench'
 import { CHANGES_PANEL_KEY, changesPanelKey, composing, FILES_PANEL_KEY, filesPanelKey, FIND_IN_CONVO_KEY, findInConvoKey, foldAllKey, helpKey, jumpKey, MODEL_PICK_KEY, modelPickKey, onMac, pickKey, RAIL_KEYS, sideKey, SPLIT_TOGGLE_KEY, SUBS_OPEN_KEY, switchKey, TAB_NEXT_KEY, TAB_PREV_KEY, takenFromTerminal, TERM_VIEW_KEY, terminalHasKeys, termViewKey } from './pageKeys'
-import { PanelWindow } from './PanelWindow'
+import { PanelWindow, preloadPaneTerminal } from './PanelWindow'
 import { onPaneTerminalClaim, resolveTermViewKeep } from './termViewKeep'
 import { alignRenderFloorForClosedFold, BOTTOM_COLLAPSE_DIST_PX, BOTTOM_COLLAPSE_IDLE_MS, computeQuietTiming, computeRenderFloor, INITIAL_VISIBLE_ITEMS, shouldCollapseWindowAtBottom, sliceOversizedOutput, UNREAD_TAIL_INCLUDE_MAX, VISIBLE_ITEMS_STEP, visibleTailCountForIndex } from './convoPerf'
 import { firstShown, isShown, modalShown, useEffectOnChange, useOnHide } from '../shown'
@@ -422,6 +422,20 @@ onClearUserStorage(() => {
 })
 const termViewsList = () => (termViewsNow ??= keptNames(TERM_VIEWS_KEY))
 const withView = (l: string[], k: string, on: boolean) => [...l.filter((x) => x !== k), ...(on ? [k] : [])].slice(-TERM_VIEWS_MAX)
+export function isInlineTermViewShown(viewKey: string | undefined): boolean {
+  if (!viewKey) return false
+  return termViewsList().includes(viewKey)
+}
+export function setInlineTermViewShown(viewKey: string, on: boolean): void {
+  if (!viewKey) return
+  termViewsNow = withView(termViewsList(), viewKey, on)
+  keepNames(TERM_VIEWS_KEY, withView(keptNames(TERM_VIEWS_KEY), viewKey, on))
+  window.dispatchEvent(new Event(TERM_VIEWS_EVENT))
+}
+export function subscribeInlineTermViews(cb: () => void): () => void {
+  window.addEventListener(TERM_VIEWS_EVENT, cb)
+  return () => window.removeEventListener(TERM_VIEWS_EVENT, cb)
+}
 const SIDE_W = 272
 const SIDE_W_MIN = 228
 const SIDE_W_MAX = 380
@@ -1025,8 +1039,7 @@ export function ConversationView({
   const [termViews, setTermViews] = useState<string[]>(termViewsList)
   useEffect(() => {
     const again = () => setTermViews(termViewsList())
-    window.addEventListener(TERM_VIEWS_EVENT, again)
-    return () => window.removeEventListener(TERM_VIEWS_EVENT, again)
+    return subscribeInlineTermViews(again)
   }, [])
   const isAcpConvo = Boolean(acpMode?.isAcp || convo.bind?.transport === 'acp')
   const [acpModePop, setAcpModePop] = useState<DOMRect | null>(null)
@@ -1038,6 +1051,26 @@ export function ConversationView({
     hasConvoOf: !!convo.of,
     splitShown: false,
   })
+  useEffect(() => {
+    if (!canTermView || !active) return
+    let cancelled = false
+    const load = () => {
+      if (cancelled) return
+      void preloadPaneTerminal().catch(() => {})
+    }
+    if (typeof window.requestIdleCallback === 'function') {
+      const idleId = window.requestIdleCallback(load, { timeout: 1000 })
+      return () => {
+        cancelled = true
+        window.cancelIdleCallback?.(idleId)
+      }
+    }
+    const timer = window.setTimeout(load, 250)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [canTermView, active])
   void TERM_VIEW_MIN
   void wbW
   const termShown = canTermView && termViews.includes(viewOf!)
@@ -1051,9 +1084,7 @@ export function ConversationView({
     if (on && !termShown && box.current && convo.of) {
       termSavedScrollRef.current = { of: convo.of, top: box.current.scrollTop, pinned: stuck.current }
     }
-    termViewsNow = withView(termViewsList(), viewOf, on)
-    keepNames(TERM_VIEWS_KEY, withView(keptNames(TERM_VIEWS_KEY), viewOf, on))
-    window.dispatchEvent(new Event(TERM_VIEWS_EVENT)) // (this view's too)
+    setInlineTermViewShown(viewOf, on)
     if (!on) focusBack.current = true
   }
   // Back in the conversation — by hand, or the window made narrower under its terminal, the keys lost with it —: the
@@ -4332,7 +4363,6 @@ export function ConversationView({
       : ''
   const [dismissedAgyMismatches, setDismissedAgyMismatches] = useState<ReadonlySet<string>>(() => new Set())
   const [agyRestarting, setAgyRestarting] = useState(false)
-  const [agyAcking, setAgyAcking] = useState(false)
   const [agyBusyModal, setAgyBusyModal] = useState<{
     extra: RestartBusyConfirmExtra
     targetAccount: string
@@ -4504,53 +4534,6 @@ export function ConversationView({
     ],
   )
 
-  const syncAgyAccountToHost = useCallback(async () => {
-    if (!agyQuotaOf || !convo.of || agyAcking) return
-    const sid = agyQuotaOf.sid
-    const pane = convo.of.split(' ')[1] || convo.bind?.pane || ''
-    const session = agyQuotaOf.session
-    const key = agyQuotaKey
-    const hostId = agyQuotaOf.hostId
-    setAgyAcking(true)
-    try {
-      const res = await api<{ ok: boolean; account?: string }>(
-        'POST',
-        `/api/sessions/${encodeURIComponent(sid)}/conversation/agy-account-ack`,
-        {
-          session,
-          ...(pane ? { pane } : {}),
-          action: 'sync_to_host',
-        },
-        { timeoutMs: 15000 },
-      )
-      setPendingAutoRestart(null)
-      setAgyBusyModal(null)
-      toast(t('convo.agyAcct.ackSuccess', { acct: res.account || agyHostAccount }))
-      refreshAgyQuotaAfterAction(sid, session, key, hostId)
-    } catch (err) {
-      toast(errorText(err), true)
-    } finally {
-      setAgyAcking(false)
-    }
-  }, [
-    agyQuotaOf,
-    agyQuotaKey,
-    agyHostAccount,
-    agyAcking,
-    convo.of,
-    convo.bind?.pane,
-    refreshAgyQuotaAfterAction,
-    toast,
-  ])
-
-  const handleAgyAccountAck = useCallback(async () => {
-    if (isAcpConvo) return
-    await syncAgyAccountToHost()
-  }, [isAcpConvo, syncAgyAccountToHost])
-
-  const syncAgyToHostRef = useRef(syncAgyAccountToHost)
-  syncAgyToHostRef.current = syncAgyAccountToHost
-
   const agyLocallyIdle =
     !working &&
     convo.agentStatus !== 'busy' &&
@@ -4619,12 +4602,6 @@ export function ConversationView({
     if (!agyQuotaOf || agyHostSignedOut) return undefined
     return () => {
       void triggerAgyRestartRef.current({ requireIdle: true })
-    }
-  }, [agyQuotaOf, agyHostSignedOut])
-  const onBindAgyToHost = useMemo(() => {
-    if (!agyQuotaOf || agyHostSignedOut) return undefined
-    return () => {
-      void syncAgyToHostRef.current()
     }
   }, [agyQuotaOf, agyHostSignedOut])
   const parentChildSummary = summarizeParentChildStatus(effectiveStatus, lineageChildren)
@@ -5037,7 +5014,7 @@ export function ConversationView({
             />
           )}
           {agent?.hostId && agent.hostId > 0 && <HostPortForwardChip hostId={agent.hostId} active={active} />}
-          {canTermView && !splitShown && (
+          {canTermView && (!splitShown || termShown) && (
             <div className="convo-viewseg" role="radiogroup" aria-label={t('convo.view.label')}>
               {([false, true] as const).map((on) => (
                 <button
@@ -5056,7 +5033,7 @@ export function ConversationView({
               ))}
             </div>
           )}
-          {!isAcpConvo && (!canTermView || splitShown) && dockTerminal?.onFull && (
+          {!isAcpConvo && (!canTermView || (splitShown && !termShown)) && dockTerminal?.onFull && (
             <button
               type="button"
               className="icon-btn convo-bar-term"
@@ -5431,22 +5408,12 @@ export function ConversationView({
               <button
                 type="button"
                 className="convo-agy-acct-btn is-primary"
-                disabled={agyRestarting || agyAcking}
+                disabled={agyRestarting}
                 aria-busy={agyRestarting || undefined}
                 onClick={() => void triggerAgyAccountRestart({ requireIdle: true })}
               >
                 {agyRestarting ? t('convo.agyAcct.restarting') : t('convo.agyAcct.restartSwitch')}
               </button>
-              {!isAcpConvo && (
-                <button
-                  type="button"
-                  className="convo-agy-acct-btn is-subtle"
-                  disabled={agyRestarting || agyAcking}
-                  onClick={() => void handleAgyAccountAck()}
-                >
-                  {t('convo.agyAcct.ackInTerminal')}
-                </button>
-              )}
               <button
                 type="button"
                 className="convo-agy-acct-btn is-dismiss"
@@ -6087,7 +6054,7 @@ export function ConversationView({
       )}
       </div>
       {/* (The pane the keys go to says its cwd, branch and quota on the status bar — in its terminal view too.) */}
-      {inWb && kActive && wbSlot && createPortal(<StatusFacts runsRef={setRunsSlot} of={convo.status === 'ready' ? convo.of : undefined} meta={convo.status === 'ready' ? convo.meta : undefined} bind={convo.status === 'ready' ? convo.bind : undefined} gen={convo.gen} agentStatus={agent?.status} cwd={agent?.cwd} fallbackBranch={fallbackBranch} via={convo.bind?.via} auth={convo.bind?.auth} quota={convo.status === 'ready' ? quotaOf : undefined} onRestartSession={convo.status === 'ready' ? onRestartAgySession : undefined} onBindToHost={convo.status === 'ready' ? onBindAgyToHost : undefined} />, wbSlot)}
+      {inWb && kActive && wbSlot && createPortal(<StatusFacts runsRef={setRunsSlot} of={convo.status === 'ready' ? convo.of : undefined} meta={convo.status === 'ready' ? convo.meta : undefined} bind={convo.status === 'ready' ? convo.bind : undefined} gen={convo.gen} agentStatus={agent?.status} cwd={agent?.cwd} fallbackBranch={fallbackBranch} via={convo.bind?.via} auth={convo.bind?.auth} quota={convo.status === 'ready' ? quotaOf : undefined} onRestartSession={convo.status === 'ready' ? onRestartAgySession : undefined} />, wbSlot)}
       </div>
       {splitShown && splitPane && (
         <>
@@ -9180,11 +9147,9 @@ const QUOTA_BAR_EVERY = 5 * 60000
 export function QuotaChip({
   of,
   onRestartSession,
-  onBindToHost,
 }: {
   of: QuotaOf
   onRestartSession?: () => void
-  onBindToHost?: () => void
 }) {
   useRedraw(30000)
   const [quotaMode, setQuotaMode] = useQuotaDisplayMode()
@@ -9535,7 +9500,6 @@ export function QuotaChip({
               refreshing={refreshing}
               refreshNow={refreshNow}
               onRestartSession={onRestartSession}
-              onBindToHost={onBindToHost}
               onClose={() => setPopOpen(false)}
             />
           </LazyDialogSlot>,
@@ -10197,7 +10161,7 @@ function useUpstream(
 
 // What the pane in front says on the workbench's status bar: its cwd, branch,
 // where its requests go, the subscription's quota.
-function StatusFacts({ runsRef, of, meta, bind, gen, agentStatus, cwd, fallbackBranch, via, auth, quota, onRestartSession, onBindToHost }: { runsRef?: (el: HTMLElement | null) => void; of?: string; meta?: ConvoMeta; bind?: ConvoBind; gen?: number; agentStatus?: string; cwd?: string; fallbackBranch?: string; via?: string; auth?: string; quota?: QuotaOf; onRestartSession?: () => void; onBindToHost?: () => void }) {
+function StatusFacts({ runsRef, of, meta, bind, gen, agentStatus, cwd, fallbackBranch, via, auth, quota, onRestartSession }: { runsRef?: (el: HTMLElement | null) => void; of?: string; meta?: ConvoMeta; bind?: ConvoBind; gen?: number; agentStatus?: string; cwd?: string; fallbackBranch?: string; via?: string; auth?: string; quota?: QuotaOf; onRestartSession?: () => void }) {
   const where = via || (auth === 'bedrock' ? 'Amazon Bedrock' : auth === 'vertex' ? 'Google Vertex AI' : '')
   const branch = meta?.branch || fallbackBranch
   const up = useUpstream(of, branch, bind, gen, agentStatus)
@@ -10276,7 +10240,7 @@ function StatusFacts({ runsRef, of, meta, bind, gen, agentStatus, cwd, fallbackB
           <span className="wb-via">{t('convo.via', { host: where })}</span>
         </StatusItem>
       )}
-      {quota && <QuotaChip key={'codex' in quota ? 'codex' : quota.sid + ' ' + quota.session} of={quota} onRestartSession={onRestartSession} onBindToHost={onBindToHost} />}
+      {quota && <QuotaChip key={'codex' in quota ? 'codex' : quota.sid + ' ' + quota.session} of={quota} onRestartSession={onRestartSession} />}
     </>
   )
 }

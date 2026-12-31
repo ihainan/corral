@@ -638,8 +638,9 @@ const logic = await import(logicUrl)
       onClose: () => {},
     }),
   )
-  assert.match(htmlAgyPop, /wb-quota-pop-switch/, 'AGY QuotaChipPopover must render Switch account button in footer')
-  assert.match(htmlAgyPop, /切换账户/)
+  assert.match(htmlAgyPop, /wb-quota-pop-switch/, 'AGY QuotaChipPopover must render Change host account button in footer')
+  assert.match(htmlAgyPop, /更换主机账户…/)
+  assert.match(htmlAgyPop, /title="在此主机通过官方登录流程改登其他 Google 账户"/)
 
   const htmlClaudePop = renderToStaticMarkup(
     React.createElement(QuotaChipPopover, {

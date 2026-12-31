@@ -161,6 +161,63 @@ func TestPaneSendAgySurveyTrustStrictStopAndSubagentGuard(t *testing.T) {
 		if resBad.Exit != 10 || len(st) != 0 {
 			t.Fatalf("asurvey wrong digest: res=%+v text=%v, want exit 10 + 0 keys", resBad, st)
 		}
+
+		// Steady digest stability across ticking active-item durations, bracketed
+		// wall-clock timer rows, and leading spinners (including mid-80ms double-read tick).
+		tickPairs := []struct {
+			name string
+			t1   string
+			t2   string
+		}{
+			{
+				name: "active_subagent_elapsed_dot_duration",
+				t1:   "  ● Agent(self: Worker)  Matrix review... · 5m12s\n\n" + surveyWithCancel,
+				t2:   "  ● Agent(self: Worker)  Matrix review... · 5m13s\n\n" + surveyWithCancel,
+			},
+			{
+				name: "active_subagent_hms_vs_s",
+				t1:   "  ● Agent(self: Worker)  Matrix review... · 1h 2m 3s\n\n" + surveyWithCancel,
+				t2:   "  ● Agent(self: Worker)  Matrix review... · 12s\n\n" + surveyWithCancel,
+			},
+			{
+				name: "bracketed_wall_clock_timer_row",
+				t1:   "  ● [20:38:04] 4m timer running\n\n" + surveyWithCancel,
+				t2:   "  ● [20:38:05] 3m59s timer running\n\n" + surveyWithCancel,
+			},
+			{
+				name: "leading_spinner_and_paren_duration",
+				t1:   "  ⠋ Working (12s)\n\n" + surveyWithCancel,
+				t2:   "  ⠙ Working (13s)\n\n" + surveyWithCancel,
+			},
+		}
+		for _, tp := range tickPairs {
+			d1 := agyScreenDigest16([]byte(tp.t1))
+			d2 := agyScreenDigest16([]byte(tp.t2))
+			if d1 != d2 {
+				t.Fatalf("agyScreenDigest16(%s) drifted across tick: %q vs %q", tp.name, d1, d2)
+			}
+		}
+
+		// Simulate a 1-second timer tick happening during the 80ms sleep between
+		// double-read 1 and double-read 2: asurvey MUST still succeed and send '1'.
+		ticked1 := "  ● Agent(self: Worker)  Matrix review... · 5m12s\n  ● [20:38:04] 4m timer running\n\n" + surveyWithCancel
+		ticked2 := "  ● Agent(self: Worker)  Matrix review... · 5m13s\n  ● [20:38:05] 3m59s timer running\n\n" + surveyWithCancel
+		tickDig := agyScreenDigest16([]byte(ticked1))
+		setState(ticked1, func() { curScreen = idleBox })
+		ps.SetSleepForTest(func(context.Context, time.Duration) error {
+			mu.Lock()
+			if curScreen == ticked1 {
+				curScreen = ticked2
+			}
+			mu.Unlock()
+			return nil
+		})
+		resTick := send("asurvey:"+tickDig, "keys", []string{"1"}, "")
+		ps.SetSleepForTest(func(context.Context, time.Duration) error { return nil })
+		skTick, stTick := getSent()
+		if resTick.Exit != 0 || len(skTick) != 0 || len(stTick) != 1 || stTick[0] != "1" {
+			t.Fatalf("asurvey across mid-double-read timer tick: got res=%+v text=%v keys=%v, want exit 0 + '1'", resTick, stTick, skTick)
+		}
 	})
 
 	t.Run("atrust_keys_and_cursor_movement", func(t *testing.T) {
@@ -420,6 +477,105 @@ func TestPaneSendAgySurveyTrustStrictStopAndSubagentGuard(t *testing.T) {
 		activeBg := r80 + "\n> \n" + r80 + "\n  ⠋ [00:01:02] Running background tests\n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"
 		if st := agyStopGateState(activeBg, 80); st != "running" {
 			t.Fatalf("P1-7 corrald active spinner bg task: agyStopGateState = %q, want running", st)
+		}
+	})
+
+	t.Run("suggestion_model_col0_cursor_and_broadened_active_footer", func(t *testing.T) {
+		// Live agy 1.6.7 SuggestionModel after bracketed-pasting /model gemini-4-carbon-high:
+		// col-0 "> Gemini Carbon (High)  gemini-4-carbon-high" above "tab complete" MUST
+		// parse as a valid PromptModel box and MUST NOT misclassify as approval/waiting!
+		acScreen := strings.Join([]string{
+			r80,
+			"> /model gemini-4-carbon-high",
+			r80,
+			"> Gemini Carbon (High)  gemini-4-carbon-high",
+			"",
+			"  ↑/↓ navigate · enter select · tab complete",
+			"esc to cancel   auto · Gemini Neon · high",
+		}, "\n") + "\n"
+		box, okBox := agyBoxWithCols(acScreen, 80)
+		if !okBox || len(box) < 3 || !strings.Contains(box[1], "/model gemini-4-carbon-high") {
+			t.Fatalf("corrald agyBoxWithCols(SuggestionModel col0 cursor) = (%v, %v), want valid box", box, okBox)
+		}
+		if agyHasSubagentApprovalOrUnboundApproval([]byte(acScreen), 80) {
+			t.Fatal("corrald agyHasSubagentApprovalOrUnboundApproval(SuggestionModel) = true, want false")
+		}
+		if st := agyStopGateState(acScreen, 80); st != "dialog" {
+			t.Fatalf("corrald agyStopGateState(SuggestionModel) = %q, want dialog (not waiting/running)", st)
+		}
+
+		// End-to-end afree: paste of "/model gemini-4-carbon-high" transitions from idleBox
+		// to acScreen (with col-0 "> Gemini Carbon (High)") and then submits Enter cleanly!
+		pastedStep := 0
+		setState(idleBox, func() {
+			pastedStep++
+			if pastedStep == 1 {
+				curScreen = acScreen
+			} else {
+				curScreen = "● Model set to Gemini Carbon (High)\n" + idleBox
+			}
+		})
+		resModel := send("afree:"+idleBoxDig, "27", nil, "/model gemini-4-carbon-high")
+		skM, stM := getSent()
+		if resModel.Exit != 0 || len(stM) != 1 || !strings.Contains(stM[0], "/model gemini-4-carbon-high") || len(skM) != 1 || skM[0] != "enter" {
+			t.Fatalf("corrald afree(/model with SuggestionModel col0 cursor) = res=%+v text=%q keys=%v, want exit 0 + paste + [enter]", resModel, stM, skM)
+		}
+
+		// Negative guards for col-0 chevrons in autocomplete footer:
+		// numbered option, '!' / ':' chevrons, bare '>', and missing 'tab complete' MUST ALL be rejected!
+		badACScreens := []struct {
+			name string
+			scr  string
+		}{
+			{"numbered_option_with_tab_complete", r80 + "\n> /model x\n" + r80 + "\n> 1. Yes, allow\n  ↑/↓ navigate · enter select · tab complete\n"},
+			{"bang_chevron_with_tab_complete", r80 + "\n> /model x\n" + r80 + "\n! bash command\n  ↑/↓ navigate · enter select · tab complete\n"},
+			{"colon_chevron_with_tab_complete", r80 + "\n> /model x\n" + r80 + "\n: search term\n  ↑/↓ navigate · enter select · tab complete\n"},
+			{"bare_gt_with_tab_complete", r80 + "\n> /model x\n" + r80 + "\n>   \n  ↑/↓ navigate · enter select · tab complete\n"},
+			{"col0_gt_without_tab_complete", r80 + "\n> /model x\n" + r80 + "\n> Gemini Carbon (High)\n? for shortcuts\n"},
+			{"empty_box_with_autocomplete_cursor", r80 + "\n> \n" + r80 + "\n> Gemini Carbon (High)\n  ↑/↓ navigate · enter select · tab complete\n"},
+		}
+		for _, bc := range badACScreens {
+			if _, ok := agyBoxWithCols(bc.scr, 80); ok {
+				t.Fatalf("corrald agyBoxWithCols(%s) = true, want false (rejected)", bc.name)
+			}
+		}
+
+		// Broadened active-item footer rows: braille spinners, star spinners, and
+		// right-edge-clipped agent/bash/run/command/task/timer/tool/mcp/skill rows.
+		goodRows := []string{
+			"  ⠋ Running go test...",
+			"  ⠙ Bash(go test ./internal/web",
+			"  ✽ Agent(self: Codebase Resea",
+			"  ✻ Run(gh pr list --state open",
+			"  ● Task(indexing workspace",
+			"  ○ Timer(4m countdown",
+			"  ◐ Tool(read_file",
+			"  ▸ MCP(notion-search",
+			"  ● Skill(zgcai-knowledge",
+			"  ● Command(npm run build",
+			"  ● Analyzing repository…",
+		}
+		for _, row := range goodRows {
+			scr := r80 + "\n> \n" + r80 + "\n" + row + "\n? for shortcuts   auto · Gemini Carbon · high\n"
+			if _, ok := agyBoxWithCols(scr, 80); !ok {
+				t.Fatalf("corrald agyBoxWithCols rejected active footer row %q", row)
+			}
+		}
+
+		// Strict modal precedence: numbered option, question header, modal close hint,
+		// approval phrase, and col-0 prose ending in "..." MUST still be rejected!
+		badRows := []string{
+			"  1. Yes, continue...",
+			"  Question 1/2...",
+			"  ⠋ Allow sandbox bypass...",
+			"  ✽ esc to close...",
+			"● Assistant prose ending in...",
+		}
+		for _, row := range badRows {
+			scr := r80 + "\n> \n" + r80 + "\n" + row + "\n? for shortcuts   auto · Gemini Carbon · high\n"
+			if _, ok := agyBoxWithCols(scr, 80); ok {
+				t.Fatalf("corrald agyBoxWithCols MUST reject modal/prose footer row %q", row)
+			}
 		}
 	})
 }

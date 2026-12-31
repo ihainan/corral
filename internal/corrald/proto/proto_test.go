@@ -589,6 +589,12 @@ func TestHelloFeaturesAndConditionalShutdownCompat(t *testing.T) {
 	if !decodedNew.HasFeature(FeatureReplyOwnDraft) {
 		t.Fatalf("new daemon HelloResult must advertise %q, got %v", FeatureReplyOwnDraft, decodedNew.Features)
 	}
+	if !decodedNew.HasFeature(FeatureAgySurveySteadyV1) {
+		t.Fatalf("new daemon HelloResult must advertise %q, got %v", FeatureAgySurveySteadyV1, decodedNew.Features)
+	}
+	if !decodedNew.HasFeature(FeatureAgyAutocompleteCursorV1) {
+		t.Fatalf("new daemon HelloResult must advertise %q, got %v", FeatureAgyAutocompleteCursorV1, decodedNew.Features)
+	}
 
 	// 2. Old daemon JSON without "features" field must decode cleanly and report false.
 	oldJSON := `{"version":"0.3.1","release":1000,"protocol":1,"pid":4242}`
@@ -601,6 +607,12 @@ func TestHelloFeaturesAndConditionalShutdownCompat(t *testing.T) {
 	}
 	if decodedOld.HasFeature(FeatureReplyOwnDraft) {
 		t.Fatalf("old daemon without features field must report HasFeature(%q)=false", FeatureReplyOwnDraft)
+	}
+	if decodedOld.HasFeature(FeatureAgySurveySteadyV1) {
+		t.Fatalf("old daemon without features field must report HasFeature(%q)=false", FeatureAgySurveySteadyV1)
+	}
+	if decodedOld.HasFeature(FeatureAgyAutocompleteCursorV1) {
+		t.Fatalf("old daemon without features field must report HasFeature(%q)=false", FeatureAgyAutocompleteCursorV1)
 	}
 	var nilHello *HelloResult
 	if nilHello.HasFeature(FeatureConditionalShutdown) {

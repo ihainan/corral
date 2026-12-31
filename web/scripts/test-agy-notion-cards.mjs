@@ -296,8 +296,11 @@ const HEX64 = 'a'.repeat(64)
 function makeHookRunner() {
   const states = []
   const refs = []
+  const effects = []
+  const pendingEffects = []
   let sIdx = 0
   let rIdx = 0
+  let eIdx = 0
   const hooks = {
     useState(init) {
       const i = sIdx++
@@ -312,18 +315,33 @@ function makeHookRunner() {
       if (!(i in refs)) refs[i] = { current: init }
       return refs[i]
     },
-    useEffect() {},
+    useEffect(fn, deps) {
+      const i = eIdx++
+      const prev = effects[i]
+      const changed =
+        !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]))
+      if (changed) pendingEffects.push({ i, fn, deps })
+    },
   }
   return {
     render(fn) {
       sIdx = 0
       rIdx = 0
+      eIdx = 0
+      pendingEffects.length = 0
       globalThis.__TEST_HOOKS__ = hooks
+      let tree
       try {
-        return fn()
+        tree = fn()
       } finally {
         globalThis.__TEST_HOOKS__ = null
       }
+      for (const eff of pendingEffects.splice(0)) {
+        effects[eff.i]?.cleanup?.()
+        const cleanup = eff.fn()
+        effects[eff.i] = { deps: eff.deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined }
+      }
+      return tree
     },
   }
 }
@@ -482,11 +500,26 @@ function findEls(node, pred, out = []) {
 
   // After error, terminal recovery button MUST appear alongside the 4 choices
   const treeErr = runner.render(() => agyCards.AgyProactiveFeedbackCard(props))
+  const errAlert = findEls(treeErr, (el) => el.props?.role === 'alert')[0]
+  assert.ok(errAlert, '409 screen_changed on survey submit must render role="alert" error')
   const errBtns = findEls(treeErr, (el) => el.type === 'button')
   assert.equal(errBtns.length, 5, 'survey card with error must reveal Open terminal recovery button')
   assert.ok(
     errBtns.some((b) => b.props['data-survey-action'] === 'terminal'),
     'error state must expose data-survey-action="terminal"',
+  )
+
+  // Updating surveyDigest via background refresh MUST NOT wipe the visible error or hide the terminal recovery button
+  const refreshedProps = { ...props, surveyDigest: 'fedcba9876543210' }
+  runner.render(() => agyCards.AgyProactiveFeedbackCard(refreshedProps))
+  const treeAfterRefresh = runner.render(() => agyCards.AgyProactiveFeedbackCard(refreshedProps))
+  const alertAfterRefresh = findEls(treeAfterRefresh, (el) => el.props?.role === 'alert')[0]
+  assert.ok(alertAfterRefresh, 'updating surveyDigest after 409 failure must preserve visible role="alert" error')
+  const btnsAfterRefresh = findEls(treeAfterRefresh, (el) => el.type === 'button')
+  assert.equal(btnsAfterRefresh.length, 5, 'updating surveyDigest after 409 failure must keep Open terminal recovery button visible')
+  assert.ok(
+    btnsAfterRefresh.some((b) => b.props['data-survey-action'] === 'terminal'),
+    'updating surveyDigest after 409 failure must preserve data-survey-action="terminal"',
   )
 
   // Submitting '2', '3', '0' forwards exact choices cleanly
