@@ -790,19 +790,6 @@ func (c *agyQuotaCache) isInFlight(key string) bool {
 	return ok
 }
 
-func (c *agyQuotaCache) isAnyInFlightForHost(ownerID, hostID int64) bool {
-	base := fmt.Sprintf("%d\x00%d", ownerID, hostID)
-	pfx := base + "\x00"
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for k := range c.flight {
-		if k == base || strings.HasPrefix(k, pfx) {
-			return true
-		}
-	}
-	return false
-}
-
 func (c *agyQuotaCache) distinctLimitedLocked(key string, now time.Time) (bool, time.Time) {
 	pfx, hasAcct := agyCacheKeyHostPrefix(key)
 	if !hasAcct {
@@ -1550,18 +1537,6 @@ func (s *Server) loadPersistedAgyQuotaForAccount(ctx context.Context, ownerID, h
 	return &q
 }
 
-func (s *Server) loadPersistedAgyQuota(ctx context.Context, ownerID, hostID int64) *quotaInfo {
-	if s.store == nil || ownerID <= 0 || hostID <= 0 {
-		return nil
-	}
-	if st, err := s.store.GetAgyHostAuthState(ctx, ownerID, hostID); err == nil && st != nil && !st.SignedOut && st.ActiveEmail != "" {
-		if q := s.loadPersistedAgyQuotaForAccount(ctx, ownerID, hostID, agyAccountKey(st.ActiveEmail)); q != nil {
-			return q
-		}
-	}
-	return s.loadPersistedAgyQuotaForAccount(ctx, ownerID, hostID, fmt.Sprintf("host:%d", hostID))
-}
-
 func (s *Server) cachedAgyQuotaForAccount(ctx context.Context, ownerID, hostID int64, accountKey string) quotaInfo {
 	key := agyQuotaCacheKey(ownerID, hostID, accountKey)
 	ent, hasMem := s.agyQuota.getCached(key)
@@ -1571,22 +1546,6 @@ func (s *Server) cachedAgyQuotaForAccount(ctx context.Context, ownerID, hostID i
 	}
 	best, _ := newerQuota(memQ, ent.at, s.loadPersistedAgyQuotaForAccount(ctx, ownerID, hostID, accountKey))
 	return best
-}
-
-// cachedAgyQuota returns the newest known Antigravity quota from gateway memory
-// or SQLite without ever executing a remote command on the host.
-func (s *Server) cachedAgyQuota(ctx context.Context, ownerID, hostID int64) quotaInfo {
-	if s.store != nil && ownerID > 0 && hostID > 0 {
-		if st, err := s.store.GetAgyHostAuthState(ctx, ownerID, hostID); err == nil && st != nil {
-			if st.SignedOut {
-				return quotaInfo{}
-			}
-			if st.ActiveEmail != "" {
-				return s.cachedAgyQuotaForAccount(ctx, ownerID, hostID, agyAccountKey(st.ActiveEmail))
-			}
-		}
-	}
-	return s.cachedAgyQuotaForAccount(ctx, ownerID, hostID, fmt.Sprintf("host:%d", hostID))
 }
 
 func (s *Server) clearAgyQuotaHostMarker(sess *term.Session, accountEmail string) {
@@ -1715,22 +1674,6 @@ func (s *Server) startAgyQuotaAsyncForAccount(ctx context.Context, sess *term.Se
 		}
 		return q, throttled, hostLastRun, err
 	})
-}
-
-// startAgyQuotaAsync triggers an on-demand background singleflight fetch for
-// sess if cached quota is stale/missing and limits allow, returning true when
-// a fetch is currently in flight (newly started or already running).
-func (s *Server) startAgyQuotaAsync(ctx context.Context, sess *term.Session) bool {
-	if sess == nil || sess.State() != term.StateRunning {
-		return false
-	}
-	ak := fmt.Sprintf("host:%d", sess.HostID)
-	if s.store != nil {
-		if st, err := s.store.GetAgyHostAuthState(ctx, sess.OwnerID, sess.HostID); err == nil && st != nil && !st.SignedOut && st.ActiveEmail != "" {
-			ak = agyAccountKey(st.ActiveEmail)
-		}
-	}
-	return s.startAgyQuotaAsyncForAccount(ctx, sess, ak)
 }
 
 // readAgyQuotaOnDemandForAccount serves cached Antigravity quota for accountKey

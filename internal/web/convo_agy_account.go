@@ -864,12 +864,14 @@ func (s *Server) resolveAgySessionAccount(
 						return "confirmed", existingEmail, sharedServer || existing.SharedServer
 					}
 					if existing.AuthPID == 0 {
-						existing.AuthPID = authPID
-						existing.StartTicks = startTicks
-						existing.SharedServer = sharedServer
-						existing.UpdatedAt = now.Unix()
-						_ = s.store.UpsertAgySessionAccount(ctx, *existing)
-						return "confirmed", existingEmail, sharedServer
+						if probe != nil {
+							existing.AuthPID = authPID
+							existing.StartTicks = startTicks
+							existing.SharedServer = sharedServer
+							existing.UpdatedAt = now.Unix()
+							_ = s.store.UpsertAgySessionAccount(ctx, *existing)
+						}
+						return "confirmed", existingEmail, sharedServer || existing.SharedServer
 					}
 					// PID or start_ticks changed (user restarted agy externally): fall through to rule 3.
 				} else {

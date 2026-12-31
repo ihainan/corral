@@ -686,11 +686,13 @@ func (d *sshAgySwitchDriver) writeJSONLine(v any) error {
 	}
 	raw = append(raw, '\n')
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.closed || d.pw == nil {
+	closed := d.closed
+	pw := d.pw
+	d.mu.Unlock()
+	if closed || pw == nil {
 		return errors.New("driver closed")
 	}
-	_, err = d.pw.Write(raw)
+	_, err = pw.Write(raw)
 	return err
 }
 
@@ -1916,12 +1918,24 @@ func (s *Server) apiAgySwitchBatchRestart(w http.ResponseWriter, r *http.Request
 		// (never batch-restart an "unknown" identity session automatically).
 		hintPID, _, _, resolvedPane := s.resolveAgySessionPIDHint(sess, agySID, pane)
 		var sessProbe *agyHostProbeResult
+		var latestHostAuth *store.AgyHostAuthState
 		if s.agySwitchOps != nil && s.agySwitchOps.probeHostAuth != nil {
-			sessProbe, _ = s.agySwitchOps.probeHostAuth(ctx, sess, agySID, hintPID, false)
+			sessProbe, latestHostAuth = s.agySwitchOps.probeHostAuth(ctx, sess, agySID, hintPID, false)
 		} else {
-			sessProbe, _ = s.probeAgyHostAuth(ctx, sess, agySID, hintPID, false)
+			sessProbe, latestHostAuth = s.probeAgyHostAuth(ctx, sess, agySID, hintPID, false)
 		}
-		acctState, boundEmail, sharedServer := s.resolveAgySessionAccount(ctx, sess, agySID, resolvedPane, sessProbe, hostAuth)
+		if (latestHostAuth != nil && (latestHostAuth.SignedOut || !strings.EqualFold(cleanAgyEmail(latestHostAuth.ActiveEmail), hostActiveEmail))) ||
+			(sessProbe != nil && sessProbe.TokenSig != "" && latestHostAuth != nil && latestHostAuth.TokenSig != "" && sessProbe.TokenSig != latestHostAuth.TokenSig) {
+			res.ErrorCode = "host_account_changed"
+			res.ErrorMessage = "host Antigravity account changed during batch restart"
+			results = append(results, res)
+			continue
+		}
+		effHostAuth := hostAuth
+		if latestHostAuth != nil {
+			effHostAuth = latestHostAuth
+		}
+		acctState, boundEmail, sharedServer := s.resolveAgySessionAccount(ctx, sess, agySID, resolvedPane, sessProbe, effHostAuth)
 		if acctState != "confirmed" {
 			res.ErrorCode = "unknown_account"
 			res.ErrorMessage = "session account identity is unknown; automatic restart skipped"
@@ -1951,10 +1965,26 @@ func (s *Server) apiAgySwitchBatchRestart(w http.ResponseWriter, r *http.Request
 				continue
 			}
 			if !sharedServerAttempted {
-				haveSharedProbe := hostProbe != nil || (s.restartOps != nil && s.restartOps.agySharedServerInfo != nil)
+				if busy, _ := s.checkAgyRestartIdleGuard(ctx, sess, pane, agySID, true); busy {
+					res.SkippedBusy = true
+					res.ErrorCode = "agent_busy_confirm"
+					res.ErrorMessage = "Antigravity session has active work; automatic restart skipped"
+					results = append(results, res)
+					continue
+				}
+				freshProbe := hostProbe
+				if i > 0 && s.agySwitchOps == nil {
+					if fp, _ := s.probeAgyHostAuthForSwitch(ctx, hostSess, "", 0, true); fp != nil {
+						freshProbe = fp
+					}
+				}
+				haveSharedProbe := freshProbe != nil || sessProbe != nil || (s.restartOps != nil && s.restartOps.agySharedServerInfo != nil)
 				sharedActiveTurns := 0
-				if hostProbe != nil && hostProbe.SharedActiveTurns > 0 {
-					sharedActiveTurns = hostProbe.SharedActiveTurns
+				if freshProbe != nil && freshProbe.SharedActiveTurns > 0 {
+					sharedActiveTurns = freshProbe.SharedActiveTurns
+				}
+				if sessProbe != nil && sessProbe.SharedActiveTurns > sharedActiveTurns {
+					sharedActiveTurns = sessProbe.SharedActiveTurns
 				}
 				if s.restartOps != nil && s.restartOps.agySharedServerInfo != nil {
 					_, shTurns := s.restartOps.agySharedServerInfo(ctx, hostSess, "")

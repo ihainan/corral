@@ -1534,6 +1534,20 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 		}
 	}
 
+	// Re-check idle guard right before stopping/unbinding so a turn that began
+	// during the 1-4s resolveRestartKeptFlags screen/models read is still protected.
+	if kind == "agy" && requireIdle {
+		if busy, extra := s.checkAgyRestartIdleGuard(ctx, sess, pane, resumeID, restartSharedServer || sharedServerPreRestart); busy {
+			if how.permHookLaunch != "" {
+				s.permHooks.removeLaunch(how.permHookLaunch)
+			}
+			writeErrorExtra(w, http.StatusConflict, "agent_busy_confirm",
+				"Antigravity session has active work or uses a shared CLI server; confirm before restarting",
+				extra)
+			return
+		}
+	}
+
 	markedStop := false
 	if fgAlive {
 		s.markIntentionalRestart(sess.OwnerID, sess.HostID, srvKey, pane, initialAgentPID, restartSuppressTTL)
@@ -1956,6 +1970,20 @@ func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r 
 	}
 	if srvKey == "" {
 		srvKey = sess.Info().InboxServerKey
+	}
+
+	// Re-check idle guard right before stopping/unbinding so a turn that began
+	// during the 1-4s resolveRestartKeptFlags screen/models read is still protected.
+	if kind == "agy" && requireIdle {
+		if busy, extra := s.checkAgyRestartIdleGuard(ctx, sess, pane, resumeID, restartSharedServer || sharedServerPreRestart); busy {
+			if how.permHookLaunch != "" {
+				s.permHooks.removeLaunch(how.permHookLaunch)
+			}
+			writeErrorExtra(w, http.StatusConflict, "agent_busy_confirm",
+				"Antigravity session has active work or uses a shared CLI server; confirm before restarting",
+				extra)
+			return
+		}
 	}
 
 	s.markIntentionalRestart(sess.OwnerID, sess.HostID, srvKey, pane, oldPID, restartSuppressTTL)
