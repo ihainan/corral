@@ -270,7 +270,7 @@ func (s *Server) inspectLiveAgentInboxDetails(ownerID, hostID int64, server, pan
 			res.liveSession = target.Session
 			res.isChild = strings.TrimSpace(target.ParentPane) != "" || strings.TrimSpace(target.ParentSession) != ""
 			res.liveRound = target.Round
-			res.liveTurnMark = firstNonEmptyStr(target.TurnMark, target.Mark)
+			res.liveTurnMark = opaqueTurnMark(firstNonEmptyStr(target.TurnMark, target.Mark))
 			if info.Persistence == store.PersistHerdr {
 				if rs := s.herdrSocks.roundsOf(info.ID); rs != nil {
 					if cur, curOK := rs.current(pane); curOK {
@@ -278,7 +278,7 @@ func (s *Server) inspectLiveAgentInboxDetails(ownerID, hostID int64, server, pan
 							res.liveRound = cur.n
 						}
 						if res.liveTurnMark == "" && cur.mark != "" {
-							res.liveTurnMark = cur.mark
+							res.liveTurnMark = opaqueTurnMark(cur.mark)
 						}
 						if res.liveSession == "" && cur.session != "" {
 							res.liveSession = cur.session
@@ -289,14 +289,14 @@ func (s *Server) inspectLiveAgentInboxDetails(ownerID, hostID int64, server, pan
 					if snap, ok := s.herdrSocks.snapshotOf(info.ID); ok && snap != nil {
 						for _, p := range snap.Agents {
 							if p.ID == pane {
-								res.liveTurnMark = statusMark(p)
+								res.liveTurnMark = opaqueTurnMark(statusMark(p))
 								break
 							}
 						}
 						if res.liveTurnMark == "" {
 							for _, p := range snap.Panes {
 								if p.ID == pane {
-									res.liveTurnMark = statusMark(p)
+									res.liveTurnMark = opaqueTurnMark(statusMark(p))
 									break
 								}
 							}
@@ -304,7 +304,21 @@ func (s *Server) inspectLiveAgentInboxDetails(ownerID, hostID int64, server, pan
 					}
 				}
 			} else if info.Persistence == store.PersistTmux && res.liveTurnMark == "" {
-				res.liveTurnMark = s.tmuxWatch.currentTurnMark(info.ID, pane)
+				res.liveTurnMark = opaqueTurnMark(s.tmuxWatch.currentTurnMark(info.ID, pane))
+			}
+			if res.liveTurnMark == "" && !target.Exited && !isActiveInboxStatus(res.matchedStatus) && s.store != nil {
+				canonSrv := canonicalInboxServerForInfo(info, env)
+				if canonSrv == "" {
+					canonSrv = strings.TrimSpace(server)
+				}
+				if canonSrv != "" {
+					wctx, wcancel := context.WithTimeout(context.Background(), time.Second)
+					wm, hadWM, werr := s.store.GetInboxScopeWatermark(wctx, ownerID, hostID, canonSrv+"\x00"+pane)
+					wcancel()
+					if werr == nil && hadWM && wm.Seq > 0 && !isActiveInboxStatus(wm.LastStatus) {
+						res.liveTurnMark = "seq:" + strconv.FormatInt(wm.Seq, 10)
+					}
+				}
 			}
 			if isLiveBlockedAskAgent(target) {
 				res.isLiveBlocked = true
@@ -486,6 +500,42 @@ func (s *Server) apiInboxDeliveriesUpdate(w http.ResponseWriter, r *http.Request
 	submitItems := b.Items
 	skippedBlocked := make([]int64, 0)
 
+	// When restoring a snoozed item whose live pane (or child worker) has since
+	// entered a live hard-blocking state, downgrade the restore target to pending
+	// (snoozed_until=0) so Undo brings the card back without ever snoozing a live ask.
+	if b.Action == "restore" && len(b.Items) > 0 {
+		var checkIDs []int64
+		for _, it := range b.Items {
+			if it.ID > 0 && strings.TrimSpace(it.RestoreState) == store.InboxDeliveryStateSnoozed && it.RestoreSnoozedUntil != nil && *it.RestoreSnoozedUntil > nowMs {
+				checkIDs = append(checkIDs, it.ID)
+			}
+		}
+		if len(checkIDs) > 0 {
+			existingByID, err := s.store.GetUserInboxDeliveriesByIDs(r.Context(), u.ID, checkIDs)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "store_error", "failed to inspect deliveries")
+				return
+			}
+			adjusted := make([]store.InboxDeliveryUpdateItem, len(b.Items))
+			copy(adjusted, b.Items)
+			for i := range adjusted {
+				it := &adjusted[i]
+				if strings.TrimSpace(it.RestoreState) != store.InboxDeliveryStateSnoozed || it.RestoreSnoozedUntil == nil || *it.RestoreSnoozedUntil <= nowMs {
+					continue
+				}
+				if d, exists := existingByID[it.ID]; exists && d.Pane != "" {
+					info := s.inspectLiveAgentInboxDetails(u.ID, d.HostID, d.Server, d.Pane)
+					if info.isHardAsk && info.isLiveBlocked {
+						it.RestoreState = store.InboxDeliveryStatePending
+						zero := int64(0)
+						it.RestoreSnoozedUntil = &zero
+					}
+				}
+			}
+			submitItems = adjusted
+		}
+	}
+
 	// When snoozing deliveries, reject any item whose live pane (or child worker)
 	// is currently in a live hard-blocking approval/input state (status == "blocked" | "waiting").
 	// Note: completed rate_limit / failed / abnormal_exit deliveries are allowed to be snoozed.
@@ -567,7 +617,7 @@ func (s *Server) syncUpdatedDeliveriesToLiveWatchers(ctx context.Context, ownerI
 	}
 	var toSync []inboxOutcomeReadReqItem
 	for _, d := range records {
-		if (d.OutcomeKind == store.InboxOutcomeAbnormalExit || strings.HasPrefix(d.EventKey, "exit:")) && d.InstanceID != "" && s.exitedAgentsEnabled() {
+		if (d.OutcomeKind == store.InboxOutcomeAbnormalExit || strings.HasPrefix(d.EventKey, "exit:") || strings.HasPrefix(d.TurnMark, "exit:")) && d.InstanceID != "" && s.exitedAgentsEnabled() {
 			if recs := s.exitedAgents.listForOwner(ctx, ownerID); len(recs) > 0 {
 				for _, er := range recs {
 					if er.HostID == d.HostID && er.InstanceID == d.InstanceID && !er.Seen && er.Round > 0 {
@@ -714,10 +764,22 @@ func (s *Server) apiInboxMarkOutcomesRead(w http.ResponseWriter, r *http.Request
 
 	now := time.Now()
 	nowMs := now.UnixMilli()
+	type seenKey struct {
+		hostID int64
+		server string
+		pane   string
+	}
+	prevSeenByKey := make(map[seenKey]store.InboxSeenState)
+	if prevStates, serr := s.store.ListUserInboxSeenStates(r.Context(), u.ID, nowMs); serr == nil {
+		for _, ps := range prevStates {
+			prevSeenByKey[seenKey{hostID: ps.HostID, server: ps.Server, pane: ps.Pane}] = ps
+		}
+	}
 	ownedHosts := make(map[int64]bool)
 	allowed := make([]store.OutcomeReadItem, 0, len(b.Items))
 	allowedReq := make([]inboxOutcomeReadReqItem, 0, len(b.Items))
 	allowedDelivMarks := make([]string, 0, len(b.Items))
+	allowedSkipDelivDone := make([]bool, 0, len(b.Items))
 	skippedBlocked := make([]string, 0)
 	skippedRunning := make([]string, 0)
 	skippedStale := make([]string, 0)
@@ -782,8 +844,20 @@ func (s *Server) apiInboxMarkOutcomesRead(w http.ResponseWriter, r *http.Request
 			At:         nowMs,
 			Version:    ver,
 		})
+		effMark := opaqueTurnMark(firstNonEmptyStr(it.Mark, info.liveTurnMark))
+		skipDelivDone := false
+		if effMark == "" {
+			if prev, ok := prevSeenByKey[seenKey{hostID: it.HostID, server: it.Server, pane: it.Pane}]; ok {
+				if !prev.Unread && prev.ReadCursor != "" && prev.ReadCursor == cursor {
+					// Duplicate retry of the same legacy read_cursor with no turn_mark:
+					// skip archiving another pending delivery on this pane!
+					skipDelivDone = true
+				}
+			}
+		}
 		allowedReq = append(allowedReq, it)
-		allowedDelivMarks = append(allowedDelivMarks, firstNonEmptyStr(it.Mark, info.liveTurnMark))
+		allowedDelivMarks = append(allowedDelivMarks, effMark)
+		allowedSkipDelivDone = append(allowedSkipDelivDone, skipDelivDone)
 		affectedHosts[it.HostID] = struct{}{}
 	}
 
@@ -794,8 +868,12 @@ func (s *Server) apiInboxMarkOutcomesRead(w http.ResponseWriter, r *http.Request
 	}
 
 	// Backward-compatible sync: archive ONLY the exact matching turn (or single
-	// newest pending turn when no mark is available), never sweeping older turns.
+	// newest pending turn when no mark is available and this is not a duplicate
+	// read_cursor retry), never sweeping older turns.
 	for i, it := range allowed {
+		if allowedSkipDelivDone[i] {
+			continue
+		}
 		effMark := allowedDelivMarks[i]
 		_, _ = s.store.MarkInboxDeliveriesDoneByPane(r.Context(), u.ID, it.HostID, it.Server, it.Pane, effMark, it.Session, nowMs)
 	}
@@ -860,7 +938,9 @@ func (s *Server) syncMarkedOutcomesToLiveWatchers(ctx context.Context, ownerID i
 			if rs := s.herdrSocks.roundsOf(targetSess.ID); rs != nil {
 				cur, ok := rs.current(it.Pane)
 				if ok && cur.status != herdr.StatusBlocked && cur.status != herdr.StatusWorking {
-					if it.Mark != "" && cur.mark != "" && cur.mark != it.Mark {
+					curMark := opaqueTurnMark(cur.mark)
+					wantMark := opaqueTurnMark(it.Mark)
+					if wantMark != "" && curMark != "" && curMark != wantMark {
 						continue
 					}
 					round := it.Round
@@ -877,8 +957,8 @@ func (s *Server) syncMarkedOutcomesToLiveWatchers(ctx context.Context, ownerID i
 				}
 			}
 		case store.PersistTmux:
-			if it.Mark != "" {
-				if liveMark := s.tmuxWatch.currentTurnMark(targetSess.ID, it.Pane); liveMark != "" && liveMark != it.Mark {
+			if wantMark := opaqueTurnMark(it.Mark); wantMark != "" {
+				if liveMark := opaqueTurnMark(s.tmuxWatch.currentTurnMark(targetSess.ID, it.Pane)); liveMark != "" && liveMark != wantMark {
 					continue
 				}
 			}

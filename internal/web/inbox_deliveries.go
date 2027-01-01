@@ -2,6 +2,8 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -14,6 +16,54 @@ import (
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
+
+// opaqueTurnMark converts a raw internal turn identifier (e.g. herdr's
+// "term_6600...#200" or tmux's "4242:987654#turn-abc") into a deterministic,
+// opaque public token ("tm1:<24 hex>") so raw internal terminal IDs are never
+// leaked over JSON. Already-normalized prefixes ("seq:", "exit:", "tm1:") pass
+// through unchanged.
+func opaqueTurnMark(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "seq:") || strings.HasPrefix(s, "exit:") || strings.HasPrefix(s, "tm1:") {
+		return s
+	}
+	sum := sha256.Sum256([]byte(s))
+	return "tm1:" + hex.EncodeToString(sum[:12])
+}
+
+func isActiveInboxStatus(status string) bool {
+	s := strings.TrimSpace(status)
+	return s == herdr.StatusWorking || s == herdr.StatusBlocked || s == "waiting"
+}
+
+// canonicalServerForExitedAgent normalizes ExitedAgent.ServerKey (which may use
+// internal exit-scope formats such as "tmux\x00<cfg>\x00<socket>\x00<pid>" or
+// "<hostID>\x00<user@addr:port>\x00<jump>\x00<socket>") into the same
+// term.CanonicalMuxServerKey format used by live watchers and inbox watermarks.
+func canonicalServerForExitedAgent(rec store.ExitedAgent) string {
+	raw := strings.TrimSpace(rec.ServerKey)
+	if strings.HasPrefix(raw, "herdr:") || strings.HasPrefix(raw, "tmux:") || strings.HasPrefix(raw, "acp:") {
+		return raw
+	}
+	var sock string
+	if strings.Contains(raw, "\x00") {
+		parts := strings.Split(raw, "\x00")
+		if (rec.Backend == store.PersistTmux || (len(parts) > 0 && parts[0] == "tmux")) && len(parts) >= 3 {
+			sock = strings.TrimSpace(parts[2])
+		} else if len(parts) >= 4 {
+			sock = strings.TrimSpace(parts[3])
+		}
+	} else if strings.HasPrefix(raw, "/") {
+		sock = raw
+	}
+	if canon := term.CanonicalMuxServerKey(rec.Backend, sock, rec.MuxSession, rec.SessionID, ""); canon != "" {
+		return canon
+	}
+	return raw
+}
 
 const inboxSummaryMaxRunes = 220
 
@@ -169,7 +219,7 @@ func applyResolvedTurnMarksToWorkspaces(workspaces []herdrWorkspace, resolved ma
 					want = strings.TrimSpace(resolved[ag.PaneID])
 				}
 				if want == "" {
-					want = firstNonEmptyStr(ag.TurnMark, ag.Mark)
+					want = opaqueTurnMark(firstNonEmptyStr(ag.TurnMark, ag.Mark))
 				}
 			}
 			if want != "" && ag.TurnMark != want {
@@ -345,6 +395,11 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 			}
 			if ag.Exited && ag.InstanceID != "" {
 				turnMark = "exit:" + ag.InstanceID
+			} else if strings.HasPrefix(turnMark, "seq:") {
+				// Never feed a previously watermark-assigned seq back in as a native turn_mark.
+				turnMark = ""
+			} else {
+				turnMark = opaqueTurnMark(turnMark)
 			}
 
 			if !isDelivery {
@@ -352,7 +407,7 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 				if !ag.Exited && ag.PaneID != "" {
 					if turnMark != "" {
 						resolvedMarks[ag.PaneID] = turnMark
-					} else if hadWM && wm.Seq > 0 {
+					} else if hadWM && wm.Seq > 0 && !isActiveInboxStatus(wmStatus) {
 						resolvedMarks[ag.PaneID] = "seq:" + strconv.FormatInt(wm.Seq, 10)
 					}
 				}
@@ -377,8 +432,10 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 				if turnMark != "" {
 					eventKey = srcKind + ":" + server + ":" + ag.PaneID + ":" + turnMark
 				} else {
-					token := firstNonEmptyStr(ag.InstanceID, ag.Session, ag.TerminalID, "pane")
-					eventKeyPrefix = srcKind + ":" + server + ":" + ag.PaneID + ":" + token
+					// Keep prefix watcher-independent (no per-watcher token suffix)
+					// so HostObserver and tmux_watch produce identical event_keys
+					// ("<srcKind>:<server>:<paneID>:seq<N>") for unmarked panes.
+					eventKeyPrefix = srcKind + ":" + server + ":" + ag.PaneID
 					if outcomeKind == store.InboxOutcomeDone {
 						requireTransition = !allowBaseline
 					}
@@ -498,10 +555,7 @@ func (s *Server) recordExitedAgentInboxDelivery(rec store.ExitedAgent) {
 		outcomeKind = store.InboxOutcomeFailed
 	}
 
-	server := strings.TrimSpace(rec.ServerKey)
-	if server == "" {
-		server = term.CanonicalMuxServerKey(rec.Backend, "", rec.MuxSession, rec.SessionID, "")
-	}
+	server := canonicalServerForExitedAgent(rec)
 	sourceLabel := ""
 	if rec.Backend != "" && rec.MuxSession != "" {
 		sourceLabel = rec.Backend + ":" + rec.MuxSession
@@ -575,7 +629,7 @@ func (s *Server) syncInboxDeliveryReadFromSeen(ctx context.Context, sess *term.S
 	nowMs := s.store.Now().UnixMilli()
 	n, err := s.store.MarkInboxDeliveryReadByTurn(
 		ctx, sess.OwnerID, sess.HostID, server, pane,
-		strings.TrimSpace(turnMark), strings.TrimSpace(agentSession), strings.TrimSpace(instanceID),
+		opaqueTurnMark(turnMark), strings.TrimSpace(agentSession), strings.TrimSpace(instanceID),
 		isExited, nowMs,
 	)
 	if err == nil && n > 0 && s.events != nil {
@@ -631,5 +685,5 @@ func (s *Server) enrichInboxDeliverySummaryFromTurn(sess *term.Session, pane, tu
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, _ = s.store.EnrichInboxDeliverySummary(ctx, sess.OwnerID, sess.HostID, server, pane, strings.TrimSpace(turnMark), strings.TrimSpace(agentSession), summary)
+	_, _ = s.store.EnrichInboxDeliverySummary(ctx, sess.OwnerID, sess.HostID, server, pane, opaqueTurnMark(turnMark), strings.TrimSpace(agentSession), summary)
 }

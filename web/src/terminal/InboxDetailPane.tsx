@@ -80,6 +80,7 @@ export interface InboxDetailPaneProps {
   busy?: boolean
   quotaResetMs?: number | null
   manualUnreadHold?: ReadonlySet<string>
+  suppressAutoRead?: boolean
   snoozeMenuTriggerSeq?: number
   onAutoMarkRead: (item: InboxDeliveryItem) => void
   onToggleRead: (item: InboxDeliveryItem) => void
@@ -561,6 +562,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
   busy = false,
   quotaResetMs,
   manualUnreadHold,
+  suppressAutoRead = false,
   snoozeMenuTriggerSeq = 0,
   onAutoMarkRead,
   onToggleRead,
@@ -610,9 +612,10 @@ export const InboxDetailPane = memo(function InboxDetailPane({
     if (autoReadCycleRef.current === cycleKey) return
     autoReadCycleRef.current = cycleKey
     if (!item.unread) return
+    if (suppressAutoRead) return
     if (manualUnreadHold?.has(item.itemKey)) return
     onAutoMarkRead(item)
-  }, [active, selectSeq, item, manualUnreadHold, onAutoMarkRead, visTick])
+  }, [active, selectSeq, item, manualUnreadHold, suppressAutoRead, onAutoMarkRead, visTick])
 
   const effectiveAskTarget = useMemo(() => {
     if (!item || item.kind !== 'ask') return null

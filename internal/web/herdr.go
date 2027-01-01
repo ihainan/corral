@@ -493,7 +493,7 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool, e
 		}
 		sm := statusMark(p)
 		ag := herdrAgent{ThreadTitle: truncate(thread, 120), BareTitle: bare, PaneID: p.ID, Agent: p.Agent, Name: truncate(p.Name, 120), Status: p.AgentStatus, Title: truncate(p.Title, 120), Cwd: cwd, Session: agentSession(p), Since: paneSince(p, times, old),
-			Tab: p.TabID, TabLabel: truncate(tabs[p.TabID], 120), Tabs: tabCount[p.WorkspaceID], Label: truncate(named[p.ID], 120), Mark: sm, TurnMark: sm}
+			Tab: p.TabID, TabLabel: truncate(tabs[p.TabID], 120), Tabs: tabCount[p.WorkspaceID], Label: truncate(named[p.ID], 120), Mark: sm, TurnMark: opaqueTurnMark(sm)}
 		if trackExits {
 			ag.TerminalID = p.TerminalID
 		}
@@ -3405,7 +3405,7 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 				}
 				rawStatusByPane[ag.PaneID] = ag.Status
 				if ag.Mark != "" {
-					rawMarkByPane[ag.PaneID] = ag.Mark
+					rawMarkByPane[ag.PaneID] = opaqueTurnMark(ag.Mark)
 				}
 				if ag.Status == herdr.StatusDone && rounds.isPriorSeenOrSuppressed(ag.PaneID, ag.Round, ag.Session, ag.Mark) {
 					skipDeliveryByPane[ag.PaneID] = true
@@ -4667,7 +4667,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 	}
 	var turnMarkBefore string
 	if cur, ok := rs.current(pane); ok {
-		turnMarkBefore = cur.mark
+		turnMarkBefore = opaqueTurnMark(cur.mark)
 		if session == "" {
 			session = cur.session
 		}

@@ -78,6 +78,7 @@ export interface InboxWorkspaceViewProps {
 interface ActiveUndoBatch {
   action: 'mark_done' | 'snooze'
   entries: InboxDeliveryUpdatedEntry[]
+  prevOpenedItemKey: string | null
   expiresAt: number
   dismissToast?: () => void
 }
@@ -395,13 +396,24 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
   }, [active, openedItemKey, allItemsByKey, isSplitLayout, visibleItems, onChangeOpenedItemKey])
 
   const selectedItem = openedItemKey ? allItemsByKey.get(openedItemKey) ?? null : null
+  const allItemsByKeyRef = useRef(allItemsByKey)
+  allItemsByKeyRef.current = allItemsByKey
+  // P1-R2-04: Suppress automatic mark_read for unread deliveries restored via Undo
+  // during the restored selection cycle so Undo preserves read_at === 0.
+  const suppressAutoReadIdsRef = useRef<Set<number>>(new Set())
 
-  // Clear manualUnreadHold when user switches away from a previously held item.
+  // Clear manualUnreadHold and undo auto-read suppression when user switches away.
   const prevOpenedRef = useRef<string | null>(openedItemKey)
   useEffect(() => {
     const prev = prevOpenedRef.current
     prevOpenedRef.current = openedItemKey
     if (prev && prev !== openedItemKey) {
+      if (prev.startsWith('deliv:')) {
+        const prevId = Number(prev.slice(6))
+        if (Number.isFinite(prevId) && prevId > 0) {
+          suppressAutoReadIdsRef.current.delete(prevId)
+        }
+      }
       setManualUnreadHold((s) => {
         if (!s.has(prev)) return s
         const next = new Set(s)
@@ -461,6 +473,9 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
         listScrollTopRef.current = listScrollRef.current.scrollTop
       }
       voluntaryMutationRef.current = true
+      if (item.kind === 'delivery' && item.id > 0) {
+        suppressAutoReadIdsRef.current.delete(item.id)
+      }
       setSelectSeq((n) => n + 1)
       onChangeOpenedItemKey(item.itemKey)
       setSelectedAskTargetKey(explicitAskTarget ?? (item.kind === 'ask' ? item.askTargets[0]?.key ?? item.key : null))
@@ -489,6 +504,10 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
       return
     }
     clearUndoState()
+    // P1-R2-04: Pre-register unread restored IDs BEFORE awaiting updateInboxDeliveries
+    // so synchronous store updates & auto-select cannot fire mark_read before await resumes.
+    const unreadRestoreIds = batch.entries.filter((e) => e.prev_read_at === 0).map((e) => e.id)
+    for (const id of unreadRestoreIds) suppressAutoReadIdsRef.current.add(id)
     try {
       const res = await updateInboxDeliveries({
         action: 'restore',
@@ -500,6 +519,10 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
           restore_read_at: e.prev_read_at,
         })),
       })
+      const restoredIds = new Set(res.updated.map((u) => u.id))
+      for (const id of unreadRestoreIds) {
+        if (!restoredIds.has(id)) suppressAutoReadIdsRef.current.delete(id)
+      }
       if (res.updated.length === 0) {
         toast(t('inbox.undoConflict'), true)
         void refreshInboxState()
@@ -512,16 +535,31 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
         toast(t('inbox.undoneToast'))
       }
       if (res.updated.length === 1) {
-        setSelectSeq((n) => n + 1)
-        onChangeOpenedItemKey(`deliv:${res.updated[0].id}`)
+        const restoredKey = `deliv:${res.updated[0].id}`
+        const prevKey = batch.prevOpenedItemKey
+        if (prevKey && prevKey !== restoredKey) {
+          // Keep/restore the card that was selected before the undone action; do not steal focus.
+          if (selectedKeyRef.current !== prevKey && allItemsByKeyRef.current.has(prevKey)) {
+            onChangeOpenedItemKey(prevKey)
+          }
+        } else if (selectedKeyRef.current !== restoredKey) {
+          setSelectSeq((n) => n + 1)
+          onChangeOpenedItemKey(restoredKey)
+        }
       }
     } catch (err) {
+      for (const id of unreadRestoreIds) suppressAutoReadIdsRef.current.delete(id)
       toast(errorText(err), true)
     }
   }, [clearUndoState, toast, onChangeOpenedItemKey])
 
   const registerUndoToast = useCallback(
-    (action: 'mark_done' | 'snooze', entries: InboxDeliveryUpdatedEntry[], message: string) => {
+    (
+      action: 'mark_done' | 'snooze',
+      entries: InboxDeliveryUpdatedEntry[],
+      message: string,
+      prevOpenedItemKey: string | null,
+    ) => {
       if (entries.length === 0) return
       clearUndoState()
       const expiresAt = Date.now() + INBOX_UNDO_TTL_MS
@@ -534,7 +572,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
         },
         { durationMs: INBOX_UNDO_TTL_MS },
       )
-      undoBatchRef.current = { action, entries, expiresAt, dismissToast: dismiss }
+      undoBatchRef.current = { action, entries, prevOpenedItemKey, expiresAt, dismissToast: dismiss }
       undoTimerRef.current = window.setTimeout(() => {
         undoTimerRef.current = null
         undoBatchRef.current = null
@@ -567,6 +605,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
   const handleAutoMarkRead = useCallback(
     (item: InboxDeliveryItem) => {
       if (item.id <= 0 || !item.unread || item.pinnedCompleted) return
+      if (suppressAutoReadIdsRef.current.has(item.id)) return
       void updateInboxDeliveries({
         action: 'mark_read',
         items: [{ id: item.id, expected_version: item.version }],
@@ -611,6 +650,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
     (item: InboxDeliveryItem) => {
       if (item.pinnedCompleted || item.state === 'done') return
       voluntaryMutationRef.current = true
+      const prevOpened = selectedKeyRef.current
       const snapVisible = visibleItems
       setItemBusy(item.itemKey, true)
       if (item.isLocalTransient || item.id <= 0) {
@@ -651,7 +691,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
             if (res.updated.length > 0) {
               readSessionsNow()
               advanceAfterResolving(item.itemKey, snapVisible)
-              registerUndoToast('mark_done', res.updated, t('inbox.markedDoneOne'))
+              registerUndoToast('mark_done', res.updated, t('inbox.markedDoneOne'), prevOpened)
             }
           },
           (err) => toast(errorText(err), true),
@@ -665,6 +705,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
     const targets = actionablePendingDeliveries
     if (targets.length === 0 || markingAll) return
     voluntaryMutationRef.current = true
+    const prevOpened = selectedKeyRef.current
     setMarkingAll(true)
     const serverItems = targets.filter((d) => !d.isLocalTransient && d.id > 0)
     const localItems = targets.filter((d) => d.isLocalTransient || d.id <= 0)
@@ -690,7 +731,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
             session: d.agentSession,
             session_id: d.sessionId,
             round: d.round,
-            mark: d.mark,
+            mark: d.turnMark || d.mark,
             read_cursor: d.readCursor,
           })),
         ).then(() => []),
@@ -712,7 +753,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
             }
           }
           if (allUpdated.length > 0) {
-            registerUndoToast('mark_done', allUpdated, t('inbox.markedAllDoneToast', { n: totalDone }))
+            registerUndoToast('mark_done', allUpdated, t('inbox.markedAllDoneToast', { n: totalDone }), prevOpened)
           } else if (totalDone > 0) {
             toast(t('inbox.markedAllDoneToast', { n: totalDone }))
           }
@@ -735,6 +776,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
     (item: InboxDeliveryItem, preset: InboxSnoozePreset) => {
       if (item.id <= 0 || !item.canSnooze) return
       voluntaryMutationRef.current = true
+      const prevOpened = selectedKeyRef.current
       const snapVisible = visibleItems
       setItemBusy(item.itemKey, true)
       void updateInboxDeliveries({
@@ -759,6 +801,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
                 'snooze',
                 res.updated,
                 t('inbox.snoozedUntilToast', { time: formatLocalHHMM(preset.untilMs) }),
+                prevOpened,
               )
             }
           },
@@ -893,6 +936,9 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
               : Math.max(0, Math.min(visibleItems.length - 1, curIdx + act.delta))
           const nextItem = visibleItems[nextIdx]
           if (nextItem) {
+            if (nextItem.kind === 'delivery' && nextItem.id > 0) {
+              suppressAutoReadIdsRef.current.delete(nextItem.id)
+            }
             setSelectSeq((n) => n + 1)
             onChangeOpenedItemKey(nextItem.itemKey)
             setSelectedAskTargetKey(nextItem.kind === 'ask' ? nextItem.askTargets[0]?.key ?? nextItem.key : null)
@@ -1422,6 +1468,9 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
         busy={selectedItem ? busyKeys.has(selectedItem.itemKey) : false}
         quotaResetMs={selectedQuotaResetMs}
         manualUnreadHold={manualUnreadHold}
+        suppressAutoRead={
+          selectedItem?.kind === 'delivery' ? suppressAutoReadIdsRef.current.has(selectedItem.id) : false
+        }
         snoozeMenuTriggerSeq={snoozeTriggerSeq}
         onAutoMarkRead={handleAutoMarkRead}
         onToggleRead={handleToggleRead}

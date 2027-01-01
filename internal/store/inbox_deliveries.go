@@ -330,6 +330,30 @@ func recordSeenDeliveryEventTx(ctx context.Context, tx *sql.Tx, ownerID, hostID 
 	return err
 }
 
+// GetInboxScopeWatermark reads the persisted watermark for (ownerID, hostID, scopeKey).
+func (s *Store) GetInboxScopeWatermark(ctx context.Context, ownerID, hostID int64, scopeKey string) (InboxDeliveryWatermark, bool, error) {
+	if ownerID <= 0 || hostID <= 0 || scopeKey == "" {
+		return InboxDeliveryWatermark{}, false, nil
+	}
+	var wm InboxDeliveryWatermark
+	wm.OwnerID = ownerID
+	wm.HostID = hostID
+	wm.ScopeKey = scopeKey
+	err := s.db.QueryRowContext(ctx,
+		`SELECT last_event_key, last_status, seq, updated_at
+		 FROM inbox_delivery_watermarks
+		 WHERE owner_id = ? AND host_id = ? AND scope_key = ?`,
+		ownerID, hostID, scopeKey,
+	).Scan(&wm.LastEventKey, &wm.LastStatus, &wm.Seq, &wm.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return InboxDeliveryWatermark{}, false, nil
+	}
+	if err != nil {
+		return InboxDeliveryWatermark{}, false, err
+	}
+	return wm, true, nil
+}
+
 // ObserveInboxScopeStatus records a non-delivery baseline or live status update
 // into inbox_delivery_watermarks without creating a delivery row.
 func (s *Store) ObserveInboxScopeStatus(ctx context.Context, ownerID, hostID int64, scopeKey, status string, nowMs int64) (InboxDeliveryWatermark, bool, error) {
@@ -518,28 +542,47 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 		if err := tx.Commit(); err != nil {
 			return res, err
 		}
+		if strings.TrimSpace(res.TurnMark) == "" && wm.Seq > 0 {
+			res.TurnMark = "seq:" + strconv.FormatInt(wm.Seq, 10)
+		}
 		res.SuppressedByWatermark = true
 		return res, nil
 	}
 
 	// 3. Optional abnormal-exit merge: ONLY merge into an unarchived (state != 'done')
 	//    failure delivery from the SAME terminal turn (never into an already-done
-	//    round, and never if the pane has already started a newer working/blocked
-	//    turn since that earlier failure!).
+	//    round, and never if the candidate's own canonical pane watermark has
+	//    already moved into a newer working/blocked turn or newer event_key!).
 	if in.MergeInstanceExit && d.OutcomeKind == InboxOutcomeAbnormalExit {
 		allowMerge := true
-		var paneWM InboxDeliveryWatermark
-		var hasPaneWM bool
 		if d.Server != "" && d.Pane != "" {
-			paneWM, hasPaneWM, err = getWatermarkTx(ctx, tx, ownerID, in.HostID, d.Server+"\x00"+d.Pane)
-			if err != nil {
-				return res, err
+			paneWM, hasPaneWM, werr := getWatermarkTx(ctx, tx, ownerID, in.HostID, d.Server+"\x00"+d.Pane)
+			if werr != nil {
+				return res, werr
 			}
 			if hasPaneWM && isActiveWatermarkStatus(paneWM.LastStatus) {
-				// Pane started a subsequent working/blocked round N+1 before crashing:
-				// this abnormal exit belongs to round N+1, NOT to any earlier failure!
 				allowMerge = false
 			}
+		}
+
+		candWatermarkAllows := func(cand InboxDelivery) (bool, error) {
+			if cand.Server == "" || cand.Pane == "" {
+				return true, nil
+			}
+			candWM, hasCandWM, werr := getWatermarkTx(ctx, tx, ownerID, in.HostID, cand.Server+"\x00"+cand.Pane)
+			if werr != nil {
+				return false, werr
+			}
+			if !hasCandWM {
+				return true, nil
+			}
+			if isActiveWatermarkStatus(candWM.LastStatus) {
+				return false, nil
+			}
+			if candWM.LastEventKey != "" && candWM.LastEventKey != cand.EventKey {
+				return false, nil
+			}
+			return true, nil
 		}
 
 		var target InboxDelivery
@@ -559,7 +602,11 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 				ownerID, in.HostID, d.InstanceID,
 			), false)
 			if qerr == nil {
-				if !hasPaneWM || paneWM.LastEventKey == "" || cand.EventKey == paneWM.LastEventKey {
+				okMerge, cerr := candWatermarkAllows(cand)
+				if cerr != nil {
+					return res, cerr
+				}
+				if okMerge {
 					target, found = cand, true
 				}
 			} else if !errors.Is(qerr, sql.ErrNoRows) {
@@ -581,7 +628,11 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 				ownerID, in.HostID, d.Server, d.Pane, d.AgentSession,
 			), false)
 			if qerr == nil {
-				if !hasPaneWM || paneWM.LastEventKey == "" || cand.EventKey == paneWM.LastEventKey {
+				okMerge, cerr := candWatermarkAllows(cand)
+				if cerr != nil {
+					return res, cerr
+				}
+				if okMerge {
 					target, found = cand, true
 				}
 			} else if !errors.Is(qerr, sql.ErrNoRows) {
@@ -590,6 +641,12 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 		}
 		if found {
 			merged, changed := mergeNonDestructiveDelivery(target, d)
+			// Bind merged abnormal-exit card's turn_mark to "exit:<instanceID>"
+			// so exited-agent /seen & /unread stay bidirectionally synchronized.
+			if strings.HasPrefix(eventKey, "exit:") && merged.TurnMark != eventKey {
+				merged.TurnMark = eventKey
+				changed = true
+			}
 			if changed {
 				_, err = tx.ExecContext(ctx,
 					`UPDATE inbox_deliveries
@@ -1153,15 +1210,17 @@ func (s *Store) MarkInboxDeliveryReadByTurn(
 	var err error
 	switch {
 	case isExited && instanceID != "":
-		// Strict event_key match so marking an exited instance seen never touches
-		// earlier live-turn deliveries that happened to share instance_id.
+		// Match both standalone exited deliveries (event_key="exit:<inst>") and
+		// same-turn merged failure+exit deliveries (turn_mark="exit:<inst>"),
+		// never touching earlier non-merged turns of the same instance.
+		exitKey := "exit:" + instanceID
 		res, err = s.db.ExecContext(ctx,
 			`UPDATE inbox_deliveries
 			 SET read_at = ?, version = version + 1
 			 WHERE owner_id = ? AND host_id = ?
-			   AND event_key = ?
+			   AND (event_key = ? OR turn_mark = ?)
 			   AND read_at = 0`,
-			nowMs, ownerID, hostID, "exit:"+instanceID,
+			nowMs, ownerID, hostID, exitKey, exitKey,
 		)
 	case turnMark != "" && server != "" && pane != "":
 		res, err = s.db.ExecContext(ctx,
@@ -1213,7 +1272,8 @@ func (s *Store) MarkInboxDeliveryReadByTurn(
 }
 
 // MarkInboxDeliveryUnreadByEventKey resets read_at = 0 on the exact matching
-// delivery row (e.g. when POST /api/exited-agents/unread is invoked).
+// exited delivery row (standalone event_key="exit:<inst>" or same-turn merged
+// turn_mark="exit:<inst>") when POST /api/exited-agents/unread is invoked.
 func (s *Store) MarkInboxDeliveryUnreadByEventKey(ctx context.Context, ownerID, hostID int64, eventKey string) (int64, error) {
 	if ownerID <= 0 || hostID <= 0 || eventKey == "" {
 		return 0, nil
@@ -1221,8 +1281,8 @@ func (s *Store) MarkInboxDeliveryUnreadByEventKey(ctx context.Context, ownerID, 
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE inbox_deliveries
 		 SET read_at = 0, version = version + 1
-		 WHERE owner_id = ? AND host_id = ? AND event_key = ? AND read_at != 0`,
-		ownerID, hostID, eventKey,
+		 WHERE owner_id = ? AND host_id = ? AND (event_key = ? OR turn_mark = ?) AND read_at != 0`,
+		ownerID, hostID, eventKey, eventKey,
 	)
 	if err != nil {
 		return 0, err
@@ -1264,8 +1324,13 @@ func (s *Store) MarkInboxDeliveriesDoneByPane(
 			 SET state = 'done', done_at = ?, snoozed_until = 0,
 			     read_at = CASE WHEN read_at = 0 THEN ? ELSE read_at END,
 			     version = version + 1
-			 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ?
-			   AND state = 'pending' AND turn_mark = ?`,
+			 WHERE id = (
+			     SELECT id FROM inbox_deliveries
+			     WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ?
+			       AND state = 'pending' AND turn_mark = ?
+			     ORDER BY created_at DESC, id DESC
+			     LIMIT 1
+			 )`,
 			nowMs, nowMs, ownerID, hostID, server, pane, turnMark,
 		)
 	case turnMark != "":
@@ -1274,8 +1339,13 @@ func (s *Store) MarkInboxDeliveriesDoneByPane(
 			 SET state = 'done', done_at = ?, snoozed_until = 0,
 			     read_at = CASE WHEN read_at = 0 THEN ? ELSE read_at END,
 			     version = version + 1
-			 WHERE owner_id = ? AND host_id = ? AND pane = ?
-			   AND state = 'pending' AND turn_mark = ?`,
+			 WHERE id = (
+			     SELECT id FROM inbox_deliveries
+			     WHERE owner_id = ? AND host_id = ? AND pane = ?
+			       AND state = 'pending' AND turn_mark = ?
+			     ORDER BY created_at DESC, id DESC
+			     LIMIT 1
+			 )`,
 			nowMs, nowMs, ownerID, hostID, pane, turnMark,
 		)
 	case server != "" && agentSession != "":

@@ -2580,11 +2580,12 @@ func (o *hostObserver) buildObservedTmuxSummary(
 			prev.codexTurnMark = inf.codexTurnMark
 		}
 		turnTok := tmuxDeliveryTurnToken(procID, prev.codexTurnMark)
-		if turnTok != "" {
+		pubTurnMark := opaqueTurnMark(turnTok)
+		if pubTurnMark != "" {
 			if sum.inboxRawMarks == nil {
 				sum.inboxRawMarks = map[string]string{}
 			}
-			sum.inboxRawMarks[pane.PaneID] = turnTok
+			sum.inboxRawMarks[pane.PaneID] = pubTurnMark
 		}
 		if hadPrev && status == herdr.StatusIdle && !inf.aborted {
 			transitionedDone := (prevStatus == herdr.StatusWorking || prevStatus == herdr.StatusBlocked) ||
@@ -2671,7 +2672,7 @@ func (o *hostObserver) buildObservedTmuxSummary(
 			Session:     p.sid,
 			Since:       since,
 			Mark:        turnTok,
-			TurnMark:    turnTok,
+			TurnMark:    pubTurnMark,
 			WaitKind:    inf.waitKind,
 			Interrupted: inf.abortedInterrupted,
 			TerminalID:  termID,

@@ -1191,7 +1191,6 @@ type tmuxPaneState struct {
 	suppressArmFrom  int64
 	suppressArmUntil time.Time
 	codexTurnMark    string
-	deliveryTurnMark string
 	lastWrote        int64
 
 	lastTitle        string
@@ -2502,7 +2501,6 @@ func (tr *tmuxSessionTracker) applyScanFull(
 			liveFailed = st.failed
 		}
 		turnTok := tmuxDeliveryTurnToken(tmuxCanonicalProcIdentity(proc, pane.ServerPID, pane.PaneID), st.codexTurnMark)
-		pubTurnMark := firstNonEmptyStr(turnTok, st.deliveryTurnMark)
 		ws.Agents = append(ws.Agents, herdrAgent{
 			PaneID:      pane.PaneID,
 			PaneIndex:   &pIdx,
@@ -2518,7 +2516,7 @@ func (tr *tmuxSessionTracker) applyScanFull(
 			Since:       st.since,
 			Round:       st.round,
 			Mark:        turnTok,
-			TurnMark:    pubTurnMark,
+			TurnMark:    opaqueTurnMark(turnTok),
 			TerminalID:  termID,
 			WaitKind:    st.waitKind,
 			Interrupted: st.interrupted,
@@ -3293,9 +3291,6 @@ func (ws *tmuxWatchedSession) publishMeta(seq uint64, b []byte, events *eventHub
 			ws.sess.OwnerID, ws.sess.HostID, info.InboxServerKey, info.SourceLabel, "tmux",
 			b, nil, rawMarks, true,
 		)
-		if len(resolved) > 0 {
-			events.s.tmuxWatch.setDeliveryTurnMarks(ws.sess.ID, resolved)
-		}
 		pubBytes = injectTurnMarksIntoTmuxMeta(b, resolved)
 	}
 
@@ -4295,9 +4290,9 @@ func tmuxDeliveryTurnToken(procIdentity, codexTurnMark string) string {
 	return tm
 }
 
-// currentTurnMark returns the stable Inbox v2 turn mark for a watched tmux pane,
-// preferring an explicit procIdentity#codexTurnMark and falling back to the
-// watermark-assigned "seq:<N>" cached by publishMeta.
+// currentTurnMark returns the opaque native Inbox v2 turn mark for a watched
+// tmux pane when an explicit codexTurnMark exists, or "" otherwise (watermarks
+// resolve seq:<N> on demand without mutating tmuxPaneState).
 func (m *tmuxWatchManager) currentTurnMark(sessID, paneID string) string {
 	if m == nil || sessID == "" || paneID == "" {
 		return ""
@@ -4318,37 +4313,10 @@ func (m *tmuxWatchManager) currentTurnMark(sessID, paneID string) string {
 	if ps == nil {
 		return ""
 	}
-	if tok := tmuxDeliveryTurnToken(tmuxCanonicalProcIdentityFromState(ps, paneID), ps.codexTurnMark); tok != "" {
-		return tok
-	}
-	return ps.deliveryTurnMark
+	return opaqueTurnMark(tmuxDeliveryTurnToken(tmuxCanonicalProcIdentityFromState(ps, paneID), ps.codexTurnMark))
 }
 
-// setDeliveryTurnMarks caches watermark-resolved turn_marks on watched panes.
-func (m *tmuxWatchManager) setDeliveryTurnMarks(sessID string, marks map[string]string) {
-	if m == nil || sessID == "" || len(marks) == 0 {
-		return
-	}
-	m.mu.Lock()
-	w := m.sessToHost[sessID]
-	m.mu.Unlock()
-	if w == nil {
-		return
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	ws := w.sessions[sessID]
-	if ws == nil || ws.tracker == nil {
-		return
-	}
-	for paneID, mark := range marks {
-		if ps := ws.tracker.panes[paneID]; ps != nil && mark != "" {
-			ps.deliveryTurnMark = mark
-		}
-	}
-}
-
-// snapshotTurnMarks returns a map of paneID -> explicit stable turn mark for
+// snapshotTurnMarks returns a map of paneID -> opaque native turn mark for
 // all live panes in a watched tmux session (only explicit codexTurnMark tokens;
 // panes without codexTurnMark stay empty so watermarks assign seq:<N> cleanly).
 func (m *tmuxWatchManager) snapshotTurnMarks(sessID string) map[string]string {
@@ -4372,7 +4340,7 @@ func (m *tmuxWatchManager) snapshotTurnMarks(sessID string) map[string]string {
 		if ps == nil {
 			continue
 		}
-		if tok := tmuxDeliveryTurnToken(tmuxCanonicalProcIdentityFromState(ps, paneID), ps.codexTurnMark); tok != "" {
+		if tok := opaqueTurnMark(tmuxDeliveryTurnToken(tmuxCanonicalProcIdentityFromState(ps, paneID), ps.codexTurnMark)); tok != "" {
 			if out == nil {
 				out = make(map[string]string)
 			}

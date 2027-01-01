@@ -2103,6 +2103,16 @@ export function AgentsChat({
     }
     closeTabsNow(ids)
   }
+  // P1-R2-06: Defer closing draft tabs when an async launch finishes while the
+  // user is on /inbox, and flush them once workbenchActive turns back to true.
+  const deferredCloseTabsRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    if (!workbenchActive || deferredCloseTabsRef.current.size === 0) return
+    const toClose = new Set(deferredCloseTabsRef.current)
+    deferredCloseTabsRef.current.clear()
+    closeTabs(toClose)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workbenchActive])
   // An agent actively closed by the user in Corral (sidebar menu, header menu,
   // or terminal shortcut): close its tab directly (same as clicking × on the
   // tab) and keep the sidebar scroll position intact.
@@ -2635,6 +2645,9 @@ export function AgentsChat({
         run: () => {
           const live = findArrivingEntry(entriesRef.current, nextArriving) ?? entriesRef.current.find((x) => x.key === key)
           choose(live ?? { key, s, pane: pane || undefined }, 'tab')
+          if (!stack && surfaceRef.current === 'inbox') {
+            navigate(primaryNavHref('agents', getPrefs().defaultHome))
+          }
         },
       })
     } else if (!openInSplit) {
@@ -3113,6 +3126,9 @@ export function AgentsChat({
       if (e) matched.push({ reqId, item, entry: e })
     }
     if (matched.length > 0) {
+      // P1-R2-06: Defer hidden workbench tab/draft migration & focus changes
+      // while on /inbox; effect re-runs as soon as workbenchActive becomes true.
+      if (!workbenchActiveRef.current) return
       const focusedKey = stack ? (pickKey.current?.key ?? pick?.key ?? cur?.key ?? null) : (getFocusedTab(workspaceRef.current)?.key ?? cur?.key ?? null)
       const onPhoneList = stack && screenRef.current === 'list'
       const matchedIds = new Set(matched.map((m) => m.reqId))
@@ -3217,7 +3233,7 @@ export function AgentsChat({
     }, 1000)
     return () => clearTimeout(tm)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [arriving, entries])
+  }, [arriving, entries, workbenchActive])
   // Back to the list: back the ladder where it came from it, else in place.
   const toList = () => {
     guardDictationUnmount(() => {
@@ -5653,7 +5669,11 @@ export function AgentsChat({
           }
           onError={(err) => {
             toast(errorText(err), true)
-            closeTabs(new Set([tabIdToClose]))
+            if (!workbenchActiveRef.current) {
+              deferredCloseTabsRef.current.add(tabIdToClose)
+            } else {
+              closeTabs(new Set([tabIdToClose]))
+            }
           }}
         >
           <NewAgentDraftPane
@@ -5686,7 +5706,11 @@ export function AgentsChat({
             lockHost={ask?.lockHost}
             onDone={(s, pane, first, p, meta) => {
               started(s, pane, first, p, { ...meta, originFocusedKey: tabKey, originOnPhoneList: false })
-              closeTabs(new Set([tabIdToClose]))
+              if (!workbenchActiveRef.current) {
+                deferredCloseTabsRef.current.add(tabIdToClose)
+              } else {
+                closeTabs(new Set([tabIdToClose]))
+              }
             }}
             onOpen={(s, pane) => {
               choose({ s, pane, key: agentKey(s, pane) }, 'tab')

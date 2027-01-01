@@ -126,7 +126,8 @@ func TestInboxV2IdempotentDeliveryAndFilteringAndMerge(t *testing.T) {
 			mainDeliv = d
 		}
 	}
-	if mainDeliv.ID == 0 || mainDeliv.TurnMark != "term1#7" || mainDeliv.EventKey != "herdr:"+herdrSrv+":p-main:term1#7" {
+	wantMainMark := opaqueTurnMark("term1#7")
+	if mainDeliv.ID == 0 || mainDeliv.TurnMark != wantMainMark || mainDeliv.EventKey != "herdr:"+herdrSrv+":p-main:"+wantMainMark {
 		t.Fatalf("unexpected initial main delivery: %+v", mainDeliv)
 	}
 	if mainDeliv.FilesChanged != nil || mainDeliv.LinesAdded != nil || mainDeliv.LinesRemoved != nil {
@@ -512,9 +513,10 @@ func TestInboxV2SeenOnlySetsReadAtAndDoesNotClearNextRound(t *testing.T) {
 	if counts2.PendingDeliveries != 1 || counts2.RecentDone != 1 {
 		t.Fatalf("expected 1 pending (N+1) and 1 done (N), got counts=%+v", counts2)
 	}
+	wantMark2 := opaqueTurnMark("term1#12")
 	var d2 store.InboxDelivery
 	for _, d := range list2 {
-		if d.TurnMark == "term1#12" {
+		if d.TurnMark == wantMark2 {
 			d2 = d
 		}
 	}
@@ -788,12 +790,16 @@ func TestInboxV2TurnMarkPropagationAcrossAllPaths(t *testing.T) {
 	})
 	applyResolvedTurnMarksToWorkspaces(wsHerdr, resolved)
 
+	wantMarked := opaqueTurnMark("termA#9")
 	rawH, err := json.Marshal(wsHerdr[0].Agents)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(rawH), `"turn_mark":"termA#9"`) || !strings.Contains(string(rawH), `"turn_mark":"seq:1"`) {
-		t.Fatalf("expected serialized turn_mark for both marked and seq herdr agents, got %s", string(rawH))
+	if strings.Contains(string(rawH), "termA#9") {
+		t.Fatalf("raw terminal mark MUST NOT leak in serialized JSON, got %s", string(rawH))
+	}
+	if !strings.Contains(string(rawH), `"turn_mark":"`+wantMarked+`"`) || !strings.Contains(string(rawH), `"turn_mark":"seq:1"`) {
+		t.Fatalf("expected serialized opaque turn_mark (%q) and seq:1 for herdr agents, got %s", wantMarked, string(rawH))
 	}
 	deliveries, _, err := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
 	if err != nil {
@@ -803,7 +809,7 @@ func TestInboxV2TurnMarkPropagationAcrossAllPaths(t *testing.T) {
 	for _, d := range deliveries {
 		byPane[d.Pane] = d
 	}
-	if byPane["p-marked"].TurnMark != "termA#9" || byPane["p-seq"].TurnMark != "seq:1" {
+	if byPane["p-marked"].TurnMark != wantMarked || byPane["p-seq"].TurnMark != "seq:1" {
 		t.Fatalf("expected DB turn_mark to match serialized herdrAgent.TurnMark, got %+v", byPane)
 	}
 
@@ -933,18 +939,19 @@ func TestInboxV2LegacyMarkOutcomesReadDoesNotSweepOlderTurns(t *testing.T) {
 	hostID := createTestHostForInboxV2(t, alice, "legacy-sweep-box")
 	ctx := t.Context()
 
+	wantLegacyMark := opaqueTurnMark("term1#3")
 	obs := seedObservedHerdrSession(h, uid, hostID, "legacy-sweep-box", "default", herdrSummary{
 		T: "herdr", Session: "default",
 		Workspaces: []herdrWorkspace{{
 			ID: "w1", Label: "repo",
-			Agents: []herdrAgent{{PaneID: "p1", Agent: "claude", Status: herdr.StatusDone, Session: "s1", TurnMark: "term1#3"}},
+			Agents: []herdrAgent{{PaneID: "p1", Agent: "claude", Status: herdr.StatusDone, Session: "s1", TurnMark: wantLegacyMark}},
 		}},
 	})
 	srvKey := obs.Info().InboxServerKey
 
 	baseMs := time.Now().Add(-5 * time.Minute).UnixMilli()
 	// Insert 3 pending turns on the same pane: one with empty turn_mark, one term1#2, one term1#3.
-	for i, tm := range []string{"", "term1#2", "term1#3"} {
+	for i, tm := range []string{"", opaqueTurnMark("term1#2"), wantLegacyMark} {
 		_, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
 			HostID: hostID, ScopeKey: srvKey + "\x00p1", EventKey: fmt.Sprintf("ev-leg-%d", i+1),
 			Status: "done", AllowBaselineCreate: true, NowMs: baseMs + int64(i*1000),
@@ -958,8 +965,8 @@ func TestInboxV2LegacyMarkOutcomesReadDoesNotSweepOlderTurns(t *testing.T) {
 		}
 	}
 
-	// Legacy mark-outcomes-read with empty mark should resolve info.liveTurnMark ("term1#3")
-	// and archive ONLY term1#3, leaving both "" and "term1#2" pending!
+	// Legacy mark-outcomes-read with empty mark should resolve info.liveTurnMark (wantLegacyMark)
+	// and archive ONLY wantLegacyMark, leaving both "" and term1#2 pending!
 	resp := alice.do("POST", "/api/inbox/mark-outcomes-read", map[string]any{
 		"items": []map[string]any{
 			{"host_id": hostID, "server": srvKey, "pane": "p1", "session": "s1", "mark": "", "read_cursor": "s1:term1#3"},
@@ -975,10 +982,10 @@ func TestInboxV2LegacyMarkOutcomesReadDoesNotSweepOlderTurns(t *testing.T) {
 		t.Fatalf("expected ONLY 1 delivery archived and 2 older turns still pending, got counts=%+v list=%+v", counts, list)
 	}
 	for _, d := range list {
-		if d.TurnMark == "term1#3" && d.State != store.InboxDeliveryStateDone {
-			t.Fatalf("expected term1#3 archived, got %+v", d)
+		if d.TurnMark == wantLegacyMark && d.State != store.InboxDeliveryStateDone {
+			t.Fatalf("expected %q archived, got %+v", wantLegacyMark, d)
 		}
-		if d.TurnMark != "term1#3" && d.State != store.InboxDeliveryStatePending {
+		if d.TurnMark != wantLegacyMark && d.State != store.InboxDeliveryStatePending {
 			t.Fatalf("older turn %q MUST NOT be swept by legacy mark-outcomes-read, got %+v", d.TurnMark, d)
 		}
 	}
@@ -1005,6 +1012,7 @@ func TestInboxV2HostObserverAndTmuxWatchUnifiedIdentityAndReuse(t *testing.T) {
 	if watchTok != "4242:987654321#turn-abc" {
 		t.Fatalf("unexpected canonical tmux turn token: %q", watchTok)
 	}
+	wantOpaqueTok := opaqueTurnMark(watchTok)
 
 	obs := &hostObserver{}
 	tr := newTmuxSessionTracker()
@@ -1020,11 +1028,11 @@ func TestInboxV2HostObserverAndTmuxWatchUnifiedIdentityAndReuse(t *testing.T) {
 
 	sumObs := obs.buildObservedTmuxSummary(tr, "main", "$0", "1001", paneRec.SocketPath, "box", []tmuxPaneRecord{paneRec}, matched, convoLocated{}, now.Add(2*time.Second))
 	obsTok := sumObs.inboxRawMarks["%1"]
-	if obsTok != watchTok {
-		t.Fatalf("HostObserver turn_mark %q != tmux_watch turn_mark %q", obsTok, watchTok)
+	if obsTok != wantOpaqueTok {
+		t.Fatalf("HostObserver turn_mark %q != tmux_watch opaque turn_mark %q", obsTok, wantOpaqueTok)
 	}
-	if sumObs.Workspaces[0].Agents[0].TurnMark != watchTok {
-		t.Fatalf("expected HostObserver herdrAgent.TurnMark=%q, got %q", watchTok, sumObs.Workspaces[0].Agents[0].TurnMark)
+	if sumObs.Workspaces[0].Agents[0].TurnMark != wantOpaqueTok {
+		t.Fatalf("expected HostObserver herdrAgent.TurnMark=%q, got %q", wantOpaqueTok, sumObs.Workspaces[0].Agents[0].TurnMark)
 	}
 
 	// Feed BOTH HostObserver and tmux_watch into unified delivery pipeline -> MUST deduplicate to 1 card!
@@ -1334,5 +1342,333 @@ func TestInboxV2Batch205UndoGraceAndExactRestore(t *testing.T) {
 		} else if d.State != store.InboxDeliveryStatePending {
 			t.Fatalf("expected pending row %d restored, got %+v", id, d)
 		}
+	}
+}
+
+// P1-R2-01 + unmarked dual-observer dedup:
+//   - Multiple unmarked tmux_watch rounds (working -> done -> repeated scans ->
+//     working -> done) MUST emit seq:1 for round 1 and seq:2 for round 2 without
+//     mutating tmuxPaneState or leaking seq:1 into round 2!
+//   - HostObserver and tmux_watch reporting the same unmarked pane (even with
+//     different InstanceID/TerminalID) MUST deduplicate to a single delivery.
+func TestInboxV2TmuxUnmarkedMultiRoundAndDualObserverDedup(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "tmux-unmarked-box")
+	ctx := t.Context()
+
+	sess := &term.Session{
+		ID: "tmux-unm-sess", OwnerID: uid, HostID: hostID, HostName: "tmux-unmarked-box", HostConfig: "cfg-unm",
+		Persistence: store.PersistTmux, TmuxSession: "dev",
+	}
+	sess.SetTmuxIdentity("$0", "900", "/tmp/tmux-1000/default")
+	srvKey := sess.Info().InboxServerKey
+	ws := &tmuxWatchedSession{sess: sess, tracker: newTmuxSessionTracker()}
+
+	pubTmux := func(seq uint64, status, title, instID, termID string) tmuxSummary {
+		raw, err := json.Marshal(tmuxSummary{
+			T: "tmux", Session: "dev", SessionID: "$0", ServerPID: "900", SocketPath: "/tmp/tmux-1000/default",
+			Workspaces: []herdrWorkspace{{
+				ID: "@1", Label: "work",
+				Agents: []herdrAgent{{
+					PaneID: "%1", Agent: "claude", Status: status, Title: title,
+					Session: "s-unm", InstanceID: instID, TerminalID: termID,
+				}},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws.publishMeta(seq, raw, h.srv.events)
+		var out tmuxSummary
+		if err := json.Unmarshal(sess.Info().Meta, &out); err != nil {
+			t.Fatalf("unmarshal published meta: %v", err)
+		}
+		return out
+	}
+
+	// Round 1: working -> done (published meta gets turn_mark="seq:1").
+	mW1 := pubTmux(1, herdr.StatusWorking, "Working 1", "inst-w", "900:%1:100:1")
+	if mW1.Workspaces[0].Agents[0].TurnMark != "" {
+		t.Fatalf("active working unmarked pane should not emit stale seq turn_mark, got %q", mW1.Workspaces[0].Agents[0].TurnMark)
+	}
+	mD1 := pubTmux(2, herdr.StatusDone, "Done 1", "inst-w", "900:%1:100:1")
+	if mD1.Workspaces[0].Agents[0].TurnMark != "seq:1" {
+		t.Fatalf("expected round 1 published turn_mark=seq:1, got %q", mD1.Workspaces[0].Agents[0].TurnMark)
+	}
+	// Repeated scan + HostObserver reporting same round with different InstanceID/TerminalID MUST NOT duplicate!
+	mD1Again := pubTmux(3, herdr.StatusDone, "Done 1", "inst-w", "900:%1:100:1")
+	if mD1Again.Workspaces[0].Agents[0].TurnMark != "seq:1" {
+		t.Fatalf("expected repeated done scan to keep turn_mark=seq:1, got %q", mD1Again.Workspaces[0].Agents[0].TurnMark)
+	}
+	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+		OwnerID: uid, HostID: hostID, Server: srvKey, SourceLabel: "tmux:dev", SourceKind: "tmux", AllowBaseline: false,
+		Workspaces: []herdrWorkspace{{
+			ID: "@1", Label: "work",
+			Agents: []herdrAgent{{PaneID: "%1", Agent: "claude", Status: herdr.StatusDone, Session: "s-unm", InstanceID: "", TerminalID: "obs-term"}},
+		}},
+	})
+	// Feeding back a previously resolved "seq:1" as TurnMark on round 2 MUST NEVER reuse seq:1!
+	_ = pubTmux(4, herdr.StatusWorking, "Working 2", "inst-w", "900:%1:100:1")
+	mD2 := pubTmux(5, herdr.StatusDone, "Done 2", "inst-w", "900:%1:100:1")
+	if mD2.Workspaces[0].Agents[0].TurnMark != "seq:2" {
+		t.Fatalf("expected round 2 published turn_mark=seq:2 (not reusing seq:1), got %q", mD2.Workspaces[0].Agents[0].TurnMark)
+	}
+
+	deliveries, counts, err := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts.PendingDeliveries != 2 || len(deliveries) != 2 {
+		t.Fatalf("expected exactly 2 deliveries (seq:1 and seq:2), got counts=%+v deliveries=%+v", counts, deliveries)
+	}
+	wantKeys := map[string]bool{
+		"tmux:" + srvKey + ":%1:seq1": true,
+		"tmux:" + srvKey + ":%1:seq2": true,
+	}
+	for _, d := range deliveries {
+		if !wantKeys[d.EventKey] {
+			t.Fatalf("unexpected unmarked tmux event_key %q (want watcher-independent prefix)", d.EventKey)
+		}
+	}
+}
+
+// P1-R2-02: heterogeneous ExitedAgent.ServerKey ("tmux\x00cfg\x00sock\x00pid")
+// crashing during round N+1 (while round N snoozed failure exists under canonical
+// server "tmux:/sock:$0") MUST NOT merge into round N's snoozed failure!
+func TestInboxV2AbnormalExitHeterogeneousServerKeyNextRoundNoMerge(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "hetero-exit-box")
+	ctx := t.Context()
+
+	const sock = "/tmp/tmux-1000/default"
+	const canonSrv = "tmux:" + sock + ":$0"
+	nowMs := h.store.Now().UnixMilli()
+
+	// Round N fails and user snoozes it.
+	rFail, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: canonSrv + "\x00%1", EventKey: "tmux:" + canonSrv + ":%1:seq1",
+		Status: "failed", AllowBaselineCreate: true, NowMs: nowMs,
+		Delivery: store.InboxDelivery{
+			Server: canonSrv, Pane: "%1", TurnMark: "seq:1",
+			InstanceID: "inst-het-1", AgentSession: "sess-het", OutcomeKind: store.InboxOutcomeFailed,
+		},
+	})
+	if err != nil || !rFail.Created {
+		t.Fatalf("create round N fail: %+v %v", rFail, err)
+	}
+	if _, err := h.store.UpdateUserInboxDeliveries(ctx, uid, "snooze",
+		[]store.InboxDeliveryUpdateItem{{ID: rFail.ID, ExpectedVersion: 1}},
+		nowMs+3600_000, nowMs); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round N+1 starts working under canonical server watermark.
+	if _, _, err := h.store.ObserveInboxScopeStatus(ctx, uid, hostID, canonSrv+"\x00%1", herdr.StatusWorking, nowMs+1000); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now process crashes with heterogeneous internal ServerKey ("tmux\x00cfg\x00<sock>\x001001").
+	code := 137
+	h.srv.recordExitedAgentInboxDelivery(store.ExitedAgent{
+		OwnerID: uid, HostID: hostID, InstanceID: "inst-het-1",
+		Backend: store.PersistTmux, ServerKey: tmuxSeenServerKey("cfg-1", sock, "1001"),
+		MuxSession: "main", SessionID: "$0", PaneID: "%1", Agent: "claude", AgentSession: "sess-het",
+		ExitCode: &code, ExitSignal: "SIGKILL", ExitAbnormal: true, FailKind: "exit_signal",
+	})
+
+	list, counts, err := h.store.ListUserInboxDeliveries(ctx, uid, nowMs+2000, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts.PendingDeliveries != 2 || counts.SnoozedDeliveries != 0 || len(list) != 2 {
+		t.Fatalf("expected brand-new pending abnormal_exit (waking older snoozed failure -> 2 pending), got counts=%+v list=%+v", counts, list)
+	}
+	foundNewExit := false
+	for _, d := range list {
+		if d.EventKey == "exit:inst-het-1" {
+			foundNewExit = true
+			if d.Server != canonSrv {
+				t.Fatalf("expected canonical server %q on exited delivery, got %q", canonSrv, d.Server)
+			}
+		}
+	}
+	if !foundNewExit {
+		t.Fatalf("expected standalone exit:inst-het-1 card, got %+v", list)
+	}
+}
+
+// P1-R2-03: when a same-turn abnormal exit merges into an existing unarchived
+// failure delivery, its turn_mark becomes "exit:<inst>" so /exited-agents/seen
+// and /exited-agents/unread bidirectionally sync read_at without touching earlier turns.
+func TestInboxV2MergedAbnormalExitSeenUnreadBidirectionalSync(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "merged-ex-sync-box")
+	ctx := t.Context()
+
+	const srv = "herdr:/run/herdr/ms.sock:default"
+	// Older completed failure from an earlier turn of the same instance (must NOT be touched!).
+	rOld, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00p1", EventKey: "herdr:" + srv + ":p1:old1", Status: "failed", AllowBaselineCreate: true,
+		Delivery: store.InboxDelivery{Server: srv, Pane: "p1", TurnMark: opaqueTurnMark("old1"), InstanceID: "inst-merge-sync", AgentSession: "s1", OutcomeKind: store.InboxOutcomeFailed},
+	})
+	if err != nil || !rOld.Created {
+		t.Fatalf("create old fail: %+v %v", rOld, err)
+	}
+	// Current turn fails (still pending, latest event_key on scope).
+	rCur, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00p1", EventKey: "herdr:" + srv + ":p1:cur2", Status: "failed", AllowBaselineCreate: true,
+		Delivery: store.InboxDelivery{Server: srv, Pane: "p1", TurnMark: opaqueTurnMark("cur2"), InstanceID: "inst-merge-sync", AgentSession: "s1", OutcomeKind: store.InboxOutcomeFailed},
+	})
+	if err != nil || !rCur.Created {
+		t.Fatalf("create cur fail: %+v %v", rCur, err)
+	}
+
+	// Same-turn abnormal exit merges into rCur and updates rCur.TurnMark -> "exit:inst-merge-sync".
+	code := 137
+	mergedEx, _, persisted := h.srv.exitedAgents.recordExit(ctx, store.ExitedAgent{
+		OwnerID: uid, HostID: hostID, InstanceID: "inst-merge-sync", Backend: "herdr", ServerKey: srv,
+		MuxSession: "default", PaneID: "p1", Agent: "claude", AgentSession: "s1",
+		ExitCode: &code, ExitSignal: "SIGKILL", ExitAbnormal: true, FailKind: "exit_signal", Round: 1,
+	})
+	if !persisted {
+		t.Fatal("expected exited agent persisted")
+	}
+
+	byID0, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rOld.ID, rCur.ID})
+	if byID0[rCur.ID].TurnMark != "exit:inst-merge-sync" {
+		t.Fatalf("expected merged failure card turn_mark=exit:inst-merge-sync, got %+v", byID0[rCur.ID])
+	}
+
+	// Mark exited agent seen -> rCur.ReadAt > 0 while rOld.ReadAt remains 0!
+	mustStatus(t, alice.do("POST", "/api/exited-agents/seen", map[string]any{
+		"instance_id": mergedEx.InstanceID, "host_id": hostID, "round": mergedEx.Round, "session": mergedEx.AgentSession,
+	}), http.StatusOK, "exited seen on merged card")
+	byID1, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rOld.ID, rCur.ID})
+	if byID1[rCur.ID].ReadAt <= 0 || byID1[rOld.ID].ReadAt != 0 {
+		t.Fatalf("expected ONLY merged card read_at > 0 and old card untouched, got old=%+v cur=%+v", byID1[rOld.ID], byID1[rCur.ID])
+	}
+
+	// Mark exited agent unread -> rCur.ReadAt resets to 0!
+	mustStatus(t, alice.do("POST", "/api/exited-agents/unread", map[string]any{
+		"instance_id": mergedEx.InstanceID, "host_id": hostID, "round": mergedEx.Round, "session": mergedEx.AgentSession,
+	}), http.StatusOK, "exited unread on merged card")
+	byID2, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rCur.ID})
+	if byID2[rCur.ID].ReadAt != 0 {
+		t.Fatalf("expected merged card read_at reset to 0 on /exited-agents/unread, got %+v", byID2[rCur.ID])
+	}
+}
+
+// P1-R2-05: action="restore" targeting state="snoozed" MUST automatically
+// downgrade to state="pending", snoozed_until=0 when the live pane is currently blocked.
+func TestInboxV2RestoreSnoozedDowngradesWhenLiveBlocked(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "restore-blk-box")
+	ctx := t.Context()
+
+	obs := seedObservedHerdrSession(h, uid, hostID, "restore-blk-box", "default", herdrSummary{
+		T: "herdr", Session: "default",
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Label: "repo",
+			Agents: []herdrAgent{{PaneID: "p-blk", Agent: "claude", Status: herdr.StatusDone, Session: "s1"}},
+		}},
+	})
+	srvKey := obs.Info().InboxServerKey
+	nowMs := h.store.Now().UnixMilli()
+	untilMs := nowMs + 2*3600_000
+
+	r, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00p-blk", EventKey: "ev-res-blk", Status: "done", AllowBaselineCreate: true, NowMs: nowMs,
+		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-blk", TurnMark: "seq:1", OutcomeKind: store.InboxOutcomeDone},
+	})
+	if err != nil || !r.Created {
+		t.Fatalf("create delivery: %+v %v", r, err)
+	}
+	// Snooze then archive.
+	mustStatus(t, alice.do("POST", "/api/inbox/deliveries/update", map[string]any{
+		"action": "snooze", "until_ms": untilMs,
+		"items": []map[string]any{{"id": r.ID, "expected_version": 1}},
+	}), http.StatusOK, "snooze before block")
+	mustStatus(t, alice.do("POST", "/api/inbox/deliveries/update", map[string]any{
+		"action": "mark_done",
+		"items":  []map[string]any{{"id": r.ID, "expected_version": 2}},
+	}), http.StatusOK, "mark_done")
+
+	// Live pane transitions to StatusBlocked!
+	rawBlk, _ := json.Marshal(herdrSummary{
+		T: "herdr", Session: "default",
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Label: "repo",
+			Agents: []herdrAgent{{PaneID: "p-blk", Agent: "claude", Status: herdr.StatusBlocked, Session: "s1"}},
+		}},
+	})
+	obs.PublishMeta(rawBlk)
+
+	// Undo tries to restore state="snoozed" -> MUST downgrade to state="pending", snoozed_until=0!
+	resp := alice.do("POST", "/api/inbox/deliveries/update", map[string]any{
+		"action": "restore",
+		"items": []map[string]any{{
+			"id": r.ID, "expected_version": 3,
+			"restore_state": "snoozed", "restore_snoozed_until": untilMs, "restore_read_at": 0,
+		}},
+	})
+	mustStatus(t, resp, http.StatusOK, "restore snoozed while blocked")
+
+	byID, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{r.ID})
+	if byID[r.ID].State != store.InboxDeliveryStatePending || byID[r.ID].SnoozedUntil != 0 {
+		t.Fatalf("restore of snoozed item while live pane is blocked MUST downgrade to pending/0, got %+v", byID[r.ID])
+	}
+}
+
+// P1-R2-07: repeated legacy POST /api/inbox/mark-outcomes-read retries with
+// empty mark (e.g. offline host) and identical read_cursor MUST be idempotent
+// and NEVER consume older pending deliveries on subsequent retries.
+func TestInboxV2LegacyMarkOutcomesReadEmptyMarkRetryIdempotent(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "retry-idem-box")
+	ctx := t.Context()
+
+	const srv = "herdr:/run/herdr/offline.sock:default"
+	baseMs := time.Now().Add(-5 * time.Minute).UnixMilli()
+	// Host has NO live observed session (offline) and 3 historical pending deliveries on p1.
+	for i := 1; i <= 3; i++ {
+		_, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+			HostID: hostID, ScopeKey: srv + "\x00p1", EventKey: fmt.Sprintf("ev-retry-%d", i),
+			Status: "done", AllowBaselineCreate: true, NowMs: baseMs + int64(i*1000),
+			Delivery: store.InboxDelivery{
+				Server: srv, Pane: "p1", TurnMark: fmt.Sprintf("seq:%d", i), AgentSession: "s1",
+				OutcomeKind: store.InboxOutcomeDone, CreatedAt: baseMs + int64(i*1000),
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reqBody := map[string]any{
+		"items": []map[string]any{
+			{"host_id": hostID, "server": srv, "pane": "p1", "session": "s1", "mark": "", "read_cursor": "s1:cursor-3"},
+		},
+	}
+	// First call archives ONLY the newest single pending delivery (seq:3).
+	mustStatus(t, alice.do("POST", "/api/inbox/mark-outcomes-read", reqBody), http.StatusOK, "first legacy call")
+	// Duplicate retry with identical read_cursor MUST NOT archive seq:2!
+	mustStatus(t, alice.do("POST", "/api/inbox/mark-outcomes-read", reqBody), http.StatusOK, "duplicate legacy retry")
+
+	_, counts, err := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts.RecentDone != 1 || counts.PendingDeliveries != 2 {
+		t.Fatalf("duplicate empty-mark retry MUST NOT consume older pending turns; want done=1 pending=2, got %+v", counts)
 	}
 }

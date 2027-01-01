@@ -587,21 +587,47 @@ function makeDelivery(overrides = {}) {
   assert.match(detailSrc, /awaitingApproval=\{isAsk &&/, 'Approval stack must be strictly gated on isAsk')
   assert.match(detailSrc, /const waits = isAsk &&/, 'waits must be strictly gated on isAsk')
   assert.match(detailSrc, /renderSubAsk=\{isAsk \? renderSubAsk : undefined\}/, 'renderSubAsk must be strictly gated on isAsk')
-  // P1-11: auto mark_read keyed by selectSeq + item.id (never version) and requires visible focused window
+  // P1-11 & P1-R2-04: auto mark_read keyed by selectSeq + item.id (never version),
+  // requires visible focused window, and respects suppressAutoRead on Undo restore
   assert.match(detailSrc, /autoReadCycleRef/, 'InboxDetailPane must track auto mark_read per selection cycle')
   assert.match(detailSrc, /const cycleKey = `\$\{selectSeq\}:\$\{item\.id\}`/, 'autoReadCycleRef must key on selectSeq + item.id')
   assert.match(detailSrc, /document\.hidden/, 'auto mark_read must require visible tab (!document.hidden)')
+  assert.match(
+    detailSrc,
+    /autoReadCycleRef\.current = cycleKey[\s\S]*?if \(suppressAutoRead\) return/,
+    'P1-R2-04: suppressAutoRead must record cycleKey and skip mark_read for restored unread delivery',
+  )
 
   // P0-01: HerdrAgent.turn_mark wired through AgentsChat -> inboxInputs
   assert.match(apiSrc, /turn_mark\?: string/, 'HerdrAgent must declare turn_mark?: string')
   assert.match(agentsChatSrc, /mark: e\?\.row\?\.a\.turn_mark \?\? ''/, 'AgentsChat inboxInputs must forward real turn_mark')
   // B1: Lazy-load InboxWorkspaceView to keep index-*.js Brotli savings > 180 KiB
   assert.match(agentsChatSrc, /const LazyInboxWorkspaceView = lazyRetry\(/, 'AgentsChat must lazy-load InboxWorkspaceView')
-  // P1-07 & P1-08: workbench isolation guards
+  // P1-07, P1-08 & P1-R2-06: workbench isolation guards
   assert.match(agentsChatSrc, /if \(!activeNowRef\.current\) return/, 'doneVisit cleanup must skip seenIfNone when workbench is inactive')
   assert.match(agentsChatSrc, /if \(!active\) \{[\s\S]*?autoSendRetryTimerRef/, 'auto-send retry must pause while workbench is inactive')
+  assert.match(
+    agentsChatSrc,
+    /const deferredCloseTabsRef = useRef<Set<string>>\(new Set\(\)\)/,
+    'P1-R2-06: AgentsChat must declare deferredCloseTabsRef for draft tab closures while on /inbox',
+  )
+  assert.match(
+    agentsChatSrc,
+    /if \(!workbenchActiveRef\.current\) \{\s*deferredCloseTabsRef\.current\.add\(tabIdToClose\)/,
+    'P1-R2-06: NewAgentDraftPane onDone must defer closeTabs when workbenchActiveRef.current is false',
+  )
+  assert.match(
+    agentsChatSrc,
+    /if \(matched\.length > 0\) \{\s*(?:\/\/[^\n]*\n\s*)*if \(!workbenchActiveRef\.current\) return/,
+    'P1-R2-06: arriving effect must defer hidden workbench tab/draft migration while on /inbox',
+  )
+  assert.match(
+    agentsChatSrc,
+    /\}, \[arriving, entries, workbenchActive\]\)/,
+    'P1-R2-06: arriving effect must re-run when workbenchActive becomes true',
+  )
 
-  // InboxWorkspaceView removes Running Shelf / Pause / Play icons completely & wires P1-09/P1-10
+  // InboxWorkspaceView removes Running Shelf / Pause / Play icons completely & wires P1-09/P1-10/P1-R2-04
   assert.equal(wsSrc.includes('running_shelf'), false, 'InboxWorkspaceView must not have running_shelf')
   assert.equal(/\bPause\b|\bPlay\b/.test(wsSrc), false, 'InboxWorkspaceView must not import/use Pause or Play icons')
   assert.match(wsSrc, /INBOX_UNDO_TTL_MS/, 'InboxWorkspaceView must wire 5s Undo Toast')
@@ -610,6 +636,26 @@ function makeDelivery(overrides = {}) {
   assert.match(wsSrc, /res\.updated\.length === 0/, 'Undo must detect conflict / empty updated list')
   assert.match(wsSrc, /if \(item\.pinnedCompleted \|\| item\.state === 'done'\) return/, 'pinnedCompleted items must not re-fire mark_done')
   assert.match(wsSrc, /mark: item\.turnMark \|\| item\.mark/, 'transient local dismiss must forward exact turnMark')
+  assert.match(
+    wsSrc,
+    /prevOpenedItemKey: string \| null/,
+    'P1-R2-04: ActiveUndoBatch must record prevOpenedItemKey before mutating selection',
+  )
+  assert.match(
+    wsSrc,
+    /const unreadRestoreIds = batch\.entries\.filter\(\(e\) => e\.prev_read_at === 0\)\.map\(\(e\) => e\.id\)/,
+    'P1-R2-04: executeUndo must pre-register unread restored delivery IDs before awaiting restore',
+  )
+  assert.match(
+    wsSrc,
+    /if \(suppressAutoReadIdsRef\.current\.has\(item\.id\)\) return/,
+    'P1-R2-04: handleAutoMarkRead must skip suppressed unread restored delivery IDs',
+  )
+  assert.match(
+    wsSrc,
+    /if \(prevKey && prevKey !== restoredKey\)/,
+    'P1-R2-04: executeUndo must preserve prior selected card instead of stealing focus to restored card',
+  )
 
   // AgentsChat removes prefs.sidebarView reads/writes & isolates workbenchActive
   assert.equal(agentsChatSrc.includes('prefs.sidebarView'), false, 'AgentsChat must stop reading prefs.sidebarView')
