@@ -128,6 +128,7 @@ export function ColdStartHostCard({
     expected?: string
     corraldEnabled?: boolean
     body: Record<string, unknown>
+    submitGen: number
   } | null>(null)
   const [keepCorrald, setKeepCorrald] = useState<boolean | null>(null)
 
@@ -440,9 +441,13 @@ export function ColdStartHostCard({
     auto_discover_agents: true,
   })
 
-  const saveHost = async (body: Record<string, unknown>, opts?: { hostKeyToken?: string; successToast?: string }) => {
+  const saveHost = async (
+    body: Record<string, unknown>,
+    opts?: { hostKeyToken?: string; successToast?: string; submitGen?: number },
+  ) => {
     const payload = opts?.hostKeyToken ? { ...body, host_key_token: opts.hostKeyToken } : body
-    const startGen = authGen()
+    const startGen = opts?.submitGen ?? authGen()
+    if (authGen() !== startGen) return
     onOnboardingHoldChange?.(true)
     try {
       const created = await api<Host>('POST', '/api/hosts', payload)
@@ -480,8 +485,9 @@ export function ColdStartHostCard({
     body: Record<string, unknown>,
     opId: string,
     installPw: string,
-    opts?: { acceptFingerprint?: string; keepCorrald?: boolean },
+    opts?: { acceptFingerprint?: string; keepCorrald?: boolean; submitGen?: number },
   ) => {
+    const startGen = opts?.submitGen ?? authGen()
     setBusy(true)
     setErrors({})
     try {
@@ -504,6 +510,10 @@ export function ColdStartHostCard({
         },
         { timeoutMs: 90000 },
       )
+      if (authGen() !== startGen) {
+        autoKeyOpRef.current = null
+        return
+      }
       if (!r.ok && r.stage === 'hostkey' && (r.reason === 'unknown' || r.reason === 'changed') && r.fingerprint) {
         setKeepCorrald(null)
         setHostKeyPrompt({
@@ -513,6 +523,7 @@ export function ColdStartHostCard({
           expected: r.expected,
           corraldEnabled: r.corrald_enabled,
           body,
+          submitGen: startGen,
         })
         return
       }
@@ -529,10 +540,11 @@ export function ColdStartHostCard({
       }
       await saveHost(
         { ...body, auth: 'key', password: '', credential_id: createdCredId },
-        { hostKeyToken: r.host_key_token, successToast: t('host.savedAutoKeyToast') },
+        { hostKeyToken: r.host_key_token, successToast: t('host.savedAutoKeyToast'), submitGen: startGen },
       )
     } catch (err) {
       autoKeyOpRef.current = null
+      if (authGen() !== startGen) return
       const field = coldStartErrorField(err instanceof ApiError ? err.field : undefined, auth)
       setErrors({ [field]: errorText(err) })
     } finally {
@@ -540,7 +552,8 @@ export function ColdStartHostCard({
     }
   }
 
-  const runCheckAndSave = async (body: Record<string, unknown>, acceptFingerprint?: string) => {
+  const runCheckAndSave = async (body: Record<string, unknown>, acceptFingerprint?: string, submitGen?: number) => {
+    const startGen = submitGen ?? authGen()
     setBusy(true)
     setErrors({})
     try {
@@ -550,6 +563,7 @@ export function ColdStartHostCard({
         { ...body, verify_first_use: true, ...(acceptFingerprint ? { accept_fingerprint: acceptFingerprint } : {}) },
         { timeoutMs: 30000 },
       )
+      if (authGen() !== startGen) return
       if (!c.ok && c.stage === 'hostkey' && (c.reason === 'unknown' || c.reason === 'changed') && c.fingerprint) {
         setKeepCorrald(null)
         setHostKeyPrompt({
@@ -559,6 +573,7 @@ export function ColdStartHostCard({
           expected: c.expected,
           corraldEnabled: c.corrald_enabled,
           body,
+          submitGen: startGen,
         })
         return
       }
@@ -567,8 +582,9 @@ export function ColdStartHostCard({
         setErrors({ [field]: checkText(c, auth) })
         return
       }
-      await saveHost(body, { hostKeyToken: c.host_key_token })
+      await saveHost(body, { hostKeyToken: c.host_key_token, submitGen: startGen })
     } catch (err) {
+      if (authGen() !== startGen) return
       if (err instanceof ApiError && typeof err.extra?.got === 'string' && err.extra.got) {
         setKeepCorrald(null)
         setHostKeyPrompt({
@@ -577,6 +593,7 @@ export function ColdStartHostCard({
           fingerprint: err.extra.got,
           expected: typeof err.extra?.expected === 'string' ? err.extra.expected : undefined,
           body,
+          submitGen: startGen,
         })
         return
       }
@@ -594,6 +611,7 @@ export function ColdStartHostCard({
       retryImportBtnRef.current?.focus()
       return
     }
+    const submitGen = authGen()
     const a = applySmartParse(address)
     const hasPendingImport = auth === 'key' && !readingKeyFile && importPem.trim().length > 0
     const found = hostFormErrors({
@@ -628,12 +646,17 @@ export function ColdStartHostCard({
           private_key: importPem,
           passphrase: importPassphrase,
         })
+        if (authGen() !== submitGen) {
+          setBusy(false)
+          return
+        }
         resolvedCredId = created.id
         setKeys((prev) => [created, ...prev.filter((k) => k.id !== created.id)])
         setCredentialId(created.id)
         clearImportState()
       } catch (err) {
         setBusy(false)
+        if (authGen() !== submitGen) return
         setImportErr(errorText(err))
         return
       }
@@ -645,10 +668,10 @@ export function ColdStartHostCard({
       const opId = makeInstallKeyOperationId()
       setPassword('')
       autoKeyOpRef.current = { opId, password: pwOnce }
-      await runAutoKey(body, opId, pwOnce)
+      await runAutoKey(body, opId, pwOnce, { submitGen })
       return
     }
-    await runCheckAndSave(body)
+    await runCheckAndSave(body, undefined, submitGen)
   }
 
   const hasPendingImportFile = auth === 'key' && Boolean(readingKeyFile || importPem || importErr)
@@ -1130,14 +1153,19 @@ export function ColdStartHostCard({
           onConfirm={() => {
             const p = hostKeyPrompt
             setHostKeyPrompt(null)
+            if (authGen() !== p.submitGen) {
+              autoKeyOpRef.current = null
+              return
+            }
             if (p.kind === 'auto_key' && autoKeyOpRef.current) {
               const { opId, password: pw } = autoKeyOpRef.current
               void runAutoKey(p.body, opId, pw, {
                 acceptFingerprint: p.fingerprint,
                 keepCorrald: p.corraldEnabled ? (keepCorrald ?? false) : undefined,
+                submitGen: p.submitGen,
               })
             } else if (p.kind === 'check_save') {
-              void runCheckAndSave(p.body, p.fingerprint)
+              void runCheckAndSave(p.body, p.fingerprint, p.submitGen)
             }
           }}
         />

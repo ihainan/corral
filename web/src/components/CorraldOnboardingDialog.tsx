@@ -23,6 +23,7 @@ import {
 import {
   buildCorraldOnboardingInstallPayload,
   buildDiagnostics,
+  canStartCorraldOnboardingInstall,
   classifyCorraldOnboardingPoll,
   corraldFailureKind,
   corraldSectionModel,
@@ -171,7 +172,10 @@ export function CorraldOnboardingDialog({
           setInstallError({
             code: outcome.code,
             detail: outcome.detail,
-            message: outcome.message || t('corrald.installFailedTitle'),
+            message:
+              next?.state === 'rebind'
+                ? t('corrald.rebindBody')
+                : outcome.message || t('corrald.installFailedTitle'),
             os: outcome.os,
             machineId: outcome.machineId,
           })
@@ -183,7 +187,7 @@ export function CorraldOnboardingDialog({
 
   // Fetch latest status on mount when opened without an explicit initialStatus
   // (e.g. HostEdit banner), or silently reconcile when mounted with initialStatus='off'
-  // (e.g. after a responsive 720px remount mid-install).
+  // (e.g. after a responsive 720px remount mid-install or after terminal transition).
   useEffect(() => {
     const hasInitial = initialStatus !== undefined && initialStatus !== null
     if (hasInitial && initialStatus.state !== 'off') return
@@ -204,18 +208,36 @@ export function CorraldOnboardingDialog({
         }
         setStatus(s)
         publishHostCorrald(host.id, s, false)
-        if (s.admin_disabled) {
-          toast(t('corrald.adminDisabled'), true)
-          finishDone(false, s)
-          return
-        }
-        if (s.state === 'running') {
-          triggerCorraldNoticesCheck()
-          finishDone(true, s)
-          return
-        }
-        if (s.state === 'installing' || isOpActive(s.op)) {
-          setInstalling(true)
+        const outcome = classifyCorraldOnboardingPoll(s)
+        switch (outcome.kind) {
+          case 'admin_disabled':
+            toast(t('corrald.adminDisabled'), true)
+            finishDone(false, s)
+            return
+          case 'running':
+            triggerCorraldNoticesCheck()
+            finishDone(true, s)
+            return
+          case 'continue':
+            setInstalling(true)
+            return
+          case 'failed':
+            setInstalling(false)
+            setInstallError({
+              code: outcome.code,
+              detail: outcome.detail,
+              message:
+                s.state === 'rebind'
+                  ? t('corrald.rebindBody')
+                  : outcome.message || t('corrald.installFailedTitle'),
+              os: outcome.os,
+              machineId: outcome.machineId,
+            })
+            return
+          case 'cancelled':
+          case 'off':
+          case 'unavailable':
+            return
         }
       })
       .catch((e) => {
@@ -298,6 +320,21 @@ export function CorraldOnboardingDialog({
           finishDone(true, current)
           return
         }
+      }
+      if (!canStartCorraldOnboardingInstall(current)) {
+        setStatus(current)
+        publishHostCorrald(host.id, current, false)
+        setInstallError({
+          code: current.error?.code || current.state || 'other',
+          detail: current.error?.detail,
+          message:
+            current.state === 'rebind'
+              ? t('corrald.rebindBody')
+              : current.error?.message || t('corrald.installFailedTitle'),
+          os: current.error?.os,
+          machineId: current.machine_id ?? current.error?.machine_id,
+        })
+        return
       }
       const payload = buildCorraldOnboardingInstallPayload(current)
       const op = await installHostCorrald(host.id, payload)
@@ -561,15 +598,17 @@ export function CorraldOnboardingDialog({
       <button type="button" className="btn" onClick={() => finishDone(false)}>
         {t('corrald.onboard.continuePlainBtn')}
       </button>
-      <button
-        type="button"
-        className="btn btn-primary"
-        disabled={busy}
-        aria-busy={busy || undefined}
-        onClick={() => void startInstall()}
-      >
-        {t('corrald.onboard.retryBtn')}
-      </button>
+      {canStartCorraldOnboardingInstall(status) && (
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={busy}
+          aria-busy={busy || undefined}
+          onClick={() => void startInstall()}
+        >
+          {t('corrald.onboard.retryBtn')}
+        </button>
+      )}
     </>
   ) : (
     <>

@@ -2283,6 +2283,11 @@ export function shouldPromptCorraldOnboarding(
   return CORRALD_ONBOARDING_ELIGIBLE_STATES.has(status.state)
 }
 
+export function canStartCorraldOnboardingInstall(status: CorraldStatus | null | undefined): boolean {
+  if (!status || status.admin_disabled) return false
+  return status.state === 'off' || status.state === 'error'
+}
+
 export function shouldShowHostEditCorraldBanner(opts: {
   editing: boolean
   loaded: boolean
@@ -2302,13 +2307,11 @@ export function shouldShowHostEditCorraldBanner(opts: {
   ) {
     return false
   }
-  if (opts.corraldStatus) {
-    return shouldPromptCorraldOnboarding(opts.corraldStatus, {
-      adminDisabled: opts.adminDisabled,
-      auth: opts.savedAuth,
-    })
-  }
-  return true
+  if (!opts.corraldStatus) return false
+  return shouldPromptCorraldOnboarding(opts.corraldStatus, {
+    adminDisabled: opts.adminDisabled,
+    auth: opts.savedAuth,
+  })
 }
 
 export function formatCorraldHostTarget(host: {

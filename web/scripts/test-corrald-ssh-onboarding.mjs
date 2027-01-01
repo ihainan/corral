@@ -12,6 +12,7 @@ const { outputText } = ts.transpileModule(logicSrc, {
 const {
   CORRALD_ONBOARDING_ELIGIBLE_STATES,
   buildCorraldOnboardingInstallPayload,
+  canStartCorraldOnboardingInstall,
   classifyCorraldOnboardingPoll,
   clearActiveColdStartCorraldSteps,
   formatCorraldHostTarget,
@@ -77,7 +78,7 @@ function baseStatus(overrides = {}) {
   assert.equal(shouldPromptCorraldOnboarding(baseStatus({ state: 'off' }), { adminDisabled: false, auth: 'ask' }), false)
 }
 
-// 2. HostEdit editing connection-tab banner guard logic (including stopped/rebind exclusion).
+// 2. HostEdit editing connection-tab banner guard logic (r2 P1-2: requires known corraldStatus.state === 'off').
 {
   const okBase = {
     editing: true,
@@ -87,17 +88,33 @@ function baseStatus(overrides = {}) {
     savedAuth: 'key',
     hasUnsavedConnChanges: false,
   }
-  assert.equal(shouldShowHostEditCorraldBanner(okBase), true)
+  assert.equal(shouldShowHostEditCorraldBanner(okBase), false, 'r2 P1-2: undefined corraldStatus must NOT show banner')
+  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldStatus: null }), false, 'r2 P1-2: null corraldStatus must NOT show banner')
   assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldStatus: baseStatus({ state: 'off' }) }), true)
   assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldStatus: baseStatus({ state: 'stopped' }) }), false)
   assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldStatus: baseStatus({ state: 'rebind' }) }), false)
   assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldStatus: baseStatus({ state: 'paused' }) }), false)
   assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldStatus: baseStatus({ state: 'off', admin_disabled: true }) }), false)
-  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, editing: false }), false)
-  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldRunning: true }), false)
-  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, adminDisabled: true }), false)
-  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, savedAuth: 'ask' }), false)
-  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, hasUnsavedConnChanges: true }), false)
+  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldStatus: baseStatus({ state: 'off' }), editing: false }), false)
+  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldStatus: baseStatus({ state: 'off' }), corraldRunning: true }), false)
+  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldStatus: baseStatus({ state: 'off' }), adminDisabled: true }), false)
+  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldStatus: baseStatus({ state: 'off' }), savedAuth: 'ask' }), false)
+  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldStatus: baseStatus({ state: 'off' }), hasUnsavedConnChanges: true }), false)
+
+  // r2 P1-2 & P2-2: canStartCorraldOnboardingInstall returns true ONLY for off and error (never rebind/stopped/etc.).
+  assert.equal(canStartCorraldOnboardingInstall(baseStatus({ state: 'off' })), true)
+  assert.equal(canStartCorraldOnboardingInstall(baseStatus({ state: 'error' })), true)
+  assert.equal(canStartCorraldOnboardingInstall(null), false)
+  assert.equal(canStartCorraldOnboardingInstall(undefined), false)
+  assert.equal(canStartCorraldOnboardingInstall(baseStatus({ state: 'off', admin_disabled: true })), false)
+  assert.equal(canStartCorraldOnboardingInstall(baseStatus({ state: 'error', admin_disabled: true })), false)
+  for (const blocked of ['rebind', 'stopped', 'paused', 'lost', 'incompatible', 'remove_pending', 'running', 'installing', 'updating', 'removing']) {
+    assert.equal(
+      canStartCorraldOnboardingInstall(baseStatus({ state: blocked })),
+      false,
+      `canStartCorraldOnboardingInstall must return false for state=${blocked}`,
+    )
+  }
 }
 
 // 3. Target formatting, install payload helper, and P1-2 poll state classification.
@@ -200,6 +217,9 @@ function baseStatus(overrides = {}) {
   assert.match(dlgSrc, /publishHostCorrald\(host\.id, next/)
   assert.match(dlgSrc, /triggerCorraldNoticesCheck\(\)/)
   assert.match(dlgSrc, /classifyCorraldOnboardingPoll\(next\)/)
+  assert.match(dlgSrc, /const outcome = classifyCorraldOnboardingPoll\(s\)/, 'r2 P2-1: mount reconciliation must classify terminal states via classifyCorraldOnboardingPoll')
+  assert.match(dlgSrc, /if \(!canStartCorraldOnboardingInstall\(current\)\)/, 'r2 P1-2: startInstall must block rebind and non-installable states')
+  assert.match(dlgSrc, /\{canStartCorraldOnboardingInstall\(status\) && \(/, 'r2 P2-2: only show retry button when canStartCorraldOnboardingInstall(status) is true')
   assert.match(dlgSrc, /cancellable: Boolean\(status\?\.op\?\.cancellable\)/)
   assert.match(dlgSrc, /if \(hasInitial && initialStatus\.state !== 'off'\) return/, 'P2-7: silently reconcile when initialStatus.state is off')
   assert.match(dlgSrc, /corraldSectionModel\(/)
@@ -228,6 +248,11 @@ function baseStatus(overrides = {}) {
     /hasUnsavedFormRef\.current = !\(corraldOnboarding && corraldOnboarding\.returnPath\) && hasUnsavedForm/,
     'P2-8: edit-page banner modal must preserve unsaved-draft protection',
   )
+  // r2 P1-1 & P1-2 in HostEdit: end-to-end submitGen from submit() through save/HostKeyDialog/onDone + lazy status fetch for banner.
+  assert.match(hostEditSrc, /const submitGen = authGen\(\)/, 'r2 P1-1: HostEdit submit must capture submitGen at start')
+  assert.match(hostEditSrc, /const startGen = opts\?\.submitGen \?\? authGen\(\)/, 'r2 P1-1: HostEdit save/runAutoKeyProvision must honor caller submitGen')
+  assert.match(hostEditSrc, /if \(authGen\(\) !== gen\) return/, 'r2 P1-1: HostEdit CorraldOnboardingDialog onDone must guard navigation on submitGen')
+  assert.match(hostEditSrc, /publishHostCorrald\(savedHost\.id, s, s === null\)/, 'r2 P1-2: HostEdit connection tab fetches corraldStatus when cache is empty')
 
   const coldStartSrc = readRel('../src/components/ColdStartHostCard.tsx')
   assert.match(coldStartSrc, /import \{ CorraldOnboardingDialog \} from '\.\/CorraldOnboardingDialog'/)
@@ -247,11 +272,53 @@ function baseStatus(overrides = {}) {
   const holdTrueIdx = saveHostSrc.indexOf('onOnboardingHoldChange?.(true)')
   const postHostIdx = saveHostSrc.indexOf("api<Host>('POST', '/api/hosts'")
   assert.ok(holdTrueIdx > 0 && postHostIdx > holdTrueIdx, 'saveHost must call onOnboardingHoldChange?.(true) BEFORE POST /api/hosts')
-  assert.match(saveHostSrc, /const startGen = authGen\(\)/, 'P1-1: capture authGen before POST /api/hosts')
+  assert.match(saveHostSrc, /const startGen = opts\?\.submitGen \?\? authGen\(\)/, 'r2 P1-1: saveHost must honor submitGen captured at handleSubmit')
   assert.ok(
-    (saveHostSrc.match(/if \(authGen\(\) !== startGen\) return/g) ?? []).length >= 3,
-    'P1-1: saveHost must guard post-POST, post-getHostCorrald, and pre-onConnected against authGen changes',
+    (saveHostSrc.match(/if \(authGen\(\) !== startGen\) return/g) ?? []).length >= 4,
+    'r2 P1-1: saveHost must guard entry, post-POST, post-getHostCorrald, and pre-onConnected against authGen changes',
   )
+  assert.match(coldStartSrc, /const submitGen = authGen\(\)/, 'r2 P1-1: ColdStartHostCard handleSubmit must capture submitGen at start')
+  assert.match(coldStartSrc, /submitGen: startGen/, 'r2 P1-1: ColdStartHostCard must propagate submitGen through hostKeyPrompt and saveHost')
+  assert.match(coldStartSrc, /if \(authGen\(\) !== p\.submitGen\) \{/, 'r2 P1-1: ColdStartHostCard HostKeyDialog onConfirm must guard on p.submitGen')
+
+  // Behavioral async test (r2 P1-1): account switch while POST /api/hosts/test is in flight aborts BEFORE POST /api/hosts.
+  {
+    let currentAuthGen = 10
+    const authGenFn = () => currentAuthGen
+    const apiCalls = []
+    let resolveTest
+    const fakeApi = (method, path) => {
+      apiCalls.push(`${method} ${path}`)
+      if (path === '/api/hosts/test') {
+        return new Promise((r) => {
+          resolveTest = r
+        })
+      }
+      return Promise.resolve({ id: 99, name: 'leaked-host' })
+    }
+    const saveHostFlow = async (body, opts) => {
+      const startGen = opts?.submitGen ?? authGenFn()
+      if (authGenFn() !== startGen) return 'aborted-entry'
+      await fakeApi('POST', '/api/hosts', body)
+      return 'saved'
+    }
+    const runCheckAndSaveFlow = async (body, submitGen) => {
+      const startGen = submitGen ?? authGenFn()
+      const c = await fakeApi('POST', '/api/hosts/test', body)
+      if (authGenFn() !== startGen) return 'aborted-after-test'
+      if (!c.ok) return 'check-failed'
+      return saveHostFlow(body, { submitGen: startGen })
+    }
+    const submitGen = authGenFn()
+    const pendingSubmit = runCheckAndSaveFlow({ address: '10.0.0.5' }, submitGen)
+    assert.deepEqual(apiCalls, ['POST /api/hosts/test'])
+    // Account A logs out and Account B signs in before /api/hosts/test finishes.
+    currentAuthGen = 11
+    resolveTest({ ok: true, host_key_token: 'tok-1' })
+    const outcome = await pendingSubmit
+    assert.equal(outcome, 'aborted-after-test')
+    assert.deepEqual(apiCalls, ['POST /api/hosts/test'], 'r2 P1-1: POST /api/hosts MUST NOT fire after account switch during /api/hosts/test')
+  }
   assert.match(
     saveHostSrc,
     /if \(typeof window !== 'undefined' && !isAgentsWorkbenchPath\(window\.location\.pathname, getPrefs\(\)\.defaultHome\)\)\s*\{\s*return\s*\}/,

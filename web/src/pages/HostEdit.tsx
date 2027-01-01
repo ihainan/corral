@@ -21,7 +21,7 @@ import { DevinHookRow } from '../terminal/devinHook'
 import { HostCapabilitiesSection } from '../components/AccessTierBadge'
 import { CorraldOnboardingDialog } from '../components/CorraldOnboardingDialog'
 import { HostKeyConfirmBody, HostKeyDialog } from '../components/HostKeyDialog'
-import { getHostCorrald, readCachedCorrald, subscribeHostCorrald, type CorraldStatus } from '../corraldApi'
+import { getHostCorrald, publishHostCorrald, readCachedCorrald, subscribeHostCorrald, type CorraldStatus } from '../corraldApi'
 import { shouldPromptCorraldOnboarding, shouldShowHostEditCorraldBanner } from '../corraldLogic'
 import { ImportDialog } from './Keys'
 import { useDeskPages } from '../workbench'
@@ -149,6 +149,7 @@ export function HostEditPage({ id }: { id?: number }) {
     host: Host
     status?: CorraldStatus | null
     returnPath?: string
+    submitGen: number
   } | null>(null)
   const [installHintsMuted, setInstallHintsMuted] = useState(false)
   const [stale, setStale] = useState(false)
@@ -173,6 +174,7 @@ export function HostEditPage({ id }: { id?: number }) {
         corraldEnabled?: boolean
         forSave: boolean
         body: ReturnType<typeof formBody>
+        submitGen: number
       }
     | {
         kind: 'auto_key'
@@ -181,6 +183,7 @@ export function HostEditPage({ id }: { id?: number }) {
         expected?: string
         corraldEnabled?: boolean
         body: ReturnType<typeof formBody>
+        submitGen: number
       }
     | {
         kind: 'jump'
@@ -467,7 +470,7 @@ export function HostEditPage({ id }: { id?: number }) {
   }
   // A check's finding on the form: its reason on the field it belongs to;
   // all of it in the box by the buttons.
-  const showCheck = (c: HostCheck, forSave: boolean, body: ReturnType<typeof formBody>) => {
+  const showCheck = (c: HostCheck, forSave: boolean, body: ReturnType<typeof formBody>, submitGen?: number) => {
     setCheck({ c, forSave, body })
     if (c.ok && c.capabilities) {
       setCapabilities(c.capabilities)
@@ -491,6 +494,7 @@ export function HostEditPage({ id }: { id?: number }) {
         corraldEnabled: c.corrald_enabled,
         forSave,
         body,
+        submitGen: submitGen ?? authGen(),
       })
     }
     if (!c.ok && c.field) {
@@ -530,7 +534,12 @@ export function HostEditPage({ id }: { id?: number }) {
     return o.address !== body.address || o.port !== String(body.port) || o.username !== body.username || o.auth !== body.auth || o.credentialId !== body.credential_id || o.jumpId !== body.jump_host_id || (auth === 'password' && password !== '')
   }
 
-  const save = async (body: ReturnType<typeof formBody>, opts?: { hostKeyToken?: string; skipAutoProbe?: boolean; successToast?: string }) => {
+  const save = async (
+    body: ReturnType<typeof formBody>,
+    opts?: { hostKeyToken?: string; skipAutoProbe?: boolean; successToast?: string; submitGen?: number },
+  ) => {
+    const startGen = opts?.submitGen ?? authGen()
+    if (authGen() !== startGen) return
     setBusy(true)
     const tok = opts?.hostKeyToken ?? trustedHostKey?.token
     const payload = tok ? { ...body, host_key_token: tok } : body
@@ -538,6 +547,10 @@ export function HostEditPage({ id }: { id?: number }) {
       const returnPath = resolveHostEditReturnPath(typeof location !== 'undefined' ? location.search : '', getPrefs().defaultHome, { saved: true })
       if (editing) {
         const updated = await api<Host>('PUT', '/api/hosts/' + id, { ...payload, version })
+        if (authGen() !== startGen) {
+          setBusy(false)
+          return
+        }
         const displayName = name.trim() || String(body.address)
         toast(
           opts?.successToast ??
@@ -550,6 +563,10 @@ export function HostEditPage({ id }: { id?: number }) {
         return
       }
       const created = await api<Host>('POST', '/api/hosts', payload)
+      if (authGen() !== startGen) {
+        setBusy(false)
+        return
+      }
       rememberJustAddedHost(created)
       if (tok && !created.host_key_trusted) rememberJustAddedHostKeyNotPinned()
       if (opts?.successToast) {
@@ -566,17 +583,33 @@ export function HostEditPage({ id }: { id?: number }) {
       if (!opts?.skipAutoProbe && !boot?.corrald_admin_disabled && created.auth !== 'ask') {
         try {
           const st = await getHostCorrald(created.id)
+          if (authGen() !== startGen) {
+            setBusy(false)
+            return
+          }
           if (shouldPromptCorraldOnboarding(st, { adminDisabled: boot?.corrald_admin_disabled, auth: created.auth })) {
             setBusy(false)
-            setCorraldOnboarding({ host: created, status: st, returnPath })
+            setCorraldOnboarding({ host: created, status: st, returnPath, submitGen: startGen })
             return
           }
         } catch {
+          if (authGen() !== startGen) {
+            setBusy(false)
+            return
+          }
           // Non-fatal: continue directly when corrald status endpoint is unavailable.
         }
       }
+      if (authGen() !== startGen) {
+        setBusy(false)
+        return
+      }
       navigate(returnPath)
     } catch (err) {
+      if (authGen() !== startGen) {
+        setBusy(false)
+        return
+      }
       showRefusal(err)
       setBusy(false)
     }
@@ -586,8 +619,9 @@ export function HostEditPage({ id }: { id?: number }) {
     body: ReturnType<typeof formBody>,
     opId: string,
     installPw: string,
-    opts?: { acceptFingerprint?: string; keepCorrald?: boolean },
+    opts?: { acceptFingerprint?: string; keepCorrald?: boolean; submitGen?: number },
   ) => {
+    const startGen = opts?.submitGen ?? authGen()
     setChecking(true)
     setErrors({})
     setCheck(null)
@@ -613,6 +647,10 @@ export function HostEditPage({ id }: { id?: number }) {
         },
         { timeoutMs: 90000 },
       )
+      if (authGen() !== startGen) {
+        autoKeyOpRef.current = null
+        return
+      }
       if (!r.ok && r.stage === 'hostkey' && (r.reason === 'unknown' || r.reason === 'changed') && r.fingerprint) {
         setKeepCorrald(null)
         setHostKeyPrompt({
@@ -622,12 +660,13 @@ export function HostEditPage({ id }: { id?: number }) {
           expected: r.expected,
           corraldEnabled: r.corrald_enabled,
           body,
+          submitGen: startGen,
         })
         return
       }
       autoKeyOpRef.current = null
       if (!r.ok) {
-        showCheck(r, false, body)
+        showCheck(r, false, body, startGen)
         return
       }
       setPassword('')
@@ -642,10 +681,12 @@ export function HostEditPage({ id }: { id?: number }) {
         await save(keyBody, {
           hostKeyToken: r.host_key_token,
           successToast: t('host.savedAutoKeyToast'),
+          submitGen: startGen,
         })
       }
     } catch (err) {
       autoKeyOpRef.current = null
+      if (authGen() !== startGen) return
       showRefusal(err)
     } finally {
       setChecking(false)
@@ -655,6 +696,7 @@ export function HostEditPage({ id }: { id?: number }) {
   const submit = async (e: FormEvent) => {
     e.preventDefault()
     if (busy || checking || generating) return
+    const submitGen = authGen()
     const a = splitAddress(true)
     if (auth === 'password' && passwordMode === 'auto_key') {
       const found = hostFormErrors({
@@ -678,7 +720,7 @@ export function HostEditPage({ id }: { id?: number }) {
       const opId = makeInstallKeyOperationId()
       setPassword('')
       autoKeyOpRef.current = { opId, password: pwOnce }
-      await runAutoKeyProvision(body, opId, pwOnce)
+      await runAutoKeyProvision(body, opId, pwOnce, { submitGen })
       return
     }
     if (!checkFields(a)) return
@@ -687,7 +729,7 @@ export function HostEditPage({ id }: { id?: number }) {
     // If the user already ran a passing Test for these exact connection fields,
     // save directly using the verified host_key_token from that Test.
     if (check?.c.ok) {
-      await save(body, { hostKeyToken: check.c.host_key_token || trustedHostKey?.token })
+      await save(body, { hostKeyToken: check.c.host_key_token || trustedHostKey?.token, submitGen })
       return
     }
     setCheck(null)
@@ -697,15 +739,17 @@ export function HostEditPage({ id }: { id?: number }) {
       try {
         c = await runCheck(body)
       } catch (err) {
+        if (authGen() !== submitGen) return
         showRefusal(err)
         return
       }
+      if (authGen() !== submitGen) return
       if (!c) return // (changed meanwhile: neither said nor saved — Save again checks what it is now)
-      if (!c.ok) return showCheck(c, true, body)
-      await save(body, { hostKeyToken: c.host_key_token || trustedHostKey?.token })
+      if (!c.ok) return showCheck(c, true, body, submitGen)
+      await save(body, { hostKeyToken: c.host_key_token || trustedHostKey?.token, submitGen })
       return
     }
-    await save(body)
+    await save(body, { submitGen })
   }
 
   const testOnly = async () => {
@@ -825,14 +869,44 @@ export function HostEditPage({ id }: { id?: number }) {
   const hasUnsavedFormRef = useRef(hasUnsavedForm)
   hasUnsavedFormRef.current = !(corraldOnboarding && corraldOnboarding.returnPath) && hasUnsavedForm
   useEffect(() => registerDraftCheck(() => hasUnsavedFormRef.current, { alwaysConfirm: true }), [])
+  const corraldFetchedHostIdRef = useRef<number | null>(null)
   useEffect(() => {
     if (!editing || id === undefined) return
     setCorraldStatus(readCachedCorrald(id)?.status ?? null)
+    corraldFetchedHostIdRef.current = null
     return subscribeHostCorrald(id, (s) => {
       setCorraldStatus(s)
       if (s) setCorraldRunning(isCorraldEffectivelyRunning(s))
     })
   }, [editing, id])
+  useEffect(() => {
+    if (
+      !editing ||
+      !savedHost ||
+      savedHost.corrald_running ||
+      savedHost.auth === 'ask' ||
+      boot?.corrald_admin_disabled ||
+      tab !== 'connection' ||
+      corraldStatus !== null ||
+      corraldFetchedHostIdRef.current === savedHost.id
+    ) {
+      return
+    }
+    corraldFetchedHostIdRef.current = savedHost.id
+    const ctl = new AbortController()
+    const fetchGen = authGen()
+    void getHostCorrald(savedHost.id, ctl.signal)
+      .then((s) => {
+        if (ctl.signal.aborted || authGen() !== fetchGen) return
+        setCorraldStatus(s)
+        if (s) setCorraldRunning(isCorraldEffectivelyRunning(s))
+        publishHostCorrald(savedHost.id, s, s === null)
+      })
+      .catch(() => {
+        // Non-fatal: keep banner hidden when corrald status cannot be confirmed.
+      })
+    return () => ctl.abort()
+  }, [editing, savedHost, boot?.corrald_admin_disabled, tab, corraldStatus])
   const savedTarget = savedHost
     ? `${savedHost.username}@${savedHost.address}${savedHost.port && savedHost.port !== 22 ? ':' + savedHost.port : ''}`
     : orig.current
@@ -1427,6 +1501,7 @@ export function HostEditPage({ id }: { id?: number }) {
                       corraldEnabled: check.c.corrald_enabled,
                       forSave: check.forSave,
                       body: check.body as ReturnType<typeof formBody>,
+                      submitGen: authGen(),
                     })
                   }
                 : undefined
@@ -1465,7 +1540,8 @@ export function HostEditPage({ id }: { id?: number }) {
               onClick={() =>
                 setCorraldOnboarding({
                   host: savedHost,
-                  status: readCachedCorrald(savedHost.id)?.status ?? null,
+                  status: readCachedCorrald(savedHost.id)?.status ?? corraldStatus,
+                  submitGen: authGen(),
                 })
               }
             >
@@ -1697,15 +1773,21 @@ export function HostEditPage({ id }: { id?: number }) {
             if (p.kind === 'auto_key') {
               const savedOp = autoKeyOpRef.current
               setHostKeyPrompt(null)
+              if (authGen() !== p.submitGen) {
+                autoKeyOpRef.current = null
+                return
+              }
               if (savedOp) {
                 void runAutoKeyProvision(p.body, savedOp.opId, savedOp.password, {
                   acceptFingerprint: p.fingerprint,
                   keepCorrald: p.corraldEnabled ? (keepCorrald ?? false) : undefined,
+                  submitGen: p.submitGen,
                 })
               }
               return
             }
             setHostKeyPrompt(null)
+            if (authGen() !== p.submitGen) return
             void (async () => {
               setErrors({})
               setCheck(null)
@@ -1714,20 +1796,22 @@ export function HostEditPage({ id }: { id?: number }) {
                   acceptFingerprint: p.fingerprint,
                   keepCorrald: p.corraldEnabled ? (keepCorrald ?? false) : undefined,
                 })
+                if (authGen() !== p.submitGen) return
                 if (!c) return
                 if (!c.ok) {
-                  showCheck(c, p.forSave, p.body)
+                  showCheck(c, p.forSave, p.body, p.submitGen)
                   return
                 }
                 if (c.fingerprint && c.host_key_token) {
                   setTrustedHostKey({ fingerprint: c.fingerprint, token: c.host_key_token })
                 }
                 if (p.forSave) {
-                  await save(p.body, { hostKeyToken: c.host_key_token })
+                  await save(p.body, { hostKeyToken: c.host_key_token, submitGen: p.submitGen })
                 } else {
-                  showCheck(c, false, p.body)
+                  showCheck(c, false, p.body, p.submitGen)
                 }
               } catch (err) {
+                if (authGen() !== p.submitGen) return
                 showRefusal(err)
               }
             })()
@@ -1741,7 +1825,9 @@ export function HostEditPage({ id }: { id?: number }) {
           initialStatus={corraldOnboarding.status}
           onDone={(installed) => {
             const target = corraldOnboarding.returnPath
+            const gen = corraldOnboarding.submitGen
             setCorraldOnboarding(null)
+            if (authGen() !== gen) return
             if (target) {
               navigate(target)
             } else if (installed) {
