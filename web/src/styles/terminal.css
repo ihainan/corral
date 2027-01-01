@@ -2093,6 +2093,9 @@ html.kb-open .convo-dock-strips-wrap.is-compact > .convo-dock-strips { max-heigh
   html.kb-open .convo-subbar { display: none; }
   html.kb-open .convo-dock-strips { max-height: min(110px, 24dvh); overflow-y: auto; }
   html.kb-open .convo-subwait-list { max-height: 84px; }
+  html:not(.kb-open) .convo-dock { padding-bottom: max(6px, env(safe-area-inset-bottom, 0px)); }
+  html.kb-open .convo-dock > .convo-runs:not(.in-composer) { display: none; }
+  html.kb-open .convo-dock { gap: 4px; }
 }
 /* Suppress the non-essential "will be seen after this step" note when status strips are stacked or vertically split. */
 .convo-dock.has-tight-strips .agents-chat-why.is-queue-hint,
@@ -14018,15 +14021,39 @@ html.kb-open .new-agent-mascot-wrap {
 .composer-env-footer {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-top: 6px;
-  padding: 0 4px;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: nowrap;
+  margin-top: 4px;
+  padding: 0 2px;
+  min-height: 22px;
   min-width: 0;
-  font-size: var(--fs-micro);
-  line-height: var(--lh-micro);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
   color: var(--term-fg-3);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  overflow: hidden;
+  overflow: visible;
+}
+.composer-env-footer:not(:has(.composer-env-host, .composer-env-cwd, .composer-env-branch, .convo-runs)) {
+  display: none;
+}
+.composer-env-left {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: clip;
+  overflow-y: visible;
+}
+.composer-env-trailing {
+  flex: 0 0 auto;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
 }
 .composer-env-host {
   flex: 0 0 auto;
@@ -14039,13 +14066,14 @@ html.kb-open .new-agent-mascot-wrap {
   opacity: 0.65;
 }
 .composer-env-cwd {
+  position: relative;
   flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 0 4px;
+  padding: 2px 4px;
   margin: 0 -4px;
   border: 0;
   border-radius: var(--r-sm);
@@ -14054,9 +14082,10 @@ html.kb-open .new-agent-mascot-wrap {
   font: inherit;
   font-family: var(--font-mono);
   cursor: pointer;
-  overflow: hidden;
+  overflow: visible;
 }
 .composer-env-cwd-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -14092,6 +14121,17 @@ html.kb-open .new-agent-mascot-wrap {
   .composer-env-sep-branch {
     display: none;
   }
+}
+.convo-runs.in-env {
+  margin: 0;
+  min-height: 20px;
+  gap: 4px;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+}
+.convo-runs.in-env .convo-runs-item {
+  position: relative;
+  padding: 2px 5px;
 }
 
 .convo-edits-pill.is-single-direct {
@@ -14221,10 +14261,21 @@ html.kb-open .new-agent-mascot-wrap {
   text-decoration: line-through;
 }
 @media (pointer: coarse), (any-pointer: coarse) {
-  .composer-env-cwd {
-    min-width: 44px;
-    min-height: 44px;
-    padding: 0 8px;
+  button.composer-env-cwd,
+  .convo-runs.in-env button.convo-runs-item {
+    position: relative;
+  }
+  button.composer-env-cwd::after,
+  .convo-runs.in-env button.convo-runs-item::after {
+    content: '';
+    position: absolute;
+    top: -6px;
+    bottom: -18px;
+    left: min(-4px, calc(50% - 22px));
+    right: min(-4px, calc(50% - 22px));
+    transform: none;
+    width: auto;
+    height: auto;
   }
   .convo-edits-jump,
   .convo-edits-open-btn {

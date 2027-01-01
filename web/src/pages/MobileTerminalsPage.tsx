@@ -6,7 +6,7 @@ import { t } from '../i18n'
 import { navigate } from '../router'
 import { LoadError, Menu, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
-import { sessionWhich } from '../terminal/sessionName'
+import { filterUnattachedDiscoveredShells, mobileTerminalActiveRowLabels } from '../terminal/sessionName'
 
 export function MobileTerminalsPage() {
   const toast = useToast()
@@ -83,6 +83,7 @@ export function MobileTerminalsPage() {
   }
 
   const activeList = sessions ?? []
+  const discoveredList = filterUnattachedDiscoveredShells(shells, activeList)
   const hostList = hosts ?? []
 
   return (
@@ -153,43 +154,44 @@ export function MobileTerminalsPage() {
           <p className="hint">{t('mobileTerm.noActive')}</p>
         ) : (
           <div className="mobile-term-list" role="list">
-            {activeList.map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                role="listitem"
-                className="mobile-term-row"
-                onClick={() => navigate('/t/' + s.id)}
-              >
-                <span className="mobile-term-ic" aria-hidden="true">
-                  <SquareTerminal size={16} strokeWidth={1.75} />
-                </span>
-                <span className="mobile-term-row-main">
-                  <span className="mobile-term-row-title">{s.display_name || s.host_name || s.id}</span>
-                  <span className="mobile-term-row-sub">
-                    {s.host_name ? `${s.host_name} · ${sessionWhich(s, activeList)}` : sessionWhich(s, activeList)}
+            {activeList.map((s) => {
+              const { title: rowTitle, subtitle: rowSub } = mobileTerminalActiveRowLabels(s, activeList)
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  role="listitem"
+                  className="mobile-term-row"
+                  onClick={() => navigate('/t/' + s.id)}
+                >
+                  <span className="mobile-term-ic" aria-hidden="true">
+                    <SquareTerminal size={16} strokeWidth={1.75} />
                   </span>
-                </span>
-                <span className="mobile-term-trail">
-                  <span className="mobile-term-badge">{s.persistence || 'ssh'}</span>
-                  <span className="mobile-term-cue" aria-hidden="true">
-                    {t('hosts.open')}
-                    <ChevronRight size={14} strokeWidth={1.75} />
+                  <span className="mobile-term-row-main">
+                    <span className="mobile-term-row-title">{rowTitle}</span>
+                    <span className="mobile-term-row-sub">{rowSub}</span>
                   </span>
-                </span>
-              </button>
-            ))}
+                  <span className="mobile-term-trail">
+                    <span className="mobile-term-badge">{s.persistence || 'ssh'}</span>
+                    <span className="mobile-term-cue" aria-hidden="true">
+                      {t('hosts.open')}
+                      <ChevronRight size={14} strokeWidth={1.75} />
+                    </span>
+                  </span>
+                </button>
+              )
+            })}
           </div>
         )}
       </section>
 
       <section className="mobile-term-sec" aria-label={t('mobileTerm.discoveredTitle')}>
         <h2 className="mobile-term-sec-head">{t('mobileTerm.discoveredTitle')}</h2>
-        {shells.length === 0 ? (
+        {discoveredList.length === 0 ? (
           <p className="hint">{t('mobileTerm.noDiscovered')}</p>
         ) : (
           <div className="mobile-term-list" role="list">
-            {shells.map((sh) => {
+            {discoveredList.map((sh) => {
               const key = `${sh.host_id}|${sh.mux_kind}|${sh.socket_path ?? ''}|${sh.session_id ?? sh.session_name}`
               const busy = attachingKey === key
               return (

@@ -4646,6 +4646,7 @@ export function ConversationView({
   // and the mode are what the next message is sent with).
   const [runsSlot, setRunsSlot] = useState<HTMLElement | null>(null)
   const [modelSlot, setModelSlot] = useState<HTMLElement | null>(null) // (in the composer: see ComposerModelSlot)
+  const [envSlot, setEnvSlot] = useState<HTMLElement | null>(null) // (in the composer env footer: see ComposerEnvTrailingSlot)
   const barEl = useRef<HTMLDivElement>(null)
   const hasConvoBar = name.length > 0 || !!status || showBgBadge || convo.failing || !!side || !!lead
   useLayoutEffect(() => {
@@ -4670,6 +4671,7 @@ export function ConversationView({
           head={head}
           statusAt={head && inWb && kActive ? runsSlot : undefined}
           modelAt={modelSlot}
+          envAt={!head && !inWb ? envSlot : undefined}
           quiet={head && inWb && !kActive}
           meta={convo.meta ?? {}}
           goal={convo.bind?.agent === 'codex' ? goal : undefined}
@@ -5979,7 +5981,9 @@ export function ConversationView({
           />
         )}
         <ComposerHiddenCtx.Provider value={termShown}>
-          <ComposerSlotOf.Provider value={!termShown ? setModelSlot : null}>{composer}</ComposerSlotOf.Provider>
+          <ComposerEnvSlotOf.Provider value={!termShown && !inWb ? setEnvSlot : null}>
+            <ComposerSlotOf.Provider value={!termShown ? setModelSlot : null}>{composer}</ComposerSlotOf.Provider>
+          </ComposerEnvSlotOf.Provider>
         </ComposerHiddenCtx.Provider>
         {!termShown && !inWb && runsAt(false)}
       </div>
@@ -7536,6 +7540,7 @@ function compactThreshold(window: number, agentKind?: string, observedPre?: numb
 // The composer's place for its pane's model (the workbench's): the page
 // builds the composer, the conversation it is put in fills this.
 const ComposerSlotOf = createContext<((el: HTMLElement | null) => void) | null>(null)
+export const ComposerEnvSlotOf = createContext<((el: HTMLElement | null) => void) | null>(null)
 // True while the inline terminal view hides the composer dock without
 // unmounting <ComposerBox> so uploads, dictation, and history overlays survive.
 export const ComposerHiddenCtx = createContext<boolean>(false)
@@ -7543,8 +7548,13 @@ export function ComposerModelSlot({ shown }: { shown: boolean }) {
   const set = useContext(ComposerSlotOf)
   return set && shown ? <span className="composer-model" ref={set} /> : null // (hidden, as by is-held, is-asked, is-paneled: none)
 }
+export function ComposerEnvTrailingSlot() {
+  const set = useContext(ComposerEnvSlotOf)
+  return set ? <span className="composer-env-trailing" ref={set} /> : null
+}
 
-function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model, effort, quota, via, auth, agentKind, compactPre, onSide, openRunsRequest }: { head?: boolean; statusAt?: HTMLElement | null; modelAt?: HTMLElement | null; quiet?: boolean; meta: ConvoMeta; goal?: string; active: boolean; mode?: ModeSwitch; model?: ModelSwitch; effort?: EffortSwitch; quota?: QuotaOf; via?: string; auth?: string; agentKind?: string; compactPre?: number; onSide?: () => void; openRunsRequest?: { seq: number; kind: 'ctx' | 'model' | 'effort' | 'mode' | 'side' } | null }) {
+function Runs({ head, statusAt, modelAt, envAt, quiet, meta, goal, active, mode, model, effort, quota, via, auth, agentKind, compactPre, onSide, openRunsRequest }: { head?: boolean; statusAt?: HTMLElement | null; modelAt?: HTMLElement | null; envAt?: HTMLElement | null; quiet?: boolean; meta: ConvoMeta; goal?: string; active: boolean; mode?: ModeSwitch; model?: ModelSwitch; effort?: EffortSwitch; quota?: QuotaOf; via?: string; auth?: string; agentKind?: string; compactPre?: number; onSide?: () => void; openRunsRequest?: { seq: number; kind: 'ctx' | 'model' | 'effort' | 'mode' | 'side' } | null }) {
+  const inEnv = !head && !statusAt && !!envAt
   const [open, setOpen] = useState<false | 'ctx' | 'model' | 'effort' | 'mode'>(false) // (which of its pop-ups)
   const lastOpenRunsSeqRef = useRef(0)
   const openRunsRef = useRef<{
@@ -8473,6 +8483,14 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
         {popPortal}
       </>
     ) // (the status bar's place not there yet)
+  if (inEnv && modeToComposer && toComposer && !goal && !onSide && !where && !showCtxBtn) {
+    return (
+      <>
+        {modelPart}
+        {popPortal}
+      </>
+    )
+  }
   if (!head && !statusAt && toComposer && !goal && !onSide && !meta.branch && !where && !showCtxBtn) {
     return (
       <>
@@ -8483,7 +8501,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   }
   const row = (
     // (The focus gone elsewhere, as by Tab, while the model menu is open, the list read or not: closed.)
-    <div className={'convo-runs' + (used > 0 ? ' has-ctx' : '') + (statusAt ? ' in-status' : head ? ' in-head' : '')} ref={box} onBlur={(e) => (open === 'model' || open === 'effort' || open === 'mode') && !inside(e.relatedTarget as Node | null) && setOpen(false)}>
+    <div className={'convo-runs' + (used > 0 ? ' has-ctx' : '') + (statusAt ? ' in-status' : head ? ' in-head' : inEnv ? ' in-env' : '')} ref={box} onBlur={(e) => (open === 'model' || open === 'effort' || open === 'mode') && !inside(e.relatedTarget as Node | null) && setOpen(false)}>
       {!modeToComposer && modeEl}
       {goal && (
         // (A Codex's goal: how it goes and what it has used, as its footer says.)
@@ -8498,9 +8516,9 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
           <span className="convo-runs-side-name">{t('side.item')}</span>
         </button>
       )}
-      {!head && <span className="spacer" />}
-      {/* (In the header the branch and where requests go are the status bar's.) */}
-      {meta.branch && !head && (
+      {!head && !inEnv && <span className="spacer" />}
+      {/* (In the header the branch and where requests go are the status bar's; inEnv delegates branch to composer-env-footer.) */}
+      {meta.branch && !head && !inEnv && (
         <span className="convo-runs-item convo-runs-branch" title={t('convo.branch', { b: meta.branch })}>
           <GitBranch size={13} aria-hidden="true" />
           <span className="convo-runs-branch-name">{meta.branch}</span>
@@ -8547,7 +8565,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   return (
     <>
       {modelPart}
-      {statusAt ? createPortal(row, statusAt) : row}
+      {statusAt ? createPortal(row, statusAt) : inEnv && envAt ? createPortal(row, envAt) : row}
       {popPortal}
     </>
   )

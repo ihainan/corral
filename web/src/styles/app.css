@@ -1945,7 +1945,9 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
 .menu-item-text { gap: 2px; }
 .menu-hint { line-height: var(--lh-note); }
 .sheet-list { display: flex; flex-direction: column; margin: -4px -8px 0; }
-.sheet-list .menu-item { min-height: 52px; font-size: var(--fs-body); line-height: var(--lh-body); padding: 0 12px; }
+.sheet-list > * { flex: none; }
+.sheet-list .menu-item { min-height: 46px; font-size: var(--fs-body); line-height: var(--lh-body); padding: 0 12px; }
+.sheet-list .menu-item:has(.menu-hint) { min-height: 52px; }
 .sheet-list .menu-item svg { width: 18px; height: 18px; }
 /* (Where a row has no icon of its own, its words in line with those that do.) */
 .menu-ic-gap { flex: none; width: 16px; }
@@ -2672,6 +2674,25 @@ details.adv > .form { margin-top: 16px; }
 }
 .dialog { max-height: calc(var(--vv-h, 100dvh) - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 32px); }
 @media (max-width: 520px) { .sheet-mode .dialog { max-height: calc(var(--vv-h, 100dvh) - env(safe-area-inset-top, 0px) - 24px); } }
+@media (max-width: 520px) {
+  .overlay.sheet-mode > .dialog:has(> .sheet-list) {
+    max-height: min(78dvh, calc(var(--vv-h, 100dvh) - 64px));
+    overflow: hidden;
+  }
+  .overlay.sheet-mode > .dialog:has(> .sheet-list) > :not(.sheet-list) {
+    flex: none;
+  }
+  .overlay.sheet-mode > .dialog > .sheet-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .overlay.sheet-mode > .dialog > .sheet-list + .btn-block {
+    flex: none;
+    margin-top: 8px;
+  }
+}
 @media (max-width: 519.98px) {
   /* Narrow screens: a session's details may wrap; its start time gives way. */
   .row-session .row-main > .row-meta { display: none; }

@@ -137,6 +137,27 @@ export function sessionWhich(s: SessionInfo, all: SessionInfo[]): string {
   return shells.length > 1 ? t('tabs.shellN', { n: shells.indexOf(s) + 1 }) : t('tabs.shell')
 }
 
+// Title and deduplicated subtitle for a MobileTerminalsPage active session row:
+// omits the redundant host_name prefix when the title already shows host_name.
+export function mobileTerminalActiveRowLabels(s: SessionInfo, all: SessionInfo[]): { title: string; subtitle: string } {
+  const title = s.display_name || s.host_name || s.id
+  const bare = s.display_name ? { ...s, display_name: '' } : s
+  const bareAll = s.display_name ? all.map((x) => (x.id === s.id ? bare : x)) : all
+  const which = sessionWhich(bare, bareAll)
+  const subtitle = s.host_name && s.host_name !== title ? `${s.host_name} · ${which}` : which
+  return { title, subtitle }
+}
+
+// Excludes discovered persistent shells that are already open in the active
+// terminals list so MobileTerminalsPage does not duplicate the same session.
+export function filterUnattachedDiscoveredShells<T extends { attached_session_id?: string | null }>(
+  shells: T[],
+  activeSessions: Array<Pick<SessionInfo, 'id'>>,
+): T[] {
+  const activeIds = new Set(activeSessions.map((s) => s.id))
+  return shells.filter((sh) => !sh.attached_session_id || !activeIds.has(sh.attached_session_id))
+}
+
 // Pre-muxicon legacy session label ("herdr" / "herdr <name>") kept solely for
 // migrating previously persisted sidebar group fold IDs.
 export function legacySessionWhich(s: SessionInfo, all: SessionInfo[]): string {

@@ -99,7 +99,7 @@ import type { CodexRewind, LinkPane, RenameTarget, RewindTarget } from '../termi
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
 import { agentWho, ChimeCounter, chime, countsOf } from '../terminal/chime'
-import { AgentList, AgentSidePane, BROADCAST_AGENTS, GlobalQuotaOverviewChip, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerHiddenCtx, ComposerModelSlot, ConversationView, WB_SIDE_DRAWER_EVENT, glanceOf, holdSideScroll, isInlineTermViewShown, readConvoSideFolded, setInlineTermViewShown, showConvoSidebar, subscribeInlineTermViews, waitKindOfKept, writeConvoSideFolded, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
+import { AgentList, AgentSidePane, BROADCAST_AGENTS, GlobalQuotaOverviewChip, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerEnvSlotOf, ComposerEnvTrailingSlot, ComposerHiddenCtx, ComposerModelSlot, ConversationView, WB_SIDE_DRAWER_EVENT, glanceOf, holdSideScroll, isInlineTermViewShown, readConvoSideFolded, setInlineTermViewShown, showConvoSidebar, subscribeInlineTermViews, waitKindOfKept, writeConvoSideFolded, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
 import type { BroadcastTargetOption } from '../terminal/BroadcastDialog'
 import {
   broadcastIdentityFromBind,
@@ -12299,7 +12299,9 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
           }
         })()
       : null,
-    { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, onSelect: () => openInNewAgentWindow(chatAddress(cur, exitedAgentsOn)) },
+    onOpenTab
+      ? { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, onSelect: () => openInNewAgentWindow(chatAddress(cur, exitedAgentsOn)) }
+      : null,
     onMoveToNewWindow
       ? { label: t('agentTabs.moveToNewWindow'), icon: <ArrowLeftRight size={16} />, onSelect: onMoveToNewWindow }
       : null,
@@ -13887,6 +13889,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
   } = props
 
   const composerHidden = useContext(ComposerHiddenCtx)
+  const hasEnvSlot = useContext(ComposerEnvSlotOf) !== null
   const composerHiddenNow = useRef(composerHidden)
   composerHiddenNow.current = composerHidden
   const activeNow = useRef(active)
@@ -14940,43 +14943,48 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           })()}
         </div>
       </div>
-      {(hostName || envCwd || gitBranch) && (
+      {(hostName || envCwd || gitBranch || hasEnvSlot) && (
         <div className="composer-env-footer" data-composer-env="">
-          {hostName && (
-            <span className="composer-env-host" title={hostName}>
-              {hostName}
-            </span>
+          {(hostName || envCwd || gitBranch) && (
+            <div className="composer-env-left">
+              {hostName && (
+                <span className="composer-env-host" title={hostName}>
+                  {hostName}
+                </span>
+              )}
+              {envCwd && (
+                <>
+                  {hostName && <span className="composer-env-sep" aria-hidden="true">·</span>}
+                  <button
+                    type="button"
+                    className={'composer-env-cwd' + (copiedCwd ? ' is-copied' : '')}
+                    title={envCwd}
+                    aria-label={copiedCwd ? t('convo.copiedPath') : t('convo.copyCwdTitle')}
+                    onClick={copyCwdNow}
+                  >
+                    {copiedCwd ? (
+                      <>
+                        <Check size={11} aria-hidden="true" />
+                        <span>{t('convo.copiedPath')}</span>
+                      </>
+                    ) : (
+                      <span className="composer-env-cwd-text">{shortCwd}</span>
+                    )}
+                  </button>
+                </>
+              )}
+              {gitBranch && (
+                <>
+                  {(hostName || envCwd) && <span className="composer-env-sep composer-env-sep-branch" aria-hidden="true">·</span>}
+                  <span className="composer-env-branch" title={t('convo.branchLabel', { branch: gitBranch })}>
+                    <GitBranch size={11} aria-hidden="true" />
+                    <span className="composer-env-branch-text">{gitBranch}</span>
+                  </span>
+                </>
+              )}
+            </div>
           )}
-          {envCwd && (
-            <>
-              {hostName && <span className="composer-env-sep" aria-hidden="true">·</span>}
-              <button
-                type="button"
-                className={'composer-env-cwd' + (copiedCwd ? ' is-copied' : '')}
-                title={envCwd}
-                aria-label={copiedCwd ? t('convo.copiedPath') : t('convo.copyCwdTitle')}
-                onClick={copyCwdNow}
-              >
-                {copiedCwd ? (
-                  <>
-                    <Check size={11} aria-hidden="true" />
-                    <span>{t('convo.copiedPath')}</span>
-                  </>
-                ) : (
-                  <span className="composer-env-cwd-text">{shortCwd}</span>
-                )}
-              </button>
-            </>
-          )}
-          {gitBranch && (
-            <>
-              {(hostName || envCwd) && <span className="composer-env-sep composer-env-sep-branch" aria-hidden="true">·</span>}
-              <span className="composer-env-branch" title={t('convo.branchLabel', { branch: gitBranch })}>
-                <GitBranch size={11} aria-hidden="true" />
-                <span className="composer-env-branch-text">{gitBranch}</span>
-              </span>
-            </>
-          )}
+          <ComposerEnvTrailingSlot />
         </div>
       )}
       {showClaudeBangHint({ draft, isClaude: !notClaude }) && (

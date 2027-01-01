@@ -74,7 +74,7 @@ const termCss = readSrc('../src/styles/terminal.css')
   assert.match(agentsChatSrc, /className=\{'composer-env-cwd'/)
   assert.match(agentsChatSrc, /t\('convo\.copiedPath'\)/)
   assert.match(agentsChatSrc, /className="composer-env-branch"/)
-  assert.match(termCss, /\.composer-env-footer\s*\{[^}]*font-size:\s*var\(--fs-micro\);[^}]*line-height:\s*var\(--lh-micro\);/s)
+  assert.match(termCss, /\.composer-env-footer\s*\{[^}]*font-size:\s*var\(--fs-note\);[^}]*line-height:\s*var\(--lh-note\);/s)
   assert.match(termCss, /@container convo-dock \(max-width:\s*380px\)[\s\S]*?\.composer-env-branch/)
 
   // TurnEditsBadge preserves .convo-edits-pill and separates direct jump vs expand toggle.
@@ -419,7 +419,7 @@ const termCss = readSrc('../src/styles/terminal.css')
   assert.match(convoSrc, /<LazyDock[\s\S]*?hostId=\{agent\?\.hostId\}/)
 
   // P2-13 & P2-14: Coarse touch >= 44px hit areas & accessible deleted label contrast (light #991b1b >= 6.5:1, no opacity: 0.78).
-  assert.match(termCss, /@media \(pointer: coarse\), \(any-pointer: coarse\)[\s\S]*?\.composer-env-cwd\s*\{[^}]*min-height:\s*44px;/s)
+  assert.match(termCss, /@media \(pointer: coarse\), \(any-pointer: coarse\)[\s\S]*?button\.composer-env-cwd::after,\s*\.convo-runs\.in-env button\.convo-runs-item::after\s*\{[^}]*top:\s*-6px;\s*bottom:\s*-18px;\s*left:\s*min\(-4px,\s*calc\(50% - 22px\)\);\s*right:\s*min\(-4px,\s*calc\(50% - 22px\)\);/s)
   assert.match(termCss, /@media \(pointer: coarse\), \(any-pointer: coarse\)[\s\S]*?\.convo-edits-toggle\s*\{[^}]*min-width:\s*44px;\s*min-height:\s*44px;/s)
   assert.match(appCss, /@media \(pointer: coarse\), \(any-pointer: coarse\)[\s\S]*?\.wb-quota-mode-btn\s*\{[^}]*min-width:\s*44px;\s*min-height:\s*44px;/s)
   assert.doesNotMatch(termCss, /\.convo-changes-file\.is-deleted\s*\{[^}]*opacity:\s*0\.78/s)
