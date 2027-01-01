@@ -1672,3 +1672,143 @@ func TestInboxV2LegacyMarkOutcomesReadEmptyMarkRetryIdempotent(t *testing.T) {
 		t.Fatalf("duplicate empty-mark retry MUST NOT consume older pending turns; want done=1 pending=2, got %+v", counts)
 	}
 }
+
+// P1-R3-01: when an unmarked pane completes round 1 (seq:1), starts round 2
+// (working), and is interrupted/aborted back to idle without creating a new
+// delivery, the watermark seq MUST advance to 2 so round 2 NEVER reuses seq:1
+// (even after the interrupted flag clears back to plain idle).
+func TestInboxV2R3InterruptedRoundAdvancesSeqAndNeverReusesPriorMark(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "r3-int-box")
+
+	const srv = "tmux:/tmp/tmux-1000/r3:$0"
+	// Round 1: working -> done (gets seq:1).
+	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+		OwnerID: uid, HostID: hostID, Server: srv, SourceLabel: "tmux:dev", SourceKind: "tmux",
+		Workspaces: []herdrWorkspace{{ID: "@1", Agents: []herdrAgent{{PaneID: "%1", Agent: "claude", Status: herdr.StatusWorking, Session: "s1"}}}},
+	})
+	m1 := h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+		OwnerID: uid, HostID: hostID, Server: srv, SourceLabel: "tmux:dev", SourceKind: "tmux",
+		Workspaces: []herdrWorkspace{{ID: "@1", Agents: []herdrAgent{{PaneID: "%1", Agent: "claude", Status: herdr.StatusDone, Session: "s1"}}}},
+	})
+	if m1["%1"] != "seq:1" {
+		t.Fatalf("expected round 1 turn_mark=seq:1, got %q", m1["%1"])
+	}
+
+	// Round 2: working -> interrupted (no delivery) -> plain idle.
+	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+		OwnerID: uid, HostID: hostID, Server: srv, SourceLabel: "tmux:dev", SourceKind: "tmux",
+		Workspaces: []herdrWorkspace{{ID: "@1", Agents: []herdrAgent{{PaneID: "%1", Agent: "claude", Status: herdr.StatusWorking, Session: "s1"}}}},
+	})
+	mInt := h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+		OwnerID: uid, HostID: hostID, Server: srv, SourceLabel: "tmux:dev", SourceKind: "tmux",
+		Workspaces: []herdrWorkspace{{ID: "@1", Agents: []herdrAgent{{PaneID: "%1", Agent: "claude", Status: herdr.StatusIdle, Interrupted: true, Session: "s1"}}}},
+	})
+	if mInt["%1"] == "seq:1" {
+		t.Fatalf("interrupted round 2 MUST NOT reuse round 1 seq:1, got %q", mInt["%1"])
+	}
+	mIdle := h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+		OwnerID: uid, HostID: hostID, Server: srv, SourceLabel: "tmux:dev", SourceKind: "tmux",
+		Workspaces: []herdrWorkspace{{ID: "@1", Agents: []herdrAgent{{PaneID: "%1", Agent: "claude", Status: herdr.StatusIdle, Session: "s1"}}}},
+	})
+	if mIdle["%1"] != "seq:2" {
+		t.Fatalf("idle after interrupted round 2 MUST stay at seq:2 (never reverting to seq:1), got %q", mIdle["%1"])
+	}
+}
+
+// P1-R3-02: when latest delivery seq:3 is already read (read_at > 0) and older
+// delivery seq:2 is still unread (read_at == 0), calling /seen on the pane MUST
+// NOT skip seq:3 and mark seq:2 as read!
+func TestInboxV2R3SeenDoesNotSkipReadLatestTurnToMarkOlderTurn(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "r3-seen-box")
+	ctx := t.Context()
+
+	sess := &term.Session{
+		ID: "tmux-r3-seen", OwnerID: uid, HostID: hostID, HostName: "r3-seen-box", HostConfig: "cfg-r3",
+		Persistence: store.PersistTmux, TmuxSession: "dev",
+	}
+	sess.SetTmuxIdentity("$0", "901", "/tmp/tmux-1000/r3s")
+	srv := sess.Info().InboxServerKey
+
+	baseMs := h.store.Now().UnixMilli() - 10_000
+	r2, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00%1", EventKey: "tmux:" + srv + ":%1:seq2", Status: "done", AllowBaselineCreate: true, NowMs: baseMs,
+		Delivery: store.InboxDelivery{Server: srv, Pane: "%1", TurnMark: "seq:2", AgentSession: "s1", OutcomeKind: store.InboxOutcomeDone, CreatedAt: baseMs},
+	})
+	if err != nil || !r2.Created {
+		t.Fatalf("create seq:2: %+v %v", r2, err)
+	}
+	// Advance watermark through working -> done for seq:3.
+	_, _, _ = h.store.ObserveInboxScopeStatus(ctx, uid, hostID, srv+"\x00%1", herdr.StatusWorking, baseMs+1000)
+	r3, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00%1", EventKey: "", EventKeyPrefix: "tmux:" + srv + ":%1", Status: "done", AllowBaselineCreate: true, NowMs: baseMs + 2000,
+		Delivery: store.InboxDelivery{Server: srv, Pane: "%1", AgentSession: "s1", OutcomeKind: store.InboxOutcomeDone, CreatedAt: baseMs + 2000},
+	})
+	if err != nil || !r3.Created {
+		t.Fatalf("create seq:3: %+v %v", r3, err)
+	}
+
+	// Mark latest (r3) read once via /seen with empty turnMark, then call /seen AGAIN
+	// (both via watermark resolution AND direct empty-turnMark store fallback).
+	h.srv.syncInboxDeliveryReadFromSeen(ctx, sess, "%1", "", "s1", "", false)
+	h.srv.syncInboxDeliveryReadFromSeen(ctx, sess, "%1", "", "s1", "", false)
+	if _, err := h.store.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "%1", "", "s1", "", false, baseMs+5000); err != nil {
+		t.Fatal(err)
+	}
+
+	byID, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{r2.ID, r3.ID})
+	if byID[r3.ID].ReadAt <= 0 {
+		t.Fatalf("expected latest delivery r3 marked read, got %+v", byID[r3.ID])
+	}
+	if byID[r2.ID].ReadAt != 0 {
+		t.Fatalf("older unread delivery r2 MUST NOT be marked read when latest r3 is already read, got %+v", byID[r2.ID])
+	}
+}
+
+// P1-R3-03: duplicate empty-mark items inside the SAME POST /api/inbox/mark-outcomes-read
+// batch MUST atomically deduplicate and archive ONLY 1 newest pending delivery.
+func TestInboxV2R3LegacyMarkOutcomesReadSameBatchDedup(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "r3-batch-dedup-box")
+	ctx := t.Context()
+
+	const srv = "herdr:/run/herdr/offline-r3.sock:default"
+	baseMs := time.Now().Add(-5 * time.Minute).UnixMilli()
+	for i := 1; i <= 3; i++ {
+		_, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+			HostID: hostID, ScopeKey: srv + "\x00p1", EventKey: fmt.Sprintf("ev-bdup-%d", i),
+			Status: "done", AllowBaselineCreate: true, NowMs: baseMs + int64(i*1000),
+			Delivery: store.InboxDelivery{
+				Server: srv, Pane: "p1", TurnMark: fmt.Sprintf("seq:%d", i), AgentSession: "s1",
+				OutcomeKind: store.InboxOutcomeDone, CreatedAt: baseMs + int64(i*1000),
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Send TWO identical empty-mark items for the same pane in ONE request batch!
+	resp := alice.do("POST", "/api/inbox/mark-outcomes-read", map[string]any{
+		"items": []map[string]any{
+			{"host_id": hostID, "server": srv, "pane": "p1", "session": "s1", "mark": "", "read_cursor": "s1:same-batch"},
+			{"host_id": hostID, "server": srv, "pane": "p1", "session": "s1", "mark": "", "read_cursor": "s1:same-batch"},
+		},
+	})
+	mustStatus(t, resp, http.StatusOK, "same-batch duplicate legacy items")
+
+	_, counts, err := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts.RecentDone != 1 || counts.PendingDeliveries != 2 {
+		t.Fatalf("same-batch duplicate empty-mark items MUST archive ONLY 1 newest pending row; want done=1 pending=2, got %+v", counts)
+	}
+}

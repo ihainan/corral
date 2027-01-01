@@ -764,22 +764,9 @@ func (s *Server) apiInboxMarkOutcomesRead(w http.ResponseWriter, r *http.Request
 
 	now := time.Now()
 	nowMs := now.UnixMilli()
-	type seenKey struct {
-		hostID int64
-		server string
-		pane   string
-	}
-	prevSeenByKey := make(map[seenKey]store.InboxSeenState)
-	if prevStates, serr := s.store.ListUserInboxSeenStates(r.Context(), u.ID, nowMs); serr == nil {
-		for _, ps := range prevStates {
-			prevSeenByKey[seenKey{hostID: ps.HostID, server: ps.Server, pane: ps.Pane}] = ps
-		}
-	}
 	ownedHosts := make(map[int64]bool)
 	allowed := make([]store.OutcomeReadItem, 0, len(b.Items))
 	allowedReq := make([]inboxOutcomeReadReqItem, 0, len(b.Items))
-	allowedDelivMarks := make([]string, 0, len(b.Items))
-	allowedSkipDelivDone := make([]bool, 0, len(b.Items))
 	skippedBlocked := make([]string, 0)
 	skippedRunning := make([]string, 0)
 	skippedStale := make([]string, 0)
@@ -834,48 +821,26 @@ func (s *Server) apiInboxMarkOutcomesRead(w http.ResponseWriter, r *http.Request
 				cursor = it.Pane
 			}
 		}
-		allowed = append(allowed, store.OutcomeReadItem{
-			HostID:     it.HostID,
-			Server:     it.Server,
-			Pane:       it.Pane,
-			Session:    it.Session,
-			Mark:       it.Mark,
-			ReadCursor: cursor,
-			At:         nowMs,
-			Version:    ver,
-		})
 		effMark := opaqueTurnMark(firstNonEmptyStr(it.Mark, info.liveTurnMark))
-		skipDelivDone := false
-		if effMark == "" {
-			if prev, ok := prevSeenByKey[seenKey{hostID: it.HostID, server: it.Server, pane: it.Pane}]; ok {
-				if !prev.Unread && prev.ReadCursor != "" && prev.ReadCursor == cursor {
-					// Duplicate retry of the same legacy read_cursor with no turn_mark:
-					// skip archiving another pending delivery on this pane!
-					skipDelivDone = true
-				}
-			}
-		}
+		allowed = append(allowed, store.OutcomeReadItem{
+			HostID:           it.HostID,
+			Server:           it.Server,
+			Pane:             it.Pane,
+			Session:          it.Session,
+			Mark:             it.Mark,
+			DeliveryTurnMark: effMark,
+			ReadCursor:       cursor,
+			At:               nowMs,
+			Version:          ver,
+		})
 		allowedReq = append(allowedReq, it)
-		allowedDelivMarks = append(allowedDelivMarks, effMark)
-		allowedSkipDelivDone = append(allowedSkipDelivDone, skipDelivDone)
 		affectedHosts[it.HostID] = struct{}{}
 	}
 
-	marked, err := s.store.BatchMarkOutcomesRead(r.Context(), u.ID, allowed)
+	marked, err := s.store.BatchMarkOutcomesReadAndSyncDeliveries(r.Context(), u.ID, allowed, nowMs)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "store_error", "failed to mark outcomes read")
 		return
-	}
-
-	// Backward-compatible sync: archive ONLY the exact matching turn (or single
-	// newest pending turn when no mark is available and this is not a duplicate
-	// read_cursor retry), never sweeping older turns.
-	for i, it := range allowed {
-		if allowedSkipDelivDone[i] {
-			continue
-		}
-		effMark := allowedDelivMarks[i]
-		_, _ = s.store.MarkInboxDeliveriesDoneByPane(r.Context(), u.ID, it.HostID, it.Server, it.Pane, effMark, it.Session, nowMs)
 	}
 
 	// Also mark matching live herdr/tmux sessions as seen in memory so unread

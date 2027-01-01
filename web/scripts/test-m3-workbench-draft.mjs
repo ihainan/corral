@@ -581,8 +581,8 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
   )
   assert.match(
     chatSrc,
-    /onDone=\{\(s, pane, first, p, meta\) => \{\s*started\(s, pane, first, p, \{ \.\.\.meta, originFocusedKey: tabKey, originOnPhoneList: false \}\)\s*closeTabs\(new Set\(\[tabIdToClose\]\)\)\s*\}\}/,
-    'Task 1: NewAgentDraftPane onDone must call started(..., { ...meta, originFocusedKey: tabKey, originOnPhoneList: false }) BEFORE closeTabs',
+    /onDone=\{\(s, pane, first, p, meta\) => \{\s*started\(s, pane, first, p, \{ \.\.\.meta, originFocusedKey: tabKey, originOnPhoneList: false \}\)\s*if \(!workbenchActiveRef\.current\) \{\s*deferredCloseTabsRef\.current\.add\(tabIdToClose\)\s*\} else \{\s*closeTabs\(new Set\(\[tabIdToClose\]\)\)\s*\}\s*\}\}/,
+    'Task 1: NewAgentDraftPane onDone must call started(..., { ...meta, originFocusedKey: tabKey, originOnPhoneList: false }) BEFORE deferredCloseTabsRef / closeTabs',
   )
   assert.match(
     chatSrc,

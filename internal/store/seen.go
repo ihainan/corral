@@ -43,14 +43,15 @@ type InboxSeenState struct {
 
 // OutcomeReadItem describes one finished outcome card to mark as read in batch.
 type OutcomeReadItem struct {
-	HostID     int64
-	Server     string
-	Pane       string
-	Session    string
-	Mark       string
-	ReadCursor string
-	At         int64
-	Version    int64
+	HostID           int64
+	Server           string
+	Pane             string
+	Session          string
+	Mark             string
+	DeliveryTurnMark string
+	ReadCursor       string
+	At               int64
+	Version          int64
 }
 
 // AgentsSeen returns what a user has looked at on one herdr server, by pane,

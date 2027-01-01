@@ -626,10 +626,16 @@ func (s *Server) syncInboxDeliveryReadFromSeen(ctx context.Context, sess *term.S
 	if server == "" {
 		server = canonicalInboxServerForInfo(info, inboxMetaEnvelope{})
 	}
+	normMark := opaqueTurnMark(turnMark)
+	if !isExited && normMark == "" && server != "" && pane != "" {
+		if wm, hadWM, werr := s.store.GetInboxScopeWatermark(ctx, sess.OwnerID, sess.HostID, server+"\x00"+pane); werr == nil && hadWM && wm.Seq > 0 && !isActiveInboxStatus(wm.LastStatus) {
+			normMark = "seq:" + strconv.FormatInt(wm.Seq, 10)
+		}
+	}
 	nowMs := s.store.Now().UnixMilli()
 	n, err := s.store.MarkInboxDeliveryReadByTurn(
 		ctx, sess.OwnerID, sess.HostID, server, pane,
-		opaqueTurnMark(turnMark), strings.TrimSpace(agentSession), strings.TrimSpace(instanceID),
+		normMark, strings.TrimSpace(agentSession), strings.TrimSpace(instanceID),
 		isExited, nowMs,
 	)
 	if err == nil && n > 0 && s.events != nil {
