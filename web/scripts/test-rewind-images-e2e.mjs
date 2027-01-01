@@ -13,7 +13,7 @@ import http from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { testBrowserFlags, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 import { appDist } from './app-dist.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -432,7 +432,7 @@ const baseUrl = `http://127.0.0.1:${server.address().port}`
 
 const proc = spawn(
   bin,
-  ['--headless', '--disable-gpu', '--no-sandbox', `--user-data-dir=${chromeUserDataDir}`, '--remote-debugging-port=0', 'about:blank'],
+  ['--headless', '--disable-gpu', '--no-sandbox', ...testBrowserFlags, `--user-data-dir=${chromeUserDataDir}`, '--remote-debugging-port=0', 'about:blank'],
   { stdio: ['ignore', 'ignore', 'pipe'] },
 )
 const endBrowser = () => {

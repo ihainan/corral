@@ -6,7 +6,10 @@ import { navigate } from '../router'
 import { useSession } from '../app'
 import { copyText, Field, useToast } from './ui'
 import { CorralMascot, type MascotMood } from './CorralMascot'
+import { CorraldOnboardingDialog } from './CorraldOnboardingDialog'
 import { HostKeyDialog } from './HostKeyDialog'
+import { getHostCorrald, type CorraldStatus } from '../corraldApi'
+import { shouldPromptCorraldOnboarding } from '../corraldLogic'
 import { checkText, formatKeyOptionLabel, hostFormErrors, parseHostAddressInput, type HostCheck } from '../pages/pageText'
 import { makeInstallKeyOperationId, type PasswordFlowMode } from '../pages/m1HostAccessLogic'
 import { generatedKeyName } from '../terminal/accessHint'
@@ -70,10 +73,16 @@ export function ColdStartHostCard({
   mode,
   unreadyHosts,
   onConnected,
+  corraldStep: corraldStepProp,
+  onCorraldStepChange,
+  onOnboardingHoldChange,
 }: {
   mode: 'no_hosts' | 'needs_host_repair'
   unreadyHosts?: Host[]
   onConnected: (host: Host) => void
+  corraldStep?: { host: Host; status: CorraldStatus } | null
+  onCorraldStepChange?: (step: { host: Host; status: CorraldStatus } | null) => void
+  onOnboardingHoldChange?: (active: boolean) => void
 }) {
   const { boot } = useSession()
   const forbidSavedPassword = !!boot?.forbid_saved_password
@@ -104,6 +113,12 @@ export function ColdStartHostCard({
 
   const [busy, setBusy] = useState(false)
   const [errors, setErrors] = useState<Record<string, string>>({})
+  const [internalCorraldStep, setInternalCorraldStep] = useState<{ host: Host; status: CorraldStatus } | null>(null)
+  const activeCorraldStep = corraldStepProp !== undefined ? corraldStepProp : internalCorraldStep
+  const updateCorraldStep = (next: { host: Host; status: CorraldStatus } | null) => {
+    setInternalCorraldStep(next)
+    onCorraldStepChange?.(next)
+  }
   const [hostKeyPrompt, setHostKeyPrompt] = useState<{
     kind: 'auto_key' | 'check_save'
     mode: 'first' | 'changed'
@@ -214,6 +229,28 @@ export function ColdStartHostCard({
       alive = false
     }
   }, [mode])
+
+  if (activeCorraldStep) {
+    return (
+      <div className="cold-start-stage is-corrald-onboard">
+        <section
+          className="cold-start-card"
+          aria-label={t('corrald.onboard.title', { host: activeCorraldStep.host.name || activeCorraldStep.host.address })}
+        >
+          <CorraldOnboardingDialog
+            inline
+            host={activeCorraldStep.host}
+            initialStatus={activeCorraldStep.status}
+            onDone={(installed) => {
+              const host = activeCorraldStep.host
+              updateCorraldStep(null)
+              onConnected({ ...host, corrald_running: installed || host.corrald_running })
+            }}
+          />
+        </section>
+      </div>
+    )
+  }
 
   if (mode === 'needs_host_repair' && unreadyHosts && unreadyHosts.length > 0) {
     return (
@@ -401,14 +438,30 @@ export function ColdStartHostCard({
 
   const saveHost = async (body: Record<string, unknown>, opts?: { hostKeyToken?: string; successToast?: string }) => {
     const payload = opts?.hostKeyToken ? { ...body, host_key_token: opts.hostKeyToken } : body
-    const created = await api<Host>('POST', '/api/hosts', payload)
-    if (opts?.successToast) toast(opts.successToast)
-    else toast(t('host.savedExistingKeyToast'))
-    void api('POST', `/api/hosts/${created.id}/probe`, undefined, { timeoutMs: 30000 }).catch(() => {})
-    setPassword('')
-    setImportPem('')
-    setImportPassphrase('')
-    onConnected(created)
+    onOnboardingHoldChange?.(true)
+    try {
+      const created = await api<Host>('POST', '/api/hosts', payload)
+      if (opts?.successToast) toast(opts.successToast)
+      else toast(t('host.savedExistingKeyToast'))
+      void api('POST', `/api/hosts/${created.id}/probe`, undefined, { timeoutMs: 30000 }).catch(() => {})
+      setPassword('')
+      setImportPem('')
+      setImportPassphrase('')
+      if (!boot?.corrald_admin_disabled && created.auth !== 'ask') {
+        try {
+          const st = await getHostCorrald(created.id)
+          if (shouldPromptCorraldOnboarding(st, { adminDisabled: boot?.corrald_admin_disabled, auth: created.auth })) {
+            updateCorraldStep({ host: created, status: st! })
+            return
+          }
+        } catch {
+          // Non-fatal: continue directly when corrald status endpoint is unavailable.
+        }
+      }
+      onConnected(created)
+    } finally {
+      onOnboardingHoldChange?.(false)
+    }
   }
 
   const runAutoKey = async (
@@ -587,6 +640,7 @@ export function ColdStartHostCard({
   }
 
   const hasPendingImportFile = auth === 'key' && Boolean(readingKeyFile || importPem || importErr)
+
   const coldMascotMood: MascotMood =
     auth === 'password' && passFocused
       ? showPassword

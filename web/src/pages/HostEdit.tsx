@@ -15,11 +15,14 @@ import { checkText, clearFieldErrors, formatKeyOptionLabel, hasUnsavedHostConnec
 import { hasDuplicateHostName, hostDisambiguationText, mergeHostKeys, rememberJustAddedHost, rememberJustAddedHostKeyNotPinned, sessionHasAgents } from './hostsLogic'
 import { makeInstallKeyOperationId, type PasswordFlowMode } from './m1HostAccessLogic'
 import { sessionAgents, setScopedLocationTitle } from '../terminal/agents'
-import { ASK_AUTH_MISSING_KEYS, generatedKeyName, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
+import { ASK_AUTH_MISSING_KEYS, generatedKeyName, installHintSyncSeq, isCorraldEffectivelyRunning, syncHostInstallHintMuted } from '../terminal/accessHint'
 import { AskHookRow, BellHookRow } from '../terminal/askHook'
 import { DevinHookRow } from '../terminal/devinHook'
 import { HostCapabilitiesSection } from '../components/AccessTierBadge'
+import { CorraldOnboardingDialog } from '../components/CorraldOnboardingDialog'
 import { HostKeyConfirmBody, HostKeyDialog } from '../components/HostKeyDialog'
+import { getHostCorrald, readCachedCorrald, subscribeHostCorrald, type CorraldStatus } from '../corraldApi'
+import { shouldPromptCorraldOnboarding, shouldShowHostEditCorraldBanner } from '../corraldLogic'
 import { ImportDialog } from './Keys'
 import { useDeskPages } from '../workbench'
 
@@ -139,6 +142,11 @@ export function HostEditPage({ id }: { id?: number }) {
   const [capabilities, setCapabilities] = useState<HostCapabilities | null>(null)
   const [diagnostics, setDiagnostics] = useState<HostDiagnostics | null>(null)
   const [corraldRunning, setCorraldRunning] = useState(false)
+  const [corraldOnboarding, setCorraldOnboarding] = useState<{
+    host: Host
+    status?: CorraldStatus | null
+    returnPath?: string
+  } | null>(null)
   const [installHintsMuted, setInstallHintsMuted] = useState(false)
   const [stale, setStale] = useState(false)
   // The connection as it was loaded: Save checks it first where it is new or
@@ -524,6 +532,7 @@ export function HostEditPage({ id }: { id?: number }) {
     const tok = opts?.hostKeyToken ?? trustedHostKey?.token
     const payload = tok ? { ...body, host_key_token: tok } : body
     try {
+      const returnPath = resolveHostEditReturnPath(typeof location !== 'undefined' ? location.search : '', getPrefs().defaultHome, { saved: true })
       if (editing) {
         const updated = await api<Host>('PUT', '/api/hosts/' + id, { ...payload, version })
         const displayName = name.trim() || String(body.address)
@@ -531,23 +540,39 @@ export function HostEditPage({ id }: { id?: number }) {
           opts?.successToast ??
             t(tok && !updated.host_key_trusted ? 'hosts.savedHostKeyNotPinnedToast' : 'hosts.savedToast', { name: displayName }),
         )
-      } else {
-        const created = await api<Host>('POST', '/api/hosts', payload)
-        rememberJustAddedHost(created)
-        if (tok && !created.host_key_trusted) rememberJustAddedHostKeyNotPinned()
-        if (opts?.successToast) {
-          toast(opts.successToast)
-        } else if (body.auth === 'key') {
-          toast(t('host.savedExistingKeyToast'))
-        }
-        if (!created.capabilities && created.auth !== 'ask' && !opts?.skipAutoProbe) {
-          void api('POST', `/api/hosts/${created.id}/probe`, undefined, { timeoutMs: 30000 }).catch(() => {})
-        }
+        setPassword('')
+        setGeneratedKeyIds([])
+        setInstalledKeyTargets({})
+        navigate(returnPath)
+        return
+      }
+      const created = await api<Host>('POST', '/api/hosts', payload)
+      rememberJustAddedHost(created)
+      if (tok && !created.host_key_trusted) rememberJustAddedHostKeyNotPinned()
+      if (opts?.successToast) {
+        toast(opts.successToast)
+      } else if (body.auth === 'key') {
+        toast(t('host.savedExistingKeyToast'))
+      }
+      if (!created.capabilities && created.auth !== 'ask' && !opts?.skipAutoProbe) {
+        void api('POST', `/api/hosts/${created.id}/probe`, undefined, { timeoutMs: 30000 }).catch(() => {})
       }
       setPassword('')
       setGeneratedKeyIds([])
       setInstalledKeyTargets({})
-      navigate(resolveHostEditReturnPath(typeof location !== 'undefined' ? location.search : '', getPrefs().defaultHome, { saved: true }))
+      if (!opts?.skipAutoProbe && !boot?.corrald_admin_disabled && created.auth !== 'ask') {
+        try {
+          const st = await getHostCorrald(created.id)
+          if (shouldPromptCorraldOnboarding(st, { adminDisabled: boot?.corrald_admin_disabled, auth: created.auth })) {
+            setBusy(false)
+            setCorraldOnboarding({ host: created, status: st, returnPath })
+            return
+          }
+        } catch {
+          // Non-fatal: continue directly when corrald status endpoint is unavailable.
+        }
+      }
+      navigate(returnPath)
     } catch (err) {
       showRefusal(err)
       setBusy(false)
@@ -795,8 +820,14 @@ export function HostEditPage({ id }: { id?: number }) {
     generatedKeyIds,
   })
   const hasUnsavedFormRef = useRef(hasUnsavedForm)
-  hasUnsavedFormRef.current = hasUnsavedForm
+  hasUnsavedFormRef.current = !corraldOnboarding && hasUnsavedForm
   useEffect(() => registerDraftCheck(() => hasUnsavedFormRef.current, { alwaysConfirm: true }), [])
+  useEffect(() => {
+    if (!editing || id === undefined) return
+    return subscribeHostCorrald(id, (s) => {
+      if (s) setCorraldRunning(isCorraldEffectivelyRunning(s))
+    })
+  }, [editing, id])
   const savedTarget = savedHost
     ? `${savedHost.username}@${savedHost.address}${savedHost.port && savedHost.port !== 22 ? ':' + savedHost.port : ''}`
     : orig.current
@@ -805,6 +836,14 @@ export function HostEditPage({ id }: { id?: number }) {
         ? `${username}@${address}`
         : undefined
   const savedAuth = savedHost?.auth ?? orig.current?.auth ?? auth
+  const showCorraldBanner = shouldShowHostEditCorraldBanner({
+    editing,
+    loaded,
+    corraldRunning,
+    adminDisabled: boot?.corrald_admin_disabled,
+    savedAuth,
+    hasUnsavedConnChanges,
+  })
   // Auto-run capability check (?check=1) or open the switch-to-key dialog (?switchKey=1) once on load.
   const autoChecked = useRef(false)
   const testOnlyRef = useRef(testOnly)
@@ -1403,6 +1442,31 @@ export function HostEditPage({ id }: { id?: number }) {
             <button type="button" className="btn" onClick={reopen} disabled={busy}>{t('host.reopen')}</button>
           </div>
         )}
+        {showCorraldBanner && savedHost && (
+          <div className="corrald-onboard-banner" role="region" aria-label={t('corrald.title')}>
+            <img
+              src="/icons/corrald-mascot-hero.png"
+              width={76}
+              height={42}
+              alt=""
+              className="corrald-onboard-banner-img"
+            />
+            <p className="corrald-onboard-banner-text">{t('corrald.onboard.bannerText')}</p>
+            <button
+              type="button"
+              className="btn btn-sm corrald-onboard-banner-btn"
+              disabled={busy || checking}
+              onClick={() =>
+                setCorraldOnboarding({
+                  host: savedHost,
+                  status: readCachedCorrald(savedHost.id)?.status ?? null,
+                })
+              }
+            >
+              {t('corrald.onboard.bannerBtn')}
+            </button>
+          </div>
+        )}
         <div className="form-actions">
           <button type="button" className="btn" onClick={requestLeave} disabled={busy || checking}>
             {t('common.cancel')}
@@ -1665,6 +1729,21 @@ export function HostEditPage({ id }: { id?: number }) {
         />
       )}
       {hostConnect.dialogs}
+      {corraldOnboarding && (
+        <CorraldOnboardingDialog
+          host={corraldOnboarding.host}
+          initialStatus={corraldOnboarding.status}
+          onDone={(installed) => {
+            const target = corraldOnboarding.returnPath
+            setCorraldOnboarding(null)
+            if (target) {
+              navigate(target)
+            } else if (installed) {
+              setCorraldRunning(true)
+            }
+          }}
+        />
+      )}
       {leavePrompt && (
         <Dialog
           title={installedUnusedKeys.length > 0 ? t('host.unusedKeyInstalledTitle') : t('host.unusedKeyTitle')}

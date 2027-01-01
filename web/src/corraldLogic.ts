@@ -2267,3 +2267,99 @@ export function collapsePendingScopeChanges(
     items: valid,
   }
 }
+
+// States where post-SSH-connect corrald onboarding should be suggested.
+export const CORRALD_ONBOARDING_ELIGIBLE_STATES = new Set<CorraldState>(['off', 'stopped', 'rebind'])
+
+export function shouldPromptCorraldOnboarding(
+  status: CorraldStatus | null | undefined,
+  opts?: { adminDisabled?: boolean; auth?: string },
+): boolean {
+  if (opts?.adminDisabled) return false
+  if (opts?.auth === 'ask') return false
+  if (!status || status.admin_disabled) return false
+  return CORRALD_ONBOARDING_ELIGIBLE_STATES.has(status.state)
+}
+
+export function shouldShowHostEditCorraldBanner(opts: {
+  editing: boolean
+  loaded: boolean
+  corraldRunning: boolean
+  adminDisabled?: boolean
+  savedAuth?: string
+  hasUnsavedConnChanges: boolean
+}): boolean {
+  return (
+    opts.editing &&
+    opts.loaded &&
+    !opts.corraldRunning &&
+    !opts.adminDisabled &&
+    opts.savedAuth !== 'ask' &&
+    !opts.hasUnsavedConnChanges
+  )
+}
+
+export function formatCorraldHostTarget(host: {
+  name?: string
+  username?: string
+  address?: string
+  port?: number
+}): string {
+  const user = (host.username ?? '').trim()
+  const addr = (host.address ?? '').trim()
+  const port = host.port && host.port !== 22 ? `:${host.port}` : ''
+  if (user && addr) return `${user}@${addr}${port}`
+  return (host.name ?? '').trim() || addr || ''
+}
+
+export function buildCorraldOnboardingInstallPayload(
+  status: Pick<CorraldStatus, 'state' | 'manifest_hash'> | null | undefined,
+): { manifest_hash?: string; rebind?: boolean } {
+  const payload: { manifest_hash?: string; rebind?: boolean } = {}
+  if (status?.manifest_hash) payload.manifest_hash = status.manifest_hash
+  if (status?.state === 'rebind') payload.rebind = true
+  return payload
+}
+
+// Module-scoped active cold-start corrald onboarding store (keyed by userKey)
+// so responsive viewport resizes that swap desktop <TerminalTabs> and mobile
+// <AgentsChatGate> shells preserve the in-progress onboarding step.
+export interface ActiveColdStartCorraldStep<THost = unknown> {
+  host: THost
+  status: CorraldStatus
+}
+
+const activeColdStartCorraldSteps = new Map<string, ActiveColdStartCorraldStep<unknown>>()
+const coldStartCorraldStepListeners = new Set<() => void>()
+
+export function getActiveColdStartCorraldStep<THost = unknown>(
+  userKey: string,
+): ActiveColdStartCorraldStep<THost> | null {
+  if (!userKey) return null
+  return (activeColdStartCorraldSteps.get(userKey) as ActiveColdStartCorraldStep<THost> | undefined) ?? null
+}
+
+export function setActiveColdStartCorraldStep<THost = unknown>(
+  userKey: string,
+  step: ActiveColdStartCorraldStep<THost> | null,
+): void {
+  if (!userKey) return
+  const prev = activeColdStartCorraldSteps.get(userKey) ?? null
+  if (prev === step) return
+  if (step === null) activeColdStartCorraldSteps.delete(userKey)
+  else activeColdStartCorraldSteps.set(userKey, step)
+  for (const fn of coldStartCorraldStepListeners) fn()
+}
+
+export function subscribeColdStartCorraldStep(fn: () => void): () => void {
+  coldStartCorraldStepListeners.add(fn)
+  return () => {
+    coldStartCorraldStepListeners.delete(fn)
+  }
+}
+
+export function clearActiveColdStartCorraldSteps(): void {
+  if (activeColdStartCorraldSteps.size === 0) return
+  activeColdStartCorraldSteps.clear()
+  for (const fn of coldStartCorraldStepListeners) fn()
+}

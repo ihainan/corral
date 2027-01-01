@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import http from 'node:http'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
@@ -485,6 +486,7 @@ window.__renderHarness = function(lang) {
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
   const port = server.address().port
 
+  const profileDir = mkdtempSync(join(tmpdir(), 'corral-fallback-layout-'))
   const proc = spawn(
     bin,
     [
@@ -492,30 +494,30 @@ window.__renderHarness = function(lang) {
       '--disable-gpu',
       '--no-sandbox',
       ...testBrowserFlags,
+      `--user-data-dir=${profileDir}`,
       '--remote-debugging-port=0',
       'about:blank',
     ],
     { stdio: ['ignore', 'pipe', 'pipe'] },
   )
 
-  const wsUrl = await new Promise((resolveWs, rejectWs) => {
-    let stderr = ''
-    const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timed out: ${stderr}`)), 60000) // cold start on a loaded CI runner can take well over 15 s
-    proc.stderr.on('data', (chunk) => {
-      stderr += chunk.toString()
-      const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr)
-      if (m) {
-        clearTimeout(timer)
-        resolveWs(m[1])
-      }
-    })
-    proc.on('exit', (code) => {
-      clearTimeout(timer)
-      rejectWs(new Error(`Chromium exited early (${code}): ${stderr}`))
-    })
-  })
-
   try {
+    const wsUrl = await new Promise((resolveWs, rejectWs) => {
+      let stderr = ''
+      const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timed out: ${stderr}`)), 60000) // cold start on a loaded CI runner can take well over 15 s
+      proc.stderr.on('data', (chunk) => {
+        stderr += chunk.toString()
+        const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr)
+        if (m) {
+          clearTimeout(timer)
+          resolveWs(m[1])
+        }
+      })
+      proc.on('exit', (code) => {
+        clearTimeout(timer)
+        rejectWs(new Error(`Chromium exited early (${code}): ${stderr}`))
+      })
+    })
     const cdpPort = new URL(wsUrl).port
     const pageTarget = await waitPageTarget(cdpPort)
     const ws = new WebSocket(pageTarget.webSocketDebuggerUrl)
@@ -635,8 +637,9 @@ window.__renderHarness = function(lang) {
     console.log('browser layout checks (3 viewports x 2 languages):')
     for (const line of summary) console.log('  ' + line)
   } finally {
-    proc.kill('SIGKILL')
+    try { proc.kill('SIGKILL') } catch {}
     server.close()
+    try { rmSync(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) } catch {}
   }
 }
 

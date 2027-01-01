@@ -8,6 +8,12 @@ import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKe
 import { formatComposerSendTip, resolveComposerSendTips, resolveComposerStopAttrs, resolveComposerStopPlacement } from '../terminal/composerSendTip'
 import { ComposerActionBtn } from '../terminal/ComposerActionBtn'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
+import {
+  getActiveColdStartCorraldStep,
+  setActiveColdStartCorraldStep,
+  subscribeColdStartCorraldStep,
+  type ActiveColdStartCorraldStep,
+} from '../corraldApi'
 import { randomUUID } from '../lib/uuid'
 import { registerReloadBlocker } from '../leaveGuard'
 import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
@@ -1567,8 +1573,34 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const broadcastSentN = useRef(0)
   const [reopening, setReopening] = useState(false)
   const [installHerdrHost, setInstallHerdrHost] = useState<Host | null>(null)
+  const userKey = String(user)
   const [emptyHosts, setEmptyHosts] = useState<Host[]>([])
   const [emptyHostsLoaded, setEmptyHostsLoaded] = useState(false)
+  const [coldStartSavingHold, setColdStartSavingHold] = useState(false)
+  const [coldStartCorraldStep, setColdStartCorraldStep] = useState<ActiveColdStartCorraldStep<Host> | null>(() =>
+    getActiveColdStartCorraldStep<Host>(userKey),
+  )
+  useEffect(() => {
+    setColdStartCorraldStep(getActiveColdStartCorraldStep<Host>(userKey))
+    return subscribeColdStartCorraldStep(() => {
+      setColdStartCorraldStep(getActiveColdStartCorraldStep<Host>(userKey))
+    })
+  }, [userKey])
+  useEffect(() => {
+    return () => {
+      if (typeof window !== 'undefined' && !isAgentsWorkbenchPath(window.location.pathname, getPrefs().defaultHome)) {
+        setActiveColdStartCorraldStep(userKey, null)
+      }
+    }
+  }, [userKey])
+  const handleColdStartCorraldStepChange = useCallback(
+    (next: ActiveColdStartCorraldStep<Host> | null) => {
+      setActiveColdStartCorraldStep(userKey, next)
+      setColdStartCorraldStep(next)
+    },
+    [userKey],
+  )
+  const coldStartOnboardingHold = coldStartSavingHold || coldStartCorraldStep !== null
   const [hostPickerMode, setHostPickerMode] = useState<'reopen' | 'herdr' | null>(null)
   const reopenConnect = useConnect((s) => {
     if (s.persistence === 'tmux' || s.persistence === 'herdr') {
@@ -5676,7 +5708,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         </LazyDialogSlot>
       )
     }
-    if (stack && screen === 'list' && sessions !== null && displayEntries.length) {
+    if (stack && screen === 'list' && sessions !== null && displayEntries.length && !(isFocused && coldStartOnboardingHold)) {
       return (
         <PhoneList
           entries={displayEntries}
@@ -5832,49 +5864,52 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       )
     }
     if (missingKind === 'empty_tabs') {
-      const wbSessions = sessions !== null ? filterWorkbenchSessions(sessions) : null
-      const canNew = wbSessions !== null && canCreateAgentInSessions(wbSessions)
-      return (
-        <div className="agents-chat-empty is-empty-card">
-          <div className="agents-empty-card-wrap">
-            <div className="agents-empty-perch" aria-hidden="true">
-              <CorralMascot variant="perch" mood="resting" height={48} />
-            </div>
-            <div className="agents-empty-card">
-              <p>{t('agentTabs.emptyNote')}</p>
-              {(canNew || !fallbackSideShown) && (
-                <div className="agents-chat-empty-acts">
-                  {canNew && (
-                    <button type="button" className="btn btn-primary" onClick={() => openDraftTab(g.id)}>
-                      {t('workbench.coldStart.newConvo')}
-                    </button>
-                  )}
-                  {!fallbackSideShown && (
-                    <button
-                      type="button"
-                      className="btn btn-ghost"
-                      onClick={() => {
-                        const wbLayoutW = rootRef.current?.querySelector<HTMLElement>('.wb-agent-layout')?.clientWidth ?? (wbOn ? window.innerWidth - 48 : window.innerWidth)
-                        if (wbLayoutW >= 900) {
-                          writeConvoSideFolded(false)
-                        } else if (wbOn) {
-                          setWbSideDrawerOpen(true)
-                        } else {
-                          window.dispatchEvent(new Event(OPEN_PICKER))
-                        }
-                      }}
-                    >
-                      {t('convo.openSide')}
-                    </button>
-                  )}
-                </div>
-              )}
+      if (!(isFocused && coldStartOnboardingHold)) {
+        const wbSessions = sessions !== null ? filterWorkbenchSessions(sessions) : null
+        const canNew = wbSessions !== null && canCreateAgentInSessions(wbSessions)
+        return (
+          <div className="agents-chat-empty is-empty-card">
+            <div className="agents-empty-card-wrap">
+              <div className="agents-empty-perch" aria-hidden="true">
+                <CorralMascot variant="perch" mood="resting" height={48} />
+              </div>
+              <div className="agents-empty-card">
+                <p>{t('agentTabs.emptyNote')}</p>
+                {(canNew || !fallbackSideShown) && (
+                  <div className="agents-chat-empty-acts">
+                    {canNew && (
+                      <button type="button" className="btn btn-primary" onClick={() => openDraftTab(g.id)}>
+                        {t('workbench.coldStart.newConvo')}
+                      </button>
+                    )}
+                    {!fallbackSideShown && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        onClick={() => {
+                          const wbLayoutW = rootRef.current?.querySelector<HTMLElement>('.wb-agent-layout')?.clientWidth ?? (wbOn ? window.innerWidth - 48 : window.innerWidth)
+                          if (wbLayoutW >= 900) {
+                            writeConvoSideFolded(false)
+                          } else if (wbOn) {
+                            setWbSideDrawerOpen(true)
+                          } else {
+                            window.dispatchEvent(new Event(OPEN_PICKER))
+                          }
+                        }}
+                      >
+                        {t('convo.openSide')}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
-        </div>
-      )
+        )
+      }
     }
-    if (!gEntry || (stack && screen === 'list')) {
+    const holdColdStart = isFocused && coldStartOnboardingHold
+    if (holdColdStart || !gEntry || (stack && screen === 'list')) {
       const held = missingKind === 'holding'
       const wbSessions = sessions !== null ? filterWorkbenchSessions(sessions) : null
       const emptyKind = wbSessions !== null ? classifyAgentsEmptyState(wbSessions) : 'none'
@@ -5886,7 +5921,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               gatewayHerdrAvailable,
             })
           : null
-      if (coldStart && (coldStart.kind === 'no_hosts' || coldStart.kind === 'needs_host_repair')) {
+      const coldStartMode: 'no_hosts' | 'needs_host_repair' | null = holdColdStart
+        ? 'no_hosts'
+        : coldStart && (coldStart.kind === 'no_hosts' || coldStart.kind === 'needs_host_repair')
+          ? coldStart.kind
+          : null
+      if (coldStartMode) {
         return (
           <div className="agents-chat-empty is-cold-start">
             <LazyDialogSlot
@@ -5895,9 +5935,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               onError={(err) => toast(errorText(err), true)}
             >
               <ColdStartHostCard
-                mode={coldStart.kind}
-                unreadyHosts={coldStart.kind === 'needs_host_repair' ? emptyHosts : undefined}
+                mode={coldStartMode}
+                unreadyHosts={!holdColdStart && coldStartMode === 'needs_host_repair' ? emptyHosts : undefined}
+                corraldStep={coldStartCorraldStep}
+                onCorraldStepChange={handleColdStartCorraldStepChange}
+                onOnboardingHoldChange={setColdStartSavingHold}
                 onConnected={(created) => {
+                  setColdStartSavingHold(false)
+                  setActiveColdStartCorraldStep(userKey, null)
+                  setColdStartCorraldStep(null)
                   setEmptyHosts((prev) => (prev.some((h) => h.id === created.id) ? prev : [...prev, created]))
                   setEmptyHostsLoaded(true)
                   noteCachedHosts([...emptyHosts, created])
@@ -6382,10 +6428,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
 
   const isZeroHostColdStart =
     !stack &&
-    sessions !== null &&
-    emptyHostsLoaded &&
-    emptyHosts.length === 0 &&
-    displayEntries.length === 0 &&
+    (coldStartOnboardingHold ||
+      (sessions !== null && emptyHostsLoaded && emptyHosts.length === 0 && displayEntries.length === 0)) &&
     visibleGroups.every((g) => g.tabs.length === 0)
 
   const renderGroupHeader = (g: AgentTabGroup<AgentTab>, idx: number) => {
@@ -6967,7 +7011,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           {shouldShowMobileNewAgentFab({
             isPhone: stack,
             screen,
-            isColdStart: emptyHostsLoaded && emptyHosts.length === 0 && displayEntries.length === 0,
+            isColdStart: coldStartOnboardingHold || (emptyHostsLoaded && emptyHosts.length === 0 && displayEntries.length === 0),
           }) && (
             <button
               type="button"
