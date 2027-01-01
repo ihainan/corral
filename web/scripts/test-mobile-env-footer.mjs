@@ -47,8 +47,8 @@ const appCss = readSrc('../src/styles/app.css')
   )
   assert.match(
     convoSrc,
-    /const inEnv = !head && !statusAt && !!envAt/,
-    'Runs must compute inEnv from !head && !statusAt && !!envAt',
+    /const inEnv = !head && !statusAt && toComposer && !!envAt/,
+    'Runs must gate inEnv on toComposer so waits/askHides/panelOpen/composerDisabled fall back to full-width .convo-runs row instead of crowding .composer-env-trailing',
   )
   assert.match(
     convoSrc,
@@ -144,6 +144,11 @@ const appCss = readSrc('../src/styles/app.css')
     /\.convo-runs\.in-env \.convo-runs-item\s*\{[^}]*position:\s*relative;[^}]*padding:\s*2px 5px;/s,
     'terminal.css .convo-runs.in-env .convo-runs-item must override coarse 13px vertical padding bloat',
   )
+  assert.match(
+    termCss,
+    /\.convo-runs\.in-env \.convo-runs-via\s*\{\s*overflow:\s*visible;\s*\}/,
+    'terminal.css .convo-runs.in-env .convo-runs-via must keep overflow: visible so ::after touch target is not clipped',
+  )
 
   // Ordering: .convo-runs.in-env must appear AFTER the coarse .convo-runs-item 13px rule
   const coarseRunsIdx = termCss.indexOf('.convo-runs-item { padding-top: 13px; padding-bottom: 13px; }')
@@ -165,8 +170,8 @@ const appCss = readSrc('../src/styles/app.css')
   // Mobile safe-area tightening & kb-open hardening inside @media (max-width: 759.98px)
   assert.match(
     termCss,
-    /html:not\(\.kb-open\) \.convo-dock\s*\{\s*padding-bottom:\s*max\(6px,\s*env\(safe-area-inset-bottom,\s*0px\)\);\s*\}/,
-    'terminal.css must tighten mobile safe-area padding-bottom on .convo-dock when keyboard is closed',
+    /html:not\(\.kb-open\) \.convo-dock\s*\{\s*padding-bottom:\s*max\(16px,\s*env\(safe-area-inset-bottom,\s*0px\)\);\s*\}/,
+    'terminal.css must reserve >= 16px bottom padding on zero-safe-area phones so the 44px ::after touch target stays inside viewport',
   )
   assert.match(
     termCss,

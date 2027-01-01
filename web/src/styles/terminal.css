@@ -2093,7 +2093,7 @@ html.kb-open .convo-dock-strips-wrap.is-compact > .convo-dock-strips { max-heigh
   html.kb-open .convo-subbar { display: none; }
   html.kb-open .convo-dock-strips { max-height: min(110px, 24dvh); overflow-y: auto; }
   html.kb-open .convo-subwait-list { max-height: 84px; }
-  html:not(.kb-open) .convo-dock { padding-bottom: max(6px, env(safe-area-inset-bottom, 0px)); }
+  html:not(.kb-open) .convo-dock { padding-bottom: max(16px, env(safe-area-inset-bottom, 0px)); }
   html.kb-open .convo-dock > .convo-runs:not(.in-composer) { display: none; }
   html.kb-open .convo-dock { gap: 4px; }
 }
@@ -14132,6 +14132,9 @@ html.kb-open .new-agent-mascot-wrap {
 .convo-runs.in-env .convo-runs-item {
   position: relative;
   padding: 2px 5px;
+}
+.convo-runs.in-env .convo-runs-via {
+  overflow: visible;
 }
 
 .convo-edits-pill.is-single-direct {

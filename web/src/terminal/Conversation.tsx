@@ -7554,7 +7554,6 @@ export function ComposerEnvTrailingSlot() {
 }
 
 function Runs({ head, statusAt, modelAt, envAt, quiet, meta, goal, active, mode, model, effort, quota, via, auth, agentKind, compactPre, onSide, openRunsRequest }: { head?: boolean; statusAt?: HTMLElement | null; modelAt?: HTMLElement | null; envAt?: HTMLElement | null; quiet?: boolean; meta: ConvoMeta; goal?: string; active: boolean; mode?: ModeSwitch; model?: ModelSwitch; effort?: EffortSwitch; quota?: QuotaOf; via?: string; auth?: string; agentKind?: string; compactPre?: number; onSide?: () => void; openRunsRequest?: { seq: number; kind: 'ctx' | 'model' | 'effort' | 'mode' | 'side' } | null }) {
-  const inEnv = !head && !statusAt && !!envAt
   const [open, setOpen] = useState<false | 'ctx' | 'model' | 'effort' | 'mode'>(false) // (which of its pop-ups)
   const lastOpenRunsSeqRef = useRef(0)
   const openRunsRef = useRef<{
@@ -7596,6 +7595,7 @@ function Runs({ head, statusAt, modelAt, envAt, quiet, meta, goal, active, mode,
   // (The permission mode too, beside the model — as Claude Code says it under its own box, and T3 Code and
   // Codex's app in theirs: what the next message may do.)
   const modeToComposer = toComposer
+  const inEnv = !head && !statusAt && toComposer && !!envAt
   // (Its composer's place come or gone while one of its menus is open — a dialog of the agent's own over the
   // composer, or gone: the chip it hangs from moved between the composer and the status bar, its menu with it,
   // the focus left on the page. Closed, the focus given to the chip where it is now. Review of 11-23.)
