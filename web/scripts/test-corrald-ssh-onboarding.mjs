@@ -218,9 +218,23 @@ function baseStatus(overrides = {}) {
   assert.match(dlgSrc, /triggerCorraldNoticesCheck\(\)/)
   assert.match(dlgSrc, /classifyCorraldOnboardingPoll\(next\)/)
   assert.match(dlgSrc, /const outcome = classifyCorraldOnboardingPoll\(s\)/, 'r2 P2-1: mount reconciliation must classify terminal states via classifyCorraldOnboardingPoll')
+  assert.match(dlgSrc, /reconcileCtlRef\.current\?\.abort\(\)/, 'r3: startInstall must abort any in-flight mount reconciliation')
+  assert.match(dlgSrc, /seq !== reconcileSeqRef\.current/, 'r3: mount reconciliation must guard against stale sequence')
+  assert.match(
+    dlgSrc,
+    /const startInstall = async \(\) => \{[\s\S]*?const current = await getHostCorrald\(host\.id\)[\s\S]*?if \(!canStartCorraldOnboardingInstall\(current\)\)/,
+    'r3: startInstall must unconditionally fetch fresh getHostCorrald before checking canStartCorraldOnboardingInstall',
+  )
   assert.match(dlgSrc, /if \(!canStartCorraldOnboardingInstall\(current\)\)/, 'r2 P1-2: startInstall must block rebind and non-installable states')
   assert.match(dlgSrc, /\{canStartCorraldOnboardingInstall\(status\) && \(/, 'r2 P2-2: only show retry button when canStartCorraldOnboardingInstall(status) is true')
   assert.match(dlgSrc, /cancellable: Boolean\(status\?\.op\?\.cancellable\)/)
+
+  const appSrc = readRel('../src/app.tsx')
+  assert.match(
+    appSrc,
+    /bumpSameUserAuthGen\(\)\s*return\s*\}\s*bumpAuthGen\(\)\s*releaseAgentWindowOwnership\(\)[\s\S]*?reloadPage\(\)/,
+    'r3: cross-tab AUTH_EVENT account switch must call bumpAuthGen() before releaseAgentWindowOwnership() and reloadPage()',
+  )
   assert.match(dlgSrc, /if \(hasInitial && initialStatus\.state !== 'off'\) return/, 'P2-7: silently reconcile when initialStatus.state is off')
   assert.match(dlgSrc, /corraldSectionModel\(/)
   assert.match(dlgSrc, /corraldStepLabel\(/)

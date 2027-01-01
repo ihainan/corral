@@ -105,6 +105,8 @@ export function CorraldOnboardingDialog({
 
   const aliveRef = useRef(true)
   const completedRef = useRef(false)
+  const reconcileCtlRef = useRef<AbortController | null>(null)
+  const reconcileSeqRef = useRef(0)
   const onDoneRef = useRef(onDone)
   onDoneRef.current = onDone
 
@@ -191,11 +193,13 @@ export function CorraldOnboardingDialog({
   useEffect(() => {
     const hasInitial = initialStatus !== undefined && initialStatus !== null
     if (hasInitial && initialStatus.state !== 'off') return
+    const seq = ++reconcileSeqRef.current
     const ctl = new AbortController()
+    reconcileCtlRef.current = ctl
     if (!hasInitial) setLoadingInitial(true)
     void getHostCorrald(host.id, ctl.signal)
       .then((s) => {
-        if (!aliveRef.current || ctl.signal.aborted) return
+        if (!aliveRef.current || ctl.signal.aborted || seq !== reconcileSeqRef.current) return
         if (!hasInitial) setLoadingInitial(false)
         if (s === null) {
           if (!hasInitial) {
@@ -241,7 +245,7 @@ export function CorraldOnboardingDialog({
         }
       })
       .catch((e) => {
-        if (!aliveRef.current || (e instanceof ApiError && e.code === 'aborted')) return
+        if (!aliveRef.current || seq !== reconcileSeqRef.current || (e instanceof ApiError && e.code === 'aborted')) return
         if (!hasInitial) {
           setLoadingInitial(false)
           setInstallError({
@@ -250,7 +254,13 @@ export function CorraldOnboardingDialog({
           })
         }
       })
-    return () => ctl.abort()
+      .finally(() => {
+        if (reconcileCtlRef.current === ctl) reconcileCtlRef.current = null
+      })
+    return () => {
+      ctl.abort()
+      if (reconcileCtlRef.current === ctl) reconcileCtlRef.current = null
+    }
   }, [finishDone, host.id, hostDisplayName, initialStatus, toast])
 
   // Poll every 600ms while installing.
@@ -298,32 +308,40 @@ export function CorraldOnboardingDialog({
 
   const startInstall = async () => {
     if (busy || installing) return
+    reconcileSeqRef.current++
+    reconcileCtlRef.current?.abort()
+    reconcileCtlRef.current = null
+    setLoadingInitial(false)
     setBusy(true)
     setInstallError(null)
     setCancelling(false)
     try {
-      let current = status
+      const current = await getHostCorrald(host.id)
+      if (!aliveRef.current) return
       if (!current) {
-        current = await getHostCorrald(host.id)
-        if (!aliveRef.current) return
-        if (!current) {
-          setInstallError({
-            code: 'other',
-            message: t('corrald.unavailableForHost', { host: hostDisplayName }),
-          })
-          return
-        }
-        setStatus(current)
-        if (current.state === 'running') {
-          publishHostCorrald(host.id, current, false)
-          triggerCorraldNoticesCheck()
-          finishDone(true, current)
-          return
-        }
+        setInstallError({
+          code: 'other',
+          message: t('corrald.unavailableForHost', { host: hostDisplayName }),
+        })
+        return
+      }
+      setStatus(current)
+      publishHostCorrald(host.id, current, false)
+      if (current.admin_disabled) {
+        toast(t('corrald.adminDisabled'), true)
+        finishDone(false, current)
+        return
+      }
+      if (current.state === 'running') {
+        triggerCorraldNoticesCheck()
+        finishDone(true, current)
+        return
+      }
+      if (current.state === 'installing' || isOpActive(current.op)) {
+        setInstalling(true)
+        return
       }
       if (!canStartCorraldOnboardingInstall(current)) {
-        setStatus(current)
-        publishHostCorrald(host.id, current, false)
         setInstallError({
           code: current.error?.code || current.state || 'other',
           detail: current.error?.detail,

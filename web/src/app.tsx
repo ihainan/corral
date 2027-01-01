@@ -150,6 +150,7 @@ export function App() {
           bumpSameUserAuthGen()
           return
         }
+        bumpAuthGen()
         releaseAgentWindowOwnership()
         clearTabUserSessionStorage()
         draftsFor(null)
