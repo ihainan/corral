@@ -75,6 +75,24 @@ for (const bad of ['4/4', '-1/4', '0/0', 'abc', '', '1/2/3', '1/0', '0/-2']) {
   assert.ok(listRes.stderr.trim().length > 0, `--list-shard=${bad} must print error to stderr`)
 }
 
+// 4. Exclusive CLI flag combinations must fail fast with exit code 2 (never silently skip tests).
+const exclusiveCases = [
+  { args: ['--prewarm-dist', '--shard=0/4'], expectStderr: '--prewarm-dist' },
+  { args: ['--shard=0/4', '--prewarm-dist'], expectStderr: '--prewarm-dist' },
+  { args: ['--prewarm-dist', '--list-shard=0/4'], expectStderr: '--prewarm-dist' },
+  { args: ['--prewarm-dist', 'test-foo'], expectStderr: '--prewarm-dist' },
+  { args: ['--shard=0/4', '--list-shard=0/4'], expectStderr: '--shard' },
+]
+for (const { args, expectStderr } of exclusiveCases) {
+  const res = spawnSync(process.execPath, [runTestsPath, ...args], { encoding: 'utf8' })
+  assert.equal(res.status, 2, `${args.join(' ')} must exit with status 2 (got ${res.status})`)
+  assert.ok(
+    res.stderr.includes(expectStderr),
+    `${args.join(' ')} stderr must mention ${expectStderr} (got: ${res.stderr.trim()})`,
+  )
+  assert.equal(res.stdout.trim(), '', `${args.join(' ')} must not execute prewarm or list output before failing`)
+}
+
 console.log(
   `run-tests sharding: ok (${allFiles.length} files across 4 shards, heavy max/avg=${ratio.toFixed(2)}, heavyBytes=[${shards.map((s) => s.heavyBytes).join(', ')}])`,
 )

@@ -1,16 +1,22 @@
 import { useEffect, useState, type SyntheticEvent } from 'react'
 import { Check, ChevronRight, Copy, Download, KeyRound, Layers, PlugZap, Plus, RotateCw, Settings2, Stethoscope, Terminal } from 'lucide-react'
-import { api, type HerdrInstallStatus, type Host, type HostCapabilities, type HostDiagnostics } from '../api'
+import { api, errorText, type HerdrInstallStatus, type Host, type HostCapabilities, type HostDiagnostics } from '../api'
 import { useSession } from '../app'
 import { hasKey, relTime, t, type I18nKey } from '../i18n'
 import { navigate } from '../router'
 import { openSettingsModal } from '../pages/settingsModal'
 import { usePrefs } from '../prefs'
 import { AppLink } from './AppLink'
+import { LazyDialogSlot, lazyRetry } from './lazyDialog'
 import { copyText, Dialog, useToast } from './ui'
 import { diagIssueKey, diagSummaryMessage, hasCachedCapabilities, hostDiagnosticsHref } from '../terminal/hostDiagnostics'
-import { CorraldSection } from './CorraldSection'
-import { HerdrInstallDialog } from './HerdrInstallDialog'
+
+const CorraldSection = lazyRetry(() =>
+  import('./CorraldSection').then((m) => ({ default: m.CorraldSection })),
+)
+const HerdrInstallDialog = lazyRetry(() =>
+  import('./HerdrInstallDialog').then((m) => ({ default: m.HerdrInstallDialog })),
+)
 import {
   dismissPlainHintHost,
   hostExperienceLevel,
@@ -77,6 +83,7 @@ export function AccessTierBadge({
   onMuted?: () => void
   className?: string
 }) {
+  const toast = useToast()
   const [open, setOpen] = useState(false)
   const [installOpen, setInstallOpen] = useState(false)
   const badgeKey = tierBadgeKey(ctx.level)
@@ -155,16 +162,24 @@ export function AccessTierBadge({
         </span>
       )}
       {installOpen && ctx.hostId && (
-        <HerdrInstallDialog
-          hostId={ctx.hostId}
-          hostName={ctx.hostName || ''}
-          auth={ctx.auth}
-          hostTarget={ctx.hostTarget}
-          expectedVersion={ctx.hostVersion}
-          onInstalled={onHerdrInstalled}
-          onOpenHerdr={onReopen ? () => onReopen('herdr') : undefined}
-          onClose={() => setInstallOpen(false)}
-        />
+        <LazyDialogSlot
+          reset={HerdrInstallDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setInstallOpen(false)
+          }}
+        >
+          <HerdrInstallDialog
+            hostId={ctx.hostId}
+            hostName={ctx.hostName || ''}
+            auth={ctx.auth}
+            hostTarget={ctx.hostTarget}
+            expectedVersion={ctx.hostVersion}
+            onInstalled={onHerdrInstalled}
+            onOpenHerdr={onReopen ? () => onReopen('herdr') : undefined}
+            onClose={() => setInstallOpen(false)}
+          />
+        </LazyDialogSlot>
       )}
     </>
   )
@@ -800,35 +815,49 @@ export function HostCapabilitiesSection({
       </div>
 
       {editing && hostId !== undefined && (
-        <CorraldSection
-          hostId={hostId}
-          hostName={hostName}
-          embedded
-          disabled={unsavedConnChanges}
-          onRunningChange={onCorraldRunningChange}
-        />
+        <LazyDialogSlot
+          fallback={null}
+          reset={CorraldSection.reset}
+          onError={(err) => toast(errorText(err), true)}
+        >
+          <CorraldSection
+            hostId={hostId}
+            hostName={hostName}
+            embedded
+            disabled={unsavedConnChanges}
+            onRunningChange={onCorraldRunningChange}
+          />
+        </LazyDialogSlot>
       )}
       {herdrInstallOpen && editing && hostId !== undefined && !unsavedConnChanges && (
-        <HerdrInstallDialog
-          hostId={hostId}
-          hostName={hostName}
-          auth={auth}
-          hostTarget={hostTarget}
-          expectedVersion={savedHostVersion}
-          onOpenHerdr={onOpenHerdr}
-          onInstalled={(st) => {
-            setHerdrJob(st)
-            if (st.capabilities) {
-              onCapsChange?.(st.capabilities, st.host)
-            }
-          }}
-          onClose={() => {
+        <LazyDialogSlot
+          reset={HerdrInstallDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
             setHerdrInstallOpen(false)
-            void api<HerdrInstallStatus>('GET', `/api/hosts/${hostId}/install-herdr`)
-              .then((st) => setHerdrJob(st))
-              .catch(() => {})
           }}
-        />
+        >
+          <HerdrInstallDialog
+            hostId={hostId}
+            hostName={hostName}
+            auth={auth}
+            hostTarget={hostTarget}
+            expectedVersion={savedHostVersion}
+            onOpenHerdr={onOpenHerdr}
+            onInstalled={(st) => {
+              setHerdrJob(st)
+              if (st.capabilities) {
+                onCapsChange?.(st.capabilities, st.host)
+              }
+            }}
+            onClose={() => {
+              setHerdrInstallOpen(false)
+              void api<HerdrInstallStatus>('GET', `/api/hosts/${hostId}/install-herdr`)
+                .then((st) => setHerdrJob(st))
+                .catch(() => {})
+            }}
+          />
+        </LazyDialogSlot>
       )}
     </section>
   )

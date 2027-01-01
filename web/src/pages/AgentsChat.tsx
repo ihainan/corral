@@ -9,11 +9,14 @@ import { formatComposerSendTip, resolveComposerSendTips, resolveComposerStopAttr
 import { ComposerActionBtn } from '../terminal/ComposerActionBtn'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
 import {
+  clearActiveColdStartCorraldSteps,
   getActiveColdStartCorraldStep,
   setActiveColdStartCorraldStep,
   subscribeColdStartCorraldStep,
   type ActiveColdStartCorraldStep,
-} from '../corraldApi'
+} from '../corraldLogic'
+
+onAuthChange(() => clearActiveColdStartCorraldSteps())
 import { randomUUID } from '../lib/uuid'
 import { registerReloadBlocker } from '../leaveGuard'
 import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
@@ -67,7 +70,6 @@ import {
 import { shouldShowMobileNewAgentFab } from '../terminal/mobileRoundTripPolicy'
 import { local } from '../storage'
 import { CLOSE_MENUS, Confirm, copyText, Dialog, isModalBackdropOpen, Menu, MenuLayer, useFocusTrap, useToast, type MenuItem, type ToastAction } from '../components/ui'
-import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { CorraldSideBannerContext, useCorraldHintController } from '../components/CorraldHintBanner'
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
 import { HostHistoryDialog, hostHistorySupported } from '../terminal/hostHistory'
@@ -117,6 +119,7 @@ import { useCode } from '../terminal/CodeDialog'
 import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
 
 const ColdStartHostCard = lazyRetry(() => import('../components/ColdStartHostCard').then((m) => ({ default: m.ColdStartHostCard })))
+const HerdrInstallDialog = lazyRetry(() => import('../components/HerdrInstallDialog').then((m) => ({ default: m.HerdrInstallDialog })))
 const BroadcastDialog = lazyRetry(() => import('../terminal/BroadcastDialog').then((m) => ({ default: m.BroadcastDialog })))
 const FilesDialog = lazyRetry(() => import('../terminal/FilesDialog').then((m) => ({ default: m.FilesDialog })))
 const PortsDialog = lazyRetry(() => import('../terminal/PortsDialog').then((m) => ({ default: m.PortsDialog })))
@@ -1584,6 +1587,20 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     setColdStartCorraldStep(getActiveColdStartCorraldStep<Host>(userKey))
     return subscribeColdStartCorraldStep(() => {
       setColdStartCorraldStep(getActiveColdStartCorraldStep<Host>(userKey))
+    })
+  }, [userKey])
+  useEffect(() => {
+    if (!active) {
+      setActiveColdStartCorraldStep(userKey, null)
+      setColdStartCorraldStep(null)
+    }
+  }, [active, userKey])
+  useEffect(() => {
+    return onNavigate(() => {
+      if (typeof window !== 'undefined' && !isAgentsWorkbenchPath(window.location.pathname, getPrefs().defaultHome)) {
+        setActiveColdStartCorraldStep(userKey, null)
+        setColdStartCorraldStep(null)
+      }
     })
   }, [userKey])
   useEffect(() => {
@@ -5927,6 +5944,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           ? coldStart.kind
           : null
       if (coldStartMode) {
+        const renderAuthGen = authGen()
         return (
           <div className="agents-chat-empty is-cold-start">
             <LazyDialogSlot
@@ -5941,6 +5959,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                 onCorraldStepChange={handleColdStartCorraldStepChange}
                 onOnboardingHoldChange={setColdStartSavingHold}
                 onConnected={(created) => {
+                  if (authGen() !== renderAuthGen) return
                   setColdStartSavingHold(false)
                   setActiveColdStartCorraldStep(userKey, null)
                   setColdStartCorraldStep(null)
@@ -6832,24 +6851,32 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         )
       })()}
       {installHerdrHost && (
-        <HerdrInstallDialog
-          hostId={installHerdrHost.id}
-          hostName={installHerdrHost.name}
-          auth={installHerdrHost.auth}
-          hostTarget={`${installHerdrHost.username}@${installHerdrHost.address}`}
-          expectedVersion={installHerdrHost.version}
-          onInstalled={(st) => {
-            if (st.host) {
-              setEmptyHosts((list) => list.map((h) => (h.id === st.host!.id ? st.host! : h)))
-            }
-          }}
-          onOpenHerdr={() => {
-            const h = installHerdrHost
+        <LazyDialogSlot
+          reset={HerdrInstallDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
             setInstallHerdrHost(null)
-            reopenConnect.connect(h, { kind: 'herdr_new' })
           }}
-          onClose={() => setInstallHerdrHost(null)}
-        />
+        >
+          <HerdrInstallDialog
+            hostId={installHerdrHost.id}
+            hostName={installHerdrHost.name}
+            auth={installHerdrHost.auth}
+            hostTarget={`${installHerdrHost.username}@${installHerdrHost.address}`}
+            expectedVersion={installHerdrHost.version}
+            onInstalled={(st) => {
+              if (st.host) {
+                setEmptyHosts((list) => list.map((h) => (h.id === st.host!.id ? st.host! : h)))
+              }
+            }}
+            onOpenHerdr={() => {
+              const h = installHerdrHost
+              setInstallHerdrHost(null)
+              reopenConnect.connect(h, { kind: 'herdr_new' })
+            }}
+            onClose={() => setInstallHerdrHost(null)}
+          />
+        </LazyDialogSlot>
       )}
       {dictationLeaveAction && (
         <Confirm

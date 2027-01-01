@@ -28,8 +28,16 @@ import {
 import { formatList, getLang, t } from '../i18n'
 import { local } from '../storage'
 import { AppLink } from './AppLink'
-import { CorraldChangelogDialog, CorraldScopeAlert, formatScopeItem } from './CorraldDialogs'
+import { formatScopeItem } from './corraldText'
+import { LazyDialogSlot, lazyRetry } from './lazyDialog'
 import { onClearToasts, useToast, type ToastNotice, type ToastNoticeHandle } from './ui'
+
+const CorraldScopeAlert = lazyRetry(() =>
+  import('./CorraldDialogs').then((m) => ({ default: m.CorraldScopeAlert })),
+)
+const CorraldChangelogDialog = lazyRetry(() =>
+  import('./CorraldDialogs').then((m) => ({ default: m.CorraldChangelogDialog })),
+)
 
 const POLL_MS = 60_000
 export const SEEN_RETRY_BACKOFF_MS = [500, 1500, 4000, 10_000, 20_000] as const
@@ -1146,23 +1154,39 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
       )}
 
       {activeScope && (
-        <CorraldScopeAlert
-          hostName={activeScope.host_name || `#${activeScope.host_id}`}
-          targetVersion={activeScope.target_version}
-          added={activeScope.added}
-          summary={activeScope.summary}
-          busy={busyHostId === activeScope.host_id}
-          onAgree={() => void agreePendingScope(activeScope)}
-          onDismiss={() => dismissPendingScopeItems([activeScope])}
-          onClose={() => setActiveScope(null)}
-        />
+        <LazyDialogSlot
+          reset={CorraldScopeAlert.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setActiveScope(null)
+          }}
+        >
+          <CorraldScopeAlert
+            hostName={activeScope.host_name || `#${activeScope.host_id}`}
+            targetVersion={activeScope.target_version}
+            added={activeScope.added}
+            summary={activeScope.summary}
+            busy={busyHostId === activeScope.host_id}
+            onAgree={() => void agreePendingScope(activeScope)}
+            onDismiss={() => dismissPendingScopeItems([activeScope])}
+            onClose={() => setActiveScope(null)}
+          />
+        </LazyDialogSlot>
       )}
 
       {changelogVersion !== null && (
-        <CorraldChangelogDialog
-          currentVersion={changelogVersion}
-          onClose={() => setChangelogVersion(null)}
-        />
+        <LazyDialogSlot
+          reset={CorraldChangelogDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setChangelogVersion(null)
+          }}
+        >
+          <CorraldChangelogDialog
+            currentVersion={changelogVersion}
+            onClose={() => setChangelogVersion(null)}
+          />
+        </LazyDialogSlot>
       )}
     </>
   )

@@ -20,6 +20,7 @@ function parseCliArgs(argv) {
   let prewarmDist = false
   let shardRaw = null
   let listShardRaw = null
+  const positional = []
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -39,13 +40,21 @@ function parseCliArgs(argv) {
       if (listShardRaw !== null) throw new Error('重复指定了 --list-shard 参数')
       if (i + 1 >= argv.length) throw new Error('--list-shard 缺少 k/N 参数')
       listShardRaw = argv[++i]
+    } else if (!arg.startsWith('-')) {
+      positional.push(arg)
     } else {
       throw new Error(`未知参数: ${arg}`)
     }
   }
 
+  if (prewarmDist && (shardRaw !== null || listShardRaw !== null || positional.length > 0)) {
+    throw new Error('--prewarm-dist cannot be combined with --shard, --list-shard, or test filters')
+  }
+  if (positional.length > 0) {
+    throw new Error(`未知参数: ${positional[0]}`)
+  }
   if (shardRaw !== null && listShardRaw !== null) {
-    throw new Error('--shard 与 --list-shard 不能同时使用')
+    throw new Error('--shard and --list-shard cannot be combined')
   }
 
   return {
@@ -60,7 +69,7 @@ try {
   opts = parseCliArgs(process.argv.slice(2))
 } catch (err) {
   console.error(err instanceof Error ? err.message : String(err))
-  process.exit(1)
+  process.exit(2)
 }
 
 if (opts.prewarmDist) {

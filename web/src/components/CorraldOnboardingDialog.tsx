@@ -23,6 +23,7 @@ import {
 import {
   buildCorraldOnboardingInstallPayload,
   buildDiagnostics,
+  classifyCorraldOnboardingPoll,
   corraldFailureKind,
   corraldSectionModel,
   formatCorraldHostTarget,
@@ -125,84 +126,80 @@ export function CorraldOnboardingDialog({
   const handlePolledStatus = useCallback(
     (next: CorraldStatus | null): boolean => {
       if (!aliveRef.current) return true
-      if (next === null) {
-        setInstalling(false)
-        setInstallError({
-          code: 'other',
-          message: t('corrald.unavailableForHost', { host: hostDisplayName }),
-        })
-        return true
-      }
-      setStatus(next)
-      publishHostCorrald(host.id, next, false)
-
-      if (next.admin_disabled) {
-        setInstalling(false)
-        toast(t('corrald.adminDisabled'), true)
-        finishDone(false, next)
-        return true
+      const outcome = classifyCorraldOnboardingPoll(next)
+      if (next !== null) {
+        setStatus(next)
+        publishHostCorrald(host.id, next, false)
       }
 
-      if (next.state === 'running') {
-        setInstalling(false)
-        triggerCorraldNoticesCheck()
-        toast.notice({
-          title: t('corrald.note.enabledTitle'),
-          body:
-            typeof next.agents_count === 'number'
-              ? t('corrald.note.enabledBody', { host: hostDisplayName, n: next.agents_count })
-              : t('corrald.note.enabledBodySimple', { host: hostDisplayName }),
-        })
-        finishDone(true, next)
-        return true
-      }
-
-      if (next.op?.state === 'cancelled') {
-        setInstalling(false)
-        toast(t('corrald.cancelled'))
-        return true
-      }
-
-      if (
-        next.state === 'error' ||
-        next.op?.state === 'failed' ||
-        (next.state === 'off' && !isOpActive(next.op) && !!next.error)
-      ) {
-        setInstalling(false)
-        setInstallError({
-          code: next.error?.code || next.op?.error_code || 'other',
-          detail: next.error?.detail ?? next.op?.detail,
-          message: next.error?.message,
-          os: next.error?.os,
-          machineId: next.machine_id ?? next.error?.machine_id,
-        })
-        return true
-      }
-
-      if (next.state === 'off' && !isOpActive(next.op)) {
-        setInstalling(false)
-        return true
-      }
-
-      return false
-    },
-    [finishDone, host.id, hostDisplayName, toast],
-  )
-
-  // Fetch latest status on mount when opened without an explicit initialStatus (e.g. HostEdit banner).
-  useEffect(() => {
-    if (initialStatus !== undefined && initialStatus !== null) return
-    const ctl = new AbortController()
-    setLoadingInitial(true)
-    void getHostCorrald(host.id, ctl.signal)
-      .then((s) => {
-        if (!aliveRef.current || ctl.signal.aborted) return
-        setLoadingInitial(false)
-        if (s === null) {
+      switch (outcome.kind) {
+        case 'continue':
+          return false
+        case 'unavailable':
+          setInstalling(false)
           setInstallError({
             code: 'other',
             message: t('corrald.unavailableForHost', { host: hostDisplayName }),
           })
+          return true
+        case 'admin_disabled':
+          setInstalling(false)
+          toast(t('corrald.adminDisabled'), true)
+          finishDone(false, next!)
+          return true
+        case 'running':
+          setInstalling(false)
+          triggerCorraldNoticesCheck()
+          toast.notice({
+            title: t('corrald.note.enabledTitle'),
+            body:
+              typeof next!.agents_count === 'number'
+                ? t('corrald.note.enabledBody', { host: hostDisplayName, n: next!.agents_count })
+                : t('corrald.note.enabledBodySimple', { host: hostDisplayName }),
+          })
+          finishDone(true, next!)
+          return true
+        case 'cancelled':
+          setInstalling(false)
+          toast(t('corrald.cancelled'))
+          return true
+        case 'off':
+          setInstalling(false)
+          return true
+        case 'failed':
+          setInstalling(false)
+          setInstallError({
+            code: outcome.code,
+            detail: outcome.detail,
+            message: outcome.message || t('corrald.installFailedTitle'),
+            os: outcome.os,
+            machineId: outcome.machineId,
+          })
+          return true
+      }
+    },
+    [finishDone, host.id, hostDisplayName, toast],
+  )
+
+  // Fetch latest status on mount when opened without an explicit initialStatus
+  // (e.g. HostEdit banner), or silently reconcile when mounted with initialStatus='off'
+  // (e.g. after a responsive 720px remount mid-install).
+  useEffect(() => {
+    const hasInitial = initialStatus !== undefined && initialStatus !== null
+    if (hasInitial && initialStatus.state !== 'off') return
+    const ctl = new AbortController()
+    if (!hasInitial) setLoadingInitial(true)
+    void getHostCorrald(host.id, ctl.signal)
+      .then((s) => {
+        if (!aliveRef.current || ctl.signal.aborted) return
+        if (!hasInitial) setLoadingInitial(false)
+        if (s === null) {
+          if (!hasInitial) {
+            setInstallError({
+              code: 'other',
+              message: t('corrald.unavailableForHost', { host: hostDisplayName }),
+            })
+          }
           return
         }
         setStatus(s)
@@ -213,6 +210,7 @@ export function CorraldOnboardingDialog({
           return
         }
         if (s.state === 'running') {
+          triggerCorraldNoticesCheck()
           finishDone(true, s)
           return
         }
@@ -222,11 +220,13 @@ export function CorraldOnboardingDialog({
       })
       .catch((e) => {
         if (!aliveRef.current || (e instanceof ApiError && e.code === 'aborted')) return
-        setLoadingInitial(false)
-        setInstallError({
-          code: e instanceof ApiError ? e.code : 'other',
-          message: errorText(e),
-        })
+        if (!hasInitial) {
+          setLoadingInitial(false)
+          setInstallError({
+            code: e instanceof ApiError ? e.code : 'other',
+            message: errorText(e),
+          })
+        }
       })
     return () => ctl.abort()
   }, [finishDone, host.id, hostDisplayName, initialStatus, toast])
@@ -344,7 +344,7 @@ export function CorraldOnboardingDialog({
         current: 1,
         total: 5,
         percent: 20,
-        cancellable: true,
+        cancellable: Boolean(status?.op?.cancellable),
       }
     : null
   const stepText = activeProgress

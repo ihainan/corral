@@ -1,13 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ChevronDown, Copy, CornerDownRight, Download, MoreHorizontal, Plus, Search, SquareTerminal, X } from 'lucide-react'
-import { api, type HerdrInstallStatus, type Host, type HostChoices, type OpenChoice } from '../api'
+import { api, errorText, type HerdrInstallStatus, type Host, type HostChoices, type OpenChoice } from '../api'
 import { joinLabel, relTime, t } from '../i18n'
 import { navigate } from '../router'
 import { usePrefs } from '../prefs'
 import { local } from '../storage'
 import { Dialog, Menu, MenuLayer, copyText, useToast, type MenuItem } from '../components/ui'
 import { AccessTierBadge, AccessTierDetails, type AccessTierContext } from '../components/AccessTierBadge'
-import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
+import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
+
+const HerdrInstallDialog = lazyRetry(() =>
+  import('../components/HerdrInstallDialog').then((m) => ({ default: m.HerdrInstallDialog })),
+)
 import { dismissPlainHintHost, hostExperienceLevel, shouldShowPickerHerdrHint, syncHostInstallHintMuted } from '../terminal/accessHint'
 import {
   PICKER_PAGE_SIZE,
@@ -679,16 +683,24 @@ export function OpenPicker(props: {
         </p>
       )}
       {installHerdrOpen && (
-        <HerdrInstallDialog
-          hostId={host.id}
-          hostName={host.name}
-          auth={host.auth}
-          hostTarget={`${host.username}@${host.address}`}
-          expectedVersion={host.version}
-          onInstalled={(st) => props.onHerdrInstalled?.(st)}
-          onOpenHerdr={props.onOpenHerdr}
-          onClose={() => setInstallHerdrOpen(false)}
-        />
+        <LazyDialogSlot
+          reset={HerdrInstallDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setInstallHerdrOpen(false)
+          }}
+        >
+          <HerdrInstallDialog
+            hostId={host.id}
+            hostName={host.name}
+            auth={host.auth}
+            hostTarget={`${host.username}@${host.address}`}
+            expectedVersion={host.version}
+            onInstalled={(st) => props.onHerdrInstalled?.(st)}
+            onOpenHerdr={props.onOpenHerdr}
+            onClose={() => setInstallHerdrOpen(false)}
+          />
+        </LazyDialogSlot>
       )}
       {ctxMenu && (
         <MenuLayer

@@ -12,6 +12,7 @@ const { outputText } = ts.transpileModule(logicSrc, {
 const {
   CORRALD_ONBOARDING_ELIGIBLE_STATES,
   buildCorraldOnboardingInstallPayload,
+  classifyCorraldOnboardingPoll,
   clearActiveColdStartCorraldSteps,
   formatCorraldHostTarget,
   getActiveColdStartCorraldStep,
@@ -37,19 +38,31 @@ function baseStatus(overrides = {}) {
   }
 }
 
-// 1. Pure onboarding eligibility logic across all corrald states & guards.
+// 1. P2-4 & P2-5: Pure onboarding eligibility logic — ONLY 'off' is eligible.
+// 'stopped' (rejected by backend install 409) and 'rebind' (dedicated identity-change flow)
+// must both return false for post-connect onboarding AND HostEdit banner.
 {
-  assert.deepEqual([...CORRALD_ONBOARDING_ELIGIBLE_STATES].sort(), ['off', 'rebind', 'stopped'])
+  assert.deepEqual([...CORRALD_ONBOARDING_ELIGIBLE_STATES], ['off'])
 
-  for (const state of ['off', 'stopped', 'rebind']) {
-    assert.equal(
-      shouldPromptCorraldOnboarding(baseStatus({ state }), { adminDisabled: false, auth: 'key' }),
-      true,
-      `state=${state} should prompt onboarding`,
-    )
-  }
+  assert.equal(
+    shouldPromptCorraldOnboarding(baseStatus({ state: 'off' }), { adminDisabled: false, auth: 'key' }),
+    true,
+    'state=off should prompt onboarding',
+  )
 
-  for (const state of ['running', 'installing', 'updating', 'paused', 'lost', 'error', 'removing', 'remove_pending', 'incompatible']) {
+  for (const state of [
+    'stopped',
+    'rebind',
+    'running',
+    'installing',
+    'updating',
+    'paused',
+    'lost',
+    'error',
+    'removing',
+    'remove_pending',
+    'incompatible',
+  ]) {
     assert.equal(
       shouldPromptCorraldOnboarding(baseStatus({ state }), { adminDisabled: false, auth: 'key' }),
       false,
@@ -64,77 +77,30 @@ function baseStatus(overrides = {}) {
   assert.equal(shouldPromptCorraldOnboarding(baseStatus({ state: 'off' }), { adminDisabled: false, auth: 'ask' }), false)
 }
 
-// 2. HostEdit editing connection-tab banner guard logic.
+// 2. HostEdit editing connection-tab banner guard logic (including stopped/rebind exclusion).
 {
-  assert.equal(
-    shouldShowHostEditCorraldBanner({
-      editing: true,
-      loaded: true,
-      corraldRunning: false,
-      adminDisabled: false,
-      savedAuth: 'key',
-      hasUnsavedConnChanges: false,
-    }),
-    true,
-  )
-  assert.equal(
-    shouldShowHostEditCorraldBanner({
-      editing: false,
-      loaded: true,
-      corraldRunning: false,
-      adminDisabled: false,
-      savedAuth: 'key',
-      hasUnsavedConnChanges: false,
-    }),
-    false,
-  )
-  assert.equal(
-    shouldShowHostEditCorraldBanner({
-      editing: true,
-      loaded: true,
-      corraldRunning: true,
-      adminDisabled: false,
-      savedAuth: 'key',
-      hasUnsavedConnChanges: false,
-    }),
-    false,
-  )
-  assert.equal(
-    shouldShowHostEditCorraldBanner({
-      editing: true,
-      loaded: true,
-      corraldRunning: false,
-      adminDisabled: true,
-      savedAuth: 'key',
-      hasUnsavedConnChanges: false,
-    }),
-    false,
-  )
-  assert.equal(
-    shouldShowHostEditCorraldBanner({
-      editing: true,
-      loaded: true,
-      corraldRunning: false,
-      adminDisabled: false,
-      savedAuth: 'ask',
-      hasUnsavedConnChanges: false,
-    }),
-    false,
-  )
-  assert.equal(
-    shouldShowHostEditCorraldBanner({
-      editing: true,
-      loaded: true,
-      corraldRunning: false,
-      adminDisabled: false,
-      savedAuth: 'key',
-      hasUnsavedConnChanges: true,
-    }),
-    false,
-  )
+  const okBase = {
+    editing: true,
+    loaded: true,
+    corraldRunning: false,
+    adminDisabled: false,
+    savedAuth: 'key',
+    hasUnsavedConnChanges: false,
+  }
+  assert.equal(shouldShowHostEditCorraldBanner(okBase), true)
+  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldStatus: baseStatus({ state: 'off' }) }), true)
+  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldStatus: baseStatus({ state: 'stopped' }) }), false)
+  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldStatus: baseStatus({ state: 'rebind' }) }), false)
+  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldStatus: baseStatus({ state: 'paused' }) }), false)
+  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldStatus: baseStatus({ state: 'off', admin_disabled: true }) }), false)
+  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, editing: false }), false)
+  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, corraldRunning: true }), false)
+  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, adminDisabled: true }), false)
+  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, savedAuth: 'ask' }), false)
+  assert.equal(shouldShowHostEditCorraldBanner({ ...okBase, hasUnsavedConnChanges: true }), false)
 }
 
-// 3. Target formatting & install payload helper.
+// 3. Target formatting, install payload helper, and P1-2 poll state classification.
 {
   assert.equal(formatCorraldHostTarget({ name: 'gpu-01', username: 'dev', address: '10.0.0.9', port: 22 }), 'dev@10.0.0.9')
   assert.equal(formatCorraldHostTarget({ name: 'gpu-01', username: 'dev', address: '10.0.0.9', port: 2222 }), 'dev@10.0.0.9:2222')
@@ -145,10 +111,37 @@ function baseStatus(overrides = {}) {
   })
   assert.deepEqual(buildCorraldOnboardingInstallPayload({ state: 'rebind', manifest_hash: 'sha256-abc' }), {
     manifest_hash: 'sha256-abc',
-    rebind: true,
   })
-  assert.deepEqual(buildCorraldOnboardingInstallPayload({ state: 'rebind' }), { rebind: true })
-  assert.deepEqual(buildCorraldOnboardingInstallPayload({ state: 'stopped' }), {})
+  assert.deepEqual(buildCorraldOnboardingInstallPayload({ state: 'off' }), {})
+
+  // P1-2 behavioral poll transition matrix:
+  assert.deepEqual(classifyCorraldOnboardingPoll(null), { kind: 'unavailable' })
+  assert.deepEqual(classifyCorraldOnboardingPoll(baseStatus({ state: 'off', admin_disabled: true })), { kind: 'admin_disabled' })
+  assert.deepEqual(classifyCorraldOnboardingPoll(baseStatus({ state: 'running' })), { kind: 'running' })
+  assert.deepEqual(
+    classifyCorraldOnboardingPoll(
+      baseStatus({ state: 'installing', op: { id: 'op1', kind: 'install', state: 'running', step: 'upload' } }),
+    ),
+    { kind: 'continue' },
+  )
+  assert.deepEqual(
+    classifyCorraldOnboardingPoll(
+      baseStatus({ state: 'off', op: { id: 'op1', kind: 'install', state: 'cancelled', step: 'upload' } }),
+    ),
+    { kind: 'cancelled' },
+  )
+  assert.deepEqual(classifyCorraldOnboardingPoll(baseStatus({ state: 'off' })), { kind: 'off' })
+  assert.deepEqual(
+    classifyCorraldOnboardingPoll(
+      baseStatus({ state: 'error', error: { code: 'sftp_unavailable', detail: 'no sftp' } }),
+    ),
+    { kind: 'failed', code: 'sftp_unavailable', detail: 'no sftp', message: undefined, os: undefined, machineId: undefined },
+  )
+  // Every non-polling terminal state must stop polling and return 'failed' so user gets retry + plain SSH exit.
+  for (const terminal of ['stopped', 'paused', 'rebind', 'lost', 'incompatible', 'remove_pending']) {
+    const out = classifyCorraldOnboardingPoll(baseStatus({ state: terminal }))
+    assert.equal(out.kind, 'failed', `P1-2: terminal state=${terminal} must stop polling with failed outcome`)
+  }
 
   // 3b. Module-scoped cold-start corrald onboarding store: user isolation, subscription, and clear.
   clearActiveColdStartCorraldSteps()
@@ -157,7 +150,7 @@ function baseStatus(overrides = {}) {
     notifications++
   })
   const stepAlice = { host: { id: 11, name: 'alice-box' }, status: baseStatus({ state: 'off' }) }
-  const stepBob = { host: { id: 22, name: 'bob-box' }, status: baseStatus({ state: 'rebind' }) }
+  const stepBob = { host: { id: 22, name: 'bob-box' }, status: baseStatus({ state: 'off' }) }
   assert.equal(getActiveColdStartCorraldStep('1'), null)
   assert.equal(getActiveColdStartCorraldStep(''), null)
 
@@ -192,7 +185,7 @@ function baseStatus(overrides = {}) {
   assert.equal(buf.readUInt32BE(20), 416, 'hero PNG height must be 416')
 }
 
-// 5. CorraldOnboardingDialog component contract.
+// 5. CorraldOnboardingDialog component contract (including P1-2 & P2-7).
 {
   const dlgSrc = readRel('../src/components/CorraldOnboardingDialog.tsx')
   assert.match(dlgSrc, /export function CorraldOnboardingDialog/)
@@ -206,6 +199,9 @@ function baseStatus(overrides = {}) {
   assert.match(dlgSrc, /getHostCorrald\(host\.id/)
   assert.match(dlgSrc, /publishHostCorrald\(host\.id, next/)
   assert.match(dlgSrc, /triggerCorraldNoticesCheck\(\)/)
+  assert.match(dlgSrc, /classifyCorraldOnboardingPoll\(next\)/)
+  assert.match(dlgSrc, /cancellable: Boolean\(status\?\.op\?\.cancellable\)/)
+  assert.match(dlgSrc, /if \(hasInitial && initialStatus\.state !== 'off'\) return/, 'P2-7: silently reconcile when initialStatus.state is off')
   assert.match(dlgSrc, /corraldSectionModel\(/)
   assert.match(dlgSrc, /corraldStepLabel\(/)
   assert.match(dlgSrc, /corraldFailureKind\(/)
@@ -215,16 +211,23 @@ function baseStatus(overrides = {}) {
   assert.match(dlgSrc, /<details className="corrald-onboard-details"/)
 }
 
-// 6. All three SSH onboarding touchpoints are wired properly.
+// 6. All three SSH onboarding touchpoints + P1-1 / P2-6 / P2-8 + corraldApi isolation.
 {
   const hostEditSrc = readRel('../src/pages/HostEdit.tsx')
   assert.match(hostEditSrc, /import \{ CorraldOnboardingDialog \} from '\.\.\/components\/CorraldOnboardingDialog'/)
   assert.match(hostEditSrc, /getHostCorrald\(created\.id\)/)
   assert.match(hostEditSrc, /shouldPromptCorraldOnboarding\(st,/)
   assert.match(hostEditSrc, /shouldShowHostEditCorraldBanner\(\{/)
+  assert.match(hostEditSrc, /corraldStatus,/)
   assert.match(hostEditSrc, /corrald-onboard-banner/)
   assert.match(hostEditSrc, /setCorraldRunning\(true\)/)
   assert.match(hostEditSrc, /<CorraldOnboardingDialog/)
+  // P2-8: Only exempt unsaved-draft guard when post-create redirect (corraldOnboarding.returnPath) is pending.
+  assert.match(
+    hostEditSrc,
+    /hasUnsavedFormRef\.current = !\(corraldOnboarding && corraldOnboarding\.returnPath\) && hasUnsavedForm/,
+    'P2-8: edit-page banner modal must preserve unsaved-draft protection',
+  )
 
   const coldStartSrc = readRel('../src/components/ColdStartHostCard.tsx')
   assert.match(coldStartSrc, /import \{ CorraldOnboardingDialog \} from '\.\/CorraldOnboardingDialog'/)
@@ -233,57 +236,43 @@ function baseStatus(overrides = {}) {
   assert.match(coldStartSrc, /<CorraldOnboardingDialog[\s\S]*?inline/)
   assert.match(coldStartSrc, /corrald_running: installed \|\| host\.corrald_running/)
 
-  // Regression: ColdStartHostCard supports controlled-or-uncontrolled corraldStep,
-  // renders activeCorraldStep BEFORE needs_host_repair, latches onOnboardingHoldChange(true)
-  // BEFORE POST /api/hosts, and releases it cleanly in finally (so stack resizes preserve onboarding).
   const corraldStepIdx = coldStartSrc.indexOf('if (activeCorraldStep)')
   const repairIdx = coldStartSrc.indexOf("if (mode === 'needs_host_repair'")
   assert.ok(corraldStepIdx > 0 && repairIdx > 0 && corraldStepIdx < repairIdx, 'if (activeCorraldStep) must appear before needs_host_repair branch')
-  assert.match(coldStartSrc, /corraldStep\?: \{ host: Host; status: CorraldStatus \} \| null/)
-  assert.match(coldStartSrc, /onCorraldStepChange\?: \(step: \{ host: Host; status: CorraldStatus \} \| null\) => void/)
-  assert.match(coldStartSrc, /onOnboardingHoldChange\?: \(active: boolean\) => void/)
+  assert.match(coldStartSrc, /const stepGen = authGen\(\)/, 'P1-1: capture authGen on activeCorraldStep render')
+  assert.match(coldStartSrc, /if \(authGen\(\) !== stepGen\) return/, 'P1-1: guard onboarding onDone against account switch')
   const saveHostStart = coldStartSrc.indexOf('const saveHost = async')
   const saveHostEnd = coldStartSrc.indexOf('const runAutoKey = async')
   const saveHostSrc = coldStartSrc.slice(saveHostStart, saveHostEnd)
   const holdTrueIdx = saveHostSrc.indexOf('onOnboardingHoldChange?.(true)')
   const postHostIdx = saveHostSrc.indexOf("api<Host>('POST', '/api/hosts'")
   assert.ok(holdTrueIdx > 0 && postHostIdx > holdTrueIdx, 'saveHost must call onOnboardingHoldChange?.(true) BEFORE POST /api/hosts')
+  assert.match(saveHostSrc, /const startGen = authGen\(\)/, 'P1-1: capture authGen before POST /api/hosts')
+  assert.ok(
+    (saveHostSrc.match(/if \(authGen\(\) !== startGen\) return/g) ?? []).length >= 3,
+    'P1-1: saveHost must guard post-POST, post-getHostCorrald, and pre-onConnected against authGen changes',
+  )
+  assert.match(
+    saveHostSrc,
+    /if \(typeof window !== 'undefined' && !isAgentsWorkbenchPath\(window\.location\.pathname, getPrefs\(\)\.defaultHome\)\)\s*\{\s*return\s*\}/,
+    'P2-6: saveHost must not write into onboarding store after leaving workbench route',
+  )
   assert.match(saveHostSrc, /updateCorraldStep\(\{ host: created, status: st! \}\)/)
   assert.match(saveHostSrc, /finally\s*\{\s*onOnboardingHoldChange\?\.\(false\)\s*\}/)
   assert.match(coldStartSrc, /updateCorraldStep\(null\)\s*onConnected\(/)
 
-  // Regression: AgentsChat persists coldStartCorraldStep via module-scoped store so
-  // <TerminalTabs> <-> mobile <AgentsChatGate> remounts across 720px on / or /agents
-  // keep onboarding mounted on frame 1, while route exit to non-workbench paths clears it.
   const agentsChatSrc = readRel('../src/pages/AgentsChat.tsx')
-  assert.match(agentsChatSrc, /const \[coldStartSavingHold, setColdStartSavingHold\] = useState\(false\)/)
-  assert.match(
-    agentsChatSrc,
-    /const \[coldStartCorraldStep, setColdStartCorraldStep\] = useState<ActiveColdStartCorraldStep<Host> \| null>\(\(\) =>\s*getActiveColdStartCorraldStep<Host>\(userKey\),\s*\)/,
-  )
-  assert.match(agentsChatSrc, /subscribeColdStartCorraldStep\(\(\) => \{/)
-  assert.match(
-    agentsChatSrc,
-    /if \(typeof window !== 'undefined' && !isAgentsWorkbenchPath\(window\.location\.pathname, getPrefs\(\)\.defaultHome\)\)\s*\{\s*setActiveColdStartCorraldStep\(userKey, null\)\s*\}/,
-  )
-  assert.match(agentsChatSrc, /const coldStartOnboardingHold = coldStartSavingHold \|\| coldStartCorraldStep !== null/)
-  assert.match(agentsChatSrc, /if \(missingKind === 'empty_tabs'\)\s*\{\s*if \(!\(isFocused && coldStartOnboardingHold\)\)/)
-  assert.match(agentsChatSrc, /const holdColdStart = isFocused && coldStartOnboardingHold/)
-  assert.match(
-    agentsChatSrc,
-    /const coldStartMode: 'no_hosts' \| 'needs_host_repair' \| null = holdColdStart[\s\S]*?if \(coldStartMode\)/,
-  )
-  assert.match(agentsChatSrc, /mode=\{coldStartMode\}/)
-  assert.match(agentsChatSrc, /unreadyHosts=\{!holdColdStart && coldStartMode === 'needs_host_repair' \? emptyHosts : undefined\}/)
-  assert.match(agentsChatSrc, /corraldStep=\{coldStartCorraldStep\}/)
-  assert.match(agentsChatSrc, /onCorraldStepChange=\{handleColdStartCorraldStepChange\}/)
-  assert.match(agentsChatSrc, /onOnboardingHoldChange=\{setColdStartSavingHold\}/)
-  assert.match(
-    agentsChatSrc,
-    /onConnected=\{\(created\) => \{\s*setColdStartSavingHold\(false\)\s*setActiveColdStartCorraldStep\(userKey, null\)\s*setColdStartCorraldStep\(null\)/,
-  )
+  assert.match(agentsChatSrc, /from '\.\.\/corraldLogic'/, 'AgentsChat imports cold-start onboarding store directly from corraldLogic')
+  assert.match(agentsChatSrc, /onAuthChange\(\(\) => clearActiveColdStartCorraldSteps\(\)\)/, 'P1-1: clear cold-start store on auth change')
+  assert.match(agentsChatSrc, /if \(!active\)\s*\{\s*setActiveColdStartCorraldStep\(userKey, null\)\s*setColdStartCorraldStep\(null\)\s*\}/, 'P2-6: clear onboarding store when TerminalTabs deactivates AgentsChat')
+  assert.match(agentsChatSrc, /return onNavigate\(\(\) => \{\s*if \(typeof window !== 'undefined' && !isAgentsWorkbenchPath\(window\.location\.pathname, getPrefs\(\)\.defaultHome\)\)/, 'P2-6: clear onboarding store on navigation away from workbench')
+  assert.match(agentsChatSrc, /const renderAuthGen = authGen\(\)/, 'P1-1: guard AgentsChat onConnected with authGen')
+  assert.match(agentsChatSrc, /onConnected=\{\(created\) => \{\s*if \(authGen\(\) !== renderAuthGen\) return/)
+
+  // Item 1: corraldApi.ts must have ZERO runtime value imports from ./corraldLogic (test-load-retry.mjs compatibility).
   const corraldApiSrc = readRel('../src/corraldApi.ts')
-  assert.match(corraldApiSrc, /clearActiveColdStartCorraldSteps\(\)/, 'forgetCorraldCache must clear cold-start onboarding store on logout')
+  assert.doesNotMatch(corraldApiSrc, /^import\s+\{[^}]*\}\s+from\s+['"]\.\/corraldLogic['"]/m, 'corraldApi.ts must only type-import from ./corraldLogic')
+  assert.doesNotMatch(corraldApiSrc, /^export\s+\{[^}]*\}\s+from\s+['"]\.\/corraldLogic['"]/m, 'corraldApi.ts must not value-re-export from ./corraldLogic')
 }
 
 // 7. i18n keys exist in both zh and en tables, and styles live exclusively in app.css.

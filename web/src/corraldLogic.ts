@@ -2269,7 +2269,9 @@ export function collapsePendingScopeChanges(
 }
 
 // States where post-SSH-connect corrald onboarding should be suggested.
-export const CORRALD_ONBOARDING_ELIGIBLE_STATES = new Set<CorraldState>(['off', 'stopped', 'rebind'])
+// Only 'off' is eligible: 'stopped' is rejected by backend install (409 invalid_state),
+// and 'rebind' requires the dedicated host-identity-change confirmation flow.
+export const CORRALD_ONBOARDING_ELIGIBLE_STATES = new Set<CorraldState>(['off'])
 
 export function shouldPromptCorraldOnboarding(
   status: CorraldStatus | null | undefined,
@@ -2285,18 +2287,28 @@ export function shouldShowHostEditCorraldBanner(opts: {
   editing: boolean
   loaded: boolean
   corraldRunning: boolean
+  corraldStatus?: CorraldStatus | null
   adminDisabled?: boolean
   savedAuth?: string
   hasUnsavedConnChanges: boolean
 }): boolean {
-  return (
-    opts.editing &&
-    opts.loaded &&
-    !opts.corraldRunning &&
-    !opts.adminDisabled &&
-    opts.savedAuth !== 'ask' &&
-    !opts.hasUnsavedConnChanges
-  )
+  if (
+    !opts.editing ||
+    !opts.loaded ||
+    opts.corraldRunning ||
+    opts.adminDisabled ||
+    opts.savedAuth === 'ask' ||
+    opts.hasUnsavedConnChanges
+  ) {
+    return false
+  }
+  if (opts.corraldStatus) {
+    return shouldPromptCorraldOnboarding(opts.corraldStatus, {
+      adminDisabled: opts.adminDisabled,
+      auth: opts.savedAuth,
+    })
+  }
+  return true
 }
 
 export function formatCorraldHostTarget(host: {
@@ -2314,11 +2326,62 @@ export function formatCorraldHostTarget(host: {
 
 export function buildCorraldOnboardingInstallPayload(
   status: Pick<CorraldStatus, 'state' | 'manifest_hash'> | null | undefined,
-): { manifest_hash?: string; rebind?: boolean } {
-  const payload: { manifest_hash?: string; rebind?: boolean } = {}
+): { manifest_hash?: string } {
+  const payload: { manifest_hash?: string } = {}
   if (status?.manifest_hash) payload.manifest_hash = status.manifest_hash
-  if (status?.state === 'rebind') payload.rebind = true
   return payload
+}
+
+export type CorraldOnboardingPollOutcome =
+  | { kind: 'continue' }
+  | { kind: 'unavailable' }
+  | { kind: 'admin_disabled' }
+  | { kind: 'running' }
+  | { kind: 'cancelled' }
+  | { kind: 'off' }
+  | {
+      kind: 'failed'
+      code: string
+      detail?: string
+      message?: string
+      os?: string
+      machineId?: string
+    }
+
+// Classify a polled CorraldStatus during onboarding install so non-polling
+// terminal states (stopped/paused/rebind/lost/incompatible/remove_pending/off)
+// always stop polling and surface a clear recovery or exit path.
+export function classifyCorraldOnboardingPoll(next: CorraldStatus | null): CorraldOnboardingPollOutcome {
+  if (next === null) return { kind: 'unavailable' }
+  if (next.admin_disabled) return { kind: 'admin_disabled' }
+  if (next.state === 'running') return { kind: 'running' }
+  if (next.op?.state === 'cancelled') return { kind: 'cancelled' }
+  if (
+    next.state === 'error' ||
+    next.op?.state === 'failed' ||
+    (next.state === 'off' && !isOpActive(next.op) && !!next.error)
+  ) {
+    return {
+      kind: 'failed',
+      code: next.error?.code || next.op?.error_code || 'other',
+      detail: next.error?.detail ?? next.op?.detail,
+      message: next.error?.message,
+      os: next.error?.os,
+      machineId: next.machine_id ?? next.error?.machine_id,
+    }
+  }
+  if (!shouldPollCorrald(next)) {
+    if (next.state === 'off') return { kind: 'off' }
+    return {
+      kind: 'failed',
+      code: next.error?.code || next.op?.error_code || 'other',
+      detail: next.error?.detail ?? next.op?.detail,
+      message: next.error?.message,
+      os: next.error?.os,
+      machineId: next.machine_id ?? next.error?.machine_id,
+    }
+  }
+  return { kind: 'continue' }
 }
 
 // Module-scoped active cold-start corrald onboarding store (keyed by userKey)

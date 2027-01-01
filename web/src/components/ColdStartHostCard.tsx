@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent } from 'react'
 import { Check, Copy, Eye, EyeOff, FileUp, KeyRound, Plus, Server, Upload, Wrench, X } from 'lucide-react'
-import { api, ApiError, errorText, type Host, type KeyCred } from '../api'
+import { api, ApiError, authGen, errorText, type Host, type KeyCred } from '../api'
 import { t } from '../i18n'
+import { getPrefs } from '../prefs'
+import { isAgentsWorkbenchPath } from '../routePolicy'
 import { navigate } from '../router'
 import { useSession } from '../app'
 import { copyText, Field, useToast } from './ui'
@@ -231,6 +233,7 @@ export function ColdStartHostCard({
   }, [mode])
 
   if (activeCorraldStep) {
+    const stepGen = authGen()
     return (
       <div className="cold-start-stage is-corrald-onboard">
         <section
@@ -242,6 +245,7 @@ export function ColdStartHostCard({
             host={activeCorraldStep.host}
             initialStatus={activeCorraldStep.status}
             onDone={(installed) => {
+              if (authGen() !== stepGen) return
               const host = activeCorraldStep.host
               updateCorraldStep(null)
               onConnected({ ...host, corrald_running: installed || host.corrald_running })
@@ -438,9 +442,11 @@ export function ColdStartHostCard({
 
   const saveHost = async (body: Record<string, unknown>, opts?: { hostKeyToken?: string; successToast?: string }) => {
     const payload = opts?.hostKeyToken ? { ...body, host_key_token: opts.hostKeyToken } : body
+    const startGen = authGen()
     onOnboardingHoldChange?.(true)
     try {
       const created = await api<Host>('POST', '/api/hosts', payload)
+      if (authGen() !== startGen) return
       if (opts?.successToast) toast(opts.successToast)
       else toast(t('host.savedExistingKeyToast'))
       void api('POST', `/api/hosts/${created.id}/probe`, undefined, { timeoutMs: 30000 }).catch(() => {})
@@ -450,14 +456,20 @@ export function ColdStartHostCard({
       if (!boot?.corrald_admin_disabled && created.auth !== 'ask') {
         try {
           const st = await getHostCorrald(created.id)
+          if (authGen() !== startGen) return
           if (shouldPromptCorraldOnboarding(st, { adminDisabled: boot?.corrald_admin_disabled, auth: created.auth })) {
+            if (typeof window !== 'undefined' && !isAgentsWorkbenchPath(window.location.pathname, getPrefs().defaultHome)) {
+              return
+            }
             updateCorraldStep({ host: created, status: st! })
             return
           }
         } catch {
+          if (authGen() !== startGen) return
           // Non-fatal: continue directly when corrald status endpoint is unavailable.
         }
       }
+      if (authGen() !== startGen) return
       onConnected(created)
     } finally {
       onOnboardingHoldChange?.(false)

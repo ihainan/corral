@@ -1,30 +1,19 @@
 // REST client for the host helper daemon (corrald), matching spec section 8.
 import { api, ApiError, authGen, onAuthChange } from './api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from './loadRetry'
-import {
-  clearActiveColdStartCorraldSteps,
-  getActiveColdStartCorraldStep,
-  setActiveColdStartCorraldStep,
-  subscribeColdStartCorraldStep,
-  type CorraldAdminPolicy,
-  type CorraldChangelog,
-  type CorraldHint,
-  type CorraldHintResponse,
-  type CorraldNoticesPayload,
-  type CorraldOp,
-  type CorraldPendingScopeChange,
-  type CorraldStatus,
-  type CorraldUpdateNotice,
-  type DeleteHostOptions,
-  type DeleteHostResult,
+import type {
+  CorraldAdminPolicy,
+  CorraldChangelog,
+  CorraldHint,
+  CorraldHintResponse,
+  CorraldNoticesPayload,
+  CorraldOp,
+  CorraldPendingScopeChange,
+  CorraldStatus,
+  CorraldUpdateNotice,
+  DeleteHostOptions,
+  DeleteHostResult,
 } from './corraldLogic'
-
-export {
-  clearActiveColdStartCorraldSteps,
-  getActiveColdStartCorraldStep,
-  setActiveColdStartCorraldStep,
-  subscribeColdStartCorraldStep,
-}
 
 export type {
   ActiveColdStartCorraldStep,
@@ -355,5 +344,4 @@ export function forgetCorraldCache() {
   cache.clear()
   for (const entry of firstLoads.values()) entry.unbind()
   firstLoads.clear()
-  clearActiveColdStartCorraldSteps()
 }

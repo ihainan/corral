@@ -142,6 +142,9 @@ export function HostEditPage({ id }: { id?: number }) {
   const [capabilities, setCapabilities] = useState<HostCapabilities | null>(null)
   const [diagnostics, setDiagnostics] = useState<HostDiagnostics | null>(null)
   const [corraldRunning, setCorraldRunning] = useState(false)
+  const [corraldStatus, setCorraldStatus] = useState<CorraldStatus | null>(() =>
+    id !== undefined ? (readCachedCorrald(id)?.status ?? null) : null,
+  )
   const [corraldOnboarding, setCorraldOnboarding] = useState<{
     host: Host
     status?: CorraldStatus | null
@@ -820,11 +823,13 @@ export function HostEditPage({ id }: { id?: number }) {
     generatedKeyIds,
   })
   const hasUnsavedFormRef = useRef(hasUnsavedForm)
-  hasUnsavedFormRef.current = !corraldOnboarding && hasUnsavedForm
+  hasUnsavedFormRef.current = !(corraldOnboarding && corraldOnboarding.returnPath) && hasUnsavedForm
   useEffect(() => registerDraftCheck(() => hasUnsavedFormRef.current, { alwaysConfirm: true }), [])
   useEffect(() => {
     if (!editing || id === undefined) return
+    setCorraldStatus(readCachedCorrald(id)?.status ?? null)
     return subscribeHostCorrald(id, (s) => {
+      setCorraldStatus(s)
       if (s) setCorraldRunning(isCorraldEffectivelyRunning(s))
     })
   }, [editing, id])
@@ -840,6 +845,7 @@ export function HostEditPage({ id }: { id?: number }) {
     editing,
     loaded,
     corraldRunning,
+    corraldStatus,
     adminDisabled: boot?.corrald_admin_disabled,
     savedAuth,
     hasUnsavedConnChanges,
