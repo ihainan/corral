@@ -672,6 +672,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     workspaceRef,
     pickKey,
     activeRef,
+    workbenchActiveRef: { current: true },
     named,
     stack: false,
     screen: 'chat',

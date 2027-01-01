@@ -4443,7 +4443,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         railsByRole[role] = railInfo
         assert.deepEqual(
           railInfo.keyLinks.map((x) => x.href),
-          ['/', '/t', '/hosts', '/recordings'],
+          ['/', '/inbox', '/t', '/hosts', '/recordings'],
           `[R7 ${cfg.label} ${role}] rail must only list non-admin navigation links`,
         )
         assert.equal(
@@ -4452,9 +4452,9 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           `[R7 ${cfg.label} ${role}] rail must not contain any /admin/* link`,
         )
         assert.equal(
-          railInfo.keyLinks.filter((x) => x.href !== '/' && x.href !== '/agents' && x.badge).length,
+          railInfo.keyLinks.filter((x) => x.href !== '/inbox' && x.badge).length,
           0,
-          `[R7 ${cfg.label} ${role}] only Agents carries a rail badge`,
+          `[R7 ${cfg.label} ${role}] only Inbox carries a rail badge`,
         )
         if (cfg.label === '1440-light-en' || cfg.label === '1024-dark-zh') {
           await maybeShot(`r7-rail-${cfg.label}-${role}`)

@@ -207,15 +207,48 @@ function makeDelivery(overrides = {}) {
   assert.equal(matchExited.isLive, false)
   assert.equal(matchExited.reason, 'exited')
 
-  // Case F: live pane is blocked -> isBlockedNow === true -> canSnooze === false
+  // Case F: live pane is blocked -> Fail-Closed historical snapshot AND isBlockedNow === true -> canSnooze === false
+  const matchBlocked = inbox.evaluateDeliveryLiveMatch(baseDeliv, [
+    makeLive({ pane: 'p1', status: 'blocked', mark: 'term1#7', agentSession: 'ag-1' }),
+  ])
+  assert.equal(matchBlocked.isLive, false, 'blocked live pane must NEVER match as live same-turn delivery')
+  assert.equal(matchBlocked.reason, 'next_turn_changed')
+  assert.equal(matchBlocked.isBlockedNow, true)
+
   const projBlocked = inbox.buildInboxV2Projection(
     [makeLive({ pane: 'p1', status: 'blocked', mark: 'term1#7' })],
     [baseDeliv],
     NOW,
   )
   assert.equal(projBlocked.pendingDeliveries[0].canSnooze, false, 'delivery on currently blocked pane must not allow snooze')
+  assert.equal(projBlocked.pendingDeliveries[0].liveMatch.isLive, false, 'delivery on currently blocked pane must degrade to snapshot')
   assert.equal(projBlocked.pendingDeliveries[0].linesAdded, null, 'null diff stats must stay null (never fabricated 0)')
   assert.equal(projBlocked.pendingDeliveries[0].linesRemoved, null)
+
+  // Case G (P0-01 Fail-Closed): delivery has turn_mark, live pane has empty mark -> HISTORICAL SNAPSHOT
+  const matchEmptyLiveMark = inbox.evaluateDeliveryLiveMatch(baseDeliv, [
+    makeLive({ pane: 'p1', status: 'idle', mark: '', agentSession: 'ag-1' }),
+  ])
+  assert.equal(matchEmptyLiveMark.isLive, false, 'empty live mark must Fail-Closed to historical snapshot')
+  assert.equal(matchEmptyLiveMark.reason, 'next_turn_changed')
+
+  // Case H (P0-01 Fail-Closed): delivery has empty turn_mark and live pane has empty mark
+  // Only matches live if BOTH have explicit equal positive rounds; otherwise Fail-Closed snapshot
+  const emptyMarkDeliv = makeDelivery({ id: 302, pane: 'p1', turn_mark: '', event_key: 'herdr:default:p1:evt', agent_session: 'ag-1' })
+  const matchNoRound = inbox.evaluateDeliveryLiveMatch(emptyMarkDeliv, [
+    makeLive({ pane: 'p1', status: 'idle', mark: '', round: 0, agentSession: 'ag-1' }),
+  ])
+  assert.equal(matchNoRound.isLive, false, 'empty marks without matching positive round must Fail-Closed')
+
+  const roundMarkDeliv = makeDelivery({ id: 303, pane: 'p1', turn_mark: '', event_key: 'herdr:default:p1:r7', agent_session: 'ag-1' })
+  const matchSameRound = inbox.evaluateDeliveryLiveMatch(roundMarkDeliv, [
+    makeLive({ pane: 'p1', status: 'idle', mark: '', round: 7, agentSession: 'ag-1' }),
+  ])
+  assert.equal(matchSameRound.isLive, true, 'matching explicit positive round when both marks empty is live')
+  const matchNextRound = inbox.evaluateDeliveryLiveMatch(roundMarkDeliv, [
+    makeLive({ pane: 'p1', status: 'done', mark: '', round: 8, agentSession: 'ag-1' }),
+  ])
+  assert.equal(matchNextRound.isLive, false, 'advanced round N+1 must Fail-Closed to historical snapshot')
 }
 
 // ============================================================================
@@ -300,10 +333,11 @@ function makeDelivery(overrides = {}) {
   assert.deepEqual(inbox.resolveInboxShortcut({ key: 'z', metaKey: true }, baseCtx), { action: 'undo' })
   assert.deepEqual(inbox.resolveInboxShortcut({ key: 'z', ctrlKey: true }, baseCtx), { action: 'undo' })
 
-  // R only works in Recent tab; E/H only work on pending deliveries (not asks)
+  // R only works in Recent tab; E/H only work on pending deliveries (not asks or pinnedCompleted)
   assert.deepEqual(inbox.resolveInboxShortcut({ key: 'r' }, baseCtx), { action: 'ignore' })
   assert.deepEqual(inbox.resolveInboxShortcut({ key: 'r' }, { ...baseCtx, tab: 'recent' }), { action: 'reopen' })
   assert.deepEqual(inbox.resolveInboxShortcut({ key: 'e' }, { ...baseCtx, selectedKind: 'ask' }), { action: 'ignore' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'e' }, { ...baseCtx, selectedPinnedCompleted: true }), { action: 'ignore' })
   assert.deepEqual(inbox.resolveInboxShortcut({ key: 'h' }, { ...baseCtx, selectedKind: 'ask' }), { action: 'ignore' })
 
   // Forbidden keys MUST NEVER be bound
@@ -501,6 +535,30 @@ function makeDelivery(overrides = {}) {
   assert.equal(chunkRes.updated.length, 450)
   assert.equal(chunkRes.updated[0].version, 2)
 
+  // (b2) P1-09: action: 'restore' forwards exact restore_state / restore_snoozed_until / restore_read_at
+  apiCalls.length = 0
+  await store.updateInboxDeliveries({
+    action: 'restore',
+    items: [
+      {
+        id: 77,
+        expected_version: 3,
+        restore_state: 'snoozed',
+        restore_snoozed_until: NOW + 1_800_000,
+        restore_read_at: 0,
+      },
+    ],
+  })
+  const restoreCall = apiCalls.find((c) => c.method === 'POST' && c.path === '/api/inbox/deliveries/update')
+  assert.equal(restoreCall?.body?.action, 'restore')
+  assert.deepEqual(restoreCall?.body?.items?.[0], {
+    id: 77,
+    expected_version: 3,
+    restore_state: 'snoozed',
+    restore_snoozed_until: NOW + 1_800_000,
+    restore_read_at: 0,
+  })
+
   // (c) Account switch clears store cleanly
   curGen++
   for (const fn of authCbs) fn()
@@ -515,21 +573,43 @@ function makeDelivery(overrides = {}) {
   const detailSrc = readSrc('../src/terminal/InboxDetailPane.tsx')
   const wsSrc = readSrc('../src/terminal/InboxWorkspaceView.tsx')
   const agentsChatSrc = readSrc('../src/pages/AgentsChat.tsx')
+  const apiSrc = readSrc('../src/api.ts')
   const tabsSrc = readSrc('../src/pages/TerminalTabs.tsx')
   const wbSrc = readSrc('../src/workbench.tsx')
   const paletteSrc = readSrc('../src/palette.tsx')
   const i18nSrc = readSrc('../src/i18n.ts')
 
-  // P0 Isolation: InboxDetailPane must NEVER mount AgentChat or Composer
+  // P0 Isolation & P0-01 double-lock: InboxDetailPane must NEVER mount AgentChat, Composer, or delivery approval cards
   assert.equal(detailSrc.includes('<AgentChat'), false, 'InboxDetailPane must NEVER mount <AgentChat>')
   assert.equal(detailSrc.includes('ComposerActionBtn'), false, 'InboxDetailPane must NEVER mount Composer')
   assert.match(detailSrc, /readOnly=\{true\}/, 'InboxDetailPane live view must pass readOnly={true}')
   assert.match(detailSrc, /data-inbox-detail-mode="snapshot"/, 'InboxDetailPane must render historical snapshot mode')
+  assert.match(detailSrc, /awaitingApproval=\{isAsk &&/, 'Approval stack must be strictly gated on isAsk')
+  assert.match(detailSrc, /const waits = isAsk &&/, 'waits must be strictly gated on isAsk')
+  assert.match(detailSrc, /renderSubAsk=\{isAsk \? renderSubAsk : undefined\}/, 'renderSubAsk must be strictly gated on isAsk')
+  // P1-11: auto mark_read keyed by selectSeq + item.id (never version) and requires visible focused window
+  assert.match(detailSrc, /autoReadCycleRef/, 'InboxDetailPane must track auto mark_read per selection cycle')
+  assert.match(detailSrc, /const cycleKey = `\$\{selectSeq\}:\$\{item\.id\}`/, 'autoReadCycleRef must key on selectSeq + item.id')
+  assert.match(detailSrc, /document\.hidden/, 'auto mark_read must require visible tab (!document.hidden)')
 
-  // InboxWorkspaceView removes Running Shelf / Pause / Play icons completely
+  // P0-01: HerdrAgent.turn_mark wired through AgentsChat -> inboxInputs
+  assert.match(apiSrc, /turn_mark\?: string/, 'HerdrAgent must declare turn_mark?: string')
+  assert.match(agentsChatSrc, /mark: e\?\.row\?\.a\.turn_mark \?\? ''/, 'AgentsChat inboxInputs must forward real turn_mark')
+  // B1: Lazy-load InboxWorkspaceView to keep index-*.js Brotli savings > 180 KiB
+  assert.match(agentsChatSrc, /const LazyInboxWorkspaceView = lazyRetry\(/, 'AgentsChat must lazy-load InboxWorkspaceView')
+  // P1-07 & P1-08: workbench isolation guards
+  assert.match(agentsChatSrc, /if \(!activeNowRef\.current\) return/, 'doneVisit cleanup must skip seenIfNone when workbench is inactive')
+  assert.match(agentsChatSrc, /if \(!active\) \{[\s\S]*?autoSendRetryTimerRef/, 'auto-send retry must pause while workbench is inactive')
+
+  // InboxWorkspaceView removes Running Shelf / Pause / Play icons completely & wires P1-09/P1-10
   assert.equal(wsSrc.includes('running_shelf'), false, 'InboxWorkspaceView must not have running_shelf')
   assert.equal(/\bPause\b|\bPlay\b/.test(wsSrc), false, 'InboxWorkspaceView must not import/use Pause or Play icons')
   assert.match(wsSrc, /INBOX_UNDO_TTL_MS/, 'InboxWorkspaceView must wire 5s Undo Toast')
+  assert.match(wsSrc, /action: 'restore'/, 'Undo must call action: restore')
+  assert.match(wsSrc, /restore_state: e\.prev_state/, 'Undo restore must pass prev_state')
+  assert.match(wsSrc, /res\.updated\.length === 0/, 'Undo must detect conflict / empty updated list')
+  assert.match(wsSrc, /if \(item\.pinnedCompleted \|\| item\.state === 'done'\) return/, 'pinnedCompleted items must not re-fire mark_done')
+  assert.match(wsSrc, /mark: item\.turnMark \|\| item\.mark/, 'transient local dismiss must forward exact turnMark')
 
   // AgentsChat removes prefs.sidebarView reads/writes & isolates workbenchActive
   assert.equal(agentsChatSrc.includes('prefs.sidebarView'), false, 'AgentsChat must stop reading prefs.sidebarView')

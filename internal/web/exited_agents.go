@@ -591,6 +591,7 @@ func exitedRecordToHerdrAgent(r store.ExitedAgent) herdrAgent {
 		Session:           r.AgentSession,
 		Since:             r.ExitedAt,
 		Round:             r.Round,
+		TurnMark:          "exit:" + r.InstanceID,
 		TerminalID:        r.TerminalID,
 		Exited:            true,
 		ExitCode:          cloneIntPtr(r.ExitCode),
@@ -1980,7 +1981,7 @@ func (s *Server) apiExitedAgentUnread(w http.ResponseWriter, r *http.Request) {
 	}
 	if marked && rec != nil {
 		s.syncExitedRecordStateToWatchers(u.ID, *rec)
-		s.syncInboxDeliveryReadFromExitedSeen(r.Context(), u.ID, *rec)
+		s.syncInboxDeliveryUnreadFromExited(r.Context(), u.ID, *rec)
 		s.events.NotifyAgentsChanged(u.ID, rec.HostID)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"unread": marked})

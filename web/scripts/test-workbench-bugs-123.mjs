@@ -245,8 +245,8 @@ function transpile(rel, replacements = {}) {
   )
   assert.match(
     chatSrc,
-    /\[\s*pendingAutoSend,\s*bound,\s*convo\.bind,\s*blocked,\s*waits,\s*activeBlocker,\s*panelOpen,\s*sending,\s*convo\.entries,\s*autoSendRetryTick,\s*cur\.key,\s*baseKey,\s*onUpdatePendingAutoSend,\s*\]/,
-    'P1-2: auto-send effect dependency array must include convo.bind and blocked',
+    /\[\s*active,\s*pendingAutoSend,\s*bound,\s*convo\.bind,\s*blocked,\s*waits,\s*activeBlocker,\s*panelOpen,\s*sending,\s*convo\.entries,\s*autoSendRetryTick,\s*cur\.key,\s*baseKey,\s*onUpdatePendingAutoSend,\s*\]/,
+    'P1-2: auto-send effect dependency array must include active, convo.bind and blocked',
   )
 
   // P1-3 / R3-3 wiring: persistAutoSendRetryDraft keeps retry backup only when empty;

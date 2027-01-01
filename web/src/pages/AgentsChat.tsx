@@ -22,7 +22,6 @@ import { registerReloadBlocker } from '../leaveGuard'
 import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
 import { estimateSize, useConnect } from '../connect'
 import { isObservedSession, observedSourceLabel } from '../terminal/observerDeltaLogic'
-import { InboxWorkspaceView } from '../terminal/InboxWorkspaceView'
 import type { InboxLiveBinding } from '../terminal/InboxDetailPane'
 import { HostProjectTree } from '../terminal/HostProjectTree'
 import {
@@ -141,6 +140,9 @@ const AgyCorraldSetupDialog = lazyRetry(() => import('../terminal/AgyCorraldSetu
 const SessionOpDialog = lazyRetry(() => import('../terminal/sessionOps').then((m) => ({ default: m.SessionOpDialog })))
 const NewAgentDialog = lazyRetry(() => import('../terminal/newAgent').then((m) => ({ default: m.NewAgentDialog })))
 const NewAgentDraftPane = lazyRetry(() => import('../terminal/newAgent').then((m) => ({ default: m.NewAgentDraftPane })))
+const LazyInboxWorkspaceView = lazyRetry(() =>
+  import('../terminal/InboxWorkspaceView').then((m) => ({ default: m.InboxWorkspaceView })),
+)
 import { isLogPic, logPic, lookAt, useDownload } from '../terminal/pictureMeta'
 import { IMAGE_EXT, isDockImagePath, isSvgPath } from '../terminal/filePreviewMeta'
 import { CORRAL_FILE_DRAG_MIME, decodeCorralFileDrag, hasCorralFileDrag } from '../terminal/fileDragPayload'
@@ -2574,18 +2576,20 @@ export function AgentsChat({
     const onPhoneListNow = stack && screenRef.current === 'list'
     const originFocusedKey = meta?.originFocusedKey !== undefined ? meta.originFocusedKey : newAgentOriginRef.current.focusedKey
     const originOnPhoneList = meta?.originOnPhoneList !== undefined ? meta.originOnPhoneList : newAgentOriginRef.current.onPhoneList
-    const openInSplit = canSplit && !!parent && !!cur && cur.s.id === parent.sessionId && cur.pane === parent.pane
+    const openInSplit = workbenchActiveRef.current && canSplit && !!parent && !!cur && cur.s.id === parent.sessionId && cur.pane === parent.pane
     const parentKey = openInSplit ? cur?.key : undefined
-    const autoFocusAtStart = shouldAutoFocusArriving({
-      arrivingKey: key,
-      openInSplit,
-      parentKey,
-      focusedKey: focusedKeyNow,
-      onPhoneList: onPhoneListNow,
-      originFocusedKey,
-      originOnPhoneList,
-      forStarted: true,
-    })
+    const autoFocusAtStart =
+      workbenchActiveRef.current &&
+      shouldAutoFocusArriving({
+        arrivingKey: key,
+        openInSplit,
+        parentKey,
+        focusedKey: focusedKeyNow,
+        onPhoneList: onPhoneListNow,
+        originFocusedKey,
+        originOnPhoneList,
+        forStarted: true,
+      })
     const reqId = `${key}#${++arrivingSeq.current}`
     const startedAt = Date.now()
     if (meta?.autoSendFirst && first.trim()) {
@@ -3147,6 +3151,7 @@ export function AgentsChat({
         const effectiveFocusedKey =
           !item.openInSplit && (focusedKey === e.key || focusedKey === intermediateKey) ? item.key : focusedKey
         const autoFocus =
+          workbenchActiveRef.current &&
           !item.tabClosed &&
           shouldAutoFocusArriving({
             arrivingKey: item.key,
@@ -3155,7 +3160,7 @@ export function AgentsChat({
             focusedKey: effectiveFocusedKey,
             onPhoneList,
           })
-        const asSplit = item.openInSplit && canSplit && cur && cur.key !== e.key
+        const asSplit = workbenchActiveRef.current && item.openInSplit && canSplit && cur && cur.key !== e.key
         const arrivedName =
           item.label ||
           e.row?.ws ||
@@ -3167,7 +3172,12 @@ export function AgentsChat({
           if (!item.notified && !item.tabClosed) {
             toast(t('newAgent.arrivedToast', { name: arrivedName }), false, {
               label: t('newAgent.arrivedGo'),
-              run: () => choose(e, 'tab'),
+              run: () => {
+                choose(e, 'tab')
+                if (!stack && surfaceRef.current === 'inbox') {
+                  navigate(primaryNavHref('agents', getPrefs().defaultHome))
+                }
+              },
             })
           }
           continue
@@ -4780,7 +4790,7 @@ export function AgentsChat({
         since: row.since,
         waitingSince: row.waitingSince,
         createdAt: row.createdAt,
-        mark: '',
+        mark: e?.row?.a.turn_mark ?? '',
         round: e?.row?.a.round ?? 0,
         bg: row.bg,
         bgN: row.bgN,
@@ -5094,18 +5104,28 @@ export function AgentsChat({
   const sidebarCustomBody = useMemo(() => {
     if (stack && mobileView === 'inbox') {
       return (
-        <InboxWorkspaceView
-          projection={inboxV2}
-          active={inboxActive}
-          isPhone={true}
-          singleHostMode={treeTotalHostCount <= 1}
-          openedItemKey={openedInboxItemKey}
-          onChangeOpenedItemKey={setOpenedInboxItemKey}
-          onPhoneDetailChange={setMobileInboxDetail}
-          resolveLiveBinding={resolveInboxLiveBinding}
-          onOpenInWorkbench={handleOpenInboxInWorkbench}
-          onAskResolved={handleAskResolvedInChat}
-        />
+        <LazyDialogSlot
+          reset={LazyInboxWorkspaceView.reset}
+          onError={(err) => toast(errorText(err), true)}
+          fallback={
+            <div className="inbox-ws-empty" role="status">
+              <p className="hint">{t('common.loading')}</p>
+            </div>
+          }
+        >
+          <LazyInboxWorkspaceView
+            projection={inboxV2}
+            active={inboxActive}
+            isPhone={true}
+            singleHostMode={treeTotalHostCount <= 1}
+            openedItemKey={openedInboxItemKey}
+            onChangeOpenedItemKey={setOpenedInboxItemKey}
+            onPhoneDetailChange={setMobileInboxDetail}
+            resolveLiveBinding={resolveInboxLiveBinding}
+            onOpenInWorkbench={handleOpenInboxInWorkbench}
+            onAskResolved={handleAskResolvedInChat}
+          />
+        </LazyDialogSlot>
       )
     }
     return desktopTreeBody
@@ -5120,6 +5140,7 @@ export function AgentsChat({
     handleOpenInboxInWorkbench,
     handleAskResolvedInChat,
     desktopTreeBody,
+    toast,
     i18nRev,
   ])
   // Resolve a corrald push notification click (/agents?group=needs&alert_tag=...)
@@ -7004,17 +7025,27 @@ export function AgentsChat({
           </div>
           {surface === 'inbox' && (
             <div className="wb-inbox-surface">
-              <InboxWorkspaceView
-                projection={inboxV2}
-                active={inboxActive}
-                isPhone={false}
-                singleHostMode={treeTotalHostCount <= 1}
-                openedItemKey={openedInboxItemKey}
-                onChangeOpenedItemKey={setOpenedInboxItemKey}
-                resolveLiveBinding={resolveInboxLiveBinding}
-                onOpenInWorkbench={handleOpenInboxInWorkbench}
-                onAskResolved={handleAskResolvedInChat}
-              />
+              <LazyDialogSlot
+                reset={LazyInboxWorkspaceView.reset}
+                onError={(err) => toast(errorText(err), true)}
+                fallback={
+                  <div className="inbox-ws-empty" role="status">
+                    <p className="hint">{t('common.loading')}</p>
+                  </div>
+                }
+              >
+                <LazyInboxWorkspaceView
+                  projection={inboxV2}
+                  active={inboxActive}
+                  isPhone={false}
+                  singleHostMode={treeTotalHostCount <= 1}
+                  openedItemKey={openedInboxItemKey}
+                  onChangeOpenedItemKey={setOpenedInboxItemKey}
+                  resolveLiveBinding={resolveInboxLiveBinding}
+                  onOpenInWorkbench={handleOpenInboxInWorkbench}
+                  onAskResolved={handleAskResolvedInChat}
+                />
+              </LazyDialogSlot>
             </div>
           )}
         </>
@@ -8304,10 +8335,15 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
   const seenSent = useRef('')
   const convoStatus = useRef(convo.status)
   convoStatus.current = convo.status
+  const activeNowRef = useRef(active)
+  activeNowRef.current = active
   useEffect(() => {
     if (!doneVisit) return
     const began = Date.now()
     return () => {
+      // P1-07: when cleanup fires because workbench froze (switched to /inbox or /t),
+      // activeNowRef.current is already false — never auto-mark hidden workbench panes seen.
+      if (!activeNowRef.current) return
       // (Whatever showed instead of a conversation — reading, none, a read
       // refused while the host was busy — is read afresh: only one shown is
       // left to the view's own rule.)
@@ -11389,11 +11425,11 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
     clearTimeout(autoSendRetryTimerRef.current)
   }, [])
   useEffect(() => {
-    if (!pendingAutoSend || pendingAutoSend.inFlight || !onUpdatePendingAutoSend) return
+    if (!active || !pendingAutoSend || pendingAutoSend.inFlight || !onUpdatePendingAutoSend) return
     const rec = pendingAutoSend
     const accountAtEffect = authGen()
     const handleExpire = () => {
-      if (authGen() !== accountAtEffect) return
+      if (authGen() !== accountAtEffect || !activeNowRef.current) return
       let expired = false
       onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => {
         if (c?.reqId === rec.reqId && !c.inFlight) {
@@ -11413,8 +11449,12 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
     }
     const tm = setTimeout(handleExpire, rem)
     return () => clearTimeout(tm)
-  }, [pendingAutoSend, cur.key, onUpdatePendingAutoSend])
+  }, [active, pendingAutoSend, cur.key, onUpdatePendingAutoSend])
   useEffect(() => {
+    if (!active) {
+      clearTimeout(autoSendRetryTimerRef.current)
+      return
+    }
     if (!pendingAutoSend || pendingAutoSend.inFlight || !onUpdatePendingAutoSend) return
     if (autoSendClaimedReqRef.current === `${pendingAutoSend.reqId}:${pendingAutoSend.attempts}`) return
     const rec = pendingAutoSend
@@ -11522,6 +11562,7 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
       }
     })
   }, [
+    active,
     pendingAutoSend,
     bound,
     convo.bind,

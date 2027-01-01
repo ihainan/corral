@@ -216,6 +216,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
   const [markingAll, setMarkingAll] = useState(false)
   const [manualUnreadHold, setManualUnreadHold] = useState<Set<string>>(() => new Set())
   const [snoozeTriggerSeq, setSnoozeTriggerSeq] = useState(0)
+  const [selectSeq, setSelectSeq] = useState(1)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [ctxMenu, setCtxMenu] = useState<{ item: InboxQueueItem; anchor: DOMRect; el: HTMLElement | null } | null>(null)
 
@@ -356,15 +357,26 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
     [filteredPendingDeliveries],
   )
 
-  // All items across sections so an opened item stays resolvable even across filters/snoozed.
+  // P1-10: Respect active tab precedence so `recentDeliveries` NEVER overwrites
+  // a `pinnedCompleted: true` delivery locked in place under `pending`.
   const allItemsByKey = useMemo(() => {
     const map = new Map<string, InboxQueueItem>()
-    for (const a of projection.asks) map.set(a.itemKey, a)
-    for (const d of projection.pendingDeliveries) map.set(d.itemKey, d)
-    for (const d of projection.snoozedDeliveries) map.set(d.itemKey, d)
-    for (const d of projection.recentDeliveries) map.set(d.itemKey, d)
+    const addIfAbsent = (it: InboxQueueItem) => {
+      if (!map.has(it.itemKey)) map.set(it.itemKey, it)
+    }
+    if (tab === 'recent') {
+      for (const d of projection.recentDeliveries) addIfAbsent(d)
+      for (const a of projection.asks) addIfAbsent(a)
+      for (const d of projection.pendingDeliveries) addIfAbsent(d)
+      for (const d of projection.snoozedDeliveries) addIfAbsent(d)
+    } else {
+      for (const a of projection.asks) addIfAbsent(a)
+      for (const d of projection.pendingDeliveries) addIfAbsent(d)
+      for (const d of projection.snoozedDeliveries) addIfAbsent(d)
+      for (const d of projection.recentDeliveries) addIfAbsent(d)
+    }
     return map
-  }, [projection])
+  }, [projection, tab])
 
   // Auto-select first visible item on desktop split when nothing is selected or selected item disappeared.
   useEffect(() => {
@@ -372,7 +384,10 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
     if (openedItemKey && allItemsByKey.has(openedItemKey)) return
     if (isSplitLayout) {
       const next = visibleItems[0]?.itemKey ?? null
-      if (next !== openedItemKey) onChangeOpenedItemKey(next)
+      if (next !== openedItemKey) {
+        setSelectSeq((n) => n + 1)
+        onChangeOpenedItemKey(next)
+      }
     } else if (openedItemKey && !allItemsByKey.has(openedItemKey)) {
       onChangeOpenedItemKey(null)
       setDrillOpen(false)
@@ -446,6 +461,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
         listScrollTopRef.current = listScrollRef.current.scrollTop
       }
       voluntaryMutationRef.current = true
+      setSelectSeq((n) => n + 1)
       onChangeOpenedItemKey(item.itemKey)
       setSelectedAskTargetKey(explicitAskTarget ?? (item.kind === 'ask' ? item.askTargets[0]?.key ?? item.key : null))
       if (!isSplitLayout) setDrillOpen(true)
@@ -473,20 +489,31 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
       return
     }
     clearUndoState()
-    const action = batch.action === 'snooze' ? 'unsnooze' : 'reopen'
     try {
       const res = await updateInboxDeliveries({
-        action,
-        items: batch.entries.map((e) => ({ id: e.id, expected_version: e.version })),
+        action: 'restore',
+        items: batch.entries.map((e) => ({
+          id: e.id,
+          expected_version: e.version,
+          restore_state: e.prev_state,
+          restore_snoozed_until: e.prev_snoozed_until,
+          restore_read_at: e.prev_read_at,
+        })),
       })
-      if (res.skipped_conflict.length > 0) {
+      if (res.updated.length === 0) {
         toast(t('inbox.undoConflict'), true)
         void refreshInboxState()
-      } else if (res.updated.length > 0) {
+        return
+      }
+      if (res.skipped_conflict.length > 0 || res.skipped_not_found.length > 0) {
+        toast(t('inbox.undoConflict'), true)
+        void refreshInboxState()
+      } else {
         toast(t('inbox.undoneToast'))
-        if (res.updated.length === 1) {
-          onChangeOpenedItemKey(`deliv:${res.updated[0].id}`)
-        }
+      }
+      if (res.updated.length === 1) {
+        setSelectSeq((n) => n + 1)
+        onChangeOpenedItemKey(`deliv:${res.updated[0].id}`)
       }
     } catch (err) {
       toast(errorText(err), true)
@@ -582,6 +609,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
 
   const handleMarkDone = useCallback(
     (item: InboxDeliveryItem) => {
+      if (item.pinnedCompleted || item.state === 'done') return
       voluntaryMutationRef.current = true
       const snapVisible = visibleItems
       setItemBusy(item.itemKey, true)
@@ -594,7 +622,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
             session: item.agentSession,
             session_id: item.sessionId,
             round: item.round,
-            mark: item.mark,
+            mark: item.turnMark || item.mark,
             read_cursor: item.readCursor,
           },
         ])
@@ -865,6 +893,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
               : Math.max(0, Math.min(visibleItems.length - 1, curIdx + act.delta))
           const nextItem = visibleItems[nextIdx]
           if (nextItem) {
+            setSelectSeq((n) => n + 1)
             onChangeOpenedItemKey(nextItem.itemKey)
             setSelectedAskTargetKey(nextItem.kind === 'ask' ? nextItem.askTargets[0]?.key ?? nextItem.key : null)
             cardElsRef.current.get(nextItem.itemKey)?.scrollIntoView({ block: 'nearest' })
@@ -1383,6 +1412,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
       <InboxDetailPane
         item={selectedItem}
         active={active && (isSplitLayout || drillOpen)}
+        selectSeq={selectSeq}
         showBack={!isSplitLayout}
         backLabel={isPhone ? t('inbox.backToInbox') : t('inbox.backToQueue')}
         onBack={handleBackToQueue}

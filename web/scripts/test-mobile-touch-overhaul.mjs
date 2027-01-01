@@ -121,7 +121,7 @@ const paneTermSrc = readSrc('src/terminal/PaneTerminal.tsx')
     /const\s+handleSelectTreeKey\s*=\s*useCallback\([\s\S]*?setWbSideDrawerOpen\(false\)/,
     'handleSelectTreeKey must close wbSideDrawerOpen on explicit tree pick',
   )
-  assert.match(agentsChatSrc, /<InboxWorkspaceView/, 'AgentsChat must render InboxWorkspaceView for Inbox v2')
+  assert.match(agentsChatSrc, /<LazyInboxWorkspaceView/, 'AgentsChat must lazy-render InboxWorkspaceView for Inbox v2')
 
   // showConvoSidebar() rail-aware width math
   const showSideIdx = convoSrc.indexOf('export function showConvoSidebar()')

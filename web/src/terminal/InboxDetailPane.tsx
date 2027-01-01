@@ -63,6 +63,7 @@ export interface InboxLiveBinding {
 export interface InboxDetailPaneProps {
   item: InboxQueueItem | null
   active: boolean
+  selectSeq?: number
   showBack?: boolean
   backLabel?: string
   onBack?: () => void
@@ -254,7 +255,9 @@ const InboxDetailLiveBody = memo(function InboxDetailLiveBody({
     resetKey: `${sid} ${pane ?? ''}`,
   })
 
-  const waits = (status === 'blocked' || isAsk) && !answered && !row?.lost && !row?.reconnecting
+  // Double-lock P0-01: interactive approval/reply cards are strictly restricted to
+  // real-time `ask` items and are NEVER mounted for historical/completed `delivery` items.
+  const waits = isAsk && !answered && !row?.lost && !row?.reconnecting
   const liveReceipt = receipts[0] ?? null
 
   const replyTo = useMemo(() => {
@@ -302,6 +305,7 @@ const InboxDetailLiveBody = memo(function InboxDetailLiveBody({
 
   const renderSubAsk = useCallback(
     (subAgentId: string, subExtra?: readonly ConvoPermissionRequest[]) => {
+      if (!isAsk) return null
       const merged = mergeSubagentPermRequests(structuredPerms, subExtra, subAgentId, releasedPermIds)
       if (merged.length === 0) return null
       return (
@@ -318,11 +322,12 @@ const InboxDetailLiveBody = memo(function InboxDetailLiveBody({
         />
       )
     },
-    [structuredPerms, releasedPermIds, sid, pane, receiptAgentSession, receipts, latestEntryMs, status, handleReceiptConfirmed, handlePermDone],
+    [isAsk, structuredPerms, releasedPermIds, sid, pane, receiptAgentSession, receipts, latestEntryMs, status, handleReceiptConfirmed, handlePermDone],
   )
 
-  const askNode =
-    suppressScreenCard && structuredPerms.length > 0 ? (
+  const askNode = !isAsk
+    ? null
+    : suppressScreenCard && structuredPerms.length > 0 ? (
       <StructuredPermissionStack
         sessionId={sid}
         pane={pane}
@@ -419,8 +424,8 @@ const InboxDetailLiveBody = memo(function InboxDetailLiveBody({
         pending={EMPTY_PENDING}
         onDismiss={NOOP_DISMISS}
         ask={askNode}
-        awaitingApproval={suppressScreenCard && structuredPerms.length > 0}
-        renderSubAsk={renderSubAsk}
+        awaitingApproval={isAsk && suppressScreenCard && structuredPerms.length > 0}
+        renderSubAsk={isAsk ? renderSubAsk : undefined}
         active={active}
         keysActive={false}
         externalSide={true}
@@ -546,6 +551,7 @@ const InboxDetailSnapshotBody = memo(function InboxDetailSnapshotBody({
 export const InboxDetailPane = memo(function InboxDetailPane({
   item,
   active,
+  selectSeq = 0,
   showBack = false,
   backLabel,
   onBack,
@@ -566,7 +572,25 @@ export const InboxDetailPane = memo(function InboxDetailPane({
   onAskResolved,
 }: InboxDetailPaneProps) {
   const snoozeBtnRef = useRef<HTMLButtonElement>(null)
-  const lastAutoReadRef = useRef<string>('')
+  // P1-11: track auto-read strictly per (selectSeq, item.id) — never keyed on
+  // `version`, and record the open cycle even when the item starts already-read,
+  // so a cross-window manual "mark unread" (read_at -> 0, version++) never gets
+  // immediately overwritten back to read by this already-open window.
+  const autoReadCycleRef = useRef<string>('')
+  const [visTick, setVisTick] = useState(0)
+
+  useEffect(() => {
+    if (!active || typeof document === 'undefined') return
+    const onVisOrFocus = () => {
+      if (!document.hidden) setVisTick((n) => n + 1)
+    }
+    document.addEventListener('visibilitychange', onVisOrFocus)
+    window.addEventListener('focus', onVisOrFocus)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisOrFocus)
+      window.removeEventListener('focus', onVisOrFocus)
+    }
+  }, [active])
 
   // Open snooze menu programmatically when user presses 'H' shortcut.
   useEffect(() => {
@@ -575,16 +599,20 @@ export const InboxDetailPane = memo(function InboxDetailPane({
     }
   }, [snoozeMenuTriggerSeq])
 
-  // Auto-mark delivery as read when opened (never auto-archives, respects manualUnreadHold).
+  // Auto-mark delivery as read once per visible open cycle (never auto-archives,
+  // respects manualUnreadHold, requires !document.hidden and window focus).
   useEffect(() => {
     if (!active || !item || item.kind !== 'delivery') return
-    if (item.id <= 0 || !item.unread || item.pinnedCompleted) return
+    if (item.id <= 0 || item.pinnedCompleted) return
+    if (typeof document !== 'undefined' && document.hidden) return
+    if (typeof document !== 'undefined' && typeof document.hasFocus === 'function' && !document.hasFocus()) return
+    const cycleKey = `${selectSeq}:${item.id}`
+    if (autoReadCycleRef.current === cycleKey) return
+    autoReadCycleRef.current = cycleKey
+    if (!item.unread) return
     if (manualUnreadHold?.has(item.itemKey)) return
-    const sig = `${item.itemKey}:${item.version}`
-    if (lastAutoReadRef.current === sig) return
-    lastAutoReadRef.current = sig
     onAutoMarkRead(item)
-  }, [active, item, manualUnreadHold, onAutoMarkRead])
+  }, [active, selectSeq, item, manualUnreadHold, onAutoMarkRead, visTick])
 
   const effectiveAskTarget = useMemo(() => {
     if (!item || item.kind !== 'ask') return null

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -151,6 +152,54 @@ func firstNonEmptyStr(vals ...string) string {
 	return ""
 }
 
+// applyResolvedTurnMarksToWorkspaces populates the public herdrAgent.TurnMark
+// field on every agent in workspaces so frontend clients and live-watcher sync
+// always observe the exact same turn_mark stored in inbox_deliveries.
+// Returns true if any agent's TurnMark changed.
+func applyResolvedTurnMarksToWorkspaces(workspaces []herdrWorkspace, resolved map[string]string) bool {
+	changed := false
+	for wi := range workspaces {
+		for ai := range workspaces[wi].Agents {
+			ag := &workspaces[wi].Agents[ai]
+			var want string
+			if ag.Exited && ag.InstanceID != "" {
+				want = "exit:" + ag.InstanceID
+			} else {
+				if resolved != nil {
+					want = strings.TrimSpace(resolved[ag.PaneID])
+				}
+				if want == "" {
+					want = firstNonEmptyStr(ag.TurnMark, ag.Mark)
+				}
+			}
+			if want != "" && ag.TurnMark != want {
+				ag.TurnMark = want
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+// injectTurnMarksIntoTmuxMeta updates TurnMark fields in a serialized
+// tmuxSummary JSON blob only when needed, preserving all fields intact.
+func injectTurnMarksIntoTmuxMeta(raw []byte, resolved map[string]string) []byte {
+	if len(raw) == 0 {
+		return raw
+	}
+	var sum tmuxSummary
+	if err := json.Unmarshal(raw, &sum); err != nil || len(sum.Workspaces) == 0 {
+		return raw
+	}
+	if !applyResolvedTurnMarksToWorkspaces(sum.Workspaces, resolved) {
+		return raw
+	}
+	if updated, err := json.Marshal(sum); err == nil {
+		return updated
+	}
+	return raw
+}
+
 type inboxDeliveryWorkspaceInput struct {
 	OwnerID            int64
 	HostID             int64
@@ -221,13 +270,15 @@ func classifyAgentDelivery(ag herdrAgent, rawStatus string) (outcomeKind string,
 
 // recordInboxDeliveriesFromWorkspaces is the single unified server-side
 // normalization entry point used by herdr, tmux, and HostObserver.
-func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceInput) {
+// It returns a map of paneID -> canonical TurnMark matching inbox_deliveries.turn_mark
+// so callers can attach the exact same TurnMark onto outgoing herdrAgent summaries.
+func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceInput) map[string]string {
 	if s == nil || s.store == nil || in.OwnerID <= 0 || in.HostID <= 0 || len(in.Workspaces) == 0 {
-		return
+		return nil
 	}
 	server := strings.TrimSpace(in.Server)
 	if server == "" {
-		return
+		return nil
 	}
 	nowMs := in.NowMs
 	if nowMs <= 0 {
@@ -250,6 +301,7 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
+	resolvedMarks := make(map[string]string)
 	var broadcastPane string
 	anyBroadcast := false
 
@@ -285,16 +337,26 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 				scopeKey = server + "\x00" + ag.PaneID
 			}
 
-			if !isDelivery {
-				_, _, _ = s.store.ObserveInboxScopeStatus(ctx, in.OwnerID, in.HostID, scopeKey, wmStatus, nowMs)
-				continue
-			}
-
-			turnMark := strings.TrimSpace(ag.Mark)
+			turnMark := firstNonEmptyStr(ag.TurnMark, ag.Mark)
 			if !ag.Exited && in.RawMarkByPane != nil {
 				if rm := strings.TrimSpace(in.RawMarkByPane[ag.PaneID]); rm != "" {
 					turnMark = rm
 				}
+			}
+			if ag.Exited && ag.InstanceID != "" {
+				turnMark = "exit:" + ag.InstanceID
+			}
+
+			if !isDelivery {
+				wm, hadWM, _ := s.store.ObserveInboxScopeStatus(ctx, in.OwnerID, in.HostID, scopeKey, wmStatus, nowMs)
+				if !ag.Exited && ag.PaneID != "" {
+					if turnMark != "" {
+						resolvedMarks[ag.PaneID] = turnMark
+					} else if hadWM && wm.Seq > 0 {
+						resolvedMarks[ag.PaneID] = "seq:" + strconv.FormatInt(wm.Seq, 10)
+					}
+				}
+				continue
 			}
 
 			var eventKey, eventKeyPrefix string
@@ -304,6 +366,7 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 
 			if ag.Exited && ag.InstanceID != "" {
 				eventKey = "exit:" + ag.InstanceID
+				turnMark = eventKey
 				mergeExit = outcomeKind == store.InboxOutcomeAbnormalExit
 				allowBaseline = true
 			} else {
@@ -354,6 +417,13 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 					CreatedAt:    createdAt,
 				},
 			})
+			if !ag.Exited && ag.PaneID != "" {
+				if res.TurnMark != "" {
+					resolvedMarks[ag.PaneID] = res.TurnMark
+				} else if turnMark != "" {
+					resolvedMarks[ag.PaneID] = turnMark
+				}
+			}
 			if err == nil && (res.Created || res.WokeSnoozed) {
 				anyBroadcast = true
 				broadcastPane = ag.PaneID
@@ -364,10 +434,11 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 	if anyBroadcast && s.events != nil {
 		s.events.BroadcastInboxStateChanged(in.OwnerID, "delivery_recorded", in.HostID, broadcastPane)
 	}
+	return resolvedMarks
 }
 
 // recordInboxDeliveriesFromRawMeta parses a published tmux/herdr JSON meta blob
-// and forwards it to the unified delivery pipeline.
+// and forwards it to the unified delivery pipeline, returning resolved turn_marks.
 func (s *Server) recordInboxDeliveriesFromRawMeta(
 	ownerID, hostID int64,
 	serverKey, sourceLabel, sourceKind string,
@@ -375,20 +446,20 @@ func (s *Server) recordInboxDeliveriesFromRawMeta(
 	rawStatusByPane map[string]string,
 	rawMarkByPane map[string]string,
 	allowBaseline bool,
-) {
+) map[string]string {
 	if s == nil || s.store == nil || len(raw) == 0 || ownerID <= 0 || hostID <= 0 {
-		return
+		return nil
 	}
 	var env inboxMetaEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil || env.Lost || len(env.Workspaces) == 0 {
-		return
+		return nil
 	}
 	server := strings.TrimSpace(serverKey)
 	if server == "" {
 		server = term.CanonicalMuxServerKey(env.T, env.SocketPath, env.Session, env.SessionID, "")
 	}
 	if server == "" {
-		return
+		return nil
 	}
 	if sourceKind == "" {
 		sourceKind = env.T
@@ -396,7 +467,7 @@ func (s *Server) recordInboxDeliveriesFromRawMeta(
 	if sourceLabel == "" && env.Session != "" {
 		sourceLabel = env.T + ":" + env.Session
 	}
-	s.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+	return s.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
 		OwnerID:         ownerID,
 		HostID:          hostID,
 		Server:          server,
@@ -457,13 +528,14 @@ func (s *Server) recordExitedAgentInboxDelivery(rec store.ExitedAgent) {
 		createdAt = s.store.Now().UnixMilli()
 	}
 
+	exitKey := "exit:" + rec.InstanceID
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
 	res, err := s.store.RecordInboxDelivery(ctx, rec.OwnerID, store.InboxDeliveryRecordInput{
 		HostID:              rec.HostID,
 		ScopeKey:            "exit\x00" + rec.InstanceID,
-		EventKey:            "exit:" + rec.InstanceID,
+		EventKey:            exitKey,
 		Status:              "exited",
 		AllowBaselineCreate: true,
 		MergeInstanceExit:   outcomeKind == store.InboxOutcomeAbnormalExit,
@@ -472,7 +544,7 @@ func (s *Server) recordExitedAgentInboxDelivery(rec store.ExitedAgent) {
 			HostID:       rec.HostID,
 			Server:       server,
 			Pane:         strings.TrimSpace(rec.PaneID),
-			TurnMark:     "",
+			TurnMark:     exitKey,
 			AgentSession: strings.TrimSpace(rec.AgentSession),
 			InstanceID:   rec.InstanceID,
 			AgentKind:    canonicalAgentKind(rec.Agent),
@@ -512,7 +584,7 @@ func (s *Server) syncInboxDeliveryReadFromSeen(ctx context.Context, sess *term.S
 }
 
 // syncInboxDeliveryReadFromExitedSeen records read_at when POST /api/exited-agents/seen
-// succeeds without changing delivery state to done.
+// succeeds without changing delivery state to done. Strictly scoped to event_key = "exit:<instanceID>".
 func (s *Server) syncInboxDeliveryReadFromExitedSeen(ctx context.Context, ownerID int64, rec store.ExitedAgent) {
 	if s == nil || s.store == nil || ownerID <= 0 || rec.HostID <= 0 || rec.InstanceID == "" {
 		return
@@ -524,6 +596,18 @@ func (s *Server) syncInboxDeliveryReadFromExitedSeen(ctx context.Context, ownerI
 	)
 	if err == nil && n > 0 && s.events != nil {
 		s.events.BroadcastInboxStateChanged(ownerID, "mark_read", rec.HostID, rec.PaneID)
+	}
+}
+
+// syncInboxDeliveryUnreadFromExited resets read_at = 0 on the exact matching
+// exited delivery (event_key = "exit:<instanceID>") when POST /api/exited-agents/unread succeeds.
+func (s *Server) syncInboxDeliveryUnreadFromExited(ctx context.Context, ownerID int64, rec store.ExitedAgent) {
+	if s == nil || s.store == nil || ownerID <= 0 || rec.HostID <= 0 || rec.InstanceID == "" {
+		return
+	}
+	n, err := s.store.MarkInboxDeliveryUnreadByEventKey(ctx, ownerID, rec.HostID, "exit:"+rec.InstanceID)
+	if err == nil && n > 0 && s.events != nil {
+		s.events.BroadcastInboxStateChanged(ownerID, "mark_unread", rec.HostID, rec.PaneID)
 	}
 }
 

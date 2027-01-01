@@ -758,6 +758,7 @@ async function runUnitRepros() {
     let curSearch = '?s=old&pane=%251&host=5&mux=tmux&mux_session=dev&tmux_sock=%2Ftmp%2Ftmux-1000%2Falt&tmux_pid=2002&tmux_sid=%241'
     const followFn = new Function('env', `with (env) {\n${transpile('const _fn = ' + followDecl)}\nreturn _fn\n}`)({
       internalNav: { current: false },
+      applyInboxDeepLink: () => false,
       location: { pathname: '/agents', get search() { return curSearch } },
       isAgentsWorkbenchPath: (p, home) => p === '/agents' || (p === '/' && home !== 'hosts'),
       getPrefs: () => ({ defaultHome: 'agents' }),

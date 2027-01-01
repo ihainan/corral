@@ -22,6 +22,7 @@ export type InboxDeliveryUpdateAction =
   | 'reopen'
   | 'snooze'
   | 'unsnooze'
+  | 'restore'
 export type InboxTabKind = 'pending' | 'recent'
 export type InboxFilterKind = 'all' | 'asks' | 'deliveries'
 
@@ -75,6 +76,9 @@ export interface InboxCounts {
 export interface InboxDeliveryUpdateItem {
   id: number
   expected_version: number
+  restore_state?: InboxDeliveryState
+  restore_snoozed_until?: number
+  restore_read_at?: number
 }
 
 export interface InboxDeliveryUpdatedEntry {
@@ -625,14 +629,15 @@ function turnMarkRoundNumber(turnMark: string): number | null {
   return Number.isFinite(n) && n > 0 ? n : null
 }
 
-// Determines whether a delivery can safely render live conversation/approval
-// stream (exact same turn & session, NOT yet in N+1 working or replaced), or
-// MUST render an immutable historical delivery snapshot.
+// Fail-Closed determination of whether a delivery can safely render live
+// read-only conversation stream (exact same turn & session, NOT working, NOT
+// blocked, and deterministic turn identity verified), or MUST render an
+// immutable historical delivery snapshot.
 export function evaluateDeliveryLiveMatch(
   delivery: Pick<
     InboxDeliveryRecord,
     'host_id' | 'server' | 'pane' | 'turn_mark' | 'agent_session' | 'instance_id' | 'outcome_kind'
-  >,
+  > & { event_key?: string; round?: number },
   liveItems: readonly InboxAgentInput[],
 ): DeliveryLiveMatch {
   const live = liveItems.find((it) => deliveryMatchesLivePane(delivery, it)) ?? null
@@ -679,6 +684,19 @@ export function evaluateDeliveryLiveMatch(
       liveInput: live,
     }
   }
+  // Fail-Closed: a completed/failed delivery must NEVER render live when the
+  // pane (or its child) is currently blocked awaiting approval/input.
+  if (isBlockedNow) {
+    return {
+      isLive: false,
+      reason: 'next_turn_changed',
+      liveKey: live.key,
+      liveSessionId: live.sessionId,
+      livePane: live.pane,
+      isBlockedNow: true,
+      liveInput: live,
+    }
+  }
   if (
     delivery.agent_session &&
     live.agentSession &&
@@ -690,7 +708,7 @@ export function evaluateDeliveryLiveMatch(
       liveKey: live.key,
       liveSessionId: live.sessionId,
       livePane: live.pane,
-      isBlockedNow,
+      isBlockedNow: false,
       liveInput: live,
     }
   }
@@ -705,42 +723,78 @@ export function evaluateDeliveryLiveMatch(
       liveKey: live.key,
       liveSessionId: live.sessionId,
       livePane: live.pane,
-      isBlockedNow,
+      isBlockedNow: false,
       liveInput: live,
     }
   }
+
   const dMark = (delivery.turn_mark ?? '').trim()
   const lMark = (live.mark ?? '').trim()
-  if (dMark && lMark && dMark !== lMark) {
+
+  // Fail-Closed turn identity verification:
+  // - If delivery carries a turn_mark, live MUST also carry the exact same non-empty turn_mark.
+  // - If both turn_marks are empty, require explicit equal positive integer rounds on both sides.
+  // - Otherwise degrade safely to historical snapshot.
+  if (dMark) {
+    if (!lMark || dMark !== lMark) {
+      return {
+        isLive: false,
+        reason: 'next_turn_changed',
+        liveKey: live.key,
+        liveSessionId: live.sessionId,
+        livePane: live.pane,
+        isBlockedNow: false,
+        liveInput: live,
+      }
+    }
+    return {
+      isLive: true,
+      reason: 'live',
+      liveKey: live.key,
+      liveSessionId: live.sessionId,
+      livePane: live.pane,
+      isBlockedNow: false,
+      liveInput: live,
+    }
+  }
+
+  if (lMark) {
     return {
       isLive: false,
       reason: 'next_turn_changed',
       liveKey: live.key,
       liveSessionId: live.sessionId,
       livePane: live.pane,
-      isBlockedNow,
+      isBlockedNow: false,
       liveInput: live,
     }
   }
-  const dRound = turnMarkRoundNumber(dMark)
-  if (dRound !== null && live.round && live.round > 0 && live.round !== dRound) {
+
+  const dRound =
+    typeof delivery.round === 'number' && Number.isInteger(delivery.round) && delivery.round > 0
+      ? delivery.round
+      : turnMarkRoundNumber(delivery.event_key ?? '')
+  const lRound =
+    typeof live.round === 'number' && Number.isInteger(live.round) && live.round > 0 ? live.round : null
+  if (dRound !== null && lRound !== null && dRound === lRound) {
     return {
-      isLive: false,
-      reason: 'next_turn_changed',
+      isLive: true,
+      reason: 'live',
       liveKey: live.key,
       liveSessionId: live.sessionId,
       livePane: live.pane,
-      isBlockedNow,
+      isBlockedNow: false,
       liveInput: live,
     }
   }
+
   return {
-    isLive: true,
-    reason: 'live',
+    isLive: false,
+    reason: 'next_turn_changed',
     liveKey: live.key,
     liveSessionId: live.sessionId,
     livePane: live.pane,
-    isBlockedNow,
+    isBlockedNow: false,
     liveInput: live,
   }
 }

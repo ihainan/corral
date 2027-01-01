@@ -270,7 +270,7 @@ func (s *Server) inspectLiveAgentInboxDetails(ownerID, hostID int64, server, pan
 			res.liveSession = target.Session
 			res.isChild = strings.TrimSpace(target.ParentPane) != "" || strings.TrimSpace(target.ParentSession) != ""
 			res.liveRound = target.Round
-			res.liveTurnMark = target.Mark
+			res.liveTurnMark = firstNonEmptyStr(target.TurnMark, target.Mark)
 			if info.Persistence == store.PersistHerdr {
 				if rs := s.herdrSocks.roundsOf(info.ID); rs != nil {
 					if cur, curOK := rs.current(pane); curOK {
@@ -432,7 +432,7 @@ func (s *Server) apiInboxDeliveriesUpdate(w http.ResponseWriter, r *http.Request
 	}
 	b.Action = strings.TrimSpace(b.Action)
 	switch b.Action {
-	case "mark_read", "mark_unread", "mark_done", "reopen", "snooze", "unsnooze":
+	case "mark_read", "mark_unread", "mark_done", "reopen", "snooze", "unsnooze", "restore":
 	default:
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid action")
 		return
@@ -443,6 +443,25 @@ func (s *Server) apiInboxDeliveriesUpdate(w http.ResponseWriter, r *http.Request
 	}
 
 	nowMs := s.store.Now().UnixMilli()
+	if b.Action == "restore" {
+		for _, it := range b.Items {
+			rs := strings.TrimSpace(it.RestoreState)
+			if rs != "" && rs != store.InboxDeliveryStatePending && rs != store.InboxDeliveryStateSnoozed && rs != store.InboxDeliveryStateDone {
+				writeError(w, http.StatusBadRequest, "bad_request", "invalid restore_state")
+				return
+			}
+			if it.RestoreReadAt != nil && *it.RestoreReadAt < 0 {
+				writeError(w, http.StatusBadRequest, "bad_request", "invalid restore_read_at")
+				return
+			}
+			if it.RestoreSnoozedUntil != nil {
+				if *it.RestoreSnoozedUntil < 0 || (*it.RestoreSnoozedUntil > nowMs && *it.RestoreSnoozedUntil-nowMs > inboxMaxDeliverySnoozeMs) {
+					writeError(w, http.StatusBadRequest, "bad_request", "invalid restore_snoozed_until")
+					return
+				}
+			}
+		}
+	}
 	var snoozedUntilMs int64
 	if b.Action == "snooze" {
 		if b.UntilMs != nil && *b.UntilMs > 0 {
@@ -539,15 +558,16 @@ func (s *Server) apiInboxDeliveriesUpdate(w http.ResponseWriter, r *http.Request
 
 // syncUpdatedDeliveriesToLiveWatchers clears live unread dots ONLY when the
 // live pane is still resting on the exact same ended turn (not working, not
-// blocked, and turn_mark/session still match), so archiving round N while round
-// N+1 is running or finished never clears round N+1's green dot.
+// blocked, and BOTH delivery.TurnMark and info.liveTurnMark are non-empty and
+// strictly equal — fail-closed so archiving round N while round N+1 is running
+// or finished NEVER clears round N+1's green dot).
 func (s *Server) syncUpdatedDeliveriesToLiveWatchers(ctx context.Context, ownerID int64, records []store.InboxDelivery) {
 	if s == nil || len(records) == 0 {
 		return
 	}
 	var toSync []inboxOutcomeReadReqItem
 	for _, d := range records {
-		if d.OutcomeKind == store.InboxOutcomeAbnormalExit && d.InstanceID != "" && s.exitedAgentsEnabled() {
+		if (d.OutcomeKind == store.InboxOutcomeAbnormalExit || strings.HasPrefix(d.EventKey, "exit:")) && d.InstanceID != "" && s.exitedAgentsEnabled() {
 			if recs := s.exitedAgents.listForOwner(ctx, ownerID); len(recs) > 0 {
 				for _, er := range recs {
 					if er.HostID == d.HostID && er.InstanceID == d.InstanceID && !er.Seen && er.Round > 0 {
@@ -563,11 +583,18 @@ func (s *Server) syncUpdatedDeliveriesToLiveWatchers(ctx context.Context, ownerI
 		if d.Pane == "" {
 			continue
 		}
+		delivMark := strings.TrimSpace(d.TurnMark)
+		if delivMark == "" {
+			// Fail-closed: refuse to touch live watcher unread dot without a turn_mark.
+			continue
+		}
 		info := s.inspectLiveAgentInboxDetails(ownerID, d.HostID, d.Server, d.Pane)
 		if !info.foundTarget || info.exited || info.isLiveBlocked || info.matchedStatus == herdr.StatusWorking {
 			continue
 		}
-		if d.TurnMark != "" && info.liveTurnMark != "" && info.liveTurnMark != d.TurnMark {
+		liveMark := strings.TrimSpace(info.liveTurnMark)
+		if liveMark == "" || liveMark != delivMark {
+			// Fail-closed: live pane has moved on to another round or lacks a matching turn_mark.
 			continue
 		}
 		if d.AgentSession != "" && info.liveSession != "" && info.liveSession != d.AgentSession {
@@ -580,7 +607,7 @@ func (s *Server) syncUpdatedDeliveriesToLiveWatchers(ctx context.Context, ownerI
 			Session:   d.AgentSession,
 			SessionID: info.matchedSessionID,
 			Round:     info.liveRound,
-			Mark:      d.TurnMark,
+			Mark:      delivMark,
 		})
 	}
 	if len(toSync) > 0 {
@@ -690,6 +717,7 @@ func (s *Server) apiInboxMarkOutcomesRead(w http.ResponseWriter, r *http.Request
 	ownedHosts := make(map[int64]bool)
 	allowed := make([]store.OutcomeReadItem, 0, len(b.Items))
 	allowedReq := make([]inboxOutcomeReadReqItem, 0, len(b.Items))
+	allowedDelivMarks := make([]string, 0, len(b.Items))
 	skippedBlocked := make([]string, 0)
 	skippedRunning := make([]string, 0)
 	skippedStale := make([]string, 0)
@@ -755,6 +783,7 @@ func (s *Server) apiInboxMarkOutcomesRead(w http.ResponseWriter, r *http.Request
 			Version:    ver,
 		})
 		allowedReq = append(allowedReq, it)
+		allowedDelivMarks = append(allowedDelivMarks, firstNonEmptyStr(it.Mark, info.liveTurnMark))
 		affectedHosts[it.HostID] = struct{}{}
 	}
 
@@ -764,10 +793,11 @@ func (s *Server) apiInboxMarkOutcomesRead(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Backward-compatible sync: archive matching pending Inbox v2 deliveries for
-	// the same panes so legacy clients calling mark-outcomes-read stay in sync.
-	for _, it := range allowed {
-		_, _ = s.store.MarkInboxDeliveriesDoneByPane(r.Context(), u.ID, it.HostID, it.Server, it.Pane, it.Mark, it.Session, nowMs)
+	// Backward-compatible sync: archive ONLY the exact matching turn (or single
+	// newest pending turn when no mark is available), never sweeping older turns.
+	for i, it := range allowed {
+		effMark := allowedDelivMarks[i]
+		_, _ = s.store.MarkInboxDeliveriesDoneByPane(r.Context(), u.ID, it.HostID, it.Server, it.Pane, effMark, it.Session, nowMs)
 	}
 
 	// Also mark matching live herdr/tmux sessions as seen in memory so unread

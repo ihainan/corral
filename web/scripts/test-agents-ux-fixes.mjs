@@ -348,7 +348,7 @@ const appCss = readSrc('../src/styles/app.css')
 {
   assert.match(appSrc, /export function PhoneTabBar\b/)
   assert.match(agentsChatSrc, /className="term-bar agents-phone-list-bar"/)
-  assert.match(agentsChatSrc, /\{screen === 'list' && <PhoneTabBar active="agents" \/>\}/)
+  assert.match(agentsChatSrc, /\{screen === 'list' && !\(mobileView === 'inbox' && mobileInboxDetail\) && <PhoneTabBar active="agents" \/>\}/)
   // Phone list header has no navigate('/') back arrow
   const phoneHeaderMatch = /const phoneHeaderBar =[\s\S]*?const phoneBody =/.exec(agentsChatSrc)
   assert.ok(phoneHeaderMatch, 'expected phoneHeaderBar block in AgentsChat.tsx')

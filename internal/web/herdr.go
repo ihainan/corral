@@ -90,6 +90,10 @@ type herdrAgent struct {
 	// Mark: which status of herdr's this is (see statusMark); the gateway's
 	// own, not sent.
 	Mark string `json:"-"`
+	// TurnMark is the public canonical turn identifier matching
+	// inbox_deliveries.turn_mark ("TerminalID#StateSeq", "seq:<N>",
+	// "<procID>#<codexTurnMark>", or "exit:<instanceID>").
+	TurnMark string `json:"turn_mark,omitempty"`
 	// For a Codex: BareTitle, its title names only where it runs (or
 	// nothing); ThreadTitle, its thread's name — out of its title, or, the
 	// title bare, as Codex's database has it (see codexTitler). "" where
@@ -487,8 +491,9 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool, e
 				bare = true
 			}
 		}
+		sm := statusMark(p)
 		ag := herdrAgent{ThreadTitle: truncate(thread, 120), BareTitle: bare, PaneID: p.ID, Agent: p.Agent, Name: truncate(p.Name, 120), Status: p.AgentStatus, Title: truncate(p.Title, 120), Cwd: cwd, Session: agentSession(p), Since: paneSince(p, times, old),
-			Tab: p.TabID, TabLabel: truncate(tabs[p.TabID], 120), Tabs: tabCount[p.WorkspaceID], Label: truncate(named[p.ID], 120), Mark: statusMark(p)}
+			Tab: p.TabID, TabLabel: truncate(tabs[p.TabID], 120), Tabs: tabCount[p.WorkspaceID], Label: truncate(named[p.ID], 120), Mark: sm, TurnMark: sm}
 		if trackExits {
 			ag.TerminalID = p.TerminalID
 		}
@@ -1716,6 +1721,7 @@ func (h *herdrSockets) applyExitSeen(s *Server, sessionID string, sum *herdrSumm
 					continue
 				}
 				a.Round = ex.round
+				a.TurnMark = "exit:" + a.InstanceID
 				a.ExitCode = cloneIntPtr(ex.code)
 				a.ExitSignal = ex.signal
 				a.ExitAbnormal = ex.abnormal
@@ -2061,6 +2067,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 				}
 				if newerExit != nil {
 					a.InstanceID = newerExit.instanceID
+					a.TurnMark = "exit:" + newerExit.instanceID
 					a.Exited = true
 					a.ExitCode = cloneIntPtr(newerExit.code)
 					a.ExitSignal = newerExit.signal
@@ -2105,6 +2112,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 					toPersist = append(toPersist, t.toStoreRecordLocked(ex))
 				}
 				a.InstanceID = ex.instanceID
+				a.TurnMark = "exit:" + ex.instanceID
 				a.Exited = true
 				a.ExitCode = cloneIntPtr(ex.code)
 				a.ExitSignal = ex.signal
@@ -2198,6 +2206,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 					toPersist = append(toPersist, t.toStoreRecordLocked(ex))
 				}
 				a.InstanceID = ex.instanceID
+				a.TurnMark = "exit:" + ex.instanceID
 				a.Exited = true
 				a.ExitCode = cloneIntPtr(ex.code)
 				a.ExitSignal = ex.signal
@@ -3417,28 +3426,29 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 		lineage.decorate(&told)
 		waitKinds.decorate(&told)
 		s.agentWorktrees.decorateWorkspaces(sess.OwnerID, sess.HostID, told.Workspaces)
+		inboxServer := sess.Info().InboxServerKey
+		if inboxServer == "" {
+			inboxServer = term.CanonicalMuxServerKey(store.PersistHerdr, socket, name, "", "")
+		}
+		sourceLabel := sess.Info().SourceLabel
+		if sourceLabel == "" && name != "" {
+			sourceLabel = "herdr:" + name
+		}
+		resolvedMarks := s.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+			OwnerID:            sess.OwnerID,
+			HostID:             sess.HostID,
+			Server:             inboxServer,
+			SourceLabel:        sourceLabel,
+			SourceKind:         "herdr",
+			AllowBaseline:      true,
+			Workspaces:         told.Workspaces,
+			RawStatusByPane:    rawStatusByPane,
+			RawMarkByPane:      rawMarkByPane,
+			SkipDeliveryByPane: skipDeliveryByPane,
+		})
+		applyResolvedTurnMarksToWorkspaces(told.Workspaces, resolvedMarks)
 		if b, err := json.Marshal(told); err == nil {
 			sess.PublishMeta(b)
-			inboxServer := sess.Info().InboxServerKey
-			if inboxServer == "" {
-				inboxServer = term.CanonicalMuxServerKey(store.PersistHerdr, socket, name, "", "")
-			}
-			sourceLabel := sess.Info().SourceLabel
-			if sourceLabel == "" && name != "" {
-				sourceLabel = "herdr:" + name
-			}
-			s.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
-				OwnerID:            sess.OwnerID,
-				HostID:             sess.HostID,
-				Server:             inboxServer,
-				SourceLabel:        sourceLabel,
-				SourceKind:         "herdr",
-				AllowBaseline:      true,
-				Workspaces:         told.Workspaces,
-				RawStatusByPane:    rawStatusByPane,
-				RawMarkByPane:      rawMarkByPane,
-				SkipDeliveryByPane: skipDeliveryByPane,
-			})
 			s.autoWakeSnoozedIfHardAsk(sess.OwnerID, sess.HostID, inboxServer, told.Workspaces)
 			semantic := semanticHerdrSummary(told)
 			if sb, serr := json.Marshal(semantic); serr == nil && !bytes.Equal(sb, lastPublished) {
@@ -4660,6 +4670,19 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		turnMarkBefore = cur.mark
 		if session == "" {
 			session = cur.session
+		}
+	}
+	if turnMarkBefore == "" {
+		var env inboxMetaEnvelope
+		if json.Unmarshal(sess.Info().Meta, &env) == nil {
+			for _, ws := range env.Workspaces {
+				for _, ag := range ws.Agents {
+					if !ag.Exited && ag.PaneID == pane && ag.TurnMark != "" {
+						turnMarkBefore = ag.TurnMark
+						break
+					}
+				}
+			}
 		}
 	}
 	marked, wasHerdrDone, err := rs.markSeenWithSource(pane, round, session)

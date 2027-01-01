@@ -1824,28 +1824,37 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 	}
 	o.mgr.mu.Unlock()
 
-	// 6. Publish Meta, register herdrSocks, record Inbox v2 deliveries, clean up removed sessions, and wake snoozed hard-asks.
+	// 6. Record Inbox v2 deliveries (resolving canonical TurnMarks), publish Meta,
+	//    register herdrSocks, clean up removed sessions, and wake snoozed hard-asks.
 	for i := range herdrBuilds {
 		if !o.mgr.isCurrentObserver(o) {
 			break
 		}
 		b := &herdrBuilds[i]
-		if len(herdrMeta[i]) > 0 {
-			b.sess.PublishMeta(herdrMeta[i])
+		info := b.sess.Info()
+		rawMeta := herdrMeta[i]
+		if o.mgr.s != nil {
+			resolved := o.mgr.s.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+				OwnerID:       o.key.ownerID,
+				HostID:        h.ID,
+				Server:        info.InboxServerKey,
+				SourceLabel:   info.SourceLabel,
+				SourceKind:    "herdr",
+				AllowBaseline: true,
+				Workspaces:    b.sum.Workspaces,
+			})
+			if applyResolvedTurnMarksToWorkspaces(b.sum.Workspaces, resolved) {
+				if updated, merr := json.Marshal(b.sum); merr == nil {
+					rawMeta = updated
+				}
+			}
+		}
+		if len(rawMeta) > 0 {
+			b.sess.PublishMeta(rawMeta)
 		}
 		if o.mgr.isCurrentObserver(o) {
 			o.registerObservedHerdrSocks(b.sess, h, b.socket, b.snap, b.lineage, now)
 			if o.mgr.s != nil {
-				info := b.sess.Info()
-				o.mgr.s.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
-					OwnerID:       o.key.ownerID,
-					HostID:        h.ID,
-					Server:        info.InboxServerKey,
-					SourceLabel:   info.SourceLabel,
-					SourceKind:    "herdr",
-					AllowBaseline: true,
-					Workspaces:    b.sum.Workspaces,
-				})
 				o.mgr.s.autoWakeSnoozedIfHardAsk(o.key.ownerID, h.ID, info.InboxServerKey, b.sum.Workspaces)
 			}
 		}
@@ -1855,12 +1864,10 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 			break
 		}
 		b := &tmuxBuilds[i]
-		if len(tmuxMeta[i]) > 0 {
-			b.sess.PublishMeta(tmuxMeta[i])
-		}
-		if o.mgr.isCurrentObserver(o) && o.mgr.s != nil {
-			info := b.sess.Info()
-			o.mgr.s.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+		info := b.sess.Info()
+		rawMeta := tmuxMeta[i]
+		if o.mgr.s != nil {
+			resolved := o.mgr.s.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
 				OwnerID:         o.key.ownerID,
 				HostID:          h.ID,
 				Server:          info.InboxServerKey,
@@ -1871,6 +1878,16 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 				RawStatusByPane: b.sum.inboxRawStatus,
 				RawMarkByPane:   b.sum.inboxRawMarks,
 			})
+			if applyResolvedTurnMarksToWorkspaces(b.sum.Workspaces, resolved) {
+				if updated, merr := json.Marshal(b.sum); merr == nil {
+					rawMeta = updated
+				}
+			}
+		}
+		if len(rawMeta) > 0 {
+			b.sess.PublishMeta(rawMeta)
+		}
+		if o.mgr.isCurrentObserver(o) && o.mgr.s != nil {
 			o.mgr.s.autoWakeSnoozedIfHardAsk(o.key.ownerID, h.ID, info.InboxServerKey, b.sum.Workspaces)
 		}
 	}
@@ -2514,7 +2531,17 @@ func (o *hostObserver) buildObservedTmuxSummary(
 		if p == nil {
 			continue
 		}
+		occID := tmuxOccupantID(p)
+		procID := tmuxCanonicalProcIdentity(p, pane.ServerPID, pane.PaneID)
+		termID := tmuxTerminalID(pane.ServerPID, pane.PaneID, p)
+
 		prev := tr.panes[pane.PaneID]
+		// Reset pane state immediately when a new process reuses the same pane
+		// (pid:start / agent changed) so stale occupantID/status/codexTurnMark
+		// never leak into the new occupant.
+		if prev != nil && prev.occupantID != "" && prev.occupantID != occID {
+			prev = nil
+		}
 		hadPrev := prev != nil
 		prevStatus := ""
 		prevCodexMark := ""
@@ -2527,13 +2554,23 @@ func (o *hostObserver) buildObservedTmuxSummary(
 		if status == "" {
 			status = herdr.StatusIdle
 		}
-		termID := tmuxTerminalID(pane.ServerPID, pane.PaneID, p)
 		if prev == nil {
-			prev = &tmuxPaneState{occupantID: termID}
+			prev = &tmuxPaneState{
+				occupantID: occID,
+				serverPID:  pane.ServerPID,
+				agent:      p.agent,
+				pid:        p.pid,
+				start:      p.start,
+				sid:        p.sid,
+			}
 			tr.panes[pane.PaneID] = prev
-		}
-		if prev.occupantID == "" {
-			prev.occupantID = termID
+		} else {
+			prev.occupantID = occID
+			prev.serverPID = pane.ServerPID
+			prev.agent = p.agent
+			prev.pid = p.pid
+			prev.start = p.start
+			prev.sid = p.sid
 		}
 		if prev.status != status {
 			prev.status = status
@@ -2542,7 +2579,7 @@ func (o *hostObserver) buildObservedTmuxSummary(
 		if inf.codexTurnMark != "" {
 			prev.codexTurnMark = inf.codexTurnMark
 		}
-		turnTok := tmuxDeliveryTurnToken(prev.occupantID, prev.codexTurnMark)
+		turnTok := tmuxDeliveryTurnToken(procID, prev.codexTurnMark)
 		if turnTok != "" {
 			if sum.inboxRawMarks == nil {
 				sum.inboxRawMarks = map[string]string{}
@@ -2634,6 +2671,7 @@ func (o *hostObserver) buildObservedTmuxSummary(
 			Session:     p.sid,
 			Since:       since,
 			Mark:        turnTok,
+			TurnMark:    turnTok,
 			WaitKind:    inf.waitKind,
 			Interrupted: inf.abortedInterrupted,
 			TerminalID:  termID,

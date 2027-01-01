@@ -21,6 +21,9 @@ const (
 
 	InboxDeliveryDoneRetentionMs    = int64(14 * 24 * 60 * 60 * 1000)
 	InboxDeliveryDoneMaxKeep        = 200
+	InboxDeliveryUndoGraceMs        = int64(60 * 1000) // 60s grace window so 5s Undo can restore >200 batch done items
+	InboxDeliveryEventRetentionMs   = int64(30 * 24 * 60 * 60 * 1000)
+	InboxDeliveryEventMaxKeep       = 4000
 	InboxDeliveryRecentDefaultLimit = 100
 	InboxDeliveryRecentMaxLimit     = 200
 )
@@ -73,10 +76,14 @@ type InboxDeliveryWatermark struct {
 	UpdatedAt    int64
 }
 
-// InboxDeliveryUpdateItem specifies one delivery row and its optimistic-lock version.
+// InboxDeliveryUpdateItem specifies one delivery row, its optimistic-lock
+// expected version, and optional exact-restore target fields (for action="restore").
 type InboxDeliveryUpdateItem struct {
-	ID              int64 `json:"id"`
-	ExpectedVersion int64 `json:"expected_version"`
+	ID                  int64  `json:"id"`
+	ExpectedVersion     int64  `json:"expected_version"`
+	RestoreState        string `json:"restore_state,omitempty"`
+	RestoreSnoozedUntil *int64 `json:"restore_snoozed_until,omitempty"`
+	RestoreReadAt       *int64 `json:"restore_read_at,omitempty"`
 }
 
 // InboxDeliveryUpdated describes one successfully mutated delivery row so clients
@@ -98,7 +105,7 @@ type InboxDeliveryUpdateResult struct {
 }
 
 // InboxDeliveryRecordInput carries normalized turn-outcome metadata for idempotent
-// recording into inbox_deliveries + inbox_delivery_watermarks.
+// recording into inbox_deliveries + inbox_delivery_watermarks + inbox_delivery_events.
 type InboxDeliveryRecordInput struct {
 	HostID                      int64
 	ScopeKey                    string
@@ -116,6 +123,7 @@ type InboxDeliveryRecordInput struct {
 type InboxDeliveryRecordResult struct {
 	ID                    int64
 	EventKey              string
+	TurnMark              string
 	Created               bool
 	Enriched              bool
 	SuppressedByWatermark bool
@@ -292,6 +300,36 @@ func upsertWatermarkTx(ctx context.Context, tx *sql.Tx, ownerID, hostID int64, s
 	return err
 }
 
+func hasSeenDeliveryEventTx(ctx context.Context, tx *sql.Tx, ownerID, hostID int64, eventKey string) (bool, error) {
+	if eventKey == "" {
+		return false, nil
+	}
+	var one int
+	err := tx.QueryRowContext(ctx,
+		`SELECT 1 FROM inbox_delivery_events WHERE owner_id = ? AND host_id = ? AND event_key = ?`,
+		ownerID, hostID, eventKey,
+	).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return one == 1, nil
+}
+
+func recordSeenDeliveryEventTx(ctx context.Context, tx *sql.Tx, ownerID, hostID int64, eventKey string, seenAt int64) error {
+	if eventKey == "" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO inbox_delivery_events (owner_id, host_id, event_key, seen_at)
+		 VALUES (?, ?, ?, ?)`,
+		ownerID, hostID, eventKey, seenAt,
+	)
+	return err
+}
+
 // ObserveInboxScopeStatus records a non-delivery baseline or live status update
 // into inbox_delivery_watermarks without creating a delivery row.
 func (s *Store) ObserveInboxScopeStatus(ctx context.Context, ownerID, hostID int64, scopeKey, status string, nowMs int64) (InboxDeliveryWatermark, bool, error) {
@@ -326,12 +364,17 @@ func (s *Store) ObserveInboxScopeStatus(ctx context.Context, ownerID, hostID int
 	if err := tx.Commit(); err != nil {
 		return InboxDeliveryWatermark{}, false, err
 	}
+	wm.LastStatus = status
+	wm.Seq = seq
+	wm.LastEventKey = lastKey
+	wm.UpdatedAt = nowMs
 	return wm, had, nil
 }
 
 // RecordInboxDelivery idempotently records or non-destructively enriches a
-// per-turn inbox delivery while enforcing persistent watermark deduplication
-// (so pruned done deliveries are never resurrected) and auto-waking any older
+// per-turn inbox delivery while enforcing persistent seen-event ledger
+// deduplication (so pruned done deliveries are never resurrected even when
+// multiple deliveries share the same scope_key) and auto-waking any older
 // snoozed delivery on the same pane when a new delivery arrives.
 func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in InboxDeliveryRecordInput) (InboxDeliveryRecordResult, error) {
 	var res InboxDeliveryRecordResult
@@ -398,7 +441,11 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 			return res, nil
 		}
 	}
+	if strings.TrimSpace(d.TurnMark) == "" && nextSeq > 0 {
+		d.TurnMark = "seq:" + strconv.FormatInt(nextSeq, 10)
+	}
 	res.EventKey = eventKey
+	res.TurnMark = d.TurnMark
 
 	// 1. Check if this exact (owner_id, host_id, event_key) already exists.
 	existing, err := scanInboxDelivery(tx.QueryRowContext(ctx,
@@ -428,13 +475,21 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 				return res, err
 			}
 		}
-		if err := upsertWatermarkTx(ctx, tx, ownerID, in.HostID, in.ScopeKey, eventKey, wmStatus, nextSeq, nowMs); err != nil {
+		if err := recordSeenDeliveryEventTx(ctx, tx, ownerID, in.HostID, eventKey, nowMs); err != nil {
 			return res, err
+		}
+		// Never regress watermark when a stale/older event_key is re-reported
+		// after a newer delivery has already advanced this scope's watermark.
+		if !hadWM || wm.LastEventKey == "" || wm.LastEventKey == eventKey {
+			if err := upsertWatermarkTx(ctx, tx, ownerID, in.HostID, in.ScopeKey, eventKey, wmStatus, nextSeq, nowMs); err != nil {
+				return res, err
+			}
 		}
 		if err := tx.Commit(); err != nil {
 			return res, err
 		}
 		res.ID = existing.ID
+		res.TurnMark = merged.TurnMark
 		res.Enriched = changed
 		return res, nil
 	}
@@ -442,28 +497,54 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 		return res, err
 	}
 
-	// 2. Anti-resurrection guard: if watermark already recorded this exact
-	//    event_key, the row was pruned from done history and MUST NOT be recreated.
-	if hadWM && wm.LastEventKey == eventKey {
-		if wm.LastStatus != wmStatus {
+	// 2. Anti-resurrection guard: check BOTH the persistent seen-event ledger
+	//    (covers multi-delivery scopes after 200-row done pruning!) AND the
+	//    scope watermark. Never recreate a pruned event and never regress watermark.
+	seenBefore, err := hasSeenDeliveryEventTx(ctx, tx, ownerID, in.HostID, eventKey)
+	if err != nil {
+		return res, err
+	}
+	if seenBefore || (hadWM && wm.LastEventKey == eventKey) {
+		if !seenBefore {
+			if err := recordSeenDeliveryEventTx(ctx, tx, ownerID, in.HostID, eventKey, nowMs); err != nil {
+				return res, err
+			}
+		}
+		if hadWM && wm.LastEventKey == eventKey && wm.LastStatus != wmStatus {
 			if err := upsertWatermarkTx(ctx, tx, ownerID, in.HostID, in.ScopeKey, eventKey, wmStatus, nextSeq, nowMs); err != nil {
 				return res, err
 			}
-			if err := tx.Commit(); err != nil {
-				return res, err
-			}
+		}
+		if err := tx.Commit(); err != nil {
+			return res, err
 		}
 		res.SuppressedByWatermark = true
 		return res, nil
 	}
 
-	// 3. Optional abnormal-exit merge: if the same instance/session already
-	//    created a recent failure delivery for this turn, merge exit details
-	//    into that row instead of creating a duplicate card.
+	// 3. Optional abnormal-exit merge: ONLY merge into an unarchived (state != 'done')
+	//    failure delivery from the SAME terminal turn (never into an already-done
+	//    round, and never if the pane has already started a newer working/blocked
+	//    turn since that earlier failure!).
 	if in.MergeInstanceExit && d.OutcomeKind == InboxOutcomeAbnormalExit {
+		allowMerge := true
+		var paneWM InboxDeliveryWatermark
+		var hasPaneWM bool
+		if d.Server != "" && d.Pane != "" {
+			paneWM, hasPaneWM, err = getWatermarkTx(ctx, tx, ownerID, in.HostID, d.Server+"\x00"+d.Pane)
+			if err != nil {
+				return res, err
+			}
+			if hasPaneWM && isActiveWatermarkStatus(paneWM.LastStatus) {
+				// Pane started a subsequent working/blocked round N+1 before crashing:
+				// this abnormal exit belongs to round N+1, NOT to any earlier failure!
+				allowMerge = false
+			}
+		}
+
 		var target InboxDelivery
 		var found bool
-		if d.InstanceID != "" {
+		if allowMerge && d.InstanceID != "" {
 			cand, qerr := scanInboxDelivery(tx.QueryRowContext(ctx,
 				`SELECT id, host_id, event_key, server, pane, turn_mark, agent_session, instance_id,
 				        agent_kind, source_label, title, cwd, branch, summary, outcome_kind,
@@ -471,19 +552,21 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 				        created_at, read_at, state, snoozed_until, done_at, version
 				 FROM inbox_deliveries
 				 WHERE owner_id = ? AND host_id = ? AND instance_id = ?
+				   AND state != 'done'
 				   AND outcome_kind IN ('failed', 'rate_limit', 'abnormal_exit')
-				   AND (state != 'done' OR created_at >= ?)
 				 ORDER BY created_at DESC, id DESC
 				 LIMIT 1`,
-				ownerID, in.HostID, d.InstanceID, nowMs-10*60*1000,
+				ownerID, in.HostID, d.InstanceID,
 			), false)
 			if qerr == nil {
-				target, found = cand, true
+				if !hasPaneWM || paneWM.LastEventKey == "" || cand.EventKey == paneWM.LastEventKey {
+					target, found = cand, true
+				}
 			} else if !errors.Is(qerr, sql.ErrNoRows) {
 				return res, qerr
 			}
 		}
-		if !found && d.Server != "" && d.Pane != "" && d.AgentSession != "" {
+		if allowMerge && !found && d.Server != "" && d.Pane != "" && d.AgentSession != "" {
 			cand, qerr := scanInboxDelivery(tx.QueryRowContext(ctx,
 				`SELECT id, host_id, event_key, server, pane, turn_mark, agent_session, instance_id,
 				        agent_kind, source_label, title, cwd, branch, summary, outcome_kind,
@@ -491,14 +574,16 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 				        created_at, read_at, state, snoozed_until, done_at, version
 				 FROM inbox_deliveries
 				 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ? AND agent_session = ?
+				   AND state != 'done'
 				   AND outcome_kind IN ('failed', 'rate_limit', 'abnormal_exit')
-				   AND (state != 'done' OR created_at >= ?)
 				 ORDER BY created_at DESC, id DESC
 				 LIMIT 1`,
-				ownerID, in.HostID, d.Server, d.Pane, d.AgentSession, nowMs-10*60*1000,
+				ownerID, in.HostID, d.Server, d.Pane, d.AgentSession,
 			), false)
 			if qerr == nil {
-				target, found = cand, true
+				if !hasPaneWM || paneWM.LastEventKey == "" || cand.EventKey == paneWM.LastEventKey {
+					target, found = cand, true
+				}
 			} else if !errors.Is(qerr, sql.ErrNoRows) {
 				return res, qerr
 			}
@@ -521,6 +606,9 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 					return res, err
 				}
 			}
+			if err := recordSeenDeliveryEventTx(ctx, tx, ownerID, in.HostID, eventKey, nowMs); err != nil {
+				return res, err
+			}
 			if err := upsertWatermarkTx(ctx, tx, ownerID, in.HostID, in.ScopeKey, eventKey, wmStatus, nextSeq, nowMs); err != nil {
 				return res, err
 			}
@@ -528,12 +616,13 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 				return res, err
 			}
 			res.ID = target.ID
+			res.TurnMark = merged.TurnMark
 			res.Enriched = changed
 			return res, nil
 		}
 	}
 
-	// 4. Insert brand-new pending delivery row.
+	// 4. Insert brand-new pending delivery row + record event_key in seen ledger.
 	insRes, err := tx.ExecContext(ctx,
 		`INSERT INTO inbox_deliveries (
 		     owner_id, host_id, event_key, server, pane, turn_mark, agent_session, instance_id,
@@ -551,6 +640,9 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 	}
 	newID, _ := insRes.LastInsertId()
 
+	if err := recordSeenDeliveryEventTx(ctx, tx, ownerID, in.HostID, eventKey, nowMs); err != nil {
+		return res, err
+	}
 	if err := upsertWatermarkTx(ctx, tx, ownerID, in.HostID, in.ScopeKey, eventKey, wmStatus, nextSeq, nowMs); err != nil {
 		return res, err
 	}
@@ -781,8 +873,8 @@ func (s *Store) GetUserInboxDeliveriesByIDs(ctx context.Context, ownerID int64, 
 }
 
 // UpdateUserInboxDeliveries applies mark_read, mark_unread, mark_done, reopen,
-// snooze, or unsnooze to a batch of deliveries with strict owner_id and
-// expected_version optimistic locking.
+// snooze, unsnooze, or restore to a batch of deliveries with strict owner_id
+// and expected_version optimistic locking.
 func (s *Store) UpdateUserInboxDeliveries(
 	ctx context.Context,
 	ownerID int64,
@@ -883,6 +975,48 @@ func (s *Store) UpdateUserInboxDeliveries(
 		case "unsnooze":
 			nextState = InboxDeliveryStatePending
 			nextSnoozedUntil = 0
+		case "restore":
+			rs := strings.TrimSpace(it.RestoreState)
+			if rs == "" {
+				rs = InboxDeliveryStatePending
+			}
+			switch rs {
+			case InboxDeliveryStatePending, InboxDeliveryStateSnoozed, InboxDeliveryStateDone:
+				nextState = rs
+			default:
+				return res, fmt.Errorf("invalid restore_state %q", rs)
+			}
+			if it.RestoreReadAt != nil {
+				if *it.RestoreReadAt < 0 {
+					nextReadAt = 0
+				} else {
+					nextReadAt = *it.RestoreReadAt
+				}
+			}
+			switch nextState {
+			case InboxDeliveryStatePending:
+				nextSnoozedUntil = 0
+				nextDoneAt = 0
+			case InboxDeliveryStateSnoozed:
+				nextDoneAt = 0
+				var until int64
+				if it.RestoreSnoozedUntil != nil {
+					until = *it.RestoreSnoozedUntil
+				}
+				if until <= nowMs {
+					// If the original snooze window already expired before Undo,
+					// normalize cleanly back to pending.
+					nextState = InboxDeliveryStatePending
+					nextSnoozedUntil = 0
+				} else {
+					nextSnoozedUntil = until
+				}
+			case InboxDeliveryStateDone:
+				nextSnoozedUntil = 0
+				if nextDoneAt == 0 {
+					nextDoneAt = nowMs
+				}
+			}
 		default:
 			return res, fmt.Errorf("invalid inbox delivery action %q", action)
 		}
@@ -930,11 +1064,15 @@ func (s *Store) UpdateUserInboxDeliveries(
 }
 
 func pruneUserInboxDeliveriesTx(ctx context.Context, tx *sql.Tx, ownerID, nowMs int64) (int64, error) {
-	cutoff := nowMs - InboxDeliveryDoneRetentionMs
+	graceCutoff := nowMs - InboxDeliveryUndoGraceMs
+	retentionCutoff := nowMs - InboxDeliveryDoneRetentionMs
+	// Protect done rows archived within the last 60s so batch "done all"
+	// (e.g. >200 items) remains 100% restorable during the 5s Undo window.
 	res, err := tx.ExecContext(ctx,
 		`DELETE FROM inbox_deliveries
 		 WHERE owner_id = ?
 		   AND state = 'done'
+		   AND done_at < ?
 		   AND (
 		       (done_at > 0 AND done_at < ?)
 		       OR id NOT IN (
@@ -944,17 +1082,35 @@ func pruneUserInboxDeliveriesTx(ctx context.Context, tx *sql.Tx, ownerID, nowMs 
 		           LIMIT ?
 		       )
 		   )`,
-		ownerID, cutoff, ownerID, InboxDeliveryDoneMaxKeep,
+		ownerID, graceCutoff, retentionCutoff, ownerID, InboxDeliveryDoneMaxKeep,
 	)
 	if err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
+
+	// Bounded cleanup of seen-event ledger: ONLY prune keys older than 30 days
+	// AND beyond the newest 4000 keys per user.
+	evCutoff := nowMs - InboxDeliveryEventRetentionMs
+	_, _ = tx.ExecContext(ctx,
+		`DELETE FROM inbox_delivery_events
+		 WHERE owner_id = ?
+		   AND seen_at < ?
+		   AND rowid NOT IN (
+		       SELECT rowid FROM inbox_delivery_events
+		       WHERE owner_id = ?
+		       ORDER BY seen_at DESC, rowid DESC
+		       LIMIT ?
+		   )`,
+		ownerID, evCutoff, ownerID, InboxDeliveryEventMaxKeep,
+	)
 	return n, nil
 }
 
 // PruneUserInboxDeliveries deletes done deliveries older than 14 days or beyond
-// the newest 200 done rows for ownerID. Pending and snoozed rows are never pruned.
+// the newest 200 done rows for ownerID (exempting rows archived within the last
+// 60 seconds so Undo can restore batch operations). Pending and snoozed rows are
+// never pruned.
 func (s *Store) PruneUserInboxDeliveries(ctx context.Context, ownerID, nowMs int64) (int64, error) {
 	if ownerID <= 0 {
 		return 0, nil
@@ -997,13 +1153,15 @@ func (s *Store) MarkInboxDeliveryReadByTurn(
 	var err error
 	switch {
 	case isExited && instanceID != "":
+		// Strict event_key match so marking an exited instance seen never touches
+		// earlier live-turn deliveries that happened to share instance_id.
 		res, err = s.db.ExecContext(ctx,
 			`UPDATE inbox_deliveries
 			 SET read_at = ?, version = version + 1
 			 WHERE owner_id = ? AND host_id = ?
-			   AND (instance_id = ? OR event_key = ?)
+			   AND event_key = ?
 			   AND read_at = 0`,
-			nowMs, ownerID, hostID, instanceID, "exit:"+instanceID,
+			nowMs, ownerID, hostID, "exit:"+instanceID,
 		)
 	case turnMark != "" && server != "" && pane != "":
 		res, err = s.db.ExecContext(ctx,
@@ -1054,8 +1212,31 @@ func (s *Store) MarkInboxDeliveryReadByTurn(
 	return n, nil
 }
 
-// MarkInboxDeliveriesDoneByPane marks matching pending deliveries for a pane as
-// done (used by legacy POST /api/inbox/mark-outcomes-read compatibility).
+// MarkInboxDeliveryUnreadByEventKey resets read_at = 0 on the exact matching
+// delivery row (e.g. when POST /api/exited-agents/unread is invoked).
+func (s *Store) MarkInboxDeliveryUnreadByEventKey(ctx context.Context, ownerID, hostID int64, eventKey string) (int64, error) {
+	if ownerID <= 0 || hostID <= 0 || eventKey == "" {
+		return 0, nil
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE inbox_deliveries
+		 SET read_at = 0, version = version + 1
+		 WHERE owner_id = ? AND host_id = ? AND event_key = ? AND read_at != 0`,
+		ownerID, hostID, eventKey,
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// MarkInboxDeliveriesDoneByPane marks ONLY the single exact matching pending
+// delivery for a pane as done (used by legacy POST /api/inbox/mark-outcomes-read
+// compatibility). When turnMark is non-empty, ONLY rows with turn_mark = turnMark
+// match (never wildcarding turn_mark = ”); when turnMark is empty, ONLY the
+// single newest pending row for that pane/session is archived so older turns
+// on the same pane are never swept away.
 func (s *Store) MarkInboxDeliveriesDoneByPane(
 	ctx context.Context,
 	ownerID, hostID int64,
@@ -1077,46 +1258,69 @@ func (s *Store) MarkInboxDeliveriesDoneByPane(
 
 	var res sql.Result
 	switch {
-	case server != "" && turnMark != "":
+	case turnMark != "" && server != "":
 		res, err = tx.ExecContext(ctx,
 			`UPDATE inbox_deliveries
 			 SET state = 'done', done_at = ?, snoozed_until = 0,
 			     read_at = CASE WHEN read_at = 0 THEN ? ELSE read_at END,
 			     version = version + 1
 			 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ?
-			   AND state = 'pending' AND (turn_mark = '' OR turn_mark = ?)`,
+			   AND state = 'pending' AND turn_mark = ?`,
 			nowMs, nowMs, ownerID, hostID, server, pane, turnMark,
 		)
-	case server != "":
-		if agentSession != "" {
-			res, err = tx.ExecContext(ctx,
-				`UPDATE inbox_deliveries
-				 SET state = 'done', done_at = ?, snoozed_until = 0,
-				     read_at = CASE WHEN read_at = 0 THEN ? ELSE read_at END,
-				     version = version + 1
-				 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ?
-				   AND state = 'pending' AND (agent_session = '' OR agent_session = ?)`,
-				nowMs, nowMs, ownerID, hostID, server, pane, agentSession,
-			)
-		} else {
-			res, err = tx.ExecContext(ctx,
-				`UPDATE inbox_deliveries
-				 SET state = 'done', done_at = ?, snoozed_until = 0,
-				     read_at = CASE WHEN read_at = 0 THEN ? ELSE read_at END,
-				     version = version + 1
-				 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ?
-				   AND state = 'pending'`,
-				nowMs, nowMs, ownerID, hostID, server, pane,
-			)
-		}
-	default:
+	case turnMark != "":
 		res, err = tx.ExecContext(ctx,
 			`UPDATE inbox_deliveries
 			 SET state = 'done', done_at = ?, snoozed_until = 0,
 			     read_at = CASE WHEN read_at = 0 THEN ? ELSE read_at END,
 			     version = version + 1
 			 WHERE owner_id = ? AND host_id = ? AND pane = ?
-			   AND state = 'pending'`,
+			   AND state = 'pending' AND turn_mark = ?`,
+			nowMs, nowMs, ownerID, hostID, pane, turnMark,
+		)
+	case server != "" && agentSession != "":
+		res, err = tx.ExecContext(ctx,
+			`UPDATE inbox_deliveries
+			 SET state = 'done', done_at = ?, snoozed_until = 0,
+			     read_at = CASE WHEN read_at = 0 THEN ? ELSE read_at END,
+			     version = version + 1
+			 WHERE id = (
+			     SELECT id FROM inbox_deliveries
+			     WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ?
+			       AND state = 'pending' AND (agent_session = '' OR agent_session = ?)
+			     ORDER BY created_at DESC, id DESC
+			     LIMIT 1
+			 )`,
+			nowMs, nowMs, ownerID, hostID, server, pane, agentSession,
+		)
+	case server != "":
+		res, err = tx.ExecContext(ctx,
+			`UPDATE inbox_deliveries
+			 SET state = 'done', done_at = ?, snoozed_until = 0,
+			     read_at = CASE WHEN read_at = 0 THEN ? ELSE read_at END,
+			     version = version + 1
+			 WHERE id = (
+			     SELECT id FROM inbox_deliveries
+			     WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ?
+			       AND state = 'pending'
+			     ORDER BY created_at DESC, id DESC
+			     LIMIT 1
+			 )`,
+			nowMs, nowMs, ownerID, hostID, server, pane,
+		)
+	default:
+		res, err = tx.ExecContext(ctx,
+			`UPDATE inbox_deliveries
+			 SET state = 'done', done_at = ?, snoozed_until = 0,
+			     read_at = CASE WHEN read_at = 0 THEN ? ELSE read_at END,
+			     version = version + 1
+			 WHERE id = (
+			     SELECT id FROM inbox_deliveries
+			     WHERE owner_id = ? AND host_id = ? AND pane = ?
+			       AND state = 'pending'
+			     ORDER BY created_at DESC, id DESC
+			     LIMIT 1
+			 )`,
 			nowMs, nowMs, ownerID, hostID, pane,
 		)
 	}
