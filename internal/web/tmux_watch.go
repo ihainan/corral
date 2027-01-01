@@ -3287,8 +3287,8 @@ func (ws *tmuxWatchedSession) publishMeta(seq uint64, b []byte, events *eventHub
 		info := ws.sess.Info()
 		inboxSrv = info.InboxServerKey
 		rawMarks := events.s.tmuxWatch.snapshotTurnMarks(ws.sess.ID)
-		resolved := events.s.recordInboxDeliveriesFromRawMeta(
-			ws.sess.OwnerID, ws.sess.HostID, info.InboxServerKey, info.SourceLabel, "tmux",
+		resolved := events.s.recordInboxDeliveriesFromRawMetaForSession(
+			ws.sess, ws.sess.OwnerID, ws.sess.HostID, info.InboxServerKey, info.SourceLabel, "tmux",
 			b, nil, rawMarks, true,
 		)
 		pubBytes = injectTurnMarksIntoTmuxMeta(b, resolved)

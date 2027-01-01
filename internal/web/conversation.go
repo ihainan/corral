@@ -4406,8 +4406,34 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 		ocBoundSID = strings.TrimSpace(st.bind.Session)
 	}
 	ans.Bind = cloneConvoBind(st.bind)
+	var enrichPane, enrichSID, enrichReply string
+	if ans.Available && st.parser != nil && st.reason == "" && !st.sub && ans.AgentStatus != "busy" && len(ans.Running) == 0 {
+		if reply, ok := convo.LastAssistantReply(st.parser); ok && strings.TrimSpace(reply.Text) != "" {
+			enrichPane = pane
+			if enrichPane == "" && st.bind != nil {
+				enrichPane = st.bind.Pane
+			}
+			enrichSID = ocBoundSID
+			enrichReply = reply.Text
+		}
+	}
 	st.mu.Unlock()
 	stLocked = false
+	if enrichPane != "" && enrichReply != "" {
+		var curMark string
+		var env inboxMetaEnvelope
+		if json.Unmarshal(sess.Info().Meta, &env) == nil {
+			for _, ws := range env.Workspaces {
+				for _, ag := range ws.Agents {
+					if !ag.Exited && ag.PaneID == enrichPane && ag.TurnMark != "" {
+						curMark = ag.TurnMark
+						break
+					}
+				}
+			}
+		}
+		s.enrichInboxDeliverySummaryFromTurn(sess, enrichPane, curMark, enrichSID, enrichReply)
+	}
 	if hasOpenCodePermissionRequests(ans.PermissionRequests) {
 		if liveStrictPaneFailed {
 			stripOpenCodePermissionRequests(&ans)

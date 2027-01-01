@@ -1835,13 +1835,14 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 		rawMeta := herdrMeta[i]
 		if o.mgr.s != nil {
 			resolved := o.mgr.s.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
-				OwnerID:       o.key.ownerID,
-				HostID:        h.ID,
-				Server:        info.InboxServerKey,
-				SourceLabel:   info.SourceLabel,
-				SourceKind:    "herdr",
-				AllowBaseline: true,
-				Workspaces:    b.sum.Workspaces,
+				OwnerID:        o.key.ownerID,
+				HostID:         h.ID,
+				Server:         info.InboxServerKey,
+				SourceLabel:    info.SourceLabel,
+				SourceKind:     "herdr",
+				AllowBaseline:  true,
+				Workspaces:     b.sum.Workspaces,
+				GitLandedByCwd: b.sum.GitLandedByCwd,
 			})
 			if applyResolvedTurnMarksToWorkspaces(b.sum.Workspaces, resolved) {
 				if updated, merr := json.Marshal(b.sum); merr == nil {
@@ -1877,6 +1878,7 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 				Workspaces:      b.sum.Workspaces,
 				RawStatusByPane: b.sum.inboxRawStatus,
 				RawMarkByPane:   b.sum.inboxRawMarks,
+				GitLandedByCwd:  b.sum.GitLandedByCwd,
 			})
 			if applyResolvedTurnMarksToWorkspaces(b.sum.Workspaces, resolved) {
 				if updated, merr := json.Marshal(b.sum); merr == nil {

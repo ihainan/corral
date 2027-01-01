@@ -70,13 +70,14 @@ func isLiveBlockedAskAgent(ag herdrAgent) bool {
 }
 
 type inboxMetaEnvelope struct {
-	T          string           `json:"t"`
-	Session    string           `json:"session"`
-	SessionID  string           `json:"session_id"`
-	ServerPID  string           `json:"server_pid"`
-	SocketPath string           `json:"socket_path"`
-	Lost       bool             `json:"lost"`
-	Workspaces []herdrWorkspace `json:"workspaces"`
+	T              string                    `json:"t"`
+	Session        string                    `json:"session"`
+	SessionID      string                    `json:"session_id"`
+	ServerPID      string                    `json:"server_pid"`
+	SocketPath     string                    `json:"socket_path"`
+	Lost           bool                      `json:"lost"`
+	Workspaces     []herdrWorkspace          `json:"workspaces"`
+	GitLandedByCwd map[string]*GitLandedInfo `json:"git_landed_by_cwd,omitempty"`
 }
 
 func isCanonicalOrSocketInboxServerKey(want string) bool {

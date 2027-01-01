@@ -3376,12 +3376,13 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 	// The bindings are read beside the watch, not before it: a slow host
 	// holds up no summary. The last summary sent goes again with them.
 	var (
-		mu         sync.Mutex
-		last       *herdrSummary
-		keys       map[string]string
-		keysRead   bool
-		scanSeq    uint64
-		fgInputSeq uint64
+		mu          sync.Mutex
+		last        *herdrSummary
+		keys        map[string]string
+		keysRead    bool
+		scanSeq     uint64
+		fgInputSeq  uint64
+		focusedDone = newHerdrFocusedDoneTracker()
 	)
 	acct := s.hostAccountOf(ctx, sess.OwnerID, sess.HostID, h)
 	alertPrefix := corraldAlertPrefix(sess.OwnerID, acct, socket)
@@ -3426,6 +3427,32 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 		lineage.decorate(&told)
 		waitKinds.decorate(&told)
 		s.agentWorktrees.decorateWorkspaces(sess.OwnerID, sess.HostID, told.Workspaces)
+
+		// Herdr emits working/blocked -> idle (skipping StatusDone) for its
+		// internal FocusedPane. Promote those confirmed non-interrupted
+		// transitions into real Inbox v2 deliveries without fabricating cards
+		// for initial static idle panes.
+		var focusedCompletedPanes map[string]string
+		for _, ws := range told.Workspaces {
+			for _, ag := range ws.Agents {
+				if ag.Exited || ag.PaneID == "" || ag.Status != herdr.StatusIdle {
+					continue
+				}
+				if mk, ok := focusedDone.consume(ag.PaneID); ok {
+					if !ag.Interrupted && !rounds.isPriorSeenOrSuppressed(ag.PaneID, ag.Round, ag.Session, ag.Mark) {
+						rawStatusByPane[ag.PaneID] = herdr.StatusDone
+						if mk != "" && mk != "__wm__" && rawMarkByPane[ag.PaneID] == "" {
+							rawMarkByPane[ag.PaneID] = mk
+						}
+						if focusedCompletedPanes == nil {
+							focusedCompletedPanes = make(map[string]string)
+						}
+						focusedCompletedPanes[ag.PaneID] = ag.Session
+					}
+				}
+			}
+		}
+
 		inboxServer := sess.Info().InboxServerKey
 		if inboxServer == "" {
 			inboxServer = term.CanonicalMuxServerKey(store.PersistHerdr, socket, name, "", "")
@@ -3435,17 +3462,27 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 			sourceLabel = "herdr:" + name
 		}
 		resolvedMarks := s.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
-			OwnerID:            sess.OwnerID,
-			HostID:             sess.HostID,
-			Server:             inboxServer,
-			SourceLabel:        sourceLabel,
-			SourceKind:         "herdr",
-			AllowBaseline:      true,
-			Workspaces:         told.Workspaces,
-			RawStatusByPane:    rawStatusByPane,
-			RawMarkByPane:      rawMarkByPane,
-			SkipDeliveryByPane: skipDeliveryByPane,
+			OwnerID:             sess.OwnerID,
+			HostID:              sess.HostID,
+			Server:              inboxServer,
+			SourceLabel:         sourceLabel,
+			SourceKind:          "herdr",
+			AllowBaseline:       true,
+			Workspaces:          told.Workspaces,
+			RawStatusByPane:     rawStatusByPane,
+			RawMarkByPane:       rawMarkByPane,
+			SkipDeliveryByPane:  skipDeliveryByPane,
+			GitLandedByCwd:      told.GitLandedByCwd,
+			CachedSummaryByPane: s.collectCachedConvoSummaries(sess, told.Workspaces),
+			OnCreatedWithoutSummary: func(ag herdrAgent, resolvedTurnMark string) {
+				s.scheduleInboxDeliverySummaryBackfill(sess, ag, resolvedTurnMark)
+			},
 		})
+		for paneID, agentSess := range focusedCompletedPanes {
+			if s.paneWatched(sess.ID, paneID) {
+				s.syncInboxDeliveryReadFromSeen(ctx, sess, paneID, resolvedMarks[paneID], agentSess, "", false)
+			}
+		}
 		applyResolvedTurnMarksToWorkspaces(told.Workspaces, resolvedMarks)
 		if b, err := json.Marshal(told); err == nil {
 			sess.PublishMeta(b)
@@ -3582,6 +3619,7 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 			if snap := latest(); snap != nil {
 				s.herdrSocks.setView(sess.ID, snap)
 			}
+			focusedDone.recordTransition(tr)
 			times.changed(tr.Pane.ID, tr.To)
 			trInfo := s.paneClaudeSession(sess, tr.Pane)
 			trSID := trInfo.Current

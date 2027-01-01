@@ -9,13 +9,72 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
+
+// inboxSummaryBackfillDelay is the brief delay before reading a finished
+// agent's log/conversation cache for summary backfill so the log flushes and
+// the newly created inbox_deliveries row is committed. Overridable in tests.
+var inboxSummaryBackfillDelay = 250 * time.Millisecond
+
+// herdrFocusedDoneTracker remembers panes that transitioned directly from
+// working/blocked -> idle (which herdr emits for its internal FocusedPane
+// instead of working -> done), so watchHerdr still records a real Inbox v2
+// delivery without fabricating deliveries for initial static idle panes.
+type herdrFocusedDoneTracker struct {
+	mu    sync.Mutex
+	marks map[string]string // paneID -> opaqueTurnMark or "__wm__"
+}
+
+func newHerdrFocusedDoneTracker() *herdrFocusedDoneTracker {
+	return &herdrFocusedDoneTracker{marks: make(map[string]string)}
+}
+
+func (t *herdrFocusedDoneTracker) recordTransition(tr herdr.Transition) {
+	if t == nil {
+		return
+	}
+	paneID := strings.TrimSpace(tr.Pane.ID)
+	if paneID == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if tr.Pane.Exited || tr.To == herdr.StatusWorking || tr.To == herdr.StatusBlocked || tr.To == herdr.StatusGone {
+		delete(t.marks, paneID)
+		return
+	}
+	if (tr.From == herdr.StatusWorking || tr.From == herdr.StatusBlocked) && tr.To == herdr.StatusIdle {
+		mk := opaqueTurnMark(statusMark(tr.Pane))
+		if mk == "" {
+			mk = "__wm__"
+		}
+		if t.marks == nil {
+			t.marks = make(map[string]string)
+		}
+		t.marks[paneID] = mk
+	}
+}
+
+func (t *herdrFocusedDoneTracker) consume(paneID string) (string, bool) {
+	if t == nil || paneID == "" {
+		return "", false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	mk, ok := t.marks[paneID]
+	if ok {
+		delete(t.marks, paneID)
+	}
+	return mk, ok
+}
 
 // opaqueTurnMark converts a raw internal turn identifier (e.g. herdr's
 // "term_6600...#200" or tmux's "4242:987654#turn-abc") into a deterministic,
@@ -151,12 +210,22 @@ func inboxTitleForAgent(ag herdrAgent, wsLabel string) string {
 	return ""
 }
 
-func inboxBranchForAgent(ag herdrAgent) string {
+func inboxBranchForAgent(ag herdrAgent, gitLandedByCwd map[string]*GitLandedInfo) string {
 	if ag.GitLanded != nil && strings.TrimSpace(ag.GitLanded.Branch) != "" {
 		return strings.TrimSpace(ag.GitLanded.Branch)
 	}
 	if ag.Worktree != nil && strings.TrimSpace(ag.Worktree.Branch) != "" {
 		return strings.TrimSpace(ag.Worktree.Branch)
+	}
+	if len(gitLandedByCwd) > 0 && strings.TrimSpace(ag.Cwd) != "" {
+		if gl := gitLandedByCwd[ag.Cwd]; gl != nil && strings.TrimSpace(gl.Branch) != "" {
+			return strings.TrimSpace(gl.Branch)
+		}
+		if norm, ok := normalizeAgentWorktreeDir(ag.Cwd); ok {
+			if gl := gitLandedByCwd[norm]; gl != nil && strings.TrimSpace(gl.Branch) != "" {
+				return strings.TrimSpace(gl.Branch)
+			}
+		}
 	}
 	return ""
 }
@@ -251,17 +320,20 @@ func injectTurnMarksIntoTmuxMeta(raw []byte, resolved map[string]string) []byte 
 }
 
 type inboxDeliveryWorkspaceInput struct {
-	OwnerID            int64
-	HostID             int64
-	Server             string
-	SourceLabel        string
-	SourceKind         string // "herdr" | "tmux"
-	AllowBaseline      bool
-	Workspaces         []herdrWorkspace
-	RawStatusByPane    map[string]string
-	RawMarkByPane      map[string]string
-	SkipDeliveryByPane map[string]bool
-	NowMs              int64
+	OwnerID                 int64
+	HostID                  int64
+	Server                  string
+	SourceLabel             string
+	SourceKind              string // "herdr" | "tmux"
+	AllowBaseline           bool
+	Workspaces              []herdrWorkspace
+	RawStatusByPane         map[string]string
+	RawMarkByPane           map[string]string
+	SkipDeliveryByPane      map[string]bool
+	GitLandedByCwd          map[string]*GitLandedInfo
+	CachedSummaryByPane     map[string]string
+	OnCreatedWithoutSummary func(ag herdrAgent, resolvedTurnMark string)
+	NowMs                   int64
 }
 
 // classifyAgentDelivery classifies one agent snapshot for the unified Inbox v2
@@ -446,6 +518,10 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 			if createdAt <= 0 {
 				createdAt = nowMs
 			}
+			summary := inboxSummaryForAgent(ag, outcomeKind)
+			if summary == "" && in.CachedSummaryByPane != nil {
+				summary = sanitizeInboxSummary(in.CachedSummaryByPane[ag.PaneID])
+			}
 
 			res, err := s.store.RecordInboxDelivery(ctx, in.OwnerID, store.InboxDeliveryRecordInput{
 				HostID:                      in.HostID,
@@ -468,22 +544,25 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 					SourceLabel:  strings.TrimSpace(in.SourceLabel),
 					Title:        inboxTitleForAgent(ag, ws.Label),
 					Cwd:          strings.TrimSpace(ag.Cwd),
-					Branch:       inboxBranchForAgent(ag),
-					Summary:      inboxSummaryForAgent(ag, outcomeKind),
+					Branch:       inboxBranchForAgent(ag, in.GitLandedByCwd),
+					Summary:      summary,
 					OutcomeKind:  outcomeKind,
 					CreatedAt:    createdAt,
 				},
 			})
-			if !ag.Exited && ag.PaneID != "" {
-				if res.TurnMark != "" {
-					resolvedMarks[ag.PaneID] = res.TurnMark
-				} else if turnMark != "" {
-					resolvedMarks[ag.PaneID] = turnMark
-				}
+			resolvedMark := res.TurnMark
+			if resolvedMark == "" {
+				resolvedMark = turnMark
+			}
+			if !ag.Exited && ag.PaneID != "" && resolvedMark != "" {
+				resolvedMarks[ag.PaneID] = resolvedMark
 			}
 			if err == nil && (res.Created || res.WokeSnoozed) {
 				anyBroadcast = true
 				broadcastPane = ag.PaneID
+			}
+			if err == nil && res.Created && summary == "" && !ag.Exited && in.OnCreatedWithoutSummary != nil {
+				in.OnCreatedWithoutSummary(ag, resolvedMark)
 			}
 		}
 	}
@@ -497,6 +576,22 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 // recordInboxDeliveriesFromRawMeta parses a published tmux/herdr JSON meta blob
 // and forwards it to the unified delivery pipeline, returning resolved turn_marks.
 func (s *Server) recordInboxDeliveriesFromRawMeta(
+	ownerID, hostID int64,
+	serverKey, sourceLabel, sourceKind string,
+	raw []byte,
+	rawStatusByPane map[string]string,
+	rawMarkByPane map[string]string,
+	allowBaseline bool,
+) map[string]string {
+	return s.recordInboxDeliveriesFromRawMetaForSession(nil, ownerID, hostID, serverKey, sourceLabel, sourceKind, raw, rawStatusByPane, rawMarkByPane, allowBaseline)
+}
+
+// recordInboxDeliveriesFromRawMetaForSession behaves like
+// recordInboxDeliveriesFromRawMeta and, when sess is non-nil, additionally
+// extracts zero-SSH cached conversation summaries and schedules post-INSERT
+// async summary backfill for any newly created empty-summary deliveries.
+func (s *Server) recordInboxDeliveriesFromRawMetaForSession(
+	sess *term.Session,
 	ownerID, hostID int64,
 	serverKey, sourceLabel, sourceKind string,
 	raw []byte,
@@ -524,17 +619,149 @@ func (s *Server) recordInboxDeliveriesFromRawMeta(
 	if sourceLabel == "" && env.Session != "" {
 		sourceLabel = env.T + ":" + env.Session
 	}
+	var cachedSummaries map[string]string
+	var onCreatedNoSummary func(ag herdrAgent, resolvedTurnMark string)
+	if sess != nil {
+		cachedSummaries = s.collectCachedConvoSummaries(sess, env.Workspaces)
+		onCreatedNoSummary = func(ag herdrAgent, resolvedTurnMark string) {
+			s.scheduleInboxDeliverySummaryBackfill(sess, ag, resolvedTurnMark)
+		}
+	}
 	return s.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
-		OwnerID:         ownerID,
-		HostID:          hostID,
-		Server:          server,
-		SourceLabel:     sourceLabel,
-		SourceKind:      sourceKind,
-		AllowBaseline:   allowBaseline,
-		Workspaces:      env.Workspaces,
-		RawStatusByPane: rawStatusByPane,
-		RawMarkByPane:   rawMarkByPane,
+		OwnerID:                 ownerID,
+		HostID:                  hostID,
+		Server:                  server,
+		SourceLabel:             sourceLabel,
+		SourceKind:              sourceKind,
+		AllowBaseline:           allowBaseline,
+		Workspaces:              env.Workspaces,
+		RawStatusByPane:         rawStatusByPane,
+		RawMarkByPane:           rawMarkByPane,
+		GitLandedByCwd:          env.GitLandedByCwd,
+		CachedSummaryByPane:     cachedSummaries,
+		OnCreatedWithoutSummary: onCreatedNoSummary,
 	})
+}
+
+// latestCachedConvoSummaryAndBranch peeks the in-memory parsed conversation
+// state for (sess, pane) with zero SSH cost and returns the latest sanitized
+// assistant reply preview (and cached git branch if available).
+func (s *Server) latestCachedConvoSummaryAndBranch(sess *term.Session, pane string) (summary string, branch string) {
+	if s == nil || sess == nil || pane == "" {
+		return "", ""
+	}
+	keys := []string{convoStateKey(sess, pane)}
+	alt := sess.ID + "\x00" + pane
+	if alt != keys[0] {
+		keys = append(keys, alt)
+	}
+	var st *convoState
+	for _, k := range keys {
+		if cand := s.convos.peek(k); cand != nil {
+			st = cand
+			break
+		}
+	}
+	if st == nil {
+		return "", ""
+	}
+	var cwd string
+	st.mu.Lock()
+	if st.parser != nil && st.reason == "" && !st.sub {
+		if reply, ok := convo.LastAssistantReply(st.parser); ok && strings.TrimSpace(reply.Text) != "" {
+			summary = sanitizeInboxSummary(reply.Text)
+		}
+	}
+	if st.bind != nil {
+		cwd = strings.TrimSpace(st.bind.cwd)
+	}
+	st.mu.Unlock()
+	if cwd != "" {
+		if wt := s.agentWorktrees.lookup(sess.OwnerID, sess.HostID, cwd); wt != nil && strings.TrimSpace(wt.Branch) != "" {
+			branch = strings.TrimSpace(wt.Branch)
+		}
+	}
+	return summary, branch
+}
+
+func (s *Server) collectCachedConvoSummaries(sess *term.Session, workspaces []herdrWorkspace) map[string]string {
+	if s == nil || sess == nil || len(workspaces) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for _, ws := range workspaces {
+		for _, ag := range ws.Agents {
+			if ag.Exited || ag.PaneID == "" || strings.TrimSpace(ag.LastSummary) != "" {
+				continue
+			}
+			if sum, _ := s.latestCachedConvoSummaryAndBranch(sess, ag.PaneID); sum != "" {
+				if out == nil {
+					out = make(map[string]string)
+				}
+				out[ag.PaneID] = sum
+			}
+		}
+	}
+	return out
+}
+
+// scheduleInboxDeliverySummaryBackfill runs a lightweight post-INSERT async
+// backfill when a new delivery row was created with an empty summary (independent
+// of push notification preferences and paneWatched). Bounded by sess.Finished().
+func (s *Server) scheduleInboxDeliverySummaryBackfill(sess *term.Session, ag herdrAgent, resolvedTurnMark string) {
+	if s == nil || sess == nil || ag.PaneID == "" || ag.Exited {
+		return
+	}
+	delay := inboxSummaryBackfillDelay
+	finishedCh := sess.Finished()
+	go func() {
+		if delay > 0 {
+			tm := time.NewTimer(delay)
+			defer tm.Stop()
+			select {
+			case <-tm.C:
+			case <-finishedCh:
+				return
+			}
+		}
+		if !sessRunning(sess) {
+			return
+		}
+		said, _ := s.latestCachedConvoSummaryAndBranch(sess, ag.PaneID)
+		if said == "" {
+			hp := herdr.Pane{
+				ID:          ag.PaneID,
+				Agent:       ag.Agent,
+				AgentStatus: ag.Status,
+				Title:       ag.Title,
+				Cwd:         ag.Cwd,
+				TerminalID:  ag.TerminalID,
+			}
+			if ag.Session != "" {
+				hp.AgentSession = &herdr.AgentSessionInfo{Value: ag.Session}
+			}
+			if p := s.herdrSocks.bgOf(sess.ID); p != nil {
+				if t := p.said(ag.PaneID, ag.Round); strings.TrimSpace(t) != "" {
+					said = t
+				}
+			}
+			if said == "" && sess.Client() != nil {
+				switch {
+				case isAgyAgent(ag.Agent):
+					said = s.agyTurnOutcomeForPane(sess, hp).said
+				case isCodexAgent(ag.Agent):
+					said = s.codexTurnOutcomeForPane(sess, hp, ag.Round).said
+				case isDevinAgent(ag.Agent):
+					said = s.devinTurnOutcomeForPane(sess, hp, ag.Round).said
+				case isClaudeAgent(ag.Agent) && sess.CurrentPersistence() == store.PersistTmux:
+					said = s.claudeTmuxTurnOutcomeForPane(sess, hp, ag.Round, false).said
+				}
+			}
+		}
+		if strings.TrimSpace(said) != "" {
+			s.enrichInboxDeliverySummaryFromTurn(sess, ag.PaneID, resolvedTurnMark, ag.Session, said)
+		}
+	}()
 }
 
 // recordExitedAgentInboxDelivery forwards a persisted abnormal/failed exit
@@ -691,5 +918,8 @@ func (s *Server) enrichInboxDeliverySummaryFromTurn(sess *term.Session, pane, tu
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, _ = s.store.EnrichInboxDeliverySummary(ctx, sess.OwnerID, sess.HostID, server, pane, opaqueTurnMark(turnMark), strings.TrimSpace(agentSession), summary)
+	updated, err := s.store.EnrichInboxDeliverySummary(ctx, sess.OwnerID, sess.HostID, server, pane, opaqueTurnMark(turnMark), strings.TrimSpace(agentSession), summary)
+	if err == nil && updated && s.events != nil {
+		s.events.BroadcastInboxStateChanged(sess.OwnerID, "delivery_enriched", sess.HostID, pane)
+	}
 }

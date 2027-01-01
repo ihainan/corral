@@ -11,6 +11,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
@@ -1811,4 +1812,219 @@ func TestInboxV2R3LegacyMarkOutcomesReadSameBatchDedup(t *testing.T) {
 	if counts.RecentDone != 1 || counts.PendingDeliveries != 2 {
 		t.Fatalf("same-batch duplicate empty-mark items MUST archive ONLY 1 newest pending row; want done=1 pending=2, got %+v", counts)
 	}
+}
+
+// Live-host defect 1: herdr emits working -> idle (never StatusDone) for its
+// internal FocusedPane. Verify:
+//   - initial static idle NEVER creates a delivery
+//   - two consecutive working -> idle rounds (StateSeq 10 and 12) create 2
+//     distinct pending deliveries with distinct opaque turn_marks
+//   - when the pane is actively watched in a browser, read_at is set while
+//     state remains pending
+//   - an interrupted working -> idle round NEVER creates a delivery
+func TestInboxV2FocusedPaneWorkingToIdleRecordsDeliveries(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "fg-pane-box")
+	ctx := t.Context()
+
+	const sockPath = "/run/herdr/fg.sock"
+	sess := term.NewObservedSession(term.ObservedSessionSpec{
+		OwnerID: uid, HostID: hostID, HostName: "fg-pane-box",
+		Persistence: store.PersistHerdr, MuxSession: "default", HerdrSession: "default",
+		HerdrSocketPath: sockPath, SourceLabel: "herdr:default",
+		IdentityTuple: term.ObservedIdentity{
+			HostID: hostID, MuxKind: store.PersistHerdr, SocketPath: sockPath, SessionID: "default", SessionName: "default",
+		},
+	})
+	srvKey := sess.Info().InboxServerKey
+	rs := newSeenRounds(nil, nil)
+	focusedDone := newHerdrFocusedDoneTracker()
+
+	runStep := func(pane herdr.Pane, interrupted bool, tr *herdr.Transition) map[string]string {
+		if tr != nil {
+			focusedDone.recordTransition(*tr)
+			rs.changed(tr.Pane.ID, tr.To, agentSession(tr.Pane))
+		}
+		sum := herdrSummary{
+			T: "herdr", Session: "default",
+			Workspaces: []herdrWorkspace{{
+				ID: "w1", Label: "app",
+				Agents: []herdrAgent{{
+					PaneID:      pane.ID,
+					Agent:       pane.Agent,
+					Status:      pane.AgentStatus,
+					Session:     agentSession(pane),
+					Title:       pane.Title,
+					Mark:        statusMark(pane),
+					TurnMark:    opaqueTurnMark(statusMark(pane)),
+					Interrupted: interrupted,
+				}},
+			}},
+		}
+		rs.number(&sum, false)
+		rawStatusByPane := map[string]string{pane.ID: pane.AgentStatus}
+		rawMarkByPane := map[string]string{}
+		if m := statusMark(pane); m != "" {
+			rawMarkByPane[pane.ID] = opaqueTurnMark(m)
+		}
+		told := rs.withSeen(sum)
+		told.Workspaces[0].Agents[0].Interrupted = interrupted
+		var focusedCompleted map[string]string
+		for _, ws := range told.Workspaces {
+			for _, ag := range ws.Agents {
+				if ag.Status == herdr.StatusIdle {
+					if mk, ok := focusedDone.consume(ag.PaneID); ok {
+						if !ag.Interrupted && !rs.isPriorSeenOrSuppressed(ag.PaneID, ag.Round, ag.Session, ag.Mark) {
+							rawStatusByPane[ag.PaneID] = herdr.StatusDone
+							if mk != "" && mk != "__wm__" && rawMarkByPane[ag.PaneID] == "" {
+								rawMarkByPane[ag.PaneID] = mk
+							}
+							focusedCompleted = map[string]string{ag.PaneID: ag.Session}
+						}
+					}
+				}
+			}
+		}
+		resolved := h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+			OwnerID: uid, HostID: hostID, Server: srvKey, SourceLabel: "herdr:default", SourceKind: "herdr",
+			AllowBaseline: true, Workspaces: told.Workspaces, RawStatusByPane: rawStatusByPane, RawMarkByPane: rawMarkByPane,
+		})
+		for pid, agSess := range focusedCompleted {
+			if h.srv.paneWatched(sess.ID, pid) {
+				h.srv.syncInboxDeliveryReadFromSeen(ctx, sess, pid, resolved[pid], agSess, "", false)
+			}
+		}
+		return resolved
+	}
+
+	sessInfo := &herdr.AgentSessionInfo{Value: "s-agy"}
+
+	// 1. Initial static idle -> MUST NOT create any delivery.
+	runStep(herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusIdle, AgentSession: sessInfo, TerminalID: "term_fg", StateSeq: 5}, false, nil)
+	_, c0, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
+	if c0.PendingDeliveries != 0 {
+		t.Fatalf("initial static idle MUST NOT fabricate delivery, got %+v", c0)
+	}
+
+	// 2. Round 1: working -> idle (FocusedPane skips StatusDone), unwatched.
+	pWork1 := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusWorking, AgentSession: sessInfo, TerminalID: "term_fg", StateSeq: 9}
+	runStep(pWork1, false, &herdr.Transition{Pane: pWork1, From: herdr.StatusIdle, To: herdr.StatusWorking})
+	pIdle1 := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusIdle, AgentSession: sessInfo, TerminalID: "term_fg", StateSeq: 10, Title: "Round 1"}
+	runStep(pIdle1, false, &herdr.Transition{Pane: pIdle1, From: herdr.StatusWorking, To: herdr.StatusIdle})
+
+	// 3. Round 2: working -> idle while user IS watching the pane -> delivery created AND read_at > 0, state still pending!
+	h.srv.looks.note(sess.ID, "w1:p1", "look-test-1234")
+	pWork2 := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusWorking, AgentSession: sessInfo, TerminalID: "term_fg", StateSeq: 11}
+	runStep(pWork2, false, &herdr.Transition{Pane: pWork2, From: herdr.StatusIdle, To: herdr.StatusWorking})
+	pIdle2 := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusIdle, AgentSession: sessInfo, TerminalID: "term_fg", StateSeq: 12, Title: "Round 2"}
+	runStep(pIdle2, false, &herdr.Transition{Pane: pIdle2, From: herdr.StatusWorking, To: herdr.StatusIdle})
+
+	// 4. Round 3: working -> idle with Interrupted=true -> MUST NOT create a 3rd delivery!
+	pWork3 := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusWorking, AgentSession: sessInfo, TerminalID: "term_fg", StateSeq: 13}
+	runStep(pWork3, false, &herdr.Transition{Pane: pWork3, From: herdr.StatusIdle, To: herdr.StatusWorking})
+	pInt3 := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusIdle, AgentSession: sessInfo, TerminalID: "term_fg", StateSeq: 14, Title: "Interrupted"}
+	runStep(pInt3, true, &herdr.Transition{Pane: pInt3, From: herdr.StatusWorking, To: herdr.StatusIdle})
+
+	list, counts, err := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts.PendingDeliveries != 2 || len(list) != 2 {
+		t.Fatalf("expected exactly 2 pending deliveries for rounds 1 & 2, got counts=%+v list=%+v", counts, list)
+	}
+	wantM1 := opaqueTurnMark("term_fg#10")
+	wantM2 := opaqueTurnMark("term_fg#12")
+	byMark := map[string]store.InboxDelivery{}
+	for _, d := range list {
+		byMark[d.TurnMark] = d
+	}
+	if byMark[wantM1].ID == 0 || byMark[wantM1].ReadAt != 0 || byMark[wantM1].State != store.InboxDeliveryStatePending {
+		t.Fatalf("expected unwatched round 1 pending & unread, got %+v", byMark[wantM1])
+	}
+	if byMark[wantM2].ID == 0 || byMark[wantM2].ReadAt <= 0 || byMark[wantM2].State != store.InboxDeliveryStatePending {
+		t.Fatalf("expected watched round 2 pending with read_at > 0, got %+v", byMark[wantM2])
+	}
+}
+
+// Live-host defect 2: even when prefs.NotifyDone == false and the pane is
+// actively watched (paneWatched == true), completing a turn MUST populate
+// inbox_deliveries.summary (both via post-INSERT async backfill and GitLandedByCwd branch).
+func TestInboxV2SummaryBackfillWithoutNotifyPrefsAndWatchedPane(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "summary-bf-box")
+	ctx := t.Context()
+
+	// Explicitly disable NotifyDone in user settings and mark pane as actively watched.
+	mustStatus(t, alice.do("PATCH", "/api/me/settings", map[string]any{
+		"user": uid, "writer": "inbox-v2-bf", "seq": 1, "set": map[string]any{"notifyDone": false},
+	}), http.StatusOK, "disable notifyDone")
+
+	origDelay := inboxSummaryBackfillDelay
+	inboxSummaryBackfillDelay = 10 * time.Millisecond
+	t.Cleanup(func() { inboxSummaryBackfillDelay = origDelay })
+
+	const sockPath = "/run/herdr/bf.sock"
+	sess := term.NewObservedSession(term.ObservedSessionSpec{
+		OwnerID: uid, HostID: hostID, HostName: "summary-bf-box",
+		Persistence: store.PersistHerdr, MuxSession: "default", HerdrSession: "default",
+		HerdrSocketPath: sockPath, SourceLabel: "herdr:default",
+		IdentityTuple: term.ObservedIdentity{
+			HostID: hostID, MuxKind: store.PersistHerdr, SocketPath: sockPath, SessionID: "default", SessionName: "default",
+		},
+	})
+	srvKey := sess.Info().InboxServerKey
+	h.srv.looks.note(sess.ID, "w1:p1", "look-bf-123456")
+
+	// Simulate creating the delivery BEFORE the conversation cache has the final
+	// assistant text, triggering post-INSERT async backfill!
+	mark := opaqueTurnMark("term_bf#3")
+	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+		OwnerID: uid, HostID: hostID, Server: srvKey, SourceLabel: "herdr:default", SourceKind: "herdr",
+		AllowBaseline: true,
+		GitLandedByCwd: map[string]*GitLandedInfo{
+			"/home/dev/repo": {State: GitLandedAhead, Branch: "feat/live-summary"},
+		},
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Label: "repo",
+			Agents: []herdrAgent{{
+				PaneID: "w1:p1", Agent: "claude", Status: herdr.StatusDone,
+				Session: "sess-bf-1", Cwd: "/home/dev/repo", Mark: "term_bf#3", TurnMark: mark,
+			}},
+		}},
+		OnCreatedWithoutSummary: func(ag herdrAgent, resolvedTurnMark string) {
+			// Populate in-memory parsed conversation state right after INSERT so
+			// the delayed async backfill picks it up without SSH!
+			parser := convo.New("claude")
+			parser.Feed([]byte(`{"type":"assistant","timestamp":"2027-01-01T16:30:00Z","message":{"role":"assistant","content":[{"type":"text","text":"Implemented Inbox v2 summary backfill and verified all 29 Go tests."}]}}` + "\n"))
+			st := h.srv.convos.get(convoStateKey(sess, ag.PaneID))
+			st.mu.Lock()
+			st.agent = "claude"
+			st.sid = "sess-bf-1"
+			st.parser = parser
+			st.mu.Unlock()
+			st.done()
+			h.srv.scheduleInboxDeliverySummaryBackfill(sess, ag, resolvedTurnMark)
+		},
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		list, _, err := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list) == 1 && strings.Contains(list[0].Summary, "Implemented Inbox v2 summary backfill") {
+			if list[0].Branch != "feat/live-summary" {
+				t.Fatalf("expected branch from GitLandedByCwd, got %+v", list[0])
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	list, _, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
+	t.Fatalf("timed out waiting for async summary backfill; got deliveries=%+v", list)
 }
