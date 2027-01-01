@@ -483,6 +483,39 @@ func (r *seenRounds) isSuppressed(pane string, round int64) bool {
 	return false
 }
 
+// isPriorSeenOrSuppressed reports whether a raw StatusDone pane should NOT
+// create a brand-new inbox delivery because it was suppressed (interrupted /
+// startup / compaction-only) or was already marked seen prior to this watcher
+// (or confirmed quiet by log recheck). Note: a pane marked seen IN THIS WATCHER
+// (r.seen) is intentionally NOT skipped so non-destructive metadata enrichment
+// still applies to its existing delivery row.
+func (r *seenRounds) isPriorSeenOrSuppressed(pane string, round int64, session, mark string) bool {
+	if r == nil || pane == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.interrupted[pane] {
+		return true
+	}
+	if round > 0 && r.suppressed[pane] == round {
+		return true
+	}
+	if k, ok := r.prior[pane]; ok && !k.Unread && r.sameSessionLocked(pane, k.Session, session) {
+		if sameTerminal(k.Mark, mark) {
+			if k.Mark == mark {
+				return true
+			}
+		} else if !r.looked || (r.wrote[pane] > 0 && r.wrote[pane] <= k.At) {
+			return true
+		}
+	}
+	if q, ok := r.quiet[pane]; ok && round > 0 && q.n == round && q.mark == mark {
+		return true
+	}
+	return false
+}
+
 func setMs(m *map[string]int64, k string, v int64) {
 	if *m == nil {
 		*m = map[string]int64{}

@@ -21,6 +21,7 @@ import {
   Globe,
   History,
   Import,
+  Inbox,
   KeyRound,
   Keyboard,
   Languages,
@@ -77,7 +78,7 @@ import { openInNewTab } from './components/AppLink'
 import { applyPrefsPatchWithUndo } from './terminal/SchemePicker'
 import { flattenWorkspaceTabs } from './terminal/agentTabPolicy'
 import { toggleConvoSidebar } from './terminal/Conversation'
-import { getPrefs, setPrefs, usePrefs } from './prefs'
+import { getPrefs, usePrefs } from './prefs'
 import { isAgentsWorkbenchPath, primaryNavHref } from './routePolicy'
 import { useWorkbench } from './workbench'
 import {
@@ -421,7 +422,7 @@ function Palette({
   const railShortcut = useMemo(() => {
     const map: Partial<Record<string, string>> = {}
     if (!wb) return map
-    const order: string[] = ['agents', 'terminals', 'hosts', 'keys']
+    const order: string[] = ['agents', 'inbox', 'terminals', 'hosts']
     if (boot.recordings) order.push('recordings')
     order.forEach((k, idx) => {
       if (idx < 9) map[k] = railKeyName(idx + 1)
@@ -1016,30 +1017,15 @@ function Palette({
 
       // 4. Global & context-boosted core commands
       pushCmd({
-        key: 'c wb-inbox',
-        icon: <Bot size={15} strokeWidth={1.75} aria-hidden="true" />,
-        title: t('palette.switchToInbox'),
-        sub: catView,
-        badge: prefs.sidebarView === 'inbox' ? 'current' : undefined,
-        keywords: 'focus inbox view switch 聚焦 收件箱 视图 切换',
+        key: 'c inbox',
+        icon: <Inbox size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.toInbox'),
+        sub: catNav,
+        badge: path === '/inbox' ? 'current' : undefined,
+        shortcut: railShortcut.inbox,
+        keywords: 'inbox focus decisions results triage 收件箱 待处理 决策 结果',
         contextBoost: context === 'agents-list' || context === 'agent-convo' ? 0 : 1,
-        run: () => {
-          setPrefs({ sidebarView: 'inbox' })
-          if (!isAgentsPage) navigate(primaryNavHref('agents', getPrefs().defaultHome))
-        },
-      })
-      pushCmd({
-        key: 'c wb-tree',
-        icon: <Server size={15} strokeWidth={1.75} aria-hidden="true" />,
-        title: t('palette.switchToTree'),
-        sub: catView,
-        badge: prefs.sidebarView !== 'inbox' ? 'current' : undefined,
-        keywords: 'host project tree view switch 主机 项目树 视图 切换',
-        contextBoost: context === 'agents-list' || context === 'agent-convo' ? 0 : 1,
-        run: () => {
-          setPrefs({ sidebarView: 'tree' })
-          if (!isAgentsPage) navigate(primaryNavHref('agents', getPrefs().defaultHome))
-        },
+        run: () => navigate('/inbox'),
       })
       pushCmd({
         key: 'c wb-draft-tab',
@@ -1545,7 +1531,7 @@ function Palette({
     hasMultiGroupTabs,
     wsVer,
     prefs.theme,
-    prefs.sidebarView,
+    prefs.defaultHome,
     railShortcut,
     boot.recordings,
     boot.forwarding,

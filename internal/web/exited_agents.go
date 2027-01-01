@@ -1176,6 +1176,9 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 	if len(evicted) > 0 {
 		m.notifyEvicted(in.OwnerID, in.HostID, evicted)
 	}
+	if persisted && m.s != nil && (result.ExitAbnormal || strings.TrimSpace(result.FailKind) != "") {
+		m.s.recordExitedAgentInboxDelivery(result)
+	}
 	return result, changed, persisted
 }
 
@@ -1943,6 +1946,7 @@ func (s *Server) apiExitedAgentSeen(w http.ResponseWriter, r *http.Request) {
 	}
 	if marked && rec != nil {
 		s.syncExitedRecordStateToWatchers(u.ID, *rec)
+		s.syncInboxDeliveryReadFromExitedSeen(r.Context(), u.ID, *rec)
 		s.events.NotifyAgentsChanged(u.ID, rec.HostID)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"seen": marked})
@@ -1976,6 +1980,7 @@ func (s *Server) apiExitedAgentUnread(w http.ResponseWriter, r *http.Request) {
 	}
 	if marked && rec != nil {
 		s.syncExitedRecordStateToWatchers(u.ID, *rec)
+		s.syncInboxDeliveryReadFromExitedSeen(r.Context(), u.ID, *rec)
 		s.events.NotifyAgentsChanged(u.ID, rec.HostID)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"unread": marked})

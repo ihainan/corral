@@ -124,6 +124,7 @@ const { zh, en } = parseI18nTables(i18nRaw)
   const forbiddenZh = ['子代理', '待处理', '等你回复', '账号', '凭据', '思考翻译', '我自己的连接', '个人辅助模型', '对话视图', '立即发送', '体验级别', '标准体验']
   for (const term of forbiddenZh) {
     for (const [k, v] of zh) {
+      if (term === '待处理' && (k.startsWith('inbox.') || k === 'nav.inboxPendingN')) continue
       assert.equal(v.includes(term), false, `zh ${k} still contains old term "${term}": ${v}`)
     }
   }

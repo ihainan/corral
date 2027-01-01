@@ -22,22 +22,20 @@ import { registerReloadBlocker } from '../leaveGuard'
 import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
 import { estimateSize, useConnect } from '../connect'
 import { isObservedSession, observedSourceLabel } from '../terminal/observerDeltaLogic'
-import { FocusInboxView } from '../terminal/FocusInboxView'
+import { InboxWorkspaceView } from '../terminal/InboxWorkspaceView'
+import type { InboxLiveBinding } from '../terminal/InboxDetailPane'
 import { HostProjectTree } from '../terminal/HostProjectTree'
 import {
   DEFAULT_SNOOZE_MS,
-  applyInboxSettleGrace,
-  buildInboxProjection,
+  buildInboxV2Projection,
   canonicalInboxServerKey,
   lookupInboxPersistedState,
-  resolveInboxActiveSelection,
-  resolveWorkbenchStatusBarSummary,
+  resolveInboxDeepLink,
   type InboxAgentInput,
-  type InboxCard,
-  type InboxSettleState,
+  type InboxQueueItem,
 } from '../terminal/inboxPolicy'
 import type { HostTreeAgentInput } from '../terminal/hostTreePolicy'
-import { markInboxOutcomesRead, snoozeInboxAgent, useInboxPersistedStates } from '../terminal/inboxStore'
+import { refreshInboxState, snoozeInboxAgent, useInboxStore } from '../terminal/inboxStore'
 import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState, pickHerdrReadyHosts, pickInstallHerdrTarget, pickPlainSessionHostIds, plainOnlyNeedsMuxInstall } from '../terminal/accessHint'
 import { filterWorkbenchSessions } from './m1HostAccessLogic'
 import { classifyMissingAgentView } from '../terminal/agentMissingState'
@@ -67,7 +65,12 @@ import {
   type DraftTabSnapshot,
   type PendingAutoSendRecord,
 } from '../terminal/draftTabPolicy'
-import { shouldShowMobileNewAgentFab } from '../terminal/mobileRoundTripPolicy'
+import {
+  readMobileAgentsView,
+  shouldShowMobileNewAgentFab,
+  writeMobileAgentsView,
+  type MobileAgentsView,
+} from '../terminal/mobileRoundTripPolicy'
 import { local } from '../storage'
 import { CLOSE_MENUS, Confirm, copyText, Dialog, isModalBackdropOpen, Menu, MenuLayer, useFocusTrap, useToast, type MenuItem, type ToastAction } from '../components/ui'
 import { CorraldSideBannerContext, useCorraldHintController } from '../components/CorraldHintBanner'
@@ -952,14 +955,25 @@ function RecentTabSwitcherDialog({
   )
 }
 
-export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; active?: boolean; onHead?: (h: AgentsHead | null) => void }) {
+export function AgentsChat({
+  bar,
+  active = true,
+  surface = 'workbench',
+  onHead,
+}: {
+  bar?: ReactNode
+  active?: boolean
+  surface?: 'workbench' | 'inbox'
+  onHead?: (h: AgentsHead | null) => void
+}) {
   const toast = useToast()
   const prefs = usePrefs()
   // (Its own two looks, light and dark as the app is: not the terminal's colours.)
   const scheme = isDark() ? corralDark : corralLight
-  const { sessions, failed } = useRunningSessions(active, 3000)
+  const shellActive = active
+  const { sessions, failed } = useRunningSessions(shellActive, 3000)
   const wb = useWorkbench()
-  const { banner: corraldHintBanner, dialog: corraldHintDialog } = useCorraldHintController(active)
+  const { banner: corraldHintBanner, dialog: corraldHintDialog } = useCorraldHintController(shellActive)
   useEffect(() => {
     if (!sessions) return
     recordAgentWorktreesFromSessions(sessions)
@@ -1059,6 +1073,22 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   const activeRef = useRef(active)
   activeRef.current = active
+  const surfaceRef = useRef(surface)
+  surfaceRef.current = surface
+  const [mobileView, setMobileViewState] = useState<MobileAgentsView>(() => readMobileAgentsView(user))
+  const [mobileInboxDetail, setMobileInboxDetail] = useState(false)
+  useEffect(() => {
+    setMobileViewState(readMobileAgentsView(user))
+    setMobileInboxDetail(false)
+  }, [user])
+  const setMobileView = useCallback(
+    (next: MobileAgentsView) => {
+      setMobileViewState(next)
+      writeMobileAgentsView(user, next)
+      if (next !== 'inbox') setMobileInboxDetail(false)
+    },
+    [user],
+  )
   const tabs = useMemo(() => flattenWorkspaceTabs(workspace), [workspace])
   const focusedGroup = getFocusedGroup(workspace)
   const frontTab = getFocusedTab(workspace) ?? undefined
@@ -1188,6 +1218,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const [screen, setScreen] = useState<'list' | 'chat'>(() => (stack && !hasUrlAgentTarget(new URLSearchParams(location.search)) ? 'list' : 'chat'))
   const screenRef = useRef(screen)
   screenRef.current = screen
+  const inboxActive = shellActive && (stack ? mobileView === 'inbox' && screen !== 'chat' : surface === 'inbox')
+  const workbenchActive = shellActive && (stack ? mobileView === 'tree' || screen === 'chat' : surface === 'workbench')
+  const workbenchActiveRef = useRef(workbenchActive)
+  workbenchActiveRef.current = workbenchActive
   // The pick named by an address (see the pick's being made the one shown).
   const named = useRef(hasUrlAgentTarget(new URLSearchParams(location.search)))
   // Opened straight at a conversation: the list goes under it, once.
@@ -1432,7 +1466,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (!tab || (typeof tab.key === 'string' && tab.key.startsWith('draft:'))) {
       setPick(null)
       pickKey.current = null
-      if (activeRef.current) runInternalNav(() => navigate(primaryNavHref('agents', getPrefs().defaultHome), true, history.state))
+      if (workbenchActiveRef.current) runInternalNav(() => navigate(primaryNavHref('agents', getPrefs().defaultHome), true, history.state))
       return
     }
     const tp = tabPick(tab)
@@ -1451,7 +1485,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     } catch {
       /* not kept */
     }
-    if (activeRef.current) runInternalNav(() => navigate(chatAddress(p, exitedAgentsOn, liveSess), true, history.state))
+    if (workbenchActiveRef.current) runInternalNav(() => navigate(chatAddress(p, exitedAgentsOn, liveSess), true, history.state))
   }
   // Promote a preview tab to a normal (pinned) tab by id or hosted agent key.
   const pinTab = (id: string | null) => {
@@ -1747,7 +1781,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // After a v1 migration with an unresolved URL pick, existing tabs are activated
   // in their own group without overriding the migrated focusedGroupId.
   useEffect(() => {
-    if (!cur || (stack && screen === 'list')) return
+    if (!workbenchActive || !cur || (stack && screen === 'list')) return
     const ws = workspaceRef.current
     if (migratedUrlPending.current) {
       migratedUrlPending.current = null
@@ -1756,7 +1790,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (rec.matchedExisting) {
         const ft = getFocusedTab(rec.state)
         if (ft && ft.key !== cur.key) syncPickToTab(ft)
-        else if (ft && activeRef.current) runInternalNav(() => navigate(chatAddress(tabPick(ft), exitedAgentsOn, cur.s), true, history.state))
+        else if (ft && workbenchActiveRef.current) runInternalNav(() => navigate(chatAddress(tabPick(ft), exitedAgentsOn, cur.s), true, history.state))
       }
       return
     }
@@ -1801,7 +1835,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       syncPickToTab(syncedTab)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cur?.key, cur?.s.id, cur?.pane, screen])
+  }, [workbenchActive, cur?.key, cur?.s.id, cur?.pane, screen])
   // Emit Move-to-New-Window ACK once destination window owns its distinct winId
   // and commits the transferred target tab into this window's workspace.
   useEffect(() => {
@@ -2113,7 +2147,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }, [])
   const paletteActRef = useRef<(a: PaletteAction) => void>(() => {})
   paletteActRef.current = (a) => {
-    if (!activeRef.current) return
+    if (!workbenchActiveRef.current) return
     if (a.type === 'open-draft-tab') {
       if (stack) {
         askNewAgent()
@@ -2735,7 +2769,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         explicit: true,
       }
       setPick(nextPick)
-      if (activeRef.current) {
+      if (workbenchActiveRef.current) {
         runInternalNav(() =>
           navigate(buildAgentAddress({ s: res.session_id, pane: targetPane || undefined, session: targetSess }), true, history.state),
         )
@@ -3188,7 +3222,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // (One an address named — an alert's, a link, back — not there: said so,
   // not another shown as if it were it.)
   useEffect(() => {
-    if (!active || !cur || (stack && screen === 'list') || holding) return // (behind a terminal tab: its address is not ours)
+    if (!workbenchActive || !cur || (stack && screen === 'list') || holding) return // (behind a terminal tab or inbox surface: its address is not ours)
     const focusedNow = getFocusedTab(workspaceRef.current)
     if ((focusedNow && isDraftTabKey(focusedNow.key) && !pick?.explicit && !named.current) || hasPendingNewAgentAsk()) return
     const curInst = entryInst(cur, exitedAgentsOn)
@@ -3216,52 +3250,48 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       /* not kept */
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cur?.key, cur?.s.id, pick?.s, pick?.pane, pick?.inst, pick?.explicit, screen, active, holding])
-  // Summary notification jump (/agents?group=needs): show the agents list
-  // (on phone: list screen; on desktop/tablet: sidebar/picker), clear any
-  // search filter, and scroll to the "For you / 需要你" group once.
-  const [needsJump, setNeedsJump] = useState(() => {
-    const q = new URLSearchParams(location.search)
-    return q.get('group') === 'needs' && !q.get('alert_tag')?.trim() ? 1 : 0
-  })
+  }, [cur?.key, cur?.s.id, pick?.s, pick?.pane, pick?.inst, pick?.explicit, screen, workbenchActive, holding])
+  // Summary notification jump (/agents?group=needs) & /inbox deep-link matrix:
+  // concrete session (s/pane/inst/host+mux) > alert_tag > group=needs > /inbox > default.
+  const applyInboxDeepLink = useCallback(
+    (pathname: string, search: string): boolean => {
+      const dec = resolveInboxDeepLink({
+        pathname,
+        search,
+        isPhone: stack,
+        defaultHome: getPrefs().defaultHome,
+      })
+      if (dec.action === 'desktop_inbox') {
+        runInternalNav(() => navigate('/inbox', dec.replace))
+        return true
+      }
+      if (dec.action === 'mobile_inbox_segment') {
+        setMobileView('inbox')
+        setMobileInboxDetail(false)
+        setScreen('list')
+        if (dec.replacePath) {
+          runInternalNav(() => navigate(dec.replacePath!, true))
+        }
+        return true
+      }
+      return false
+    },
+    [stack, setMobileView],
+  )
+  // Cold-start handling for /agents?group=needs or /inbox on phone.
+  useEffect(() => {
+    applyInboxDeepLink(location.pathname, location.search)
+  }, [applyInboxDeepLink])
   const [pendingAlertClick, setPendingAlertClick] = useState<CorraldAlertRequest | null>(readPendingAlertClick)
   const [alertWaitTick, setAlertWaitTick] = useState(0)
   const alertWaitStartedRef = useRef<{ req: CorraldAlertRequest; at: number } | null>(null)
-  const pendingNeedsScroll = useRef(needsJump > 0)
-  useEffect(() => {
-    if (!needsJump) return
-    pendingNeedsScroll.current = true
-    setSideQuery('')
-    if (stack) {
-      setScreen('list')
-    } else if (window.innerWidth >= 900) {
-      writeConvoSideFolded(false)
-    } else {
-      window.dispatchEvent(new Event(OPEN_PICKER))
-    }
-  }, [needsJump, stack])
-  useEffect(() => {
-    if (!pendingNeedsScroll.current) return
-    if (stack && screen !== 'list') return
-    const raf = requestAnimationFrame(() => {
-      const root = rootRef.current ?? document
-      const todo =
-        root.querySelector<HTMLElement>('[data-group="convo.group.todo"]') ??
-        root.querySelector<HTMLElement>('.convo-list-row.is-blocked') ??
-        root.querySelector<HTMLElement>('.convo-list-groups')
-      if (todo) {
-        todo.scrollIntoView({ block: 'start' })
-        if (entries.length > 0 || sessions !== null) pendingNeedsScroll.current = false
-      }
-    })
-    return () => cancelAnimationFrame(raf)
-  }, [needsJump, stack, screen, entries.length, sessions])
 
   // The address says which (and, on a phone, which screen): back and
   // forward, a link within the app, a notification tapped.
   useEffect(() => {
     const follow = () => {
       if (internalNav.current) return
+      if (applyInboxDeepLink(location.pathname, location.search)) return
       if (!isAgentsWorkbenchPath(location.pathname, getPrefs().defaultHome)) return
       const q = new URLSearchParams(location.search)
       const hasTarget = hasUrlAgentTarget(q)
@@ -3269,9 +3299,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const focusedNow = getFocusedTab(workspaceRef.current)
       if (!hasTarget && ((focusedNow && isDraftTabKey(focusedNow.key)) || hasPendingNewAgentAsk())) return
       named.current = hasTarget
-      if (q.get('group') === 'needs') {
-        setNeedsJump((n) => n + 1)
-      }
       const p = readPick(frontPick(), exitedAgentsOn)
       setPick((was) =>
         was &&
@@ -3297,6 +3324,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     // A notification tapped on a phone's list: the address it wrote in place
     // of the list's goes down the ladder instead (back comes to the list).
     const b = onOpenRequest(() => {
+      if (applyInboxDeepLink(location.pathname, location.search)) return
       const q = new URLSearchParams(location.search)
       if (stack && screenRef.current === 'list' && isAgentsWorkbenchPath(location.pathname, getPrefs().defaultHome) && hasUrlAgentTarget(q)) {
         const at = location.pathname + location.search
@@ -3309,7 +3337,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       a()
       b()
     }
-  }, [stack])
+  }, [stack, applyInboxDeepLink])
   // Track pending corrald notification clicks (?alert_tag=...) outside `follow`
   // so URL navigation/open requests keep pendingAlertClick in sync.
   useEffect(() => {
@@ -3871,7 +3899,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   const openRecentSwitcherRef = useRef<(source: 'alt-q' | 'ctrl-tab' | 'palette', dir?: 1 | -1) => void>(() => {})
   openRecentSwitcherRef.current = (source, dir = 1) => {
-    if (!activeRef.current || !bar || stack) return
+    if (!workbenchActiveRef.current || !bar || stack) return
     const g = getFocusedGroup(workspaceRef.current)
     if (g.tabs.length <= 1) return
     const curSw = recentSwitcherRef.current
@@ -3961,7 +3989,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // own tabs), act on the focused editor group: Ctrl+Tab / Ctrl+Shift+Tab,
   // ⌘1…⌘9, ⌘⇧[ ⌘⇧], ⌘T (Ctrl+Shift+T), Ctrl+Shift+PageUp/PageDown.
   useEffect(() => {
-    if (!active || !bar || stack || !standalone) return
+    if (!workbenchActive || !bar || stack || !standalone) return
     const onKey = (e: KeyboardEvent) => {
       if (recentSwitcherRef.current || e.altKey || e.isComposing || e.keyCode === 229 || modalShown()) return
       const g = getFocusedGroup(workspaceRef.current)
@@ -3998,7 +4026,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // Cmd/Ctrl+Shift+T reopens the most recently closed tab (leaves Alt+T thinking toggle intact).
   const wsHotkeysRef = useRef<(e: KeyboardEvent) => void>(() => {})
   wsHotkeysRef.current = (e) => {
-    if (!activeRef.current || !bar || stack || recentSwitcherRef.current || modalShown()) return
+    if (!workbenchActiveRef.current || !bar || stack || recentSwitcherRef.current || modalShown()) return
     const isShiftT = !e.altKey && e.shiftKey && (e.code === 'KeyT' || e.key.toLowerCase() === 't')
     if (isShiftT && ((isMac && e.metaKey && !e.ctrlKey) || (!isMac && e.ctrlKey && !e.metaKey))) {
       e.preventDefault()
@@ -4051,11 +4079,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
   }
   useEffect(() => {
-    if (!active || !bar || stack) return
+    if (!workbenchActive || !bar || stack) return
     const onKey = (e: KeyboardEvent) => wsHotkeysRef.current(e)
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [active, bar, stack])
+  }, [workbenchActive, bar, stack])
   // Resolve the active Entry for each visible editor group.
   const lastGroupEntries = useRef(new Map<string, Entry>())
   const resolveGroupEntry = (g: AgentTabGroup<AgentTab>): Entry | undefined => {
@@ -4119,9 +4147,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return null
   })()
   useEffect(() => {
-    if (!active) return
+    if (!workbenchActive) {
+      setScopedLocationTitle('agents', null)
+      return
+    }
     setScopedLocationTitle('agents', focusedWindowTitle)
-  }, [active, focusedWindowTitle])
+  }, [workbenchActive, focusedWindowTitle])
   useEffect(() => () => setScopedLocationTitle('agents', null), [])
 
   // Resizable splitter drag state for 2-group split layout (CSS Grid --split-pct).
@@ -4574,27 +4605,17 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const sideEmpty = useMemo(() => <p className="agents-list-none">{t('agents.sideEmpty')}</p>, [lang, i18nRev])
   const focusedRow = effectiveFocusedKey ? sidebarRows.find((r) => r.key === effectiveFocusedKey) : undefined
 
-  // M4: Unified Focus Inbox & Host Project Tree store backed by the exact same
-  // shared `displayEntries` + `sidebarRows` + server snooze/read-cursor state.
-  const sidebarView: 'inbox' | 'tree' = prefs.sidebarView === 'inbox' ? 'inbox' : 'tree'
-  const inboxPersisted = useInboxPersistedStates(active)
+  // Inbox v2 & Host Project Tree backed by shared `displayEntries` + `sidebarRows` + `inboxStore`.
+  const inboxSnap = useInboxStore(shellActive)
+  const inboxPersisted = inboxSnap.states
   const [inboxClockMs, setInboxClockMs] = useState(() => Date.now())
-  const [inboxBusyKeys, setInboxBusyKeys] = useState<Set<string>>(() => new Set())
-  const [markingAllOutcomes, setMarkingAllOutcomes] = useState(false)
-  const settleStateRef = useRef<InboxSettleState>({})
-  const settleBypassRef = useRef<Set<string>>(new Set())
+  const [openedInboxItemKey, setOpenedInboxItemKey] = useState<string | null>(null)
 
   const entryByKey = useMemo(() => {
     const map = new Map<string, Entry>()
     for (const e of displayEntries) map.set(e.key, e)
     return map
   }, [displayEntries])
-
-  const rowByKey = useMemo(() => {
-    const map = new Map<string, ConvoListRow>()
-    for (const r of sidebarRows) map.set(r.key, r)
-    return map
-  }, [sidebarRows])
 
   const inboxServerOf = useCallback((e: Entry): string => {
     return canonicalInboxServerKey(e.s)
@@ -4723,6 +4744,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const pane = e?.pane ?? e?.row?.a.pane_id ?? ''
       const sourceLabel = e ? observedSourceLabel(e.s) : ''
       const bgSummary = resolveRowBgSummary(row)
+      const wtInfo = resolveRowWorktreeInfo(row, e)
+      const gl = e ? gitLandedOf(e) : undefined
+      const liveGlance = e ? glanceOf(e.s.id, e.pane, row.liveStatus ?? row.status, row.since) : ''
       return {
         key: row.key,
         hostId: row.hostId ?? e?.s.host_id ?? 0,
@@ -4731,8 +4755,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         pane,
         sessionId: e?.s.id ?? '',
         agentSession: e?.row?.a.session ?? '',
+        instanceId: e?.row?.a.instance_id ?? '',
         sourceLabel,
         cwd: e?.row?.a.cwd ?? row.projectKey ?? '',
+        branch: wtInfo?.branch || gl?.branch || '',
         title: row.title,
         where: row.where,
         program: row.program,
@@ -4741,6 +4767,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         liveStatus: row.liveStatus,
         waitKind: row.waitKind,
         now: row.now,
+        waitSummary: e?.row?.a.wait_summary ?? '',
+        lastSummary: e?.row?.a.last_summary ?? '',
+        liveGlance,
         failed: row.failed,
         exited: row.exited,
         exitAbnormal: row.exitAbnormal,
@@ -4758,39 +4787,42 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         cmdsCount: row.cmds?.n ?? 0,
         bgCmdCount: bgSummary.bgCmdCount,
         bgNote: bgSummary.bgNote,
-        worktreeInfo: resolveRowWorktreeInfo(row, e),
-        gitLanded: e ? gitLandedOf(e) : undefined,
+        worktreeInfo: wtInfo,
+        gitLanded: gl,
       }
     })
-  }, [sidebarRows, entryByKey, inboxServerOf, gitLandedOf, resolveRowBgSummary, resolveRowWorktreeInfo])
+  }, [sidebarRows, entryByKey, inboxServerOf, gitLandedOf, resolveRowBgSummary, resolveRowWorktreeInfo, keptConvoVer])
 
-  const rawInboxProjection = useMemo(
-    () => buildInboxProjection(inboxInputs, inboxPersisted, inboxClockMs),
-    [inboxInputs, inboxPersisted, inboxClockMs],
+  const translateInboxKey = useCallback((k: string) => t(k as I18nKey), [i18nRev])
+
+  const inboxV2 = useMemo(
+    () =>
+      buildInboxV2Projection(inboxInputs, inboxSnap.deliveries, inboxClockMs, {
+        persistedByKey: inboxPersisted,
+        openedItemKey: inboxActive ? openedInboxItemKey : null,
+        translate: translateInboxKey,
+      }),
+    [inboxInputs, inboxSnap.deliveries, inboxClockMs, inboxPersisted, inboxActive, openedInboxItemKey, translateInboxKey],
   )
 
-  const settledInbox = useMemo(() => {
-    const res = applyInboxSettleGrace(settleStateRef.current, rawInboxProjection, inboxClockMs, {
-      bypassKeys: settleBypassRef.current,
-    })
-    settleStateRef.current = res.state
-    settleBypassRef.current.clear()
-    return res
-  }, [rawInboxProjection, inboxClockMs])
-  const inboxProjection = settledInbox.projection
-
-  // Schedule wall-clock wakeup timers for both 2000ms exit settle grace and 2h snooze expirations.
+  // Schedule wall-clock wakeup timer for snoozed delivery expirations.
   useEffect(() => {
-    const delays = [settledInbox.nextCheckDelayMs, inboxProjection.nextSnoozeWakeMs].filter(
-      (d): d is number => typeof d === 'number' && Number.isFinite(d) && d > 0,
-    )
-    if (delays.length === 0) return
-    const nextMs = Math.min(...delays)
-    const timer = window.setTimeout(() => setInboxClockMs(Date.now()), Math.min(nextMs, 60_000))
+    const nextMs = inboxV2.nextSnoozeWakeMs
+    if (typeof nextMs !== 'number' || !Number.isFinite(nextMs) || nextMs <= 0) return
+    const timer = window.setTimeout(() => {
+      setInboxClockMs(Date.now())
+      void refreshInboxState()
+    }, Math.min(nextMs, 60_000))
     return () => window.clearTimeout(timer)
-  }, [settledInbox.nextCheckDelayMs, inboxProjection.nextSnoozeWakeMs])
+  }, [inboxV2.nextSnoozeWakeMs])
 
-  const outcomeKeySet = useMemo(() => new Set(inboxProjection.outcomes.map((c) => c.key)), [inboxProjection.outcomes])
+  const outcomeKeySet = useMemo(() => {
+    const s = new Set<string>()
+    for (const d of inboxV2.pendingDeliveries) {
+      if (!d.pinnedCompleted && d.liveMatch.liveKey) s.add(d.liveMatch.liveKey)
+    }
+    return s
+  }, [inboxV2.pendingDeliveries])
 
   const treeInputs = useMemo((): HostTreeAgentInput[] => {
     return sidebarRows.map((row) => {
@@ -4838,183 +4870,119 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     })
   }, [sidebarRows, entryByKey, inboxServerOf, inboxPersisted, gitLandedOf, outcomeKeySet, resolveRowBgSummary, resolveRowWorktreeInfo])
 
-  const selectEntryByInboxCard = useCallback(
-    (card: InboxCard, explicitTargetKey?: string) => {
-      const targetKey = explicitTargetKey ?? card.askTargets?.[0]?.key ?? (card.aggregatedChild ? card.aggregatedChild.key : card.key)
-      const target = entryByKey.get(targetKey) ?? entryByKey.get(card.key)
-      if (!target) return
-      chooseFromListRef.current(target)
-      if (stack) setScreen('chat')
-    },
-    [entryByKey, stack],
-  )
-
-  const advanceInboxAfterUserResolve = useCallback(
-    (resolvedKey: string, nextAsks: readonly InboxCard[], nextOutcomes: readonly InboxCard[]) => {
-      if (sidebarView !== 'inbox') return
-      const nextKey = resolveInboxActiveSelection(resolvedKey, nextAsks, nextOutcomes, 'user_resolved_current')
-      if (!nextKey) return
-      const directTarget = entryByKey.get(nextKey)
-      if (directTarget) {
-        chooseFromListRef.current(directTarget)
-        if (stack) setScreen('chat')
-        return
-      }
-      const nextCard =
-        nextAsks.find((c) => c.key === nextKey || c.askTargets?.some((tgt) => tgt.key === nextKey)) ??
-        nextOutcomes.find((c) => c.key === nextKey)
-      if (nextCard) selectEntryByInboxCard(nextCard, nextKey)
-    },
-    [sidebarView, entryByKey, stack, selectEntryByInboxCard],
-  )
-
-  const handleArchiveInboxOutcome = useCallback(
-    (card: InboxCard) => {
-      settleBypassRef.current.add(card.key)
-      setInboxBusyKeys((prev) => new Set(prev).add(card.key))
-      void markInboxOutcomesRead([
-        {
-          host_id: card.hostId,
-          server: card.server,
-          pane: card.pane,
-          session: card.agentSession,
-          session_id: card.sessionId,
-          round: card.round,
-          mark: card.mark,
-          read_cursor: card.readCursor,
-        },
-      ])
-        .then(
-          () => {
-            setInboxClockMs(Date.now())
-            readSessionsNow()
-            if (effectiveFocusedKey === card.key) {
-              advanceInboxAfterUserResolve(
-                card.key,
-                inboxProjection.asks,
-                inboxProjection.outcomes.filter((o) => o.key !== card.key),
-              )
-            }
-          },
-          (err) => {
-            toast(errorText(err), true)
-          },
-        )
-        .finally(() => {
-          setInboxBusyKeys((prev) => {
-            const next = new Set(prev)
-            next.delete(card.key)
-            return next
-          })
-        })
-    },
-    [effectiveFocusedKey, inboxProjection.asks, inboxProjection.outcomes, advanceInboxAfterUserResolve, toast],
-  )
-
-  const handleMarkAllInboxOutcomesRead = useCallback(() => {
-    const items = inboxProjection.outcomes
-    if (items.length === 0 || markingAllOutcomes) return
-    for (const it of items) settleBypassRef.current.add(it.key)
-    setMarkingAllOutcomes(true)
-    void markInboxOutcomesRead(
-      items.map((card) => ({
-        host_id: card.hostId,
-        server: card.server,
-        pane: card.pane,
-        session: card.agentSession,
-        session_id: card.sessionId,
-        round: card.round,
-        mark: card.mark,
-        read_cursor: card.readCursor,
-      })),
-    )
-      .then(
-        (res) => {
-          setInboxClockMs(Date.now())
-          readSessionsNow()
-          if (res.marked > 0) toast(t('inbox.markedAllOutcomesRead', { n: res.marked }))
-          if (effectiveFocusedKey && items.some((o) => o.key === effectiveFocusedKey)) {
-            advanceInboxAfterUserResolve(effectiveFocusedKey, inboxProjection.asks, [])
-          }
-        },
-        (err) => {
-          toast(errorText(err), true)
-        },
-      )
-      .finally(() => setMarkingAllOutcomes(false))
-  }, [inboxProjection.outcomes, inboxProjection.asks, markingAllOutcomes, effectiveFocusedKey, advanceInboxAfterUserResolve, toast])
-
-  const handleSnoozeInboxCard = useCallback(
-    (card: { key: string; hostId: number; server: string; pane: string; agentSession: string }, durationMs: number) => {
-      settleBypassRef.current.add(card.key)
-      setInboxBusyKeys((prev) => new Set(prev).add(card.key))
-      void snoozeInboxAgent({
-        hostId: card.hostId,
-        server: card.server,
-        pane: card.pane,
-        session: card.agentSession,
-        durationMs,
-      })
-        .then(
-          () => {
-            setInboxClockMs(Date.now())
-            toast(t(durationMs > 0 ? 'inbox.snoozedToast' : 'inbox.unsnoozedToast'))
-          },
-          (err) => {
-            if (err instanceof ApiError && err.code === 'cannot_snooze_blocked') {
-              toast(t('inbox.cannotSnoozeBlocked'), true)
-            } else {
-              toast(errorText(err), true)
-            }
-          },
-        )
-        .finally(() => {
-          setInboxBusyKeys((prev) => {
-            const next = new Set(prev)
-            next.delete(card.key)
-            return next
-          })
-        })
-    },
-    [toast],
-  )
-
   const handleSnoozeByKey = useCallback(
     (key: string, durationMs: number) => {
       const e = entryByKey.get(key)
       if (!e) return
       const pane = e.pane ?? e.row?.a.pane_id ?? ''
       if (!pane) return
-      handleSnoozeInboxCard(
-        {
-          key,
-          hostId: e.s.host_id,
-          server: inboxServerOf(e),
-          pane,
-          agentSession: e.row?.a.session ?? '',
-        },
+      void snoozeInboxAgent({
+        hostId: e.s.host_id,
+        server: inboxServerOf(e),
+        pane,
+        session: e.row?.a.session ?? '',
         durationMs,
+      }).then(
+        () => {
+          setInboxClockMs(Date.now())
+          toast(t(durationMs > 0 ? 'inbox.snoozedToast' : 'inbox.unsnoozedToast'))
+        },
+        (err) => {
+          if (err instanceof ApiError && err.code === 'cannot_snooze_blocked') {
+            toast(t('inbox.cannotSnoozeBlocked'), true)
+          } else {
+            toast(errorText(err), true)
+          }
+        },
       )
     },
-    [entryByKey, inboxServerOf, handleSnoozeInboxCard],
+    [entryByKey, inboxServerOf, toast],
   )
 
-  const handleAskResolvedInChat = useCallback(
-    (resolvedKey: string) => {
-      settleBypassRef.current.add(resolvedKey)
-      const matchedAsk = inboxProjection.asks.find(
-        (c) =>
-          c.key === resolvedKey ||
-          c.aggregatedChild?.key === resolvedKey ||
-          c.askTargets?.some((tgt) => tgt.key === resolvedKey),
-      )
-      if (matchedAsk) settleBypassRef.current.add(matchedAsk.key)
-      if (sidebarView !== 'inbox' || !matchedAsk) return
-      // Pass current asks intact so resolveInboxActiveSelection can first advance
-      // to any remaining unresolved target in the same parent group, then move on.
-      advanceInboxAfterUserResolve(resolvedKey, inboxProjection.asks, inboxProjection.outcomes)
+  const handleAskResolvedInChat = useCallback((_resolvedKey: string) => {
+    void refreshInboxState()
+  }, [])
+
+  const resolveInboxLiveBinding = useCallback(
+    (opts: {
+      key?: string
+      hostId: number
+      server: string
+      pane: string
+      sessionId?: string
+      instanceId?: string
+    }): InboxLiveBinding | null => {
+      if (opts.key) {
+        const direct = entryByKey.get(opts.key)
+        if (direct) return { session: direct.s, pane: direct.pane, row: direct.row }
+      }
+      if (opts.instanceId) {
+        const byInst = displayEntries.find((e) => e.row?.a.instance_id === opts.instanceId)
+        if (byInst) return { session: byInst.s, pane: byInst.pane, row: byInst.row }
+      }
+      const normSrv = (opts.server ?? '').trim()
+      const byPane = displayEntries.find((e) => {
+        if (e.s.host_id !== opts.hostId) return false
+        const p = e.pane ?? e.row?.a.pane_id ?? ''
+        if (!p || p !== opts.pane) return false
+        if (!normSrv) return true
+        return inboxServerOf(e) === normSrv
+      })
+      if (byPane) return { session: byPane.s, pane: byPane.pane, row: byPane.row }
+      if (opts.sessionId) {
+        const bySid = displayEntries.find(
+          (e) => e.s.id === opts.sessionId && (!opts.pane || (e.pane ?? e.row?.a.pane_id ?? '') === opts.pane),
+        )
+        if (bySid) return { session: bySid.s, pane: bySid.pane, row: bySid.row }
+      }
+      return null
     },
-    [inboxProjection.asks, inboxProjection.outcomes, sidebarView, advanceInboxAfterUserResolve],
+    [entryByKey, displayEntries, inboxServerOf],
+  )
+
+  const handleOpenInboxInWorkbench = useCallback(
+    (item: InboxQueueItem, explicitTargetKey?: string) => {
+      const targetKey =
+        explicitTargetKey ??
+        (item.kind === 'ask' ? item.askTargets[0]?.key ?? item.key : item.liveMatch.liveKey ?? undefined)
+      const binding = resolveInboxLiveBinding({
+        key: targetKey,
+        hostId: item.hostId,
+        server: item.server,
+        pane: item.pane,
+        sessionId: item.sessionId,
+        instanceId: item.kind === 'delivery' ? item.instanceId : undefined,
+      })
+      const entry = targetKey ? entryByKey.get(targetKey) : undefined
+      const resolvedEntry =
+        entry ??
+        (binding
+          ? displayEntries.find(
+              (e) => e.s.id === binding.session.id && (e.pane ?? e.row?.a.pane_id ?? '') === (binding.pane ?? ''),
+            )
+          : undefined)
+      if (resolvedEntry) {
+        choose(resolvedEntry, 'tab')
+        if (stack) {
+          setMobileInboxDetail(false)
+          setScreen('chat')
+        } else {
+          navigate(primaryNavHref('agents', getPrefs().defaultHome))
+        }
+        return
+      }
+      if (binding) {
+        const addr = buildAgentAddress({ s: binding.session.id, pane: binding.pane, session: binding.session })
+        if (stack) {
+          setMobileInboxDetail(false)
+          setScreen('chat')
+        }
+        navigate(addr)
+        return
+      }
+      toast(t('inbox.sessionUnavailable'), true)
+    },
+    [resolveInboxLiveBinding, entryByKey, displayEntries, stack, toast],
   )
 
   const handleSelectTreeKey = useCallback(
@@ -5028,92 +4996,82 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     [entryByKey, stack],
   )
 
-  const handleSelectInboxCardExplicit = useCallback(
-    (card: InboxCard, explicitTargetKey?: string) => {
-      selectEntryByInboxCard(card, explicitTargetKey)
-      setWbSideDrawerOpen(false)
-    },
-    [selectEntryByInboxCard],
-  )
-
-  const sidebarViewSwitcher = useMemo(
-    () => (
+  // Desktop `/agents` sidebar header: pure Projects header + optional compact pending Inbox pill + `+` button.
+  // Phone `< 760px` list header: segmented `[ 收件箱 (N) | 项目 ]` stored in per-user sessionStorage.
+  const sidebarViewSwitcher = useMemo(() => {
+    if (!stack) {
+      return (
+        <div className="wb-side-top wb-side-top-projects">
+          <span className="wb-side-heading">{t('wb.view.tree')}</span>
+          <div className="wb-side-top-acts">
+            {inboxV2.pendingTotal > 0 && (
+              <button
+                type="button"
+                className={'wb-side-inbox-pill' + (inboxV2.hasUrgentAsks ? ' is-urgent' : '')}
+                title={t('wb.openInboxN', { n: inboxV2.pendingTotal })}
+                onClick={() => navigate('/inbox')}
+              >
+                <span>{t('inbox.pendingPill', { n: inboxV2.pendingTotal > 99 ? '99+' : inboxV2.pendingTotal })}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn wb-side-new-btn wb-tree-new-btn"
+              title={t('newAgent.title')}
+              aria-label={t('newAgent.title')}
+              onClick={() => askNewAgent()}
+            >
+              <Plus size={15} strokeWidth={2} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )
+    }
+    if (mobileInboxDetail) return null
+    return (
       <div className="wb-side-top">
         <div className="wb-view-switch" role="tablist" aria-label={t('wb.viewSwitchAria')}>
           <button
             type="button"
             role="tab"
-            aria-selected={sidebarView === 'inbox'}
-            className={'wb-view-switch-btn' + (sidebarView === 'inbox' ? ' is-on' : '')}
+            aria-selected={mobileView === 'inbox'}
+            className={'wb-view-switch-btn' + (mobileView === 'inbox' ? ' is-on' : '')}
             onClick={(e) => {
               if (e.detail > 0) e.currentTarget.blur()
-              setPrefs({ sidebarView: 'inbox' })
+              setMobileView('inbox')
             }}
           >
             <span className="wb-view-switch-label">{t('wb.view.inbox')}</span>
-            {inboxProjection.badgeCount > 0 && (
-              <span className={'wb-view-switch-badge' + (inboxProjection.hasUrgentAsks ? ' is-urgent' : '')}>
-                {inboxProjection.badgeCount}
+            {inboxV2.pendingTotal > 0 && (
+              <span className={'wb-view-switch-badge' + (inboxV2.hasUrgentAsks ? ' is-urgent' : '')}>
+                {inboxV2.pendingTotal > 99 ? '99+' : inboxV2.pendingTotal}
               </span>
             )}
           </button>
           <button
             type="button"
             role="tab"
-            aria-selected={sidebarView === 'tree'}
-            className={'wb-view-switch-btn' + (sidebarView === 'tree' ? ' is-on' : '')}
+            aria-selected={mobileView === 'tree'}
+            className={'wb-view-switch-btn' + (mobileView === 'tree' ? ' is-on' : '')}
             onClick={(e) => {
               if (e.detail > 0) e.currentTarget.blur()
-              setPrefs({ sidebarView: 'tree' })
+              setMobileView('tree')
             }}
           >
             <span className="wb-view-switch-label">{t('wb.view.tree')}</span>
           </button>
         </div>
-        {!stack && (
-          <button
-            type="button"
-            className="icon-btn wb-side-new-btn wb-tree-new-btn"
-            title={t('newAgent.title')}
-            aria-label={t('newAgent.title')}
-            onClick={() => askNewAgent()}
-          >
-            <Plus size={15} strokeWidth={2} aria-hidden="true" />
-          </button>
-        )}
       </div>
-    ),
-    [sidebarView, inboxProjection.badgeCount, inboxProjection.hasUrgentAsks, stack, i18nRev],
-  )
+    )
+  }, [stack, mobileView, mobileInboxDetail, setMobileView, inboxV2.pendingTotal, inboxV2.hasUrgentAsks, i18nRev])
 
   const treeTotalHostCount = useMemo(
     () => Math.max(hostCount(entries), emptyHostsLoaded ? emptyHosts.length : 0),
     [entries, emptyHostsLoaded, emptyHosts.length],
   )
 
-  const sidebarCustomBody = useMemo(() => {
-    if (sidebarView === 'inbox') {
-      return (
-        <FocusInboxView
-          projection={inboxProjection}
-          activeKey={effectiveFocusedKey}
-          singleHostMode={treeTotalHostCount <= 1}
-          busyKeys={inboxBusyKeys}
-          markingAllOutcomes={markingAllOutcomes}
-          menuOf={(key) => {
-            const e = entryByKey.get(key)
-            if (!e) return []
-            return sidebarRowMenuRef.current ? sidebarRowMenuRef.current(e) : fallbackRowMenuRef.current(e)
-          }}
-          onSelectCard={handleSelectInboxCardExplicit}
-          onArchiveOutcome={handleArchiveInboxOutcome}
-          onMarkAllOutcomesRead={handleMarkAllInboxOutcomesRead}
-          onSnooze={(card) => handleSnoozeInboxCard(card, DEFAULT_SNOOZE_MS)}
-          onUnsnooze={(card) => handleSnoozeInboxCard(card, 0)}
-        />
-      )
-    }
-    return (
+  const desktopTreeBody = useMemo(
+    () => (
       <HostProjectTree
         items={treeInputs}
         totalHostCount={treeTotalHostCount}
@@ -5129,44 +5087,41 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         onUnsnoozeKey={(key) => handleSnoozeByKey(key, 0)}
         showNew={false}
       />
-    )
+    ),
+    [treeInputs, treeTotalHostCount, sideQuery, handleSelectTreeKey, entryByKey, handleSnoozeByKey, i18nRev],
+  )
+
+  const sidebarCustomBody = useMemo(() => {
+    if (stack && mobileView === 'inbox') {
+      return (
+        <InboxWorkspaceView
+          projection={inboxV2}
+          active={inboxActive}
+          isPhone={true}
+          singleHostMode={treeTotalHostCount <= 1}
+          openedItemKey={openedInboxItemKey}
+          onChangeOpenedItemKey={setOpenedInboxItemKey}
+          onPhoneDetailChange={setMobileInboxDetail}
+          resolveLiveBinding={resolveInboxLiveBinding}
+          onOpenInWorkbench={handleOpenInboxInWorkbench}
+          onAskResolved={handleAskResolvedInChat}
+        />
+      )
+    }
+    return desktopTreeBody
   }, [
-    sidebarView,
-    inboxProjection,
-    effectiveFocusedKey,
-    inboxBusyKeys,
-    markingAllOutcomes,
-    handleSelectInboxCardExplicit,
-    handleArchiveInboxOutcome,
-    handleMarkAllInboxOutcomesRead,
-    handleSnoozeInboxCard,
-    treeInputs,
+    stack,
+    mobileView,
+    inboxV2,
+    inboxActive,
     treeTotalHostCount,
-    sideQuery,
-    handleSelectTreeKey,
-    entryByKey,
-    handleSnoozeByKey,
+    openedInboxItemKey,
+    resolveInboxLiveBinding,
+    handleOpenInboxInWorkbench,
+    handleAskResolvedInChat,
+    desktopTreeBody,
     i18nRev,
   ])
-
-  const wbStatusSummary = useMemo(
-    () =>
-      resolveWorkbenchStatusBarSummary({
-        sidebarView,
-        inboxProjection,
-        activeInboxKey: effectiveFocusedKey,
-        activeTreeRow: cur
-          ? {
-              key: cur.key,
-              hostName: cur.s.host_name,
-              sessionLabel: sessionOptionParts(cur.s).name,
-              sourceLabel: observedSourceLabel(cur.s),
-              title: focusedRow?.title ?? rowByKey.get(cur.key)?.title ?? '',
-            }
-          : null,
-      }),
-    [sidebarView, inboxProjection, effectiveFocusedKey, cur, focusedRow, rowByKey],
-  )
   // Resolve a corrald push notification click (/agents?group=needs&alert_tag=...)
   // once sessions are loaded: jump directly to the matching agent if present,
   // wait for /api/exited-agents or pending herdr summaries before giving up,
@@ -5239,10 +5194,17 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       return
     }
     clearAlertParams(cur)
-    if (entries.some((e) => e.row?.status === 'blocked')) {
-      setNeedsJump((n) => n + 1)
-    }
-    toast(t('push.alertTargetGone'))
+    toast(t('push.alertTargetGone'), false, {
+      label: t('wb.openInbox'),
+      run: () => {
+        if (stack) {
+          setMobileView('inbox')
+          setScreen('list')
+        } else {
+          navigate('/inbox')
+        }
+      },
+    })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, pendingAlertClick, sessions, entries, sidebarRows, stack, exitedAgentsOn, cur, toast, alertWaitTick])
   const focusedRowKnown = !!focusedRow && focusedRow.status !== 'unknown'
@@ -5631,7 +5593,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         isBlockedOnInput,
         currentChildStatus: reconciledCommit,
       }
-      if (shouldCommitWorkerSplitClose(entry, snapshot, now)) {
+      if (workbenchActiveRef.current && shouldCommitWorkerSplitClose(entry, snapshot, now)) {
         setWorkerSplitState((prev) => removeWorkerSplitEntry(prev, entry.identity.tabId, entry.identity.childKey))
         closeTabsRef.current(new Set([entry.identity.tabId]))
       }
@@ -5736,7 +5698,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           menuOf={(e) => (sidebarRowMenuRef.current ? sidebarRowMenuRef.current(e) : fallbackRowMenuRef.current(e))}
           viewSwitcher={sidebarViewSwitcher}
           customListBody={sidebarCustomBody}
-          viewKey={sidebarView}
+          viewKey={mobileView}
         />
       )
     }
@@ -6161,7 +6123,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           }}
         />
       ) : undefined
-    const statusBarShowsCurHost = Boolean(wbOn && cur && !(sidebarView === 'inbox' && wbStatusSummary.isGlobalReady))
+    const statusBarShowsCurHost = Boolean(wbOn && surface === 'workbench' && cur)
     const splitCrossHost =
       isSplitVisible &&
       new Set(visibleGroups.map((vg) => groupEntries.get(vg.id)?.s.host_id).filter((id): id is number => id !== undefined)).size > 1
@@ -6195,8 +6157,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         previewTabKey={stack ? null : previewTabKey}
         onPinTab={stack ? undefined : pinTabByKey}
         onInteract={() => pinTabByKey(k)}
-        active={active}
-        keysActive={active && isFocused}
+        active={workbenchActive}
+        keysActive={workbenchActive && isFocused}
         isSecondary={!ownsSidebar}
         isInSplit={isSplitVisible}
         externalSide={wbOn}
@@ -6718,6 +6680,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     </button>
   )
   const phoneHeaderBar =
+    stack && screen === 'list' && mobileView === 'inbox' && mobileInboxDetail ? null :
     stack && screen === 'chat' && cur ? null : stack && screen === 'chat' ? (
       <header className="term-bar">
         <button type="button" className="icon-btn" onClick={toList} aria-label={t('agents.backToList')} title={t('agents.backToList')}>
@@ -6976,60 +6939,85 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onClose={() => setRestartingTarget(null)}
         />
       )}
-      {/* (On the workbench: one persistent sidebar runs full-height on the left beside the rail, never unmounting across session/tab switches.) */}
+      {/* (On the workbench: one persistent sidebar runs full-height on the left beside the rail, never unmounting across session/tab switches or /inbox <-> /agents transitions.) */}
       {wbOn ? (
-        <div className={'wb-agent-layout' + (isZeroHostColdStart ? ' is-cold-start-root' : '')}>
-          {!isZeroHostColdStart && (
-            <div className="wb-side-slot">
-              {sessions !== null && (
-                <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={active} hasConversation={!!sidebarOwnerGroupId} onShownChange={setFallbackSideShown} empty={sideEmpty} sidebarHeader={sidebarViewSwitcher} customBody={sidebarCustomBody} isInboxView={sidebarView === 'inbox'} />
-              )}
+        <>
+          <div
+            className={
+              'wb-agent-layout' +
+              (isZeroHostColdStart ? ' is-cold-start-root' : '') +
+              (surface === 'inbox' ? ' is-surface-hidden' : '')
+            }
+            inert={!workbenchActive}
+            aria-hidden={surface === 'inbox' ? true : undefined}
+          >
+            {!isZeroHostColdStart && (
+              <div className="wb-side-slot">
+                {sessions !== null && (
+                  <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={workbenchActive} hasConversation={!!sidebarOwnerGroupId} onShownChange={setFallbackSideShown} empty={sideEmpty} sidebarHeader={sidebarViewSwitcher} customBody={desktopTreeBody} isInboxView={false} />
+                )}
+              </div>
+            )}
+            {!isZeroHostColdStart && !fallbackSideShown && wbSideDrawerOpen && sessions !== null && surface === 'workbench' && (
+              <>
+                <div
+                  className="wb-side-drawer-scrim"
+                  aria-hidden="true"
+                  onClick={() => setWbSideDrawerOpen(false)}
+                />
+                <aside
+                  className="convo-side is-drawer wb-side-drawer"
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label={t('convo.agents')}
+                  onTouchStart={(e) => {
+                    if (e.touches.length === 1) {
+                      wbDrawerSwipeRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY }
+                    } else {
+                      wbDrawerSwipeRef.current = null
+                    }
+                  }}
+                  onTouchEnd={(e) => {
+                    const start = wbDrawerSwipeRef.current
+                    wbDrawerSwipeRef.current = null
+                    if (!start || e.changedTouches.length !== 1) return
+                    const dx = e.changedTouches[0].clientX - start.x
+                    const dy = e.changedTouches[0].clientY - start.y
+                    if (dx < -56 && Math.abs(dx) > 2 * Math.abs(dy)) {
+                      setWbSideDrawerOpen(false)
+                    }
+                  }}
+                  onTouchCancel={() => {
+                    wbDrawerSwipeRef.current = null
+                  }}
+                >
+                  {sidebarViewSwitcher}
+                  {desktopTreeBody}
+                </aside>
+              </>
+            )}
+            <div className="wb-agent-main">
+              {banners}
+              {!isZeroHostColdStart && !fallbackSideShown && corraldHintBanner && <div className="convo-corrald-hint-top">{corraldHintBanner}</div>}
+              {groupsContent}
+            </div>
+          </div>
+          {surface === 'inbox' && (
+            <div className="wb-inbox-surface">
+              <InboxWorkspaceView
+                projection={inboxV2}
+                active={inboxActive}
+                isPhone={false}
+                singleHostMode={treeTotalHostCount <= 1}
+                openedItemKey={openedInboxItemKey}
+                onChangeOpenedItemKey={setOpenedInboxItemKey}
+                resolveLiveBinding={resolveInboxLiveBinding}
+                onOpenInWorkbench={handleOpenInboxInWorkbench}
+                onAskResolved={handleAskResolvedInChat}
+              />
             </div>
           )}
-          {!isZeroHostColdStart && !fallbackSideShown && wbSideDrawerOpen && sessions !== null && (
-            <>
-              <div
-                className="wb-side-drawer-scrim"
-                aria-hidden="true"
-                onClick={() => setWbSideDrawerOpen(false)}
-              />
-              <aside
-                className={'convo-side is-drawer wb-side-drawer' + (sidebarView === 'inbox' ? ' is-inbox' : '')}
-                role="dialog"
-                aria-modal="true"
-                aria-label={t('convo.agents')}
-                onTouchStart={(e) => {
-                  if (e.touches.length === 1) {
-                    wbDrawerSwipeRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY }
-                  } else {
-                    wbDrawerSwipeRef.current = null
-                  }
-                }}
-                onTouchEnd={(e) => {
-                  const start = wbDrawerSwipeRef.current
-                  wbDrawerSwipeRef.current = null
-                  if (!start || e.changedTouches.length !== 1) return
-                  const dx = e.changedTouches[0].clientX - start.x
-                  const dy = e.changedTouches[0].clientY - start.y
-                  if (dx < -56 && Math.abs(dx) > 2 * Math.abs(dy)) {
-                    setWbSideDrawerOpen(false)
-                  }
-                }}
-                onTouchCancel={() => {
-                  wbDrawerSwipeRef.current = null
-                }}
-              >
-                {sidebarViewSwitcher}
-                {sidebarCustomBody}
-              </aside>
-            </>
-          )}
-          <div className="wb-agent-main">
-            {banners}
-            {!isZeroHostColdStart && !fallbackSideShown && corraldHintBanner && <div className="convo-corrald-hint-top">{corraldHintBanner}</div>}
-            {groupsContent}
-          </div>
-        </div>
+        </>
       ) : stack ? (
         <>
           {phoneHeaderBar}
@@ -7039,6 +7027,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             isPhone: stack,
             screen,
             isColdStart: coldStartOnboardingHold || (emptyHostsLoaded && emptyHosts.length === 0 && displayEntries.length === 0),
+            mobileView,
           }) && (
             <button
               type="button"
@@ -7050,12 +7039,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               <Plus size={22} strokeWidth={2} aria-hidden="true" />
             </button>
           )}
-          {screen === 'list' && <PhoneTabBar active="agents" />}
+          {screen === 'list' && !(mobileView === 'inbox' && mobileInboxDetail) && <PhoneTabBar active="agents" />}
         </>
       ) : (
         <>
           {!sidebarOwnerGroupId && !isZeroHostColdStart && sessions !== null && (
-            <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={active} hasConversation={false} onShownChange={setFallbackSideShown} empty={sideEmpty} sidebarHeader={sidebarViewSwitcher} customBody={sidebarCustomBody} isInboxView={sidebarView === 'inbox'} />
+            <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={workbenchActive} hasConversation={false} onShownChange={setFallbackSideShown} empty={sideEmpty} sidebarHeader={sidebarViewSwitcher} customBody={desktopTreeBody} isInboxView={false} />
           )}
           {banners}
           {groupsContent}
@@ -7071,21 +7060,21 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           <span>{crossDrag.title}</span>
         </div>
       )}
-      {wbOn && <Rail active="agents" shown={active} />}
+      {wbOn && <Rail active={surface === 'inbox' ? 'inbox' : 'agents'} shown={shellActive} />}
       {wbOn && (
         <StatusBar
           right={
-            !stack && cur && !(sidebarView === 'inbox' && wbStatusSummary.isGlobalReady) ? (
+            !stack && surface === 'workbench' && cur ? (
               <GlobalQuotaOverviewChip compact />
             ) : undefined
           }
         >
-          {sidebarView === 'inbox' && wbStatusSummary.isGlobalReady ? (
+          {surface === 'inbox' ? (
             <>
               <StatusItem className="wb-status-session is-inbox-ready" mark={failed ? 'trouble' : 'on'} title={t('inbox.statusReady')}>
                 <span className="wb-status-session-main">
-                  {wbStatusSummary.runningCount > 0
-                    ? t('inbox.statusReadyRunning', { n: wbStatusSummary.runningCount })
+                  {inboxV2.pendingTotal > 0
+                    ? t('inbox.statusPendingSummary', { n: inboxV2.pendingTotal })
                     : t('inbox.statusReady')}
                 </span>
               </StatusItem>
@@ -7123,12 +7112,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                             <span aria-hidden="true"> · </span>
                             <span className="sr-only">, </span>
                             {parts.name}
-                          </>
-                        ) : null}
-                        {wbStatusSummary.aggregatedChildTitle ? (
-                          <>
-                            <span aria-hidden="true"> · </span>
-                            <span>{wbStatusSummary.aggregatedChildTitle}</span>
                           </>
                         ) : null}
                       </span>
@@ -15178,7 +15161,7 @@ function PhoneList({
       onScrollCapture={(e) => {
         const target = e.target as HTMLElement | null
         if (!target) return
-        if (target === box.current || target.matches('.wb-tree-scroll, .wb-inbox-scroll, .convo-list-groups')) {
+        if (target === box.current || target.matches('.wb-tree-scroll, .wb-inbox-scroll, .inbox-ws-scroll, .convo-list-groups')) {
           phoneListScroll[scrollBucketRef.current] = target.scrollTop
         }
       }}

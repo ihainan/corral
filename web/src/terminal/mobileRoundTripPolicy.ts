@@ -21,8 +21,35 @@ export function shouldShowMobileNewAgentFab(opts: {
   isPhone: boolean
   screen: 'list' | 'chat'
   isColdStart: boolean
+  mobileView?: 'inbox' | 'tree'
 }): boolean {
-  return opts.isPhone && opts.screen === 'list' && !opts.isColdStart
+  return opts.isPhone && opts.screen === 'list' && !opts.isColdStart && opts.mobileView !== 'inbox'
+}
+
+export type MobileAgentsView = 'inbox' | 'tree'
+
+export function mobileAgentsViewStorageKey(userId: number | null | undefined): string {
+  const uid = typeof userId === 'number' && Number.isFinite(userId) && userId > 0 ? userId : 0
+  return `corral.u${uid}.mobileAgentsView`
+}
+
+export function readMobileAgentsView(userId: number | null | undefined): MobileAgentsView {
+  try {
+    if (typeof sessionStorage === 'undefined') return 'tree'
+    const raw = sessionStorage.getItem(mobileAgentsViewStorageKey(userId))
+    return raw === 'inbox' ? 'inbox' : 'tree'
+  } catch {
+    return 'tree'
+  }
+}
+
+export function writeMobileAgentsView(userId: number | null | undefined, view: MobileAgentsView): void {
+  try {
+    if (typeof sessionStorage === 'undefined') return
+    sessionStorage.setItem(mobileAgentsViewStorageKey(userId), view)
+  } catch {
+    /* ignore storage errors */
+  }
 }
 
 export function canShowInlineTerminalToggle(opts: {

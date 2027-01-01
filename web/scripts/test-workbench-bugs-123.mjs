@@ -198,7 +198,7 @@ function transpile(rel, replacements = {}) {
   )
   assert.match(
     chatSrc,
-    /const sidebarViewSwitcher = useMemo\([\s\S]*?\[sidebarView, inboxProjection\.badgeCount, inboxProjection\.hasUrgentAsks, stack, i18nRev\],\s*\)/,
+    /const sidebarViewSwitcher = useMemo\([\s\S]*?i18nRev\]\)/,
     'sidebarViewSwitcher useMemo must depend on i18nRev so async i18n-en loads refresh switcher labels',
   )
   assert.match(

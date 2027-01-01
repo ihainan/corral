@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,8 +14,9 @@ import (
 )
 
 const (
-	inboxMaxSnoozeDurationMs = 24 * 60 * 60 * 1000 // 24h upper bound
-	inboxDefaultSnoozeMs     = 2 * 60 * 60 * 1000  // 2h default
+	inboxMaxSnoozeDurationMs = 24 * 60 * 60 * 1000     // 24h upper bound (legacy running-task snooze)
+	inboxMaxDeliverySnoozeMs = 7 * 24 * 60 * 60 * 1000 // 7d upper bound (Inbox v2 delivery snooze)
+	inboxDefaultSnoozeMs     = 2 * 60 * 60 * 1000      // 2h default
 	inboxMaxBatchReadItems   = 256
 )
 
@@ -45,7 +47,7 @@ type inboxMarkOutcomesReadBody struct {
 
 // isInboxHardAskAgent reports whether an observed/live agent pane is currently
 // in a hard-ask state (waiting for approval/question, blocked, or abnormal
-// error/exit) that MUST NOT be snoozed or cleared by batch outcome read.
+// error/exit) that MUST NOT be snoozed or cleared by legacy batch outcome read.
 func isInboxHardAskAgent(ag herdrAgent) bool {
 	if ag.Status == herdr.StatusBlocked || ag.Status == "waiting" {
 		return true
@@ -54,6 +56,17 @@ func isInboxHardAskAgent(ag herdrAgent) bool {
 		return true
 	}
 	return false
+}
+
+// isLiveBlockedAskAgent reports whether an agent pane is currently in a live
+// hard-blocking approval/input state (status == "blocked" | "waiting").
+// Completed error/rate-limit/abnormal-exit deliveries are NOT live-blocked and
+// may be snoozed via POST /api/inbox/deliveries/update.
+func isLiveBlockedAskAgent(ag herdrAgent) bool {
+	if ag.Exited {
+		return false
+	}
+	return ag.Status == herdr.StatusBlocked || ag.Status == "waiting"
 }
 
 type inboxMetaEnvelope struct {
@@ -207,10 +220,13 @@ func (s *Server) countHostMuxSessions(ownerID, hostID int64) int {
 type liveAgentInboxInfo struct {
 	foundTarget      bool
 	isHardAsk        bool
+	isLiveBlocked    bool
 	blockedByChild   bool
 	isChild          bool
 	exited           bool
 	liveRound        int64
+	liveTurnMark     string
+	liveSession      string
 	matchedSessionID string
 	matchedStatus    string
 }
@@ -251,14 +267,47 @@ func (s *Server) inspectLiveAgentInboxDetails(ownerID, hostID int64, server, pan
 			res.matchedSessionID = info.ID
 			res.matchedStatus = target.Status
 			res.exited = target.Exited
+			res.liveSession = target.Session
 			res.isChild = strings.TrimSpace(target.ParentPane) != "" || strings.TrimSpace(target.ParentSession) != ""
 			res.liveRound = target.Round
-			if res.liveRound <= 0 && info.Persistence == store.PersistHerdr {
+			res.liveTurnMark = target.Mark
+			if info.Persistence == store.PersistHerdr {
 				if rs := s.herdrSocks.roundsOf(info.ID); rs != nil {
-					if cur, curOK := rs.current(pane); curOK && cur.n > 0 {
-						res.liveRound = cur.n
+					if cur, curOK := rs.current(pane); curOK {
+						if res.liveRound <= 0 && cur.n > 0 {
+							res.liveRound = cur.n
+						}
+						if res.liveTurnMark == "" && cur.mark != "" {
+							res.liveTurnMark = cur.mark
+						}
+						if res.liveSession == "" && cur.session != "" {
+							res.liveSession = cur.session
+						}
 					}
 				}
+				if res.liveTurnMark == "" {
+					if snap, ok := s.herdrSocks.snapshotOf(info.ID); ok && snap != nil {
+						for _, p := range snap.Agents {
+							if p.ID == pane {
+								res.liveTurnMark = statusMark(p)
+								break
+							}
+						}
+						if res.liveTurnMark == "" {
+							for _, p := range snap.Panes {
+								if p.ID == pane {
+									res.liveTurnMark = statusMark(p)
+									break
+								}
+							}
+						}
+					}
+				}
+			} else if info.Persistence == store.PersistTmux && res.liveTurnMark == "" {
+				res.liveTurnMark = s.tmuxWatch.currentTurnMark(info.ID, pane)
+			}
+			if isLiveBlockedAskAgent(target) {
+				res.isLiveBlocked = true
 			}
 			if target.Exited {
 				if isInboxHardAskAgent(target) {
@@ -268,7 +317,9 @@ func (s *Server) inspectLiveAgentInboxDetails(ownerID, hostID int64, server, pan
 				res.matchedStatus = "exited"
 			} else if isInboxHardAskAgent(target) {
 				res.isHardAsk = true
-				return res
+				if res.isLiveBlocked {
+					return res
+				}
 			}
 		}
 
@@ -277,24 +328,37 @@ func (s *Server) inspectLiveAgentInboxDetails(ownerID, hostID int64, server, pan
 			if !isInboxHardAskAgent(ag) {
 				continue
 			}
+			agLiveBlocked := isLiveBlockedAskAgent(ag)
 			// Direct parent_session match if target was found with a session ID.
 			if ok && target.Session != "" && ag.ParentSession != "" && ag.ParentSession == target.Session && ag.PaneID != pane {
 				res.foundTarget = true
 				res.isHardAsk = true
+				if agLiveBlocked {
+					res.isLiveBlocked = true
+				}
 				res.blockedByChild = true
 				res.matchedSessionID = info.ID
 				res.matchedStatus = ag.Status
-				return res
+				if res.isLiveBlocked {
+					return res
+				}
+				continue
 			}
 			// Walk parent_pane chain (guard against cycles with depth cap).
 			curParent := ag.ParentPane
 			for depth := 0; depth < 8 && curParent != ""; depth++ {
 				if curParent == pane {
 					res.isHardAsk = true
+					if agLiveBlocked {
+						res.isLiveBlocked = true
+					}
 					res.blockedByChild = true
 					res.matchedSessionID = info.ID
 					res.matchedStatus = ag.Status
-					return res
+					if res.isLiveBlocked {
+						return res
+					}
+					break
 				}
 				parentAg, exists := agentsByPane[curParent]
 				if !exists {
@@ -302,6 +366,9 @@ func (s *Server) inspectLiveAgentInboxDetails(ownerID, hostID int64, server, pan
 				}
 				curParent = parentAg.ParentPane
 			}
+		}
+		if res.isHardAsk {
+			return res
 		}
 	}
 	return res
@@ -319,16 +386,206 @@ func (s *Server) inspectLiveAgentInboxStatus(ownerID, hostID int64, server, pane
 // GET /api/inbox/state
 func (s *Server) apiGetInboxState(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	nowMs := time.Now().UnixMilli()
+	nowMs := s.store.Now().UnixMilli()
+	recentLimit := store.InboxDeliveryRecentDefaultLimit
+	if raw := strings.TrimSpace(r.URL.Query().Get("recent_limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			if n > store.InboxDeliveryRecentMaxLimit {
+				n = store.InboxDeliveryRecentMaxLimit
+			}
+			recentLimit = n
+		}
+	}
 	states, err := s.store.ListUserInboxSeenStates(r.Context(), u.ID, nowMs)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "store_error", "failed to load inbox state")
 		return
 	}
+	deliveries, counts, err := s.store.ListUserInboxDeliveries(r.Context(), u.ID, nowMs, recentLimit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "store_error", "failed to load inbox deliveries")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"states": states,
-		"now":    nowMs,
+		"states":     states,
+		"deliveries": deliveries,
+		"counts":     counts,
+		"now":        nowMs,
 	})
+}
+
+type inboxDeliveriesUpdateBody struct {
+	Action     string                          `json:"action"`
+	Items      []store.InboxDeliveryUpdateItem `json:"items"`
+	DurationMs *int64                          `json:"duration_ms"`
+	UntilMs    *int64                          `json:"until_ms"`
+}
+
+// POST /api/inbox/deliveries/update
+// Body: { action, items: [{ id, expected_version }], duration_ms, until_ms }
+func (s *Server) apiInboxDeliveriesUpdate(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	var b inboxDeliveriesUpdateBody
+	if err := readJSON(r, &b); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	b.Action = strings.TrimSpace(b.Action)
+	switch b.Action {
+	case "mark_read", "mark_unread", "mark_done", "reopen", "snooze", "unsnooze":
+	default:
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid action")
+		return
+	}
+	if len(b.Items) > inboxMaxBatchReadItems {
+		writeError(w, http.StatusBadRequest, "bad_request", "too many items")
+		return
+	}
+
+	nowMs := s.store.Now().UnixMilli()
+	var snoozedUntilMs int64
+	if b.Action == "snooze" {
+		if b.UntilMs != nil && *b.UntilMs > 0 {
+			until := *b.UntilMs
+			if until <= nowMs || until-nowMs > inboxMaxDeliverySnoozeMs {
+				writeError(w, http.StatusBadRequest, "bad_request", "invalid until_ms (must be within 7 days)")
+				return
+			}
+			snoozedUntilMs = until
+		} else if b.DurationMs != nil {
+			dur := *b.DurationMs
+			if dur <= 0 || dur > inboxMaxDeliverySnoozeMs {
+				writeError(w, http.StatusBadRequest, "bad_request", "invalid duration_ms (must be within 7 days)")
+				return
+			}
+			snoozedUntilMs = nowMs + dur
+		} else {
+			snoozedUntilMs = nowMs + inboxDefaultSnoozeMs
+		}
+	}
+
+	submitItems := b.Items
+	skippedBlocked := make([]int64, 0)
+
+	// When snoozing deliveries, reject any item whose live pane (or child worker)
+	// is currently in a live hard-blocking approval/input state (status == "blocked" | "waiting").
+	// Note: completed rate_limit / failed / abnormal_exit deliveries are allowed to be snoozed.
+	if b.Action == "snooze" && len(b.Items) > 0 {
+		ids := make([]int64, 0, len(b.Items))
+		for _, it := range b.Items {
+			if it.ID > 0 {
+				ids = append(ids, it.ID)
+			}
+		}
+		existingByID, err := s.store.GetUserInboxDeliveriesByIDs(r.Context(), u.ID, ids)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "store_error", "failed to inspect deliveries")
+			return
+		}
+		filtered := make([]store.InboxDeliveryUpdateItem, 0, len(b.Items))
+		for _, it := range b.Items {
+			d, exists := existingByID[it.ID]
+			if exists && d.Version == it.ExpectedVersion && d.Pane != "" {
+				info := s.inspectLiveAgentInboxDetails(u.ID, d.HostID, d.Server, d.Pane)
+				if info.isLiveBlocked {
+					skippedBlocked = append(skippedBlocked, it.ID)
+					continue
+				}
+			}
+			filtered = append(filtered, it)
+		}
+		submitItems = filtered
+	}
+
+	res, err := s.store.UpdateUserInboxDeliveries(r.Context(), u.ID, b.Action, submitItems, snoozedUntilMs, nowMs)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "store_error", "failed to update inbox deliveries")
+		return
+	}
+
+	affectedHosts := make(map[int64]struct{})
+	for _, rec := range res.UpdatedRecords {
+		if rec.HostID > 0 {
+			affectedHosts[rec.HostID] = struct{}{}
+		}
+	}
+
+	if (b.Action == "mark_read" || b.Action == "mark_done") && len(res.UpdatedRecords) > 0 {
+		s.syncUpdatedDeliveriesToLiveWatchers(r.Context(), u.ID, res.UpdatedRecords)
+	}
+
+	if len(res.Updated) > 0 && s.events != nil {
+		for hid := range affectedHosts {
+			s.events.NotifyAgentsChanged(u.ID, hid)
+		}
+		s.events.BroadcastInboxStateChanged(u.ID, b.Action, 0, "")
+	}
+
+	deliveries, counts, err := s.store.ListUserInboxDeliveries(r.Context(), u.ID, nowMs, store.InboxDeliveryRecentDefaultLimit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "store_error", "failed to reload inbox deliveries")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"updated":           res.Updated,
+		"skipped_conflict":  res.SkippedConflict,
+		"skipped_blocked":   skippedBlocked,
+		"skipped_not_found": res.SkippedNotFound,
+		"deliveries":        deliveries,
+		"counts":            counts,
+		"now":               nowMs,
+	})
+}
+
+// syncUpdatedDeliveriesToLiveWatchers clears live unread dots ONLY when the
+// live pane is still resting on the exact same ended turn (not working, not
+// blocked, and turn_mark/session still match), so archiving round N while round
+// N+1 is running or finished never clears round N+1's green dot.
+func (s *Server) syncUpdatedDeliveriesToLiveWatchers(ctx context.Context, ownerID int64, records []store.InboxDelivery) {
+	if s == nil || len(records) == 0 {
+		return
+	}
+	var toSync []inboxOutcomeReadReqItem
+	for _, d := range records {
+		if d.OutcomeKind == store.InboxOutcomeAbnormalExit && d.InstanceID != "" && s.exitedAgentsEnabled() {
+			if recs := s.exitedAgents.listForOwner(ctx, ownerID); len(recs) > 0 {
+				for _, er := range recs {
+					if er.HostID == d.HostID && er.InstanceID == d.InstanceID && !er.Seen && er.Round > 0 {
+						if marked, updatedRec, _ := s.exitedAgents.markSeen(ctx, ownerID, er.HostID, er.InstanceID, er.Round, er.AgentSession); marked && updatedRec != nil {
+							s.syncExitedRecordStateToWatchers(ownerID, *updatedRec)
+						}
+						break
+					}
+				}
+			}
+			continue
+		}
+		if d.Pane == "" {
+			continue
+		}
+		info := s.inspectLiveAgentInboxDetails(ownerID, d.HostID, d.Server, d.Pane)
+		if !info.foundTarget || info.exited || info.isLiveBlocked || info.matchedStatus == herdr.StatusWorking {
+			continue
+		}
+		if d.TurnMark != "" && info.liveTurnMark != "" && info.liveTurnMark != d.TurnMark {
+			continue
+		}
+		if d.AgentSession != "" && info.liveSession != "" && info.liveSession != d.AgentSession {
+			continue
+		}
+		toSync = append(toSync, inboxOutcomeReadReqItem{
+			HostID:    d.HostID,
+			Server:    d.Server,
+			Pane:      d.Pane,
+			Session:   d.AgentSession,
+			SessionID: info.matchedSessionID,
+			Round:     info.liveRound,
+			Mark:      d.TurnMark,
+		})
+	}
+	if len(toSync) > 0 {
+		s.syncMarkedOutcomesToLiveWatchers(ctx, ownerID, toSync)
+	}
 }
 
 // POST /api/inbox/snooze
@@ -507,6 +764,12 @@ func (s *Server) apiInboxMarkOutcomesRead(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// Backward-compatible sync: archive matching pending Inbox v2 deliveries for
+	// the same panes so legacy clients calling mark-outcomes-read stay in sync.
+	for _, it := range allowed {
+		_, _ = s.store.MarkInboxDeliveriesDoneByPane(r.Context(), u.ID, it.HostID, it.Server, it.Pane, it.Mark, it.Session, nowMs)
+	}
+
 	// Also mark matching live herdr/tmux sessions as seen in memory so unread
 	// dots clear immediately across Focus Inbox, Project Tree, and tab headers.
 	s.syncMarkedOutcomesToLiveWatchers(r.Context(), u.ID, allowedReq)
@@ -567,6 +830,9 @@ func (s *Server) syncMarkedOutcomesToLiveWatchers(ctx context.Context, ownerID i
 			if rs := s.herdrSocks.roundsOf(targetSess.ID); rs != nil {
 				cur, ok := rs.current(it.Pane)
 				if ok && cur.status != herdr.StatusBlocked && cur.status != herdr.StatusWorking {
+					if it.Mark != "" && cur.mark != "" && cur.mark != it.Mark {
+						continue
+					}
 					round := it.Round
 					if round <= 0 {
 						round = cur.n
@@ -581,6 +847,11 @@ func (s *Server) syncMarkedOutcomesToLiveWatchers(ctx context.Context, ownerID i
 				}
 			}
 		case store.PersistTmux:
+			if it.Mark != "" {
+				if liveMark := s.tmuxWatch.currentTurnMark(targetSess.ID, it.Pane); liveMark != "" && liveMark != it.Mark {
+					continue
+				}
+			}
 			if it.Round > 0 {
 				if marked, _ := s.tmuxWatch.markSeenRound(ctx, targetSess, it.Pane, it.Round, it.Session); marked {
 					s.onPaneMarkedSeen(targetSess, it.Pane)
@@ -623,16 +894,25 @@ func (s *Server) autoWakeSnoozedIfHardAsk(ownerID, hostID int64, server string, 
 	defer cancel()
 
 	hasSnooze, _ := s.store.HasActiveSnooze(ctx, ownerID, hostID, nowMs)
-	if !hasSnooze {
+	hasSnoozedDeliv, _ := s.store.HasActiveSnoozedDelivery(ctx, ownerID, hostID)
+	if !hasSnooze && !hasSnoozedDeliv {
 		return
 	}
 
 	wakePanes := make(map[string]struct{}, len(hardAsks)*2)
+	liveBlockedPanes := make(map[string]struct{}, len(hardAsks)*2)
 	for _, ag := range hardAsks {
 		wakePanes[ag.PaneID] = struct{}{}
+		liveBlocked := isLiveBlockedAskAgent(ag)
+		if liveBlocked {
+			liveBlockedPanes[ag.PaneID] = struct{}{}
+		}
 		curParent := ag.ParentPane
 		for depth := 0; depth < 8 && curParent != ""; depth++ {
 			wakePanes[curParent] = struct{}{}
+			if liveBlocked {
+				liveBlockedPanes[curParent] = struct{}{}
+			}
 			parentAg, ok := agentsByPane[curParent]
 			if !ok {
 				break
@@ -644,17 +924,34 @@ func (s *Server) autoWakeSnoozedIfHardAsk(ownerID, hostID int64, server string, 
 	ver := store.NextSeenVersion(0, now)
 	singleInstance := s.countHostMuxSessions(ownerID, hostID) <= 1
 	for pane := range wakePanes {
-		var cleared bool
-		var err error
-		if server != "" {
-			cleared, err = s.store.ClearAgentSnooze(ctx, ownerID, hostID, server, pane, ver)
+		woke := false
+		if hasSnooze {
+			var cleared bool
+			var err error
+			if server != "" {
+				cleared, err = s.store.ClearAgentSnooze(ctx, ownerID, hostID, server, pane, ver)
+			}
+			if err == nil && !cleared && singleInstance {
+				// Single-instance backward-compat fallback ONLY when this host has
+				// at most one mux instance; never wildcard across multi-socket hosts.
+				cleared, err = s.store.ClearAgentSnooze(ctx, ownerID, hostID, "", pane, ver)
+			}
+			if err == nil && cleared {
+				woke = true
+			}
 		}
-		if err == nil && !cleared && singleInstance {
-			// Single-instance backward-compat fallback ONLY when this host has
-			// at most one mux instance; never wildcard across multi-socket hosts.
-			cleared, err = s.store.ClearAgentSnooze(ctx, ownerID, hostID, "", pane, ver)
+		if hasSnoozedDeliv {
+			if _, isBlocked := liveBlockedPanes[pane]; isBlocked {
+				srv := server
+				if srv == "" && !singleInstance {
+					continue
+				}
+				if n, err := s.store.WakeSnoozedInboxDeliveries(ctx, ownerID, hostID, srv, pane); err == nil && n > 0 {
+					woke = true
+				}
+			}
 		}
-		if err == nil && cleared && s.events != nil {
+		if woke && s.events != nil {
 			s.events.BroadcastInboxStateChanged(ownerID, "auto_wake", hostID, pane)
 		}
 	}

@@ -985,6 +985,9 @@ export interface HerdrAgent {
   created_at?: number // (unix ms) when this pane or its lineage edge was created
   // When status === 'blocked', the classified wait kind matching askTextData.json.
   wait_kind?: 'approve' | 'question' | 'plan' | 'confirm' | 'relogin' | 'waiting'
+  // Optional sanitized single-paragraph summary of the current wait prompt or last completed turn.
+  wait_summary?: string
+  last_summary?: string
   // True when the pane's latest ended turn was interrupted by the user.
   interrupted?: boolean
   // Tmux-only pane metadata (omitted for herdr panes).

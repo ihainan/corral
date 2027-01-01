@@ -1824,7 +1824,7 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 	}
 	o.mgr.mu.Unlock()
 
-	// 6. Publish Meta, register herdrSocks, clean up removed sessions, and wake snoozed hard-asks.
+	// 6. Publish Meta, register herdrSocks, record Inbox v2 deliveries, clean up removed sessions, and wake snoozed hard-asks.
 	for i := range herdrBuilds {
 		if !o.mgr.isCurrentObserver(o) {
 			break
@@ -1836,7 +1836,17 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 		if o.mgr.isCurrentObserver(o) {
 			o.registerObservedHerdrSocks(b.sess, h, b.socket, b.snap, b.lineage, now)
 			if o.mgr.s != nil {
-				o.mgr.s.autoWakeSnoozedIfHardAsk(o.key.ownerID, h.ID, b.sess.Info().InboxServerKey, b.sum.Workspaces)
+				info := b.sess.Info()
+				o.mgr.s.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+					OwnerID:       o.key.ownerID,
+					HostID:        h.ID,
+					Server:        info.InboxServerKey,
+					SourceLabel:   info.SourceLabel,
+					SourceKind:    "herdr",
+					AllowBaseline: true,
+					Workspaces:    b.sum.Workspaces,
+				})
+				o.mgr.s.autoWakeSnoozedIfHardAsk(o.key.ownerID, h.ID, info.InboxServerKey, b.sum.Workspaces)
 			}
 		}
 	}
@@ -1849,7 +1859,19 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 			b.sess.PublishMeta(tmuxMeta[i])
 		}
 		if o.mgr.isCurrentObserver(o) && o.mgr.s != nil {
-			o.mgr.s.autoWakeSnoozedIfHardAsk(o.key.ownerID, h.ID, b.sess.Info().InboxServerKey, b.sum.Workspaces)
+			info := b.sess.Info()
+			o.mgr.s.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+				OwnerID:         o.key.ownerID,
+				HostID:          h.ID,
+				Server:          info.InboxServerKey,
+				SourceLabel:     info.SourceLabel,
+				SourceKind:      "tmux",
+				AllowBaseline:   false,
+				Workspaces:      b.sum.Workspaces,
+				RawStatusByPane: b.sum.inboxRawStatus,
+				RawMarkByPane:   b.sum.inboxRawMarks,
+			})
+			o.mgr.s.autoWakeSnoozedIfHardAsk(o.key.ownerID, h.ID, info.InboxServerKey, b.sum.Workspaces)
 		}
 	}
 
@@ -2493,18 +2515,49 @@ func (o *hostObserver) buildObservedTmuxSummary(
 			continue
 		}
 		prev := tr.panes[pane.PaneID]
+		hadPrev := prev != nil
+		prevStatus := ""
+		prevCodexMark := ""
+		if prev != nil {
+			prevStatus = prev.status
+			prevCodexMark = prev.codexTurnMark
+		}
 		inf := inferTmuxRawStatus(pane, p, located.cands, located.now(), prev, now)
 		status := inf.status
 		if status == "" {
 			status = herdr.StatusIdle
 		}
+		termID := tmuxTerminalID(pane.ServerPID, pane.PaneID, p)
 		if prev == nil {
-			prev = &tmuxPaneState{}
+			prev = &tmuxPaneState{occupantID: termID}
 			tr.panes[pane.PaneID] = prev
+		}
+		if prev.occupantID == "" {
+			prev.occupantID = termID
 		}
 		if prev.status != status {
 			prev.status = status
 			prev.since = now.UnixMilli()
+		}
+		if inf.codexTurnMark != "" {
+			prev.codexTurnMark = inf.codexTurnMark
+		}
+		turnTok := tmuxDeliveryTurnToken(prev.occupantID, prev.codexTurnMark)
+		if turnTok != "" {
+			if sum.inboxRawMarks == nil {
+				sum.inboxRawMarks = map[string]string{}
+			}
+			sum.inboxRawMarks[pane.PaneID] = turnTok
+		}
+		if hadPrev && status == herdr.StatusIdle && !inf.aborted {
+			transitionedDone := (prevStatus == herdr.StatusWorking || prevStatus == herdr.StatusBlocked) ||
+				(inf.explicitComplete && inf.codexTurnMark != "" && prevCodexMark != "" && inf.codexTurnMark != prevCodexMark)
+			if transitionedDone {
+				if sum.inboxRawStatus == nil {
+					sum.inboxRawStatus = map[string]string{}
+				}
+				sum.inboxRawStatus[pane.PaneID] = herdr.StatusDone
+			}
 		}
 		since := prev.since
 		if since == 0 {
@@ -2580,9 +2633,10 @@ func (o *hostObserver) buildObservedTmuxSummary(
 			Cwd:         cwd,
 			Session:     p.sid,
 			Since:       since,
+			Mark:        turnTok,
 			WaitKind:    inf.waitKind,
 			Interrupted: inf.abortedInterrupted,
-			TerminalID:  tmuxTerminalID(pane.ServerPID, pane.PaneID, p),
+			TerminalID:  termID,
 			PaneIndex:   &pIdx,
 			CurrentCmd:  pane.CurrentCmd,
 		}

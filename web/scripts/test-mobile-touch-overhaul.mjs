@@ -112,33 +112,16 @@ const paneTermSrc = readSrc('src/terminal/PaneTerminal.tsx')
   assert.match(agentsChatSrc, /const\s+\[wbSideDrawerOpen,\s*setWbSideDrawerOpen\]\s*=\s*useState\(false\)/, 'AgentsChat.tsx must manage wbSideDrawerOpen state')
   assert.match(agentsChatSrc, /window\.addEventListener\(WB_SIDE_DRAWER_EVENT,\s*onOpenDrawer\)/, 'AgentsChat.tsx must listen for WB_SIDE_DRAWER_EVENT')
   assert.match(agentsChatSrc, /className="wb-side-drawer-scrim"/, 'AgentsChat.tsx must render .wb-side-drawer-scrim backdrop')
-  assert.match(agentsChatSrc, /className=\{'convo-side is-drawer wb-side-drawer'/, 'AgentsChat.tsx must render .convo-side.is-drawer.wb-side-drawer')
+  assert.match(agentsChatSrc, /className="convo-side is-drawer wb-side-drawer"/, 'AgentsChat.tsx must render .convo-side.is-drawer.wb-side-drawer')
   assert.match(termCss, /\.wb-side-drawer-scrim\s*\{[^}]*position:\s*absolute;/, 'terminal.css must style .wb-side-drawer-scrim')
   assert.match(termCss, /\.convo-side\.is-drawer\s*\{[^}]*position:\s*absolute;/, 'terminal.css must style .convo-side.is-drawer')
 
-  // Explicit-pick-only close preserves Focus Inbox auto-advance:
-  // handleSelectInboxCardExplicit and handleSelectTreeKey close the drawer,
-  // while selectEntryByInboxCard & advanceInboxAfterUserResolve do NOT close wbSideDrawerOpen.
-  const selectInboxIdx = agentsChatSrc.indexOf('const selectEntryByInboxCard = useCallback(')
-  const archiveInboxIdx = agentsChatSrc.indexOf('const handleArchiveInboxOutcome = useCallback(', selectInboxIdx)
-  assert.ok(selectInboxIdx > 0 && archiveInboxIdx > selectInboxIdx, 'AgentsChat must define selectEntryByInboxCard and advanceInboxAfterUserResolve')
-  const autoAdvanceBlock = agentsChatSrc.slice(selectInboxIdx, archiveInboxIdx)
-  assert.doesNotMatch(
-    autoAdvanceBlock,
-    /setWbSideDrawerOpen\(false\)/,
-    'selectEntryByInboxCard and advanceInboxAfterUserResolve must NOT close wbSideDrawerOpen',
-  )
   assert.match(
     agentsChatSrc,
     /const\s+handleSelectTreeKey\s*=\s*useCallback\([\s\S]*?setWbSideDrawerOpen\(false\)/,
     'handleSelectTreeKey must close wbSideDrawerOpen on explicit tree pick',
   )
-  assert.match(
-    agentsChatSrc,
-    /const\s+handleSelectInboxCardExplicit\s*=\s*useCallback\(\s*\(card:\s*InboxCard,\s*explicitTargetKey\?:\s*string\)\s*=>\s*\{\s*selectEntryByInboxCard\(card,\s*explicitTargetKey\)\s*setWbSideDrawerOpen\(false\)\s*\}/,
-    'handleSelectInboxCardExplicit must close wbSideDrawerOpen after explicit card pick',
-  )
-  assert.match(agentsChatSrc, /onSelectCard=\{handleSelectInboxCardExplicit\}/, 'FocusInboxView must receive handleSelectInboxCardExplicit')
+  assert.match(agentsChatSrc, /<InboxWorkspaceView/, 'AgentsChat must render InboxWorkspaceView for Inbox v2')
 
   // showConvoSidebar() rail-aware width math
   const showSideIdx = convoSrc.indexOf('export function showConvoSidebar()')

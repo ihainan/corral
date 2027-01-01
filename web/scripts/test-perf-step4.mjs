@@ -1175,6 +1175,8 @@ const React = globalThis.__STEP4_REACT__
 const { useCallback, useLayoutEffect, useRef, useState } = React
 const t = (k) => k
 const useWaitingCount = () => ({ n: 0, working: 0, stale: false })
+const useGlobalInboxBadge = () => ({ total: 0, asks: 0, pendingDeliveries: 0, hasUrgentAsks: false, stale: false })
+const Inbox = () => null
 const countedAgents = () => ({ waiting: [], working: [] })
 const rowTitle = () => ''
 const dedupeRowSubtitle = () => ''

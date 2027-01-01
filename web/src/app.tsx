@@ -54,7 +54,8 @@ import {
   TerminalPage,
 } from './pages/lazyPages'
 import { preloadPaneTerminal } from './terminal/PanelWindow'
-import { TERMINALS, TerminalTabs, useTabsMode } from './pages/TerminalTabs'
+import { INBOX, TERMINALS, TerminalTabs, useTabsMode } from './pages/TerminalTabs'
+import { writeMobileAgentsView } from './terminal/mobileRoundTripPolicy'
 import { draftsFor } from './terminal/drafts'
 import { Rail, SkipToMain, StatusBar, useWorkbench } from './workbench'
 import { PaletteHost } from './palette'
@@ -426,6 +427,7 @@ export function resolveRouteTitle(
 ): { scope: string | null; title: string | null } {
   if (!signedIn) return { scope: null, title: null }
   const home = defaultHome
+  if (pathname === '/inbox') return { scope: 'inbox', title: tr('nav.inbox') }
   if (isAgentsWorkbenchPath(pathname, home)) return { scope: 'agents', title: tr('nav.agents') }
   if (pathname === '/t' || match('/t/:id', pathname) || match('/w/:id', pathname)) {
     return { scope: 'terminal', title: tr('nav.terminals') }
@@ -626,7 +628,7 @@ function SettingsModalHost() {
   openRef.current = openTarget !== null
   const defaultCatForPath = (): SettingsCatId => {
     const curPath = location.pathname || pathRef.current
-    return isAgentsWorkbenchPath(curPath, getPrefs().defaultHome)
+    return curPath === '/inbox' || isAgentsWorkbenchPath(curPath, getPrefs().defaultHome)
       ? 'chat'
       : curPath.startsWith('/t/') || curPath === '/t'
         ? 'terminal'
@@ -758,6 +760,14 @@ function Booting() {
   ) : null
 }
 
+function MobileInboxRedirect({ userId }: { userId: number }) {
+  useEffect(() => {
+    writeMobileAgentsView(userId, 'inbox')
+    navigate('/agents', true)
+  }, [userId])
+  return null
+}
+
 function Redirect({ to }: { to: string }) {
   useEffect(() => {
     if (isServerRoute(to)) {
@@ -791,6 +801,7 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean, defa
   if ((m = match('/recordings/:id', path))) return <RecordingPlayerPage key={m.id} id={m.id} />
   if (path === '/recordings') return <Shell active="recordings"><RecordingsPage /></Shell>
   // (With tabs, in the frame the terminals' page has too: they stay open behind it.)
+  if (path === '/inbox') return tabs ? <TerminalTabs current={INBOX} /> : <MobileInboxRedirect userId={me.id} />
   if (path === '/agents') return tabs ? <TerminalTabs current="agents" /> : <AgentsChatGate userId={me.id}><AgentsChat /></AgentsChatGate>
   if (path === '/') {
     if (resolveRootTarget(defaultHome) === 'hosts') return <Shell active="hosts"><HostsPage /></Shell>
@@ -812,7 +823,7 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean, defa
   return <Redirect to="/" />
 }
 
-type NavKey = 'hosts' | 'agents' | 'terminals' | 'keys' | 'settings' | 'recordings'
+type NavKey = 'hosts' | 'agents' | 'inbox' | 'terminals' | 'keys' | 'settings' | 'recordings'
 
 // signOut ends the browser session. The push subscription of this device is
 // removed first, so the next person signing in here does not get the previous

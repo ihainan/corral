@@ -51,13 +51,15 @@ const onboarding = await import(loadTs('../src/terminal/onboardingLogic.ts'))
   assert.equal(routePolicy.isHostsListPath('/', 'hosts'), true)
   assert.equal(routePolicy.isHostsListPath('/hosts', 'agents'), true)
 
-  // Rail primary order: agents -> terminals -> hosts (-> recordings), NO 'keys'
+  // Rail primary order: agents -> inbox -> terminals -> hosts (-> recordings), NO 'keys'
   const nav = routePolicy.workbenchPrimaryNavItems({ defaultHome: 'agents', showTerminals: true, showRecordings: true })
   assert.deepEqual(
     nav.map((x) => x.key),
-    ['agents', 'terminals', 'hosts', 'recordings'],
+    ['agents', 'inbox', 'terminals', 'hosts', 'recordings'],
   )
   assert.equal(nav.some((x) => x.key === 'keys'), false)
+  assert.equal(routePolicy.primaryNavHref('inbox', 'agents'), '/inbox')
+  assert.equal(routePolicy.activeNavForPath('/inbox', 'agents'), 'inbox')
 
   // HostEdit return path
   assert.equal(routePolicy.resolveHostEditReturnPath('?from=workbench', 'agents', { saved: true }), '/')

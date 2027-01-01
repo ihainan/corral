@@ -175,7 +175,7 @@ const settingsNav = await import(settingsNavUrl)
   const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 
   assert.equal(workbenchSrc.includes("'/admin/users'") || workbenchSrc.includes("'/admin/audit'") || workbenchSrc.includes("'/admin/settings'"), false, 'left icon rail omits admin routes')
-  assert.match(workbenchSrc, /export type RailKey = 'agents' \| 'terminals' \| 'hosts' \| 'keys' \| 'settings' \| 'recordings'/, 'RailKey drops admin-only keys')
+  assert.match(workbenchSrc, /export type RailKey = 'agents' \| 'inbox' \| 'terminals' \| 'hosts' \| 'keys' \| 'settings' \| 'recordings'/, 'RailKey drops admin-only keys')
   assert.equal(workbenchSrc.includes("key: 'users'") || workbenchSrc.includes("key: 'audit'") || workbenchSrc.includes("key: 'sysconf'"), false, 'Rail items omit admin keys')
   assert.equal(workbenchSrc.includes('SlidersHorizontal') || workbenchSrc.includes('ServerCog') || workbenchSrc.includes('ScrollText'), false, 'workbench rail drops unused admin icons')
   assert.match(workbenchSrc, /path === '\/admin' \|\| path\.startsWith\('\/admin\/'\)/, 'left icon rail highlights Settings on any /admin/* page')

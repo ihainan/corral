@@ -37,6 +37,7 @@ import { selectMountedTerminalTabs } from '../terminal/convoPerf'
 // keyboard switches with Ctrl+Tab too). Phones keep the session switcher.
 const TABS_QUERY = '(min-width: 760px)'
 export const AGENTS = 'agents' // (TerminalTabs' current for the agents page)
+export const INBOX = 'inbox' // (TerminalTabs' current for the dedicated Inbox v2 workspace)
 // (TerminalTabs' current for the terminals' page itself, /t: the terminal last in
 // front there, else the first; none running, a page that says so.)
 export const TERMINALS = 'terminals'
@@ -214,13 +215,15 @@ function moveTab(list: SessionInfo[], id: string, to: number) {
 export function TerminalTabs({ current }: { current: string }) {
   const { me } = useSession()
   const agents = current === AGENTS
-  const termId = agents || current === TERMINALS ? null : current // (the terminal in front, if one is)
+  const inbox = current === INBOX
+  const agentsShellActive = agents || inbox
+  const termId = agentsShellActive || current === TERMINALS ? null : current // (the terminal in front, if one is)
   const [sessions, setSessions] = useState<SessionInfo[] | null>(null)
   const sessionsLoadedRef = useRef(false)
   const [initialError, setInitialError] = useState('')
   const [mounted, setMounted] = useState<string[]>(termId ? [termId] : [])
-  const [agentsSeen, setAgentsSeen] = useState(agents)
-  if (agents && !agentsSeen) setAgentsSeen(true)
+  const [agentsSeen, setAgentsSeen] = useState(agentsShellActive)
+  if (agentsShellActive && !agentsSeen) setAgentsSeen(true)
   const [infos, setInfos] = useState<Record<string, TabInfo>>({})
   const [newOpen, setNewOpen] = useState(false)
   const toast = useToast()
@@ -368,7 +371,7 @@ export function TerminalTabs({ current }: { current: string }) {
       return
     }
     const cur = currentRef.current
-    if (cur && cur !== AGENTS && cur !== TERMINALS) {
+    if (cur && cur !== AGENTS && cur !== INBOX && cur !== TERMINALS) {
       if (feed.raw.some((x) => x.id === cur && isActiveSessionState(x.state))) {
         if (prePushTabsRef.current?.id === cur) prePushTabsRef.current = null
       } else if (prePushTabsRef.current?.id !== cur && tabsRef.current.some((s) => s.id === cur && s.host_id !== 0)) {
@@ -512,7 +515,7 @@ export function TerminalTabs({ current }: { current: string }) {
       // (In an installed app only, as the rest: in a browser's tab the
       // browser has Ctrl+Tab; where it did not, the program would lose it.)
       // (The terminals' keys on their page; the agents' page has one tab yet, and keeps them as a page does.)
-      const terms = current !== AGENTS
+      const terms = current !== AGENTS && current !== INBOX
       if (standalone && terms && e.key === 'Tab' && e.ctrlKey && !e.metaKey) {
         if (termId) act = () => go(e.shiftKey ? -1 : 1) // (one tab only: still not the program's)
       } else if (standalone && terms && e.ctrlKey && e.shiftKey && !e.metaKey && (e.key === 'PageUp' || e.key === 'PageDown')) {
@@ -581,9 +584,9 @@ export function TerminalTabs({ current }: { current: string }) {
     ? `${activeTermSession.host_name} · ${sessionWhich(activeTermSession, tabs)}`
     : null
   useEffect(() => {
-    if (agents) return
+    if (agentsShellActive) return
     setScopedLocationTitle('terminal', activeTerminalTitle)
-  }, [agents, activeTerminalTitle])
+  }, [agentsShellActive, activeTerminalTitle])
   useEffect(() => () => setScopedLocationTitle('terminal', null), [])
   const currentRef = useRef(current)
   currentRef.current = current
@@ -722,7 +725,7 @@ export function TerminalTabs({ current }: { current: string }) {
   }, [])
 
   // (The agents' page draws its own tabs, its conversations': from here only the way to the terminals' page.)
-  const bar = agents ? <PageSwitch agentsPage /> : <TabBar tabs={tabs} current={current} infos={infos} onNew={() => setNewOpen(true)} onMove={move} onRename={setRenaming} onClose={setClosing} onCloseMany={(keep, list) => setClosingMany({ keep, list })} onEnd={setEnding} />
+  const bar = agentsShellActive ? <PageSwitch agentsPage /> : <TabBar tabs={tabs} current={current} infos={infos} onNew={() => setNewOpen(true)} onMove={move} onRename={setRenaming} onClose={setClosing} onCloseMany={(keep, list) => setClosingMany({ keep, list })} onEnd={setEnding} />
   // (The tab shown is drawn in the same frame as the one left goes: not a
   // frame later, once the effect above has mounted it — a frame of neither,
   // the page's own background, flashed between them.)
@@ -754,7 +757,7 @@ export function TerminalTabs({ current }: { current: string }) {
       {/* (Kept once shown, as the terminals are: what it is sending, and what was sent, stay.) */}
       {agentsSeen && (
         <AgentsChatGate userId={me?.id}>
-          <AgentsChat bar={bar} active={agents} />
+          <AgentsChat bar={bar} active={agentsShellActive} surface={inbox ? 'inbox' : 'workbench'} />
         </AgentsChatGate>
       )}
       {newOpen && (

@@ -4,7 +4,7 @@
 export type DefaultHome = 'agents' | 'hosts'
 export type SidebarView = 'inbox' | 'tree'
 export type RootTarget = 'agents' | 'hosts'
-export type PrimaryNavKey = 'agents' | 'terminals' | 'hosts' | 'recordings' | 'settings'
+export type PrimaryNavKey = 'agents' | 'inbox' | 'terminals' | 'hosts' | 'recordings' | 'settings'
 
 function cleanPath(path: string): string {
   const raw = (path || '/').split('?')[0].split('#')[0]
@@ -20,6 +20,8 @@ export function primaryNavHref(key: PrimaryNavKey, defaultHome?: string | null):
   switch (key) {
     case 'agents':
       return root === 'agents' ? '/' : '/agents'
+    case 'inbox':
+      return '/inbox'
     case 'terminals':
       return '/t'
     case 'hosts':
@@ -29,6 +31,10 @@ export function primaryNavHref(key: PrimaryNavKey, defaultHome?: string | null):
     case 'settings':
       return '/settings'
   }
+}
+
+export function isInboxPath(path: string): boolean {
+  return cleanPath(path) === '/inbox'
 }
 
 export function isAgentsWorkbenchPath(path: string, defaultHome?: string | null): boolean {
@@ -47,8 +53,9 @@ export function activeNavForPath(path: string, defaultHome?: string | null): Pri
   const p = cleanPath(path)
   if (p === '/') return resolveRootTarget(defaultHome)
   if (p === '/agents') return 'agents'
+  if (p === '/inbox') return 'inbox'
   if (p === '/t' || p.startsWith('/t/') || p.startsWith('/w/')) return 'terminals'
-  if (p === '/hosts' || p.startsWith('/hosts/') || p === '/keys') return 'hosts'
+  if (p === '/hosts' || p.startsWith('/hosts/') || p.startsWith('/keys') || p === '/keys') return 'hosts'
   if (p === '/recordings' || p.startsWith('/recordings/')) return 'recordings'
   if (p === '/settings' || p.startsWith('/settings/') || p === '/subscriptions' || p === '/admin' || p.startsWith('/admin/')) {
     return 'settings'
@@ -63,6 +70,7 @@ export function workbenchPrimaryNavItems(opts: {
 }): { key: Exclude<PrimaryNavKey, 'settings'>; href: string }[] {
   const items: { key: Exclude<PrimaryNavKey, 'settings'>; href: string }[] = [
     { key: 'agents', href: primaryNavHref('agents', opts.defaultHome) },
+    { key: 'inbox', href: '/inbox' },
   ]
   if (opts.showTerminals !== false) {
     items.push({ key: 'terminals', href: '/t' })

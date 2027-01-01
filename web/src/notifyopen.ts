@@ -38,7 +38,7 @@ export function probeAgentsWindow(rawUrl: string): { rank: AgentsWindowProbeRank
   }
   return { rank: 0 }
 }
-export const agentsAddress = (u: URL) => u.pathname === '/agents'
+export const agentsAddress = (u: URL) => u.pathname === '/agents' || u.pathname === '/inbox'
 const takeElsewhere = (u: URL) => {
   if (/^\/(t|w)\//.test(location.pathname) || location.pathname === '/t' || location.pathname === '/login' || modalShown()) return false
   if (!agentsAddress(u) && !/^\/t\/[0-9a-f]+$/.test(u.pathname)) return false

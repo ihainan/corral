@@ -114,6 +114,12 @@ type herdrAgent struct {
 	// ("approve", "question", "plan", "confirm", "relogin", "waiting") matching
 	// the shared askTextData.json table; "" when not yet read.
 	WaitKind string `json:"wait_kind,omitempty"`
+	// WaitSummary: sanitized single-paragraph plain-text preview (<= 220 runes)
+	// of what a blocked agent is asking or waiting to approve.
+	WaitSummary string `json:"wait_summary,omitempty"`
+	// LastSummary: sanitized single-paragraph plain-text preview (<= 220 runes)
+	// of the agent's latest completed turn reply or error.
+	LastSummary string `json:"last_summary,omitempty"`
 	// Interrupted: true when the pane's latest ended turn was interrupted by
 	// the user so the sidebar and header show "已中断" instead of "已完成".
 	Interrupted bool `json:"interrupted,omitempty"`
@@ -3378,6 +3384,25 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 		sum.AlertTagPrefix = alertPrefix
 		sum.Keys, sum.KeysUnknown = keys, !keysRead
 		last = &sum
+		// Capture real pre-withSeen status and herdr statusMark BEFORE
+		// rounds.withSeen projects seen StatusDone into StatusIdle.
+		rawStatusByPane := make(map[string]string)
+		rawMarkByPane := make(map[string]string)
+		skipDeliveryByPane := make(map[string]bool)
+		for _, ws := range sum.Workspaces {
+			for _, ag := range ws.Agents {
+				if ag.PaneID == "" || ag.Exited {
+					continue
+				}
+				rawStatusByPane[ag.PaneID] = ag.Status
+				if ag.Mark != "" {
+					rawMarkByPane[ag.PaneID] = ag.Mark
+				}
+				if ag.Status == herdr.StatusDone && rounds.isPriorSeenOrSuppressed(ag.PaneID, ag.Round, ag.Session, ag.Mark) {
+					skipDeliveryByPane[ag.PaneID] = true
+				}
+			}
+		}
 		told := rounds.withSeen(sum)
 		if s.exitedAgentsEnabled() {
 			s.herdrSocks.applyExitSeen(s, sess.ID, &told)
@@ -3398,6 +3423,22 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 			if inboxServer == "" {
 				inboxServer = term.CanonicalMuxServerKey(store.PersistHerdr, socket, name, "", "")
 			}
+			sourceLabel := sess.Info().SourceLabel
+			if sourceLabel == "" && name != "" {
+				sourceLabel = "herdr:" + name
+			}
+			s.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+				OwnerID:            sess.OwnerID,
+				HostID:             sess.HostID,
+				Server:             inboxServer,
+				SourceLabel:        sourceLabel,
+				SourceKind:         "herdr",
+				AllowBaseline:      true,
+				Workspaces:         told.Workspaces,
+				RawStatusByPane:    rawStatusByPane,
+				RawMarkByPane:      rawMarkByPane,
+				SkipDeliveryByPane: skipDeliveryByPane,
+			})
 			s.autoWakeSnoozedIfHardAsk(sess.OwnerID, sess.HostID, inboxServer, told.Workspaces)
 			semantic := semanticHerdrSummary(told)
 			if sb, serr := json.Marshal(semantic); serr == nil && !bytes.Equal(sb, lastPublished) {
@@ -4560,6 +4601,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if sess.CurrentPersistence() == store.PersistTmux {
+		turnMarkBefore := s.tmuxWatch.currentTurnMark(sess.ID, pane)
 		marked, markedExited, markedInstID, err := s.tmuxWatch.markSeenRoundInst(r.Context(), sess, pane, round, session, instanceID)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
@@ -4571,6 +4613,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 			} else {
 				s.onPaneMarkedSeen(sess, pane)
 			}
+			s.syncInboxDeliveryReadFromSeen(r.Context(), sess, pane, turnMarkBefore, session, markedInstID, markedExited)
 			s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"seen": marked})
@@ -4599,6 +4642,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		if matchedExit {
 			if exitMarked {
 				s.onInstanceMarkedSeen(sess, pane, matchedInstID, true)
+				s.syncInboxDeliveryReadFromSeen(r.Context(), sess, pane, "", session, matchedInstID, true)
 				s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 			}
 			writeJSON(w, http.StatusOK, map[string]bool{"seen": exitMarked})
@@ -4611,14 +4655,21 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	var turnMarkBefore string
+	if cur, ok := rs.current(pane); ok {
+		turnMarkBefore = cur.mark
+		if session == "" {
+			session = cur.session
+		}
+	}
 	marked, wasHerdrDone, err := rs.markSeenWithSource(pane, round, session)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 		return
 	}
 	if marked {
+		liveInst := instanceID
 		if s.exitedAgentsEnabled() {
-			liveInst := instanceID
 			if liveInst == "" {
 				liveInst = s.herdrSocks.liveInstanceID(sess.ID, pane)
 			}
@@ -4626,6 +4677,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		} else {
 			s.onPaneMarkedSeen(sess, pane)
 		}
+		s.syncInboxDeliveryReadFromSeen(r.Context(), sess, pane, turnMarkBefore, session, liveInst, false)
 		s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 		if wasHerdrDone {
 			go s.syncHerdrSeen(sess, socket, pane)

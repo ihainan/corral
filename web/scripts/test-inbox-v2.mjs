@@ -1,0 +1,576 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript-api'
+
+const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
+
+function toDataUrl(js) {
+  return `data:text/javascript;base64,${Buffer.from(js).toString('base64')}`
+}
+
+function transpile(rel, replacements = {}) {
+  let src = readSrc(rel)
+  for (const [spec, target] of Object.entries(replacements)) {
+    src = src.replaceAll(`'${spec}'`, `'${target}'`).replaceAll(`"${spec}"`, `"${target}"`)
+  }
+  return ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+}
+
+const sanitizerUrl = toDataUrl(transpile('../src/terminal/displaySanitizer.ts'))
+const inbox = await import(
+  toDataUrl(
+    transpile('../src/terminal/inboxPolicy.ts', {
+      './displaySanitizer': sanitizerUrl,
+    }),
+  ),
+)
+const mobilePol = await import(toDataUrl(transpile('../src/terminal/mobileRoundTripPolicy.ts')))
+
+const NOW = 1_798_812_345_000
+
+function makeLive(overrides = {}) {
+  return {
+    key: 'sess-1:p1',
+    hostId: 1,
+    hostName: 'gpu-01',
+    server: 'herdr:/run/herdr.sock:default',
+    pane: 'p1',
+    sessionId: 'sess-1',
+    agentSession: 'ag-1',
+    instanceId: '',
+    sourceLabel: 'herdr:default',
+    cwd: '/work/corral',
+    branch: 'feat/inbox-v2',
+    title: 'Implement Inbox v2',
+    where: 'gpu-01 · corral',
+    program: 'claude',
+    mux: 'herdr',
+    status: 'working',
+    since: NOW - 10_000,
+    createdAt: NOW - 60_000,
+    mark: 'term1#7',
+    round: 7,
+    ...overrides,
+  }
+}
+
+function makeDelivery(overrides = {}) {
+  return {
+    id: 101,
+    host_id: 1,
+    host_name: 'gpu-01',
+    server: 'herdr:/run/herdr.sock:default',
+    pane: 'p1',
+    event_key: 'herdr:default:p1:term1#7',
+    turn_mark: 'term1#7',
+    agent_session: 'ag-1',
+    instance_id: '',
+    agent_kind: 'claude',
+    source_label: 'herdr:default',
+    title: 'Implement Inbox v2',
+    cwd: '/work/corral',
+    branch: 'feat/inbox-v2',
+    summary: 'Finished migration and added tests.',
+    outcome_kind: 'done',
+    files_changed: 4,
+    lines_added: 120,
+    lines_removed: 35,
+    created_at: NOW - 5_000,
+    read_at: 0,
+    state: 'pending',
+    snoozed_until: 0,
+    done_at: 0,
+    version: 1,
+    ...overrides,
+  }
+}
+
+// ============================================================================
+// 1. Strict Mutual Exclusion: asks = live blocked ONLY; rate_limit/failed/abnormal_exit -> deliveries
+// ============================================================================
+{
+  const liveItems = [
+    makeLive({ key: 's1:p-ask', pane: 'p-ask', status: 'blocked', waitKind: 'approve', now: '' }),
+    makeLive({ key: 's1:p-rate', pane: 'p-rate', status: 'idle', failed: 'rate_limit' }),
+    makeLive({ key: 's1:p-fail', pane: 'p-fail', status: 'idle', failed: 'server_error' }),
+    makeLive({ key: 's1:p-exit', pane: 'p-exit', status: 'idle', exited: true, exitAbnormal: true }),
+    makeLive({ key: 's1:p-work', pane: 'p-work', status: 'working' }),
+  ]
+  const deliveries = [
+    makeDelivery({ id: 201, pane: 'p-rate', outcome_kind: 'rate_limit', summary: '', title: 'Rate Limited Task' }),
+    makeDelivery({ id: 202, pane: 'p-fail', outcome_kind: 'failed', summary: '', title: 'Errored Task' }),
+    makeDelivery({ id: 203, pane: 'p-exit', outcome_kind: 'abnormal_exit', summary: '', title: 'Crashed Task' }),
+  ]
+
+  const proj = inbox.buildInboxV2Projection(liveItems, deliveries, NOW)
+  assert.equal(proj.asks.length, 1, 'ONLY live blocked belongs in asks')
+  assert.equal(proj.asks[0].key, 's1:p-ask')
+  assert.equal(proj.asks[0].summary, '等待批准执行命令', 'empty now/waitSummary must fall back to localized waitKind text')
+
+  // Rate limit, failed, abnormal_exit appear strictly once in pendingDeliveries with non-empty summaries
+  assert.equal(proj.pendingDeliveries.length, 3, 'rate_limit/failed/abnormal_exit must not double-count with local fallback')
+  for (const d of proj.pendingDeliveries) {
+    assert.ok(d.summary.length > 0, `delivery ${d.id} must have 100% non-empty summary`)
+    assert.equal(d.canSnooze, true, `non-blocked delivery ${d.id} (incl. rate_limit) must allow snooze`)
+  }
+  assert.equal(proj.pendingTotal, 4)
+  assert.equal(proj.hasUrgentAsks, true)
+}
+
+// ============================================================================
+// 2. Orphan Blocked Child Promotion (never dropped!) & Parent-Child Aggregation
+// ============================================================================
+{
+  const liveItems = [
+    makeLive({ key: 's1:p-parent', pane: 'p-parent', status: 'working', title: 'Coordinator' }),
+    makeLive({
+      key: 's1:p-child-attached',
+      pane: 'p-child-attached',
+      parentKey: 's1:p-parent',
+      status: 'blocked',
+      waitKind: 'question',
+      title: 'Attached Child',
+      waitSummary: 'Which database driver should we use?',
+    }),
+    makeLive({
+      key: 's1:p-child-orphan',
+      pane: 'p-child-orphan',
+      parentKey: 's1:p-gone-parent', // root parent does not exist!
+      status: 'blocked',
+      waitKind: 'plan',
+      title: 'Orphan Worker',
+    }),
+  ]
+  const proj = inbox.buildInboxV2Projection(liveItems, [], NOW)
+  assert.equal(proj.asks.length, 2, 'must contain aggregated parent + promoted orphan child')
+  const parentCard = proj.asks.find((a) => a.key === 's1:p-parent')
+  const orphanCard = proj.asks.find((a) => a.key === 's1:p-child-orphan')
+  assert.ok(parentCard)
+  assert.equal(parentCard.isOrphanChild, false)
+  assert.equal(parentCard.aggregatedChild?.key, 's1:p-child-attached')
+  assert.equal(parentCard.summary, 'Which database driver should we use?')
+
+  assert.ok(orphanCard, 'orphan blocked child MUST be promoted as standalone top-level ask')
+  assert.equal(orphanCard.isOrphanChild, true)
+  assert.equal(orphanCard.summary, '等待确认计划')
+}
+
+// ============================================================================
+// 3. Live Same-Turn vs Historical Snapshot Detection + Nullable Diff Stats
+// ============================================================================
+{
+  const baseDeliv = makeDelivery({
+    id: 301,
+    pane: 'p1',
+    turn_mark: 'term1#7',
+    agent_session: 'ag-1',
+    files_changed: null,
+    lines_added: null,
+    lines_removed: null,
+  })
+
+  // Case A: exact same turn, idle -> LIVE
+  const matchLive = inbox.evaluateDeliveryLiveMatch(baseDeliv, [
+    makeLive({ pane: 'p1', status: 'idle', mark: 'term1#7', agentSession: 'ag-1' }),
+  ])
+  assert.equal(matchLive.isLive, true)
+  assert.equal(matchLive.reason, 'live')
+
+  // Case B: pane already started N+1 working -> HISTORICAL SNAPSHOT (never leak N+1!)
+  const matchWorking = inbox.evaluateDeliveryLiveMatch(baseDeliv, [
+    makeLive({ pane: 'p1', status: 'working', mark: 'term1#7', agentSession: 'ag-1' }),
+  ])
+  assert.equal(matchWorking.isLive, false)
+  assert.equal(matchWorking.reason, 'next_turn_working')
+
+  // Case C: turn_mark advanced to term1#8 -> HISTORICAL SNAPSHOT
+  const matchNextMark = inbox.evaluateDeliveryLiveMatch(baseDeliv, [
+    makeLive({ pane: 'p1', status: 'idle', mark: 'term1#8', agentSession: 'ag-1' }),
+  ])
+  assert.equal(matchNextMark.isLive, false)
+  assert.equal(matchNextMark.reason, 'next_turn_changed')
+
+  // Case D: agent session replaced -> HISTORICAL SNAPSHOT
+  const matchSessChanged = inbox.evaluateDeliveryLiveMatch(baseDeliv, [
+    makeLive({ pane: 'p1', status: 'idle', mark: 'term1#7', agentSession: 'ag-2' }),
+  ])
+  assert.equal(matchSessChanged.isLive, false)
+  assert.equal(matchSessChanged.reason, 'session_changed')
+
+  // Case E: exited -> HISTORICAL SNAPSHOT
+  const matchExited = inbox.evaluateDeliveryLiveMatch(baseDeliv, [
+    makeLive({ pane: 'p1', status: 'idle', exited: true }),
+  ])
+  assert.equal(matchExited.isLive, false)
+  assert.equal(matchExited.reason, 'exited')
+
+  // Case F: live pane is blocked -> isBlockedNow === true -> canSnooze === false
+  const projBlocked = inbox.buildInboxV2Projection(
+    [makeLive({ pane: 'p1', status: 'blocked', mark: 'term1#7' })],
+    [baseDeliv],
+    NOW,
+  )
+  assert.equal(projBlocked.pendingDeliveries[0].canSnooze, false, 'delivery on currently blocked pane must not allow snooze')
+  assert.equal(projBlocked.pendingDeliveries[0].linesAdded, null, 'null diff stats must stay null (never fabricated 0)')
+  assert.equal(projBlocked.pendingDeliveries[0].linesRemoved, null)
+}
+
+// ============================================================================
+// 4. openedItemKey Pinning (never vanishes mid-read & doesn't inflate pendingTotal)
+// ============================================================================
+{
+  const doneElsewhere = makeDelivery({ id: 401, state: 'done', done_at: NOW - 1_000, read_at: NOW - 2_000 })
+  const pendingOther = makeDelivery({ id: 402, pane: 'p2', state: 'pending', read_at: NOW - 500 })
+
+  const projPinned = inbox.buildInboxV2Projection([], [doneElsewhere, pendingOther], NOW, {
+    openedItemKey: 'deliv:401',
+  })
+  assert.equal(projPinned.pendingDeliveries.length, 2, 'opened remotely-completed delivery remains pinned in place')
+  const pinnedItem = projPinned.pendingDeliveries.find((d) => d.id === 401)
+  assert.equal(pinnedItem?.pinnedCompleted, true)
+  assert.equal(projPinned.pendingDeliveryCount, 1, 'pinnedCompleted item must NOT count toward pending badge')
+  assert.equal(projPinned.pendingTotal, 1)
+  assert.equal(projPinned.recentDeliveries.length, 1, 'still listed in Recent')
+
+  // Switching away unpins it cleanly
+  const projUnpinned = inbox.buildInboxV2Projection([], [doneElsewhere, pendingOther], NOW, {
+    openedItemKey: 'deliv:402',
+  })
+  assert.equal(projUnpinned.pendingDeliveries.length, 1)
+  assert.equal(projUnpinned.pendingDeliveries[0].id, 402)
+}
+
+// ============================================================================
+// 5. Snooze Presets (incl. quota reset + 7d clamp) & Split-Pane Width Clamp
+// ============================================================================
+{
+  const presetsNoQuota = inbox.computeSnoozePresets(NOW)
+  assert.deepEqual(
+    presetsNoQuota.map((p) => p.id),
+    ['30m', '2h', 'tomorrow_9am'],
+  )
+
+  const quotaIn3h = NOW + 3 * 3600_000
+  const presetsWithQuota = inbox.computeSnoozePresets(NOW, { quotaResetMs: quotaIn3h })
+  assert.equal(presetsWithQuota[0].id, 'quota_reset', 'future quota reset must be prepended first')
+  assert.equal(presetsWithQuota[0].untilMs, quotaIn3h)
+
+  // Quota > 7d away is clamped to 7 days max
+  const quotaIn20d = NOW + 20 * 24 * 3600_000
+  const presetsClamped = inbox.computeSnoozePresets(NOW, { quotaResetMs: quotaIn20d })
+  assert.equal(presetsClamped[0].untilMs, NOW + inbox.MAX_DELIVERY_SNOOZE_MS)
+
+  // Responsive split width clamp guarantees right pane >= 440px (+ 5px grip) at 860px
+  assert.equal(inbox.clampInboxListWidth(500, 860), 415, 'at 860px, max list width is 415 so right pane >= 440px')
+  assert.equal(inbox.clampInboxListWidth(360, 860), 360)
+  assert.equal(inbox.clampInboxListWidth(200, 1280), 300, 'min width is 300px')
+  assert.equal(inbox.clampInboxListWidth(700, 1440), 500, 'max width is 500px')
+}
+
+// ============================================================================
+// 6. Safe Keyboard Navigation & Forbidden Key Guards
+// ============================================================================
+{
+  const baseCtx = {
+    active: true,
+    modalOpen: false,
+    menuOpen: false,
+    inInput: false,
+    inTerminal: false,
+    inApprovalForm: false,
+    tab: 'pending',
+    selectedKind: 'delivery',
+    selectedPinnedCompleted: false,
+    selectedCanSnooze: true,
+    canUndo: true,
+  }
+
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'j' }, baseCtx), { action: 'move', delta: 1 })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'ArrowDown' }, baseCtx), { action: 'move', delta: 1 })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'k' }, baseCtx), { action: 'move', delta: -1 })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'ArrowUp' }, baseCtx), { action: 'move', delta: -1 })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'e' }, baseCtx), { action: 'mark_done' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'u' }, baseCtx), { action: 'toggle_read' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'h' }, baseCtx), { action: 'open_snooze' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'o' }, baseCtx), { action: 'open_workbench' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: '/' }, baseCtx), { action: 'focus_search' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'z', metaKey: true }, baseCtx), { action: 'undo' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'z', ctrlKey: true }, baseCtx), { action: 'undo' })
+
+  // R only works in Recent tab; E/H only work on pending deliveries (not asks)
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'r' }, baseCtx), { action: 'ignore' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'r' }, { ...baseCtx, tab: 'recent' }), { action: 'reopen' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'e' }, { ...baseCtx, selectedKind: 'ask' }), { action: 'ignore' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'h' }, { ...baseCtx, selectedKind: 'ask' }), { action: 'ignore' })
+
+  // Forbidden keys MUST NEVER be bound
+  for (const forbidden of [
+    { key: 'Backspace' },
+    { key: 'Enter' },
+    { key: '1' },
+    { key: '2' },
+    { key: 'I', ctrlKey: true, shiftKey: true },
+    { key: 'f', ctrlKey: true },
+    { key: 'e', repeat: true },
+    { key: 'e', isComposing: true },
+  ]) {
+    assert.deepEqual(
+      inbox.resolveInboxShortcut(forbidden, baseCtx),
+      { action: 'ignore' },
+      `forbidden key ${JSON.stringify(forbidden)} must be ignored`,
+    )
+  }
+
+  // Blocked inside inputs, terminals, approval forms, modals, and menus
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'e' }, { ...baseCtx, inInput: true }), { action: 'ignore' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'z', metaKey: true }, { ...baseCtx, inInput: true }), { action: 'ignore' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'e' }, { ...baseCtx, inTerminal: true }), { action: 'ignore' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'e' }, { ...baseCtx, inApprovalForm: true }), { action: 'ignore' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'j' }, { ...baseCtx, modalOpen: true }), { action: 'ignore' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'j' }, { ...baseCtx, menuOpen: true }), { action: 'ignore' })
+  // Escape still allowed from search input so user can clear search
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'Escape' }, { ...baseCtx, inInput: true }), { action: 'escape' })
+}
+
+// ============================================================================
+// 7. Deep-Link Compatibility Matrix & Mobile FAB Gating
+// ============================================================================
+{
+  // Concrete session always wins -> 'none'
+  assert.deepEqual(
+    inbox.resolveInboxDeepLink({ pathname: '/agents', search: '?s=s1&pane=p1&group=needs', isPhone: false }),
+    { action: 'none' },
+  )
+  // alert_tag always waits for exact corrald resolution -> 'none'
+  assert.deepEqual(
+    inbox.resolveInboxDeepLink({ pathname: '/agents', search: '?group=needs&alert_tag=tag-1', isPhone: false }),
+    { action: 'none' },
+  )
+  // Pure summary /agents?group=needs -> desktop /inbox, phone inbox segment
+  assert.deepEqual(
+    inbox.resolveInboxDeepLink({ pathname: '/agents', search: '?group=needs', isPhone: false }),
+    { action: 'desktop_inbox', replace: true },
+  )
+  assert.deepEqual(
+    inbox.resolveInboxDeepLink({ pathname: '/agents', search: '?group=needs', isPhone: true }),
+    { action: 'mobile_inbox_segment', replacePath: '/agents' },
+  )
+  // /inbox on phone redirects to /agents + mobile inbox segment
+  assert.deepEqual(
+    inbox.resolveInboxDeepLink({ pathname: '/inbox', search: '', isPhone: true }),
+    { action: 'mobile_inbox_segment', replacePath: '/agents' },
+  )
+  assert.deepEqual(
+    inbox.resolveInboxDeepLink({ pathname: '/inbox', search: '', isPhone: false }),
+    { action: 'none' },
+  )
+
+  // Phone '+' FAB hidden in Inbox segment, shown in Projects segment
+  assert.equal(
+    mobilePol.shouldShowMobileNewAgentFab({ isPhone: true, screen: 'list', isColdStart: false, mobileView: 'inbox' }),
+    false,
+  )
+  assert.equal(
+    mobilePol.shouldShowMobileNewAgentFab({ isPhone: true, screen: 'list', isColdStart: false, mobileView: 'tree' }),
+    true,
+  )
+  assert.equal(mobilePol.mobileAgentsViewStorageKey(42), 'corral.u42.mobileAgentsView')
+}
+
+// ============================================================================
+// 8. inboxStore Concurrency Hardening (dirtyWhileLoading, chunking > 200, auth reset)
+// ============================================================================
+{
+  let curGen = 1
+  const authCbs = new Set()
+  const inboxPushCbs = new Set()
+  const statePushCbs = new Set()
+  let pushConn = false
+  const apiCalls = []
+  let pendingGetResolvers = []
+
+  globalThis.__inboxStoreTestApi = (method, path, body) => {
+    apiCalls.push({ method, path, body })
+    if (method === 'GET' && path.startsWith('/api/inbox/state')) {
+      return new Promise((resolve) => {
+        pendingGetResolvers.push(resolve)
+      })
+    }
+    if (method === 'POST' && path === '/api/inbox/deliveries/update') {
+      return Promise.resolve({
+        updated: (body.items || []).map((it) => ({
+          id: it.id,
+          prev_state: 'pending',
+          prev_snoozed_until: 0,
+          prev_read_at: 0,
+          version: it.expected_version + 1,
+        })),
+        skipped_conflict: [],
+        skipped_blocked: [],
+        skipped_not_found: [],
+        deliveries: [],
+        counts: { pending_deliveries: 0, snoozed_deliveries: 0, recent_done: (body.items || []).length },
+        now: NOW,
+      })
+    }
+    return Promise.resolve({})
+  }
+  globalThis.__inboxStoreTestAuth = {
+    authGen: () => curGen,
+    onAuthChange: (fn) => {
+      authCbs.add(fn)
+      return () => authCbs.delete(fn)
+    },
+  }
+  globalThis.__inboxStoreTestPush = {
+    isPushConnected: () => pushConn,
+    onPushInboxStateChanged: (fn) => {
+      inboxPushCbs.add(fn)
+      return () => inboxPushCbs.delete(fn)
+    },
+    onPushStateChange: (fn) => {
+      statePushCbs.add(fn)
+      return () => statePushCbs.delete(fn)
+    },
+  }
+
+  const reactStub = toDataUrl(
+    'export function useEffect(fn) {} export function useMemo(fn) { return fn() } export function useSyncExternalStore(_s, g) { return g() }',
+  )
+  const apiStub = toDataUrl(
+    'export const api = (...a) => globalThis.__inboxStoreTestApi(...a); export const authGen = () => globalThis.__inboxStoreTestAuth.authGen(); export const onAuthChange = (fn) => globalThis.__inboxStoreTestAuth.onAuthChange(fn);',
+  )
+  const agentsStub = toDataUrl('export const useWaitingCount = () => ({ n: 0, working: 0, stale: false });')
+  const pushStub = toDataUrl(
+    'export const isPushConnected = () => globalThis.__inboxStoreTestPush.isPushConnected(); export const onPushInboxStateChanged = (fn) => globalThis.__inboxStoreTestPush.onPushInboxStateChanged(fn); export const onPushStateChange = (fn) => globalThis.__inboxStoreTestPush.onPushStateChange(fn);',
+  )
+  const inboxPolUrl = toDataUrl(
+    transpile('../src/terminal/inboxPolicy.ts', {
+      './displaySanitizer': sanitizerUrl,
+    }),
+  )
+  const store = await import(
+    toDataUrl(
+      transpile('../src/terminal/inboxStore.ts', {
+        react: reactStub,
+        '../api': apiStub,
+        './agents': agentsStub,
+        './inboxPolicy': inboxPolUrl,
+        './pushEvents': pushStub,
+      }),
+    ),
+  )
+
+  // (a) dirtyWhileLoading: calling refreshInboxState() while first GET is in-flight queues a follow-up GET!
+  const p1 = store.refreshInboxState()
+  assert.equal(pendingGetResolvers.length, 1)
+  const p2 = store.refreshInboxState() // marks dirtyWhileLoading = true
+  assert.equal(p1, p2)
+  assert.equal(pendingGetResolvers.length, 1, 'must not launch parallel GET while in-flight')
+
+  pendingGetResolvers.shift()({
+    states: [],
+    deliveries: [makeDelivery({ id: 1 })],
+    counts: { pending_deliveries: 1, snoozed_deliveries: 0, recent_done: 0 },
+    now: NOW,
+  })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(pendingGetResolvers.length, 1, 'dirtyWhileLoading MUST trigger a follow-up GET automatically')
+  pendingGetResolvers.shift()({
+    states: [],
+    deliveries: [makeDelivery({ id: 1 }), makeDelivery({ id: 2, pane: 'p2' })],
+    counts: { pending_deliveries: 2, snoozed_deliveries: 0, recent_done: 0 },
+    now: NOW + 100,
+  })
+  await p1
+  assert.equal(store.useInboxStore(false).counts.pending_deliveries, 2)
+
+  // (b) Chunking > 200 items in updateInboxDeliveries (e.g. 450 items -> 3 chunks: 200, 200, 50)
+  apiCalls.length = 0
+  const bigItems = Array.from({ length: 450 }, (_, idx) => ({ id: idx + 1, expected_version: 1 }))
+  const chunkRes = await store.updateInboxDeliveries({ action: 'mark_done', items: bigItems })
+  const postCalls = apiCalls.filter((c) => c.method === 'POST' && c.path === '/api/inbox/deliveries/update')
+  assert.equal(postCalls.length, 3, '450 items must be chunked into 3 requests (200 + 200 + 50)')
+  assert.deepEqual(
+    postCalls.map((c) => c.body.items.length),
+    [200, 200, 50],
+  )
+  assert.equal(chunkRes.updated.length, 450)
+  assert.equal(chunkRes.updated[0].version, 2)
+
+  // (c) Account switch clears store cleanly
+  curGen++
+  for (const fn of authCbs) fn()
+  assert.equal(store.useInboxStore(false).deliveries.length, 0)
+  assert.equal(store.useInboxStore(false).counts.pending_deliveries, 0)
+}
+
+// ============================================================================
+// 9. Static Architectural Isolation & Wiring Checks
+// ============================================================================
+{
+  const detailSrc = readSrc('../src/terminal/InboxDetailPane.tsx')
+  const wsSrc = readSrc('../src/terminal/InboxWorkspaceView.tsx')
+  const agentsChatSrc = readSrc('../src/pages/AgentsChat.tsx')
+  const tabsSrc = readSrc('../src/pages/TerminalTabs.tsx')
+  const wbSrc = readSrc('../src/workbench.tsx')
+  const paletteSrc = readSrc('../src/palette.tsx')
+  const i18nSrc = readSrc('../src/i18n.ts')
+
+  // P0 Isolation: InboxDetailPane must NEVER mount AgentChat or Composer
+  assert.equal(detailSrc.includes('<AgentChat'), false, 'InboxDetailPane must NEVER mount <AgentChat>')
+  assert.equal(detailSrc.includes('ComposerActionBtn'), false, 'InboxDetailPane must NEVER mount Composer')
+  assert.match(detailSrc, /readOnly=\{true\}/, 'InboxDetailPane live view must pass readOnly={true}')
+  assert.match(detailSrc, /data-inbox-detail-mode="snapshot"/, 'InboxDetailPane must render historical snapshot mode')
+
+  // InboxWorkspaceView removes Running Shelf / Pause / Play icons completely
+  assert.equal(wsSrc.includes('running_shelf'), false, 'InboxWorkspaceView must not have running_shelf')
+  assert.equal(/\bPause\b|\bPlay\b/.test(wsSrc), false, 'InboxWorkspaceView must not import/use Pause or Play icons')
+  assert.match(wsSrc, /INBOX_UNDO_TTL_MS/, 'InboxWorkspaceView must wire 5s Undo Toast')
+
+  // AgentsChat removes prefs.sidebarView reads/writes & isolates workbenchActive
+  assert.equal(agentsChatSrc.includes('prefs.sidebarView'), false, 'AgentsChat must stop reading prefs.sidebarView')
+  assert.equal(agentsChatSrc.includes("sidebarView: 'inbox'"), false, 'AgentsChat must stop writing prefs.sidebarView')
+  assert.equal(paletteSrc.includes('sidebarView'), false, 'palette.tsx must stop reading/writing prefs.sidebarView')
+  assert.match(agentsChatSrc, /const workbenchActive =/, 'AgentsChat must explicitly separate workbenchActive')
+  assert.match(agentsChatSrc, /const inboxActive =/, 'AgentsChat must explicitly separate inboxActive')
+  assert.match(agentsChatSrc, /active=\{workbenchActive\}/, 'AgentChat instances must receive active={workbenchActive}')
+  assert.match(agentsChatSrc, /is-surface-hidden/, 'Desktop workbench layout must stay mounted (hidden) when surface === inbox')
+
+  // TerminalTabs handles INBOX constant without treating it as terminal ID
+  assert.match(tabsSrc, /export const INBOX = 'inbox'/, 'TerminalTabs must export INBOX constant')
+  assert.match(tabsSrc, /surface=\{inbox \? 'inbox' : 'workbench'\}/, 'TerminalTabs must pass surface to AgentsChat')
+
+  // Rail has inbox icon & unique badge via useGlobalInboxBadge
+  assert.match(wbSrc, /useGlobalInboxBadge\(/, 'workbench.tsx must use useGlobalInboxBadge')
+  assert.match(wbSrc, /key: 'inbox', href: '\/inbox'/, 'Rail must include /inbox entry')
+  assert.match(wbSrc, /i\.key === 'inbox' && n > 0/, 'Desktop Rail numeric badge must live uniquely on inbox')
+
+  // Bilingual i18n parity check for new Inbox v2 keys
+  for (const key of [
+    'nav.inbox',
+    'nav.inboxPendingN',
+    'palette.toInbox',
+    'wb.openInbox',
+    'wb.openInboxN',
+    'inbox.tab.pending',
+    'inbox.tab.recent',
+    'inbox.markAllResultsDone',
+    'inbox.action.markDone',
+    'inbox.action.undo',
+    'inbox.snooze.quotaReset',
+    'inbox.snoozedBar',
+    'inbox.snapshot.nextTurnNote',
+    'inbox.snapshot.endedNote',
+    'inbox.waitFallback.approve',
+    'inbox.outcomeFallback.rateLimit',
+  ]) {
+    const count = (i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g')) || []).length
+    assert.equal(count, 2, `i18n key ${key} must exist in both zh-CN and en (found ${count})`)
+  }
+}
+
+console.log('test-inbox-v2: all assertions passed')

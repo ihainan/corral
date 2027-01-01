@@ -592,6 +592,9 @@ func (p *bgProber) decorate(sum *herdrSummary) {
 				a.Bg, a.BgN, a.BgSince = b.state, b.n, b.since
 				if b.state == bgNone {
 					a.Failed = b.failed // (with subagents out, its turn is not over: not failed yet)
+					if b.said != "" && a.LastSummary == "" {
+						a.LastSummary = sanitizeInboxSummary(b.said)
+					}
 				}
 			}
 			if !a.Exited && isAgyAgent(a.Agent) {

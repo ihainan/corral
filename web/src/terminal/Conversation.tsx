@@ -9644,6 +9644,14 @@ function ensureGlobalSubsFetched() {
   globalSubsInFlight = p
 }
 
+export function useCachedSubscriptions(enabled: boolean): readonly SubscriptionItem[] {
+  useSyncExternalStore(subscribeGlobalSubs, getGlobalSubsVersion, getGlobalSubsVersion)
+  useEffect(() => {
+    if (enabled) ensureGlobalSubsFetched()
+  }, [enabled])
+  return globalSubsCache ?? []
+}
+
 const PROVIDER_ORDER = ['claude', 'codex', 'agy', 'devin']
 
 function globalProviderName(provider: string): string {

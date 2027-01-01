@@ -274,7 +274,7 @@ const shellCard = await loadTs('../src/terminal/shellCard.ts')
   assert.match(appSrc, /key: 'terminals', href: '\/t'/)
 
   const paletteSrc = readSrc('../src/palette.tsx')
-  for (const key of ['c wb-inbox', 'c wb-tree', 'c wb-draft-tab', 'c toggle-dock']) {
+  for (const key of ['c inbox', 'c wb-draft-tab', 'c toggle-dock']) {
     assert.ok(paletteSrc.includes(`'${key}'`), `palette.tsx must expose command ${key}`)
   }
   assert.equal(paletteSrc.includes("'c adhoc-term'"), false, 'palette.tsx must not expose removed adhoc-term command')

@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bot, Command, Film, Gauge, LogOut, Server, Settings, SquareSlash, SquareTerminal } from 'lucide-react'
+import { Bot, Command, Film, Gauge, Inbox, LogOut, Server, Settings, SquareSlash, SquareTerminal } from 'lucide-react'
 import { openPalette, PALETTE_ARIA_KEY, PALETTE_IS_MAC, PALETTE_KEY } from './palette'
 import { signOut, useSession } from './app'
 import { joinClause, t } from './i18n'
@@ -7,6 +7,7 @@ import { navigate, usePath } from './router'
 import { AppLink } from './components/AppLink'
 import { isPlainPrimaryClick } from './linkPolicy'
 import { countedAgents, hasSameWsParent, latestSessions, listAgents, rowTitle, useWaitingCount } from './terminal/agents'
+import { useGlobalInboxBadge } from './terminal/inboxStore'
 import { buildAgentAddress } from './terminal/sessionName'
 import { dedupeRowSubtitle } from './terminal/tmuxRow'
 import { AgentIcon } from './terminal/agentIcons'
@@ -55,7 +56,7 @@ export const useCoarse = (): boolean => useMedia(COARSE_QUERY)
 export const PHONE_QUERY = '(pointer: coarse) and (max-width: 599px)'
 export const usePhoneScreen = (): boolean => useMedia(PHONE_QUERY)
 
-export type RailKey = 'agents' | 'terminals' | 'hosts' | 'keys' | 'settings' | 'recordings'
+export type RailKey = 'agents' | 'inbox' | 'terminals' | 'hosts' | 'keys' | 'settings' | 'recordings'
 
 // Focus-visible skip link placed before the sidebar/rail so keyboard and screen
 // reader users can jump past navigation straight into the main content area.
@@ -84,9 +85,8 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
   const toast = useToast()
   const path = usePath()
   const prefs = usePrefs()
-  // (Read where the page is: the Shell polls for its pages, the agents page and
-  // the tabs read the sessions themselves — the rail only shows the count.)
-  const waiting = useWaitingCount(false)
+  // Global badge for Inbox (works on /hosts, /t, /agents, /inbox even before /agents mounts).
+  const inboxBadge = useGlobalInboxBadge(Boolean(me), false)
   const [account, setAccount] = useState<DOMRect | null>(null)
   const meBtn = useRef<HTMLButtonElement>(null) // (this rail's: another page's, hidden, has one too)
   const navRef = useRef<HTMLElement>(null)
@@ -190,12 +190,13 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
   }, [shown, toast])
   const items: { key: RailKey; href: string; label: string; icon: ReactNode }[] = [
     { key: 'agents', href: primaryNavHref('agents', prefs.defaultHome), label: t('nav.agents'), icon: <Bot size={19} strokeWidth={1.75} /> },
+    { key: 'inbox', href: '/inbox', label: t('nav.inbox'), icon: <Inbox size={19} strokeWidth={1.75} /> },
     // (The terminals' page, apart from the agents' since 11-24: the terminal last in front there.)
     { key: 'terminals', href: '/t', label: t('nav.terminals'), icon: <SquareTerminal size={19} strokeWidth={1.75} /> },
     { key: 'hosts', href: '/hosts', label: t('nav.hosts'), icon: <Server size={19} strokeWidth={1.75} /> },
     ...(boot.recordings ? [{ key: 'recordings' as const, href: '/recordings', label: t('nav.recordings'), icon: <Film size={19} strokeWidth={1.75} /> }] : []),
   ]
-  const n = waiting.n ?? 0
+  const n = inboxBadge.total
   const name = me?.display_name || me?.username || ''
   const isAdminPath = path === '/admin' || path.startsWith('/admin/')
   const settingsActive = active === 'settings' || isAdminPath
@@ -222,7 +223,7 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
           data-rail-key
           title={at < 9 ? `${i.label} (${railKeyName(at + 1)})` : i.label}
           aria-keyshortcuts={at < 9 ? `Alt+${at + 1}` : undefined}
-          aria-label={i.key === 'agents' && n ? joinClause(i.label, t(waiting.stale ? 'nav.waitingStaleN' : 'nav.waitingN', { n })) : i.label}
+          aria-label={i.key === 'inbox' && n > 0 ? joinClause(i.label, t(inboxBadge.stale ? 'nav.waitingStaleN' : 'nav.inboxPendingN', { n })) : i.label}
         >
           {i.icon}
           {held && at < 9 && (
@@ -231,8 +232,15 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
               {i.label}
             </span>
           )}
-          {i.key === 'agents' && n > 0 && (
-            <span className={'wb-rail-badge' + (waiting.stale ? ' is-stale' : '')} aria-hidden="true">
+          {i.key === 'inbox' && n > 0 && (
+            <span
+              className={
+                'wb-rail-badge' +
+                (inboxBadge.hasUrgentAsks ? ' is-urgent' : ' is-neutral') +
+                (inboxBadge.stale ? ' is-stale' : '')
+              }
+              aria-hidden="true"
+            >
               {n > 99 ? '99+' : n}
             </span>
           )}
@@ -292,8 +300,10 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
 // wait for the person and work, across every session.
 export function StatusBar({ children, right }: { children?: ReactNode; right?: ReactNode }) {
   const counts = useWaitingCount(false)
+  const inboxBadge = useGlobalInboxBadge(true, false)
   const parts: string[] = []
   if (counts.n) parts.push(t('wb.waitingN', { n: counts.n }))
+  if (inboxBadge.pendingDeliveries > 0) parts.push(t('wb.pendingDeliveriesN', { n: inboxBadge.pendingDeliveries }))
   if (counts.working) parts.push(t('wb.workingN', { n: counts.working }))
   // (Pressed: which they are — those waiting, then at work —, each to go to. As
   // they were as it opened: redrawn by each read, it moved the focus back to its
@@ -369,7 +379,16 @@ export function StatusBar({ children, right }: { children?: ReactNode; right?: R
         onSelect: () => navigate(buildAgentAddress({ s: r.s.id, pane: r.a.pane_id, session: r.s })),
       }
     }
-    return [...waiting.map((r, i) => item(r, i, false)), ...working.map((r, i) => item(r, i, waiting.length > 0))]
+    const inboxEntry: MenuItem = {
+      label: inboxBadge.total > 0 ? t('wb.openInboxN', { n: inboxBadge.total }) : t('wb.openInbox'),
+      icon: <Inbox size={16} />,
+      onSelect: () => navigate('/inbox'),
+    }
+    const liveItems = [
+      ...waiting.map((r, i) => item(r, i, true)),
+      ...working.map((r, i) => item(r, i, waiting.length === 0 ? true : waiting.length > 0)),
+    ]
+    return [inboxEntry, ...liveItems]
   }
   return (
     <footer className="wb-status" aria-label={t('wb.status')}>

@@ -2,16 +2,28 @@ import type { GitLandedInfo } from '../api'
 import { sanitizeDisplaySnippet } from './displaySanitizer'
 import type { MuxKind } from './sessionName'
 
-// Pure Focus Inbox policy module (zero runtime imports; `import type` only).
-// Implements parent-only admission, child-Worker hard-ask aggregation, 2000ms
-// exit settle grace, auto-wake focus preservation, 500ms non-voluntary
-// displacement ShiftGuard, Git landed badges, and bottom statusbar sync.
+// Pure Inbox v2 policy module (zero runtime imports other than displaySanitizer;
+// `import type` only for external types so pure-Node transpileModule tests run directly).
 
 export const SETTLE_GRACE_MS = 2000
 export const SHIFT_GUARD_MS = 500
 export const DEFAULT_SNOOZE_MS = 2 * 60 * 60 * 1000 // 2h
+export const MAX_DELIVERY_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000 // 7d
+export const INBOX_UPDATE_CHUNK_SIZE = 200
+export const INBOX_UNDO_TTL_MS = 5000
 
 export type InboxSection = 'ask' | 'outcome' | 'running_shelf' | 'excluded'
+export type InboxDeliveryOutcomeKind = 'done' | 'failed' | 'rate_limit' | 'abnormal_exit'
+export type InboxDeliveryState = 'pending' | 'snoozed' | 'done'
+export type InboxDeliveryUpdateAction =
+  | 'mark_read'
+  | 'mark_unread'
+  | 'mark_done'
+  | 'reopen'
+  | 'snooze'
+  | 'unsnooze'
+export type InboxTabKind = 'pending' | 'recent'
+export type InboxFilterKind = 'all' | 'asks' | 'deliveries'
 
 export interface InboxPersistedState {
   hostId: number
@@ -24,6 +36,53 @@ export interface InboxPersistedState {
   version?: number
   snoozedUntil?: number
   readCursor?: string
+}
+
+export interface InboxDeliveryRecord {
+  id: number
+  host_id: number
+  host_name: string
+  server: string
+  pane: string
+  event_key: string
+  turn_mark: string
+  agent_session: string
+  instance_id: string
+  agent_kind: string
+  source_label: string
+  title: string
+  cwd: string
+  branch: string
+  summary: string
+  outcome_kind: InboxDeliveryOutcomeKind | string
+  files_changed: number | null
+  lines_added: number | null
+  lines_removed: number | null
+  created_at: number
+  read_at: number
+  state: InboxDeliveryState
+  snoozed_until: number
+  done_at: number
+  version: number
+}
+
+export interface InboxCounts {
+  pending_deliveries: number
+  snoozed_deliveries: number
+  recent_done: number
+}
+
+export interface InboxDeliveryUpdateItem {
+  id: number
+  expected_version: number
+}
+
+export interface InboxDeliveryUpdatedEntry {
+  id: number
+  prev_state: InboxDeliveryState
+  prev_snoozed_until: number
+  prev_read_at: number
+  version: number
 }
 
 export interface InboxTurnStats {
@@ -57,8 +116,10 @@ export interface InboxAgentInput {
   pane: string
   sessionId: string
   agentSession?: string
+  instanceId?: string
   sourceLabel?: string
   cwd?: string
+  branch?: string
   title: string
   where: string
   program?: string
@@ -67,6 +128,9 @@ export interface InboxAgentInput {
   liveStatus?: 'working' | 'blocked' | 'done' | 'idle' | 'unknown'
   waitKind?: string
   now?: string
+  waitSummary?: string
+  lastSummary?: string
+  liveGlance?: string
   failed?: string
   exited?: boolean
   exitAbnormal?: boolean
@@ -124,6 +188,7 @@ export interface InboxCard {
   canSnooze: boolean
   snoozedUntil: number
   isSnoozed: boolean
+  isOrphanChild?: boolean
   aggregatedChild?: AggregatedChildAsk
   askTargets?: readonly InboxAskTarget[]
   askSummary: string
@@ -152,6 +217,114 @@ export interface InboxProjection {
   nextSnoozeWakeMs: number | null
 }
 
+export type DeliveryLiveMatchReason =
+  | 'live'
+  | 'next_turn_working'
+  | 'next_turn_changed'
+  | 'session_changed'
+  | 'exited'
+  | 'missing'
+
+export interface DeliveryLiveMatch {
+  isLive: boolean
+  reason: DeliveryLiveMatchReason
+  liveKey: string | null
+  liveSessionId: string
+  livePane: string
+  isBlockedNow: boolean
+  liveInput: InboxAgentInput | null
+}
+
+export interface InboxAskItem {
+  kind: 'ask'
+  itemKey: string // 'ask:' + key
+  key: string
+  hostId: number
+  hostName: string
+  server: string
+  pane: string
+  sessionId: string
+  agentSession: string
+  sourceLabel: string
+  cwd: string
+  branch: string
+  title: string
+  where: string
+  program?: string
+  mux?: MuxKind
+  isOrphanChild: boolean
+  aggregatedChild?: AggregatedChildAsk
+  askTargets: readonly InboxAskTarget[]
+  summary: string
+  waitKind?: string
+  worktreeInfo?: InboxWorktreeInfo
+  gitLanded?: GitLandedInfo
+  gitLandedBadge: GitLandedBadge | null
+  since: number
+  waitingSince: number
+  hasMultiSourceOnHost: boolean
+}
+
+export interface InboxDeliveryItem {
+  kind: 'delivery'
+  itemKey: string // 'deliv:' + id (or 'deliv-local:' + liveKey)
+  id: number
+  version: number
+  isLocalTransient: boolean
+  pinnedCompleted: boolean
+  hostId: number
+  hostName: string
+  server: string
+  pane: string
+  sessionId: string
+  eventKey: string
+  turnMark: string
+  agentSession: string
+  instanceId: string
+  program?: string
+  sourceLabel: string
+  title: string
+  cwd: string
+  branch: string
+  summary: string
+  outcomeKind: InboxDeliveryOutcomeKind
+  filesChanged: number | null
+  linesAdded: number | null
+  linesRemoved: number | null
+  createdAt: number
+  readAt: number
+  unread: boolean
+  state: InboxDeliveryState
+  snoozedUntil: number
+  doneAt: number
+  liveMatch: DeliveryLiveMatch
+  canSnooze: boolean
+  worktreeInfo?: InboxWorktreeInfo
+  gitLanded?: GitLandedInfo
+  gitLandedBadge: GitLandedBadge | null
+  hasMultiSourceOnHost: boolean
+  // Legacy fallback fields for transient local-only mark-done compatibility
+  readCursor: string
+  round: number
+  mark: string
+}
+
+export type InboxQueueItem = InboxAskItem | InboxDeliveryItem
+
+export interface InboxV2Projection {
+  asks: InboxAskItem[]
+  pendingDeliveries: InboxDeliveryItem[]
+  snoozedDeliveries: InboxDeliveryItem[]
+  recentDeliveries: InboxDeliveryItem[]
+  askCount: number
+  pendingDeliveryCount: number
+  snoozedCount: number
+  recentCount: number
+  pendingTotal: number
+  hasUrgentAsks: boolean
+  nextSnoozeWakeMs: number | null
+}
+
 export interface InboxServerKeySessionLike {
   id: string
   persistence?: 'none' | 'tmux' | 'herdr' | 'acp'
@@ -168,10 +341,6 @@ export interface InboxServerKeySessionLike {
   }
 }
 
-// Collision-free canonical server key for Focus Inbox persisted state.
-// Prefers backend-provided `inbox_server_key`; otherwise includes socket path
-// and immutable session id so distinct custom tmux sockets sharing session name
-// "main" NEVER collide under the UI display label "tmux:main".
 export function canonicalInboxServerKey(session: InboxServerKeySessionLike | null | undefined): string {
   if (!session) return ''
   if (session.inbox_server_key && session.inbox_server_key.trim()) {
@@ -222,20 +391,21 @@ export function effectiveInboxStatus(item: Pick<InboxAgentInput, 'status' | 'liv
   return item.liveStatus ?? item.status
 }
 
+// Strict Inbox v2 rule: ONLY live hard-blocked agents belong in `asks`.
+// `failed === 'rate_limit'`, other errors, and `exitAbnormal` are routed to
+// `deliveries` so they are never double-counted and can be snoozed/archived.
 export function isHardAskInput(item: InboxAgentInput): boolean {
   if (item.lost) return false
-  const st = effectiveInboxStatus(item)
-  if (st === 'blocked') return true
-  if (item.exitAbnormal) return true
-  if (item.failed && item.failed.trim().length > 0) return true
-  return false
+  return effectiveInboxStatus(item) === 'blocked'
 }
 
 export function isChildWorkerInput(item: Pick<InboxAgentInput, 'parentKey'>): boolean {
   return typeof item.parentKey === 'string' && item.parentKey.length > 0
 }
 
-export function computeOutcomeReadCursor(item: Pick<InboxAgentInput, 'agentSession' | 'pane' | 'mark' | 'round' | 'since'>): string {
+export function computeOutcomeReadCursor(
+  item: Pick<InboxAgentInput, 'agentSession' | 'pane' | 'mark' | 'round' | 'since'>,
+): string {
   const sid = (item.agentSession || item.pane || '').trim()
   if (item.mark && item.mark.trim()) return `${sid}:${item.mark.trim()}`
   if (item.round && item.round > 0) return `${sid}:r${item.round}`
@@ -258,7 +428,10 @@ export function formatGitLandedBadge(info?: GitLandedInfo | null): GitLandedBadg
   }
 }
 
-export function nextSnoozeExpiryDelayMs(cards: readonly Pick<InboxCard, 'snoozedUntil'>[], nowMs: number): number | null {
+export function nextSnoozeExpiryDelayMs(
+  cards: readonly { snoozedUntil: number }[],
+  nowMs: number,
+): number | null {
   let earliest = Infinity
   for (const c of cards) {
     if (c.snoozedUntil > nowMs && c.snoozedUntil < earliest) {
@@ -269,7 +442,7 @@ export function nextSnoozeExpiryDelayMs(cards: readonly Pick<InboxCard, 'snoozed
   return Math.max(1, earliest - nowMs)
 }
 
-function resolveRootParentKey(
+export function resolveRootParentKey(
   item: InboxAgentInput,
   byKey: ReadonlyMap<string, InboxAgentInput>,
 ): string | null {
@@ -285,16 +458,13 @@ function resolveRootParentKey(
   return lastValid
 }
 
-function defaultSourceLabel(item: InboxAgentInput): string {
+function defaultSourceLabel(item: Pick<InboxAgentInput, 'sourceLabel' | 'server' | 'mux'>): string {
   if (item.sourceLabel && item.sourceLabel.trim()) return item.sourceLabel.trim()
   if (item.server && item.server.trim()) return item.server.trim()
   if (item.mux) return `${item.mux}`
   return ''
 }
 
-// Map internal failure/exit reason codes to localized i18n keys so raw enum
-// strings ('abnormal_exit', 'exit_unknown', 'rate_limit', etc.) are never
-// displayed directly to users in Focus Inbox cards.
 export const INBOX_REASON_CODE_KEYS: Readonly<Record<string, string>> = {
   abnormal_exit: 'inbox.reason.abnormalExit',
   exit_unknown: 'convo.failed.exit_unknown',
@@ -315,8 +485,6 @@ export function resolveInboxReasonI18nKey(raw: string | undefined): string | nul
   return INBOX_REASON_CODE_KEYS[code] ?? null
 }
 
-// Format an Inbox ask/failure summary for display: maps known internal reason
-// codes through the caller's i18n lookup and sanitizes any free-text summary.
 export function formatInboxAskSummary(
   raw: string | undefined,
   translate: (key: string) => string,
@@ -328,49 +496,793 @@ export function formatInboxAskSummary(
   return sanitizeDisplaySnippet(trimmed)
 }
 
-function buildAskSummary(item: InboxAgentInput): string {
-  if (item.now && item.now.trim()) return sanitizeDisplaySnippet(item.now) || item.now.trim()
-  if (item.failed && item.failed.trim()) return item.failed.trim()
-  if (item.exitAbnormal) return 'abnormal_exit'
-  return ''
+const DEFAULT_WAIT_FALLBACK: Readonly<Record<string, { key: string; text: string }>> = {
+  approve: { key: 'inbox.waitFallback.approve', text: '等待批准执行命令' },
+  question: { key: 'inbox.waitFallback.question', text: '等待回答问题' },
+  plan: { key: 'inbox.waitFallback.plan', text: '等待确认计划' },
+  relogin: { key: 'inbox.waitFallback.relogin', text: '需要重新登录' },
+  confirm: { key: 'inbox.waitFallback.confirm', text: '等待输入确认' },
+  waiting: { key: 'inbox.waitFallback.default', text: '等待输入确认' },
 }
 
+const DEFAULT_OUTCOME_FALLBACK: Readonly<Record<InboxDeliveryOutcomeKind, { key: string; text: string }>> = {
+  done: { key: 'inbox.outcomeFallback.done', text: '本轮已完成，待验收' },
+  rate_limit: { key: 'inbox.outcomeFallback.rateLimit', text: '触发限流或额度用尽，可稍后重试' },
+  failed: { key: 'inbox.outcomeFallback.failed', text: '执行报错，需要查看' },
+  abnormal_exit: { key: 'inbox.outcomeFallback.abnormalExit', text: '进程异常退出，需要查看' },
+}
+
+function translateOrFallback(
+  key: string,
+  fallback: string,
+  translate?: (k: string) => string,
+): string {
+  if (!translate) return fallback
+  const out = translate(key)
+  if (!out || out === key) return fallback
+  return out
+}
+
+export function resolveWaitFallbackSummary(
+  waitKind: string | undefined,
+  translate?: (key: string) => string,
+): string {
+  const norm = (waitKind ?? '').trim().toLowerCase()
+  const entry = DEFAULT_WAIT_FALLBACK[norm] ?? DEFAULT_WAIT_FALLBACK.waiting
+  return translateOrFallback(entry.key, entry.text, translate)
+}
+
+export function resolveOutcomeFallbackSummary(
+  outcomeKind: InboxDeliveryOutcomeKind,
+  translate?: (key: string) => string,
+): string {
+  const entry = DEFAULT_OUTCOME_FALLBACK[outcomeKind] ?? DEFAULT_OUTCOME_FALLBACK.done
+  return translateOrFallback(entry.key, entry.text, translate)
+}
+
+export function normalizeOutcomeKind(raw: string | undefined): InboxDeliveryOutcomeKind {
+  switch ((raw ?? '').trim().toLowerCase()) {
+    case 'rate_limit':
+      return 'rate_limit'
+    case 'failed':
+      return 'failed'
+    case 'abnormal_exit':
+      return 'abnormal_exit'
+    default:
+      return 'done'
+  }
+}
+
+export function resolveAskDisplaySummary(
+  item: Pick<InboxAgentInput, 'now' | 'liveGlance' | 'waitSummary' | 'waitKind'>,
+  translate?: (key: string) => string,
+): string {
+  const candidates = [item.now, item.liveGlance, item.waitSummary]
+  for (const raw of candidates) {
+    if (!raw || !raw.trim()) continue
+    const clean = sanitizeDisplaySnippet(raw) || raw.trim()
+    if (clean) return clean
+  }
+  return resolveWaitFallbackSummary(item.waitKind, translate)
+}
+
+export function resolveDeliveryDisplaySummary(
+  opts: {
+    outcomeKind: InboxDeliveryOutcomeKind
+    sameTurnLiveGlance?: string
+    deliverySummary?: string
+    liveLastSummary?: string
+    failedCode?: string
+  },
+  translate?: (key: string) => string,
+): string {
+  const candidates = [opts.sameTurnLiveGlance, opts.deliverySummary, opts.liveLastSummary]
+  for (const raw of candidates) {
+    if (!raw || !raw.trim()) continue
+    const reasonKey = resolveInboxReasonI18nKey(raw)
+    if (reasonKey && translate) {
+      const loc = translate(reasonKey)
+      if (loc && loc !== reasonKey) return loc
+    }
+    const clean = sanitizeDisplaySnippet(raw) || raw.trim()
+    if (clean) return clean
+  }
+  if (opts.failedCode) {
+    const reasonKey = resolveInboxReasonI18nKey(opts.failedCode)
+    if (reasonKey && translate) {
+      const loc = translate(reasonKey)
+      if (loc && loc !== reasonKey) return loc
+    }
+  }
+  return resolveOutcomeFallbackSummary(opts.outcomeKind, translate)
+}
+
+function buildAskSummary(item: InboxAgentInput, translate?: (key: string) => string): string {
+  return resolveAskDisplaySummary(item, translate)
+}
+
+export function normalizeServerKey(s: string | undefined): string {
+  return (s ?? '').trim()
+}
+
+function deliveryMatchesLivePane(
+  d: Pick<InboxDeliveryRecord, 'host_id' | 'server' | 'pane' | 'instance_id'>,
+  live: Pick<InboxAgentInput, 'hostId' | 'server' | 'pane' | 'instanceId'>,
+): boolean {
+  if (d.instance_id && live.instanceId && d.instance_id === live.instanceId) return true
+  if (d.host_id !== live.hostId) return false
+  if (!d.pane || d.pane !== live.pane) return false
+  const ds = normalizeServerKey(d.server)
+  const ls = normalizeServerKey(live.server)
+  if (ds && ls) return ds === ls
+  return !ds || !ls
+}
+
+function turnMarkRoundNumber(turnMark: string): number | null {
+  const m = /(?:^|:)r(\d+)$/.exec((turnMark ?? '').trim())
+  if (!m) return null
+  const n = Number(m[1])
+  return Number.isFinite(n) && n > 0 ? n : null
+}
+
+// Determines whether a delivery can safely render live conversation/approval
+// stream (exact same turn & session, NOT yet in N+1 working or replaced), or
+// MUST render an immutable historical delivery snapshot.
+export function evaluateDeliveryLiveMatch(
+  delivery: Pick<
+    InboxDeliveryRecord,
+    'host_id' | 'server' | 'pane' | 'turn_mark' | 'agent_session' | 'instance_id' | 'outcome_kind'
+  >,
+  liveItems: readonly InboxAgentInput[],
+): DeliveryLiveMatch {
+  const live = liveItems.find((it) => deliveryMatchesLivePane(delivery, it)) ?? null
+  if (!live || live.lost) {
+    return {
+      isLive: false,
+      reason: 'missing',
+      liveKey: live?.key ?? null,
+      liveSessionId: live?.sessionId ?? '',
+      livePane: live?.pane ?? delivery.pane,
+      isBlockedNow: false,
+      liveInput: live,
+    }
+  }
+  const hasBlockedChild = liveItems.some(
+    (c) =>
+      isChildWorkerInput(c) &&
+      !c.lost &&
+      effectiveInboxStatus(c) === 'blocked' &&
+      c.parentKey === live.key,
+  )
+  const st = effectiveInboxStatus(live)
+  const isBlockedNow = st === 'blocked' || hasBlockedChild
+
+  if (live.exited) {
+    return {
+      isLive: false,
+      reason: 'exited',
+      liveKey: live.key,
+      liveSessionId: live.sessionId,
+      livePane: live.pane,
+      isBlockedNow,
+      liveInput: live,
+    }
+  }
+  if (st === 'working') {
+    return {
+      isLive: false,
+      reason: 'next_turn_working',
+      liveKey: live.key,
+      liveSessionId: live.sessionId,
+      livePane: live.pane,
+      isBlockedNow,
+      liveInput: live,
+    }
+  }
+  if (
+    delivery.agent_session &&
+    live.agentSession &&
+    delivery.agent_session.trim() !== live.agentSession.trim()
+  ) {
+    return {
+      isLive: false,
+      reason: 'session_changed',
+      liveKey: live.key,
+      liveSessionId: live.sessionId,
+      livePane: live.pane,
+      isBlockedNow,
+      liveInput: live,
+    }
+  }
+  if (
+    delivery.instance_id &&
+    live.instanceId &&
+    delivery.instance_id.trim() !== live.instanceId.trim()
+  ) {
+    return {
+      isLive: false,
+      reason: 'session_changed',
+      liveKey: live.key,
+      liveSessionId: live.sessionId,
+      livePane: live.pane,
+      isBlockedNow,
+      liveInput: live,
+    }
+  }
+  const dMark = (delivery.turn_mark ?? '').trim()
+  const lMark = (live.mark ?? '').trim()
+  if (dMark && lMark && dMark !== lMark) {
+    return {
+      isLive: false,
+      reason: 'next_turn_changed',
+      liveKey: live.key,
+      liveSessionId: live.sessionId,
+      livePane: live.pane,
+      isBlockedNow,
+      liveInput: live,
+    }
+  }
+  const dRound = turnMarkRoundNumber(dMark)
+  if (dRound !== null && live.round && live.round > 0 && live.round !== dRound) {
+    return {
+      isLive: false,
+      reason: 'next_turn_changed',
+      liveKey: live.key,
+      liveSessionId: live.sessionId,
+      livePane: live.pane,
+      isBlockedNow,
+      liveInput: live,
+    }
+  }
+  return {
+    isLive: true,
+    reason: 'live',
+    liveKey: live.key,
+    liveSessionId: live.sessionId,
+    livePane: live.pane,
+    isBlockedNow,
+    liveInput: live,
+  }
+}
+
+function classifyLocalOutcomeKind(item: InboxAgentInput): InboxDeliveryOutcomeKind | null {
+  if (item.lost) return null
+  const st = effectiveInboxStatus(item)
+  if (st === 'blocked') return null // strictly ask, never delivery
+  if (item.exitAbnormal) return 'abnormal_exit'
+  const failed = (item.failed ?? '').trim().toLowerCase()
+  if (failed === 'rate_limit') return 'rate_limit'
+  if (failed.length > 0) return 'failed'
+  if (st === 'done' && !item.interrupted && !item.exited) return 'done'
+  return null
+}
+
+function serverDeliveryCoversLive(
+  live: InboxAgentInput,
+  serverDeliveries: readonly InboxDeliveryRecord[],
+  persisted: InboxPersistedState | undefined,
+): boolean {
+  const cursor = computeOutcomeReadCursor(live)
+  if (
+    !persisted?.unread &&
+    persisted?.readCursor &&
+    persisted.readCursor === cursor &&
+    effectiveInboxStatus(live) === 'done' &&
+    !live.failed &&
+    !live.exitAbnormal
+  ) {
+    return true
+  }
+  const lMark = (live.mark ?? '').trim()
+  for (const d of serverDeliveries) {
+    if (!deliveryMatchesLivePane(d, live)) continue
+    if (d.instance_id && live.instanceId && d.instance_id === live.instanceId) return true
+    if (d.turn_mark && lMark && d.turn_mark === lMark) return true
+    const dRound = turnMarkRoundNumber(d.turn_mark)
+    if (dRound !== null && live.round && live.round === dRound) return true
+    // Same pane already has an active pending/snoozed record for the same session.
+    if (d.state === 'pending' || d.state === 'snoozed') {
+      if (!d.agent_session || !live.agentSession || d.agent_session === live.agentSession) {
+        return true
+      }
+    }
+    // Same pane & session already archived on server at/after this turn started.
+    if (d.state === 'done') {
+      const sameSess = !d.agent_session || !live.agentSession || d.agent_session === live.agentSession
+      const liveSince = live.since ?? 0
+      if (sameSess && (!liveSince || d.created_at >= liveSince - 5000 || d.done_at >= liveSince - 2000)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+export function buildInboxV2Projection(
+  liveItems: readonly InboxAgentInput[],
+  serverDeliveries: readonly InboxDeliveryRecord[],
+  nowMs: number,
+  opts?: {
+    persistedByKey?: ReadonlyMap<string, InboxPersistedState>
+    openedItemKey?: string | null
+    translate?: (key: string) => string
+  },
+): InboxV2Projection {
+  const translate = opts?.translate
+  const openedItemKey = opts?.openedItemKey ?? null
+  const byKey = new Map<string, InboxAgentInput>()
+  const sourcesByHost = new Map<number, Set<string>>()
+  const noteSource = (hostId: number, src: string) => {
+    const clean = src.trim()
+    if (!hostId || !clean) return
+    let set = sourcesByHost.get(hostId)
+    if (!set) {
+      set = new Set()
+      sourcesByHost.set(hostId, set)
+    }
+    set.add(clean)
+  }
+
+  for (const it of liveItems) {
+    byKey.set(it.key, it)
+    noteSource(it.hostId, defaultSourceLabel(it))
+  }
+  for (const d of serverDeliveries) {
+    noteSource(d.host_id, d.source_label || d.server)
+  }
+
+  // 1. Collect asks: strict live blocked items only.
+  //    Blocked child workers aggregate onto their root parent IF the root parent
+  //    exists; if resolveRootParentKey returns null (orphaned child), promote it
+  //    as a standalone top-level ask so it is NEVER silently dropped!
+  const childAsksByParent = new Map<string, InboxAgentInput[]>()
+  const orphanChildAsks: InboxAgentInput[] = []
+  for (const it of liveItems) {
+    if (!isChildWorkerInput(it)) continue
+    if (!isHardAskInput(it)) continue
+    const rootKey = resolveRootParentKey(it, byKey)
+    if (!rootKey) {
+      orphanChildAsks.push(it)
+      continue
+    }
+    let list = childAsksByParent.get(rootKey)
+    if (!list) {
+      list = []
+      childAsksByParent.set(rootKey, list)
+    }
+    list.push(it)
+  }
+
+  const asks: InboxAskItem[] = []
+  const pushAskFromParent = (it: InboxAgentInput, childAsks: InboxAgentInput[], isOrphanChild: boolean) => {
+    const parentHardAsk = isHardAskInput(it)
+    const sortedChildren =
+      childAsks.length > 0
+        ? [...childAsks].sort((a, b) => {
+            const wa = a.waitingSince ?? a.since ?? 0
+            const wb = b.waitingSince ?? b.since ?? 0
+            if (wa !== wb) return wb - wa
+            return a.key.localeCompare(b.key)
+          })
+        : []
+    let aggregatedChild: AggregatedChildAsk | undefined
+    if (sortedChildren.length > 0) {
+      const lead = sortedChildren[0]
+      aggregatedChild = {
+        key: lead.key,
+        title: lead.title,
+        pane: lead.pane,
+        sessionId: lead.sessionId,
+        commandOrQuestionSummary: buildAskSummary(lead, translate),
+        waitKind: lead.waitKind,
+        count: sortedChildren.length,
+      }
+    }
+    const askTargets: InboxAskTarget[] = []
+    if (parentHardAsk) {
+      askTargets.push({
+        key: it.key,
+        role: isOrphanChild ? 'child' : 'parent',
+        title: it.title,
+        summary: buildAskSummary(it, translate),
+        waitKind: it.waitKind,
+        pane: it.pane,
+        sessionId: it.sessionId,
+      })
+    }
+    for (const child of sortedChildren) {
+      askTargets.push({
+        key: child.key,
+        role: 'child',
+        title: child.title,
+        summary: buildAskSummary(child, translate),
+        waitKind: child.waitKind,
+        pane: child.pane,
+        sessionId: child.sessionId,
+      })
+    }
+    const summary = parentHardAsk
+      ? buildAskSummary(it, translate)
+      : aggregatedChild?.commandOrQuestionSummary || resolveWaitFallbackSummary(it.waitKind, translate)
+    const effectiveWaitSince = parentHardAsk
+      ? it.waitingSince ?? it.since ?? 0
+      : sortedChildren.reduce<number>((max, c) => {
+          const ts = c.waitingSince ?? c.since ?? 0
+          return ts > max ? ts : max
+        }, it.waitingSince ?? it.since ?? 0)
+    const branch = (it.worktreeInfo?.branch || it.gitLanded?.branch || it.branch || '').trim()
+    asks.push({
+      kind: 'ask',
+      itemKey: `ask:${it.key}`,
+      key: it.key,
+      hostId: it.hostId,
+      hostName: it.hostName,
+      server: it.server,
+      pane: it.pane,
+      sessionId: it.sessionId,
+      agentSession: it.agentSession ?? '',
+      sourceLabel: defaultSourceLabel(it),
+      cwd: it.cwd ?? '',
+      branch,
+      title: it.title,
+      where: it.where,
+      program: it.program,
+      mux: it.mux,
+      isOrphanChild,
+      aggregatedChild,
+      askTargets,
+      summary,
+      waitKind: parentHardAsk ? it.waitKind : aggregatedChild?.waitKind,
+      worktreeInfo: it.worktreeInfo,
+      gitLanded: it.gitLanded,
+      gitLandedBadge: formatGitLandedBadge(it.gitLanded),
+      since: it.since ?? effectiveWaitSince,
+      waitingSince: effectiveWaitSince,
+      hasMultiSourceOnHost: (sourcesByHost.get(it.hostId)?.size ?? 0) > 1,
+    })
+  }
+
+  for (const it of liveItems) {
+    if (isChildWorkerInput(it)) continue
+    const childAsks = childAsksByParent.get(it.key) ?? []
+    if (!isHardAskInput(it) && childAsks.length === 0) continue
+    pushAskFromParent(it, childAsks, false)
+  }
+  for (const orphan of orphanChildAsks) {
+    pushAskFromParent(orphan, [], true)
+  }
+
+  asks.sort((a, b) => {
+    const ta = a.waitingSince || a.since || 0
+    const tb = b.waitingSince || b.since || 0
+    if (ta !== tb) return tb - ta
+    return a.key.localeCompare(b.key)
+  })
+
+  // 2. Partition server deliveries into pending / snoozed / recent, plus
+  //    openedItemKey pinning (if the currently open item in Pending was
+  //    completed externally, keep it in place with pinnedCompleted = true).
+  const pendingDeliveries: InboxDeliveryItem[] = []
+  const snoozedDeliveries: InboxDeliveryItem[] = []
+  const recentDeliveries: InboxDeliveryItem[] = []
+
+  const toDeliveryItem = (d: InboxDeliveryRecord, pinnedCompleted: boolean): InboxDeliveryItem => {
+    const liveMatch = evaluateDeliveryLiveMatch(d, liveItems)
+    const live = liveMatch.liveInput
+    const outcomeKind = normalizeOutcomeKind(d.outcome_kind)
+    const effectiveState: InboxDeliveryState =
+      d.state === 'snoozed' && d.snoozed_until <= nowMs ? 'pending' : d.state
+    const sameTurnGlance = liveMatch.isLive ? live?.liveGlance : undefined
+    const summary = resolveDeliveryDisplaySummary(
+      {
+        outcomeKind,
+        sameTurnLiveGlance: sameTurnGlance,
+        deliverySummary: d.summary,
+        liveLastSummary: liveMatch.isLive ? live?.lastSummary : undefined,
+        failedCode: liveMatch.isLive ? live?.failed : undefined,
+      },
+      translate,
+    )
+    const branch = (d.branch || live?.worktreeInfo?.branch || live?.gitLanded?.branch || live?.branch || '').trim()
+    const src = (d.source_label || (live ? defaultSourceLabel(live) : '') || d.server || '').trim()
+    const gitLanded = liveMatch.isLive ? live?.gitLanded : undefined
+    return {
+      kind: 'delivery',
+      itemKey: `deliv:${d.id}`,
+      id: d.id,
+      version: d.version,
+      isLocalTransient: false,
+      pinnedCompleted,
+      hostId: d.host_id,
+      hostName: d.host_name || live?.hostName || '',
+      server: d.server,
+      pane: d.pane,
+      sessionId: liveMatch.liveSessionId,
+      eventKey: d.event_key,
+      turnMark: d.turn_mark,
+      agentSession: d.agent_session,
+      instanceId: d.instance_id,
+      program: d.agent_kind || live?.program,
+      sourceLabel: src,
+      title: d.title || live?.title || d.pane,
+      cwd: d.cwd || live?.cwd || '',
+      branch,
+      summary,
+      outcomeKind,
+      filesChanged: typeof d.files_changed === 'number' ? d.files_changed : null,
+      linesAdded: typeof d.lines_added === 'number' ? d.lines_added : null,
+      linesRemoved: typeof d.lines_removed === 'number' ? d.lines_removed : null,
+      createdAt: d.created_at,
+      readAt: d.read_at,
+      unread: d.read_at === 0 && effectiveState !== 'done',
+      state: effectiveState,
+      snoozedUntil: effectiveState === 'snoozed' ? d.snoozed_until : 0,
+      doneAt: d.done_at,
+      liveMatch,
+      canSnooze: !liveMatch.isBlockedNow && effectiveState !== 'done',
+      worktreeInfo: liveMatch.isLive ? live?.worktreeInfo : undefined,
+      gitLanded,
+      gitLandedBadge: formatGitLandedBadge(gitLanded),
+      hasMultiSourceOnHost: (sourcesByHost.get(d.host_id)?.size ?? 0) > 1,
+      readCursor: live ? computeOutcomeReadCursor(live) : `${d.agent_session || d.pane}:${d.turn_mark || d.id}`,
+      round: live?.round ?? 0,
+      mark: d.turn_mark || live?.mark || '',
+    }
+  }
+
+  for (const d of serverDeliveries) {
+    const effectiveState: InboxDeliveryState =
+      d.state === 'snoozed' && d.snoozed_until <= nowMs ? 'pending' : d.state
+    if (effectiveState === 'pending') {
+      pendingDeliveries.push(toDeliveryItem(d, false))
+    } else if (effectiveState === 'snoozed') {
+      snoozedDeliveries.push(toDeliveryItem(d, false))
+    } else if (effectiveState === 'done') {
+      const doneItem = toDeliveryItem(d, false)
+      recentDeliveries.push(doneItem)
+      if (openedItemKey && openedItemKey === `deliv:${d.id}`) {
+        pendingDeliveries.push(toDeliveryItem(d, true))
+      }
+    }
+  }
+
+  // 3. Transient local fallback: smoothly surface live completed/failed/rate_limit/abnormal_exit
+  //    items before the backend WS push arrives, deduplicated strictly against server deliveries.
+  for (const it of liveItems) {
+    const outcomeKind = classifyLocalOutcomeKind(it)
+    if (!outcomeKind) continue
+    if (isChildWorkerInput(it)) {
+      const rootKey = resolveRootParentKey(it, byKey)
+      // Child worker normal 'done' with a live parent does not produce a top-level delivery;
+      // orphan children or failed/abnormal children without parent takeover may surface.
+      if (rootKey && outcomeKind === 'done') continue
+    }
+    const persisted = lookupInboxPersistedState(opts?.persistedByKey, it.hostId, it.server, it.pane)
+    if (serverDeliveryCoversLive(it, serverDeliveries, persisted)) continue
+    const summary = resolveDeliveryDisplaySummary(
+      {
+        outcomeKind,
+        sameTurnLiveGlance: it.liveGlance,
+        liveLastSummary: it.lastSummary,
+        failedCode: it.failed,
+      },
+      translate,
+    )
+    const branch = (it.worktreeInfo?.branch || it.gitLanded?.branch || it.branch || '').trim()
+    const src = defaultSourceLabel(it)
+    const liveMatch: DeliveryLiveMatch = {
+      isLive: !it.exited && !it.lost && effectiveInboxStatus(it) !== 'working',
+      reason: it.exited ? 'exited' : 'live',
+      liveKey: it.key,
+      liveSessionId: it.sessionId,
+      livePane: it.pane,
+      isBlockedNow: false,
+      liveInput: it,
+    }
+    pendingDeliveries.push({
+      kind: 'delivery',
+      itemKey: `deliv-local:${it.key}`,
+      id: 0,
+      version: 0,
+      isLocalTransient: true,
+      pinnedCompleted: false,
+      hostId: it.hostId,
+      hostName: it.hostName,
+      server: it.server,
+      pane: it.pane,
+      sessionId: it.sessionId,
+      eventKey: '',
+      turnMark: it.mark ?? '',
+      agentSession: it.agentSession ?? '',
+      instanceId: it.instanceId ?? '',
+      program: it.program,
+      sourceLabel: src,
+      title: it.title,
+      cwd: it.cwd ?? '',
+      branch,
+      summary,
+      outcomeKind,
+      filesChanged: typeof it.turnStats?.files === 'number' ? it.turnStats.files : null,
+      linesAdded: typeof it.turnStats?.added === 'number' ? it.turnStats.added : null,
+      linesRemoved: typeof it.turnStats?.removed === 'number' ? it.turnStats.removed : null,
+      createdAt: it.since ?? it.createdAt ?? nowMs,
+      readAt: 0,
+      unread: true,
+      state: 'pending',
+      snoozedUntil: 0,
+      doneAt: 0,
+      liveMatch,
+      canSnooze: false, // transient items without server ID wait for server sync to snooze
+      worktreeInfo: it.worktreeInfo,
+      gitLanded: it.gitLanded,
+      gitLandedBadge: formatGitLandedBadge(it.gitLanded),
+      hasMultiSourceOnHost: (sourcesByHost.get(it.hostId)?.size ?? 0) > 1,
+      readCursor: computeOutcomeReadCursor(it),
+      round: it.round ?? 0,
+      mark: it.mark ?? '',
+    })
+  }
+
+  pendingDeliveries.sort((a, b) => {
+    if (a.createdAt !== b.createdAt) return b.createdAt - a.createdAt
+    if (a.id !== b.id) return b.id - a.id
+    return a.itemKey.localeCompare(b.itemKey)
+  })
+  snoozedDeliveries.sort((a, b) => {
+    if (a.snoozedUntil !== b.snoozedUntil) return a.snoozedUntil - b.snoozedUntil
+    if (a.createdAt !== b.createdAt) return b.createdAt - a.createdAt
+    return b.id - a.id
+  })
+  recentDeliveries.sort((a, b) => {
+    if (a.doneAt !== b.doneAt) return b.doneAt - a.doneAt
+    return b.id - a.id
+  })
+
+  const pendingDeliveryCount = pendingDeliveries.filter((d) => !d.pinnedCompleted).length
+  const askCount = asks.length
+
+  return {
+    asks,
+    pendingDeliveries,
+    snoozedDeliveries,
+    recentDeliveries,
+    askCount,
+    pendingDeliveryCount,
+    snoozedCount: snoozedDeliveries.length,
+    recentCount: recentDeliveries.length,
+    pendingTotal: askCount + pendingDeliveryCount,
+    hasUrgentAsks: askCount > 0,
+    nextSnoozeWakeMs: nextSnoozeExpiryDelayMs(snoozedDeliveries, nowMs),
+  }
+}
+
+// Legacy projection kept updated to Inbox v2 rules:
+// - No running_shelf in Inbox (runningActive & runningSnoozed always empty)
+// - Strict live blocked only in `asks` (failed / rate_limit / exitAbnormal in `outcomes`)
+// - Orphan blocked child workers promoted to standalone top-level `asks`
 export function buildInboxProjection(
   items: readonly InboxAgentInput[],
   persistedByKey: ReadonlyMap<string, InboxPersistedState> | undefined,
-  nowMs: number,
+  _nowMs: number,
 ): InboxProjection {
   const byKey = new Map<string, InboxAgentInput>()
-  for (const it of items) {
-    byKey.set(it.key, it)
-  }
+  for (const it of items) byKey.set(it.key, it)
 
-  // Group hard-ask child Workers onto their root parent Agent, and track
-  // child Workers actively running a main AI turn so the running shelf counts
-  // only real model turns (not idle parents keeping a dev server alive).
-  // Internal child Workers NEVER occupy standalone top-level rows in Focus Inbox.
   const childAsksByParent = new Map<string, InboxAgentInput[]>()
-  const childWorkingByParent = new Set<string>()
+  const orphanChildAsks: InboxAgentInput[] = []
   for (const it of items) {
     if (!isChildWorkerInput(it)) continue
+    if (!isHardAskInput(it)) continue
     const rootKey = resolveRootParentKey(it, byKey)
-    if (!rootKey) continue
-    if (isHardAskInput(it)) {
-      let list = childAsksByParent.get(rootKey)
-      if (!list) {
-        list = []
-        childAsksByParent.set(rootKey, list)
-      }
-      list.push(it)
-    } else if (!it.lost && !it.exited && effectiveInboxStatus(it) === 'working') {
-      childWorkingByParent.add(rootKey)
+    if (!rootKey) {
+      orphanChildAsks.push(it)
+      continue
     }
+    let list = childAsksByParent.get(rootKey)
+    if (!list) {
+      list = []
+      childAsksByParent.set(rootKey, list)
+    }
+    list.push(it)
   }
 
   const asks: InboxCard[] = []
   const outcomes: InboxCard[] = []
-  const runningActive: InboxCard[] = []
-  const runningSnoozed: InboxCard[] = []
+
+  const pushAskCard = (it: InboxAgentInput, childAsks: InboxAgentInput[], isOrphanChild: boolean) => {
+    const parentHardAsk = isHardAskInput(it)
+    const sortedChildren =
+      childAsks.length > 0
+        ? [...childAsks].sort((a, b) => {
+            const wa = a.waitingSince ?? a.since ?? 0
+            const wb = b.waitingSince ?? b.since ?? 0
+            if (wa !== wb) return wb - wa
+            return a.key.localeCompare(b.key)
+          })
+        : []
+    let aggregatedChild: AggregatedChildAsk | undefined
+    if (sortedChildren.length > 0) {
+      const lead = sortedChildren[0]
+      aggregatedChild = {
+        key: lead.key,
+        title: lead.title,
+        pane: lead.pane,
+        sessionId: lead.sessionId,
+        commandOrQuestionSummary: buildAskSummary(lead) || lead.title,
+        waitKind: lead.waitKind,
+        count: sortedChildren.length,
+      }
+    }
+    const askTargets: InboxAskTarget[] = []
+    if (parentHardAsk) {
+      askTargets.push({
+        key: it.key,
+        role: isOrphanChild ? 'child' : 'parent',
+        title: it.title,
+        summary: buildAskSummary(it) || it.title,
+        waitKind: it.waitKind,
+        pane: it.pane,
+        sessionId: it.sessionId,
+      })
+    }
+    for (const child of sortedChildren) {
+      askTargets.push({
+        key: child.key,
+        role: 'child',
+        title: child.title,
+        summary: buildAskSummary(child) || child.title,
+        waitKind: child.waitKind,
+        pane: child.pane,
+        sessionId: child.sessionId,
+      })
+    }
+    const askSummary = parentHardAsk
+      ? buildAskSummary(it)
+      : aggregatedChild?.commandOrQuestionSummary ?? resolveWaitFallbackSummary(it.waitKind)
+    const effectiveWaitSince = parentHardAsk
+      ? it.waitingSince ?? it.since
+      : childAsks.reduce<number | undefined>((max, c) => {
+          const ts = c.waitingSince ?? c.since
+          if (!ts) return max
+          return max === undefined || ts > max ? ts : max
+        }, it.waitingSince ?? it.since)
+    asks.push({
+      key: it.key,
+      hostId: it.hostId,
+      hostName: it.hostName,
+      server: it.server,
+      pane: it.pane,
+      sessionId: it.sessionId,
+      agentSession: it.agentSession ?? '',
+      sourceLabel: defaultSourceLabel(it),
+      cwd: it.cwd ?? '',
+      title: it.title,
+      where: it.where,
+      program: it.program,
+      mux: it.mux,
+      section: 'ask',
+      canSnooze: false,
+      snoozedUntil: 0,
+      isSnoozed: false,
+      isOrphanChild,
+      aggregatedChild,
+      askTargets,
+      askSummary,
+      waitKind: parentHardAsk ? it.waitKind : aggregatedChild?.waitKind,
+      worktreeInfo: it.worktreeInfo,
+      gitLanded: it.gitLanded,
+      gitLandedBadge: formatGitLandedBadge(it.gitLanded),
+      readCursor: computeOutcomeReadCursor(it),
+      mark: it.mark ?? '',
+      round: it.round ?? 0,
+      since: it.since,
+      waitingSince: effectiveWaitSince,
+      turnStats: it.turnStats,
+      exited: it.exited,
+      exitAbnormal: it.exitAbnormal,
+      failed: it.failed,
+    })
+  }
 
   for (const it of items) {
     if (isChildWorkerInput(it)) continue
@@ -382,106 +1294,15 @@ export function buildInboxProjection(
     const cursor = computeOutcomeReadCursor(it)
 
     if (parentHardAsk || hasChildAsk) {
-      const sortedChildren = hasChildAsk
-        ? [...childAsks].sort((a, b) => {
-            const wa = a.waitingSince ?? a.since ?? 0
-            const wb = b.waitingSince ?? b.since ?? 0
-            if (wa !== wb) return wb - wa
-            return a.key.localeCompare(b.key)
-          })
-        : []
-      let aggregatedChild: AggregatedChildAsk | undefined
-      if (sortedChildren.length > 0) {
-        const lead = sortedChildren[0]
-        aggregatedChild = {
-          key: lead.key,
-          title: lead.title,
-          pane: lead.pane,
-          sessionId: lead.sessionId,
-          commandOrQuestionSummary: buildAskSummary(lead) || lead.title,
-          waitKind: lead.waitKind,
-          count: sortedChildren.length,
-        }
-      }
-      const askTargets: InboxAskTarget[] = []
-      if (parentHardAsk) {
-        askTargets.push({
-          key: it.key,
-          role: 'parent',
-          title: it.title,
-          summary: buildAskSummary(it) || it.title,
-          waitKind: it.waitKind,
-          pane: it.pane,
-          sessionId: it.sessionId,
-        })
-      }
-      for (const child of sortedChildren) {
-        askTargets.push({
-          key: child.key,
-          role: 'child',
-          title: child.title,
-          summary: buildAskSummary(child) || child.title,
-          waitKind: child.waitKind,
-          pane: child.pane,
-          sessionId: child.sessionId,
-        })
-      }
-      const askSummary = parentHardAsk
-        ? buildAskSummary(it)
-        : aggregatedChild?.commandOrQuestionSummary ?? ''
-      const effectiveWaitSince = parentHardAsk
-        ? it.waitingSince ?? it.since
-        : childAsks.reduce<number | undefined>((max, c) => {
-            const t = c.waitingSince ?? c.since
-            if (!t) return max
-            return max === undefined || t > max ? t : max
-          }, it.waitingSince ?? it.since)
-      asks.push({
-        key: it.key,
-        hostId: it.hostId,
-        hostName: it.hostName,
-        server: it.server,
-        pane: it.pane,
-        sessionId: it.sessionId,
-        agentSession: it.agentSession ?? '',
-        sourceLabel: defaultSourceLabel(it),
-        cwd: it.cwd ?? '',
-        title: it.title,
-        where: it.where,
-        program: it.program,
-        mux: it.mux,
-        section: 'ask',
-        canSnooze: false, // STRICT: never allow snooze on hard asks or child-blocked parents
-        snoozedUntil: 0,
-        isSnoozed: false,
-        aggregatedChild,
-        askTargets,
-        askSummary,
-        waitKind: parentHardAsk ? it.waitKind : aggregatedChild?.waitKind,
-        worktreeInfo: it.worktreeInfo,
-        gitLanded: it.gitLanded,
-        gitLandedBadge: formatGitLandedBadge(it.gitLanded),
-        readCursor: cursor,
-        mark: it.mark ?? '',
-        round: it.round ?? 0,
-        since: it.since,
-        waitingSince: effectiveWaitSince,
-        turnStats: it.turnStats,
-        exited: it.exited,
-        exitAbnormal: it.exitAbnormal,
-        failed: it.failed,
-      })
+      pushAskCard(it, childAsks, false)
       continue
     }
 
     const explicitlyUnread = !!persisted?.unread && (st === 'idle' || st === 'done')
-    const isFinishedDone = st === 'done' && !it.interrupted && !it.exited && !it.lost
-    const cursorAlreadyRead =
-      !explicitlyUnread &&
-      !!persisted?.readCursor &&
-      persisted.readCursor === cursor
+    const outcomeKind = classifyLocalOutcomeKind(it)
+    const cursorAlreadyRead = !explicitlyUnread && !!persisted?.readCursor && persisted.readCursor === cursor
 
-    if ((isFinishedDone || explicitlyUnread) && !cursorAlreadyRead) {
+    if ((outcomeKind !== null || explicitlyUnread) && !cursorAlreadyRead) {
       outcomes.push({
         key: it.key,
         hostId: it.hostId,
@@ -497,10 +1318,15 @@ export function buildInboxProjection(
         program: it.program,
         mux: it.mux,
         section: 'outcome',
-        canSnooze: false,
+        canSnooze: true,
         snoozedUntil: 0,
         isSnoozed: false,
-        askSummary: '',
+        askSummary: resolveDeliveryDisplaySummary({
+          outcomeKind: outcomeKind ?? 'done',
+          sameTurnLiveGlance: it.liveGlance,
+          liveLastSummary: it.lastSummary,
+          failedCode: it.failed,
+        }),
         worktreeInfo: it.worktreeInfo,
         gitLanded: it.gitLanded,
         gitLandedBadge: formatGitLandedBadge(it.gitLanded),
@@ -509,52 +1335,17 @@ export function buildInboxProjection(
         round: it.round ?? 0,
         since: it.since,
         turnStats: it.turnStats,
+        exited: it.exited,
+        exitAbnormal: it.exitAbnormal,
+        failed: it.failed,
       })
-      continue
-    }
-
-    const isRunning = !it.lost && !it.exited && (st === 'working' || childWorkingByParent.has(it.key))
-
-    if (isRunning) {
-      const snoozedUntil = persisted?.snoozedUntil && persisted.snoozedUntil > nowMs ? persisted.snoozedUntil : 0
-      const isSnoozed = snoozedUntil > nowMs
-      const card: InboxCard = {
-        key: it.key,
-        hostId: it.hostId,
-        hostName: it.hostName,
-        server: it.server,
-        pane: it.pane,
-        sessionId: it.sessionId,
-        agentSession: it.agentSession ?? '',
-        sourceLabel: defaultSourceLabel(it),
-        cwd: it.cwd ?? '',
-        title: it.title,
-        where: it.where,
-        program: it.program,
-        mux: it.mux,
-        section: 'running_shelf',
-        canSnooze: true,
-        snoozedUntil,
-        isSnoozed,
-        askSummary: '',
-        worktreeInfo: it.worktreeInfo,
-        gitLanded: it.gitLanded,
-        gitLandedBadge: formatGitLandedBadge(it.gitLanded),
-        readCursor: cursor,
-        mark: it.mark ?? '',
-        round: it.round ?? 0,
-        since: it.since,
-        turnStats: it.turnStats,
-      }
-      if (isSnoozed) runningSnoozed.push(card)
-      else runningActive.push(card)
     }
   }
 
-  // Deterministic ordering:
-  // - asks: newest hard-ask / auto-wake at top so newly arrived urgent asks surface immediately
-  // - outcomes: newest delivery at top
-  // - running shelf: stable host -> cwd -> key
+  for (const orphan of orphanChildAsks) {
+    pushAskCard(orphan, [], true)
+  }
+
   asks.sort((a, b) => {
     const ta = a.waitingSince ?? a.since ?? 0
     const tb = b.waitingSince ?? b.since ?? 0
@@ -567,24 +1358,220 @@ export function buildInboxProjection(
     if (ta !== tb) return tb - ta
     return a.key.localeCompare(b.key)
   })
-  const sortStable = (a: InboxCard, b: InboxCard) =>
-    a.hostName.localeCompare(b.hostName) || a.cwd.localeCompare(b.cwd) || a.key.localeCompare(b.key)
-  runningActive.sort(sortStable)
-  runningSnoozed.sort(sortStable)
 
   return {
     asks,
     outcomes,
-    runningActive,
-    runningSnoozed,
+    runningActive: [],
+    runningSnoozed: [],
     badgeCount: asks.length + outcomes.length,
     hasUrgentAsks: asks.length > 0,
-    nextSnoozeWakeMs: nextSnoozeExpiryDelayMs(runningSnoozed, nowMs),
+    nextSnoozeWakeMs: null,
   }
 }
 
 // ---------------------------------------------------------------------------
-// 2000ms Exit Settle Grace Reducer
+// Snooze Presets, Resizable Split Clamp, Keyboard Guard & Deep-Link Matrix
+// ---------------------------------------------------------------------------
+
+export interface InboxSnoozePreset {
+  id: 'quota_reset' | '30m' | '2h' | 'tomorrow_9am'
+  untilMs: number
+  durationMs: number
+  timeLabel?: string
+}
+
+export function formatLocalHHMM(ms: number): string {
+  const d = new Date(ms)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+export function computeSnoozePresets(
+  nowMs: number,
+  opts?: { quotaResetMs?: number | null },
+): InboxSnoozePreset[] {
+  const presets: InboxSnoozePreset[] = []
+  const maxUntil = nowMs + MAX_DELIVERY_SNOOZE_MS
+  const quotaMs = opts?.quotaResetMs
+  if (typeof quotaMs === 'number' && Number.isFinite(quotaMs) && quotaMs > nowMs + 60_000) {
+    const clamped = Math.min(quotaMs, maxUntil)
+    presets.push({
+      id: 'quota_reset',
+      untilMs: clamped,
+      durationMs: clamped - nowMs,
+      timeLabel: formatLocalHHMM(clamped),
+    })
+  }
+  const d30 = 30 * 60_000
+  presets.push({ id: '30m', untilMs: nowMs + d30, durationMs: d30 })
+  const d2h = 2 * 3600_000
+  presets.push({ id: '2h', untilMs: nowMs + d2h, durationMs: d2h })
+
+  const tomorrow = new Date(nowMs)
+  tomorrow.setDate(tomorrow.getDate() + 1)
+  tomorrow.setHours(9, 0, 0, 0)
+  const tomorrowMs = Math.min(tomorrow.getTime(), maxUntil)
+  if (tomorrowMs > nowMs) {
+    presets.push({
+      id: 'tomorrow_9am',
+      untilMs: tomorrowMs,
+      durationMs: tomorrowMs - nowMs,
+      timeLabel: '09:00',
+    })
+  }
+  return presets
+}
+
+// Dynamic desktop split-pane clamp:
+// list width in [300, Math.min(500, Math.max(300, containerWidth - 445))],
+// guaranteeing the right detail pane always keeps >= 440px (+ 5px grip) at >= 860px.
+export function clampInboxListWidth(desired: number, containerWidth: number): number {
+  const maxWidth = Math.min(500, Math.max(300, Math.floor(containerWidth) - 445))
+  const safeDesired = Number.isFinite(desired) ? desired : 360
+  return Math.max(300, Math.min(maxWidth, Math.round(safeDesired)))
+}
+
+export interface InboxShortcutEventLike {
+  key: string
+  code?: string
+  ctrlKey?: boolean
+  metaKey?: boolean
+  altKey?: boolean
+  shiftKey?: boolean
+  repeat?: boolean
+  isComposing?: boolean
+  keyCode?: number
+}
+
+export interface InboxShortcutContext {
+  active: boolean
+  modalOpen: boolean
+  menuOpen: boolean
+  inInput: boolean
+  inTerminal: boolean
+  inApprovalForm: boolean
+  tab: InboxTabKind
+  selectedKind: 'ask' | 'delivery' | null
+  selectedPinnedCompleted?: boolean
+  selectedCanSnooze?: boolean
+  canUndo: boolean
+}
+
+export type InboxShortcutAction =
+  | { action: 'ignore' }
+  | { action: 'move'; delta: 1 | -1 }
+  | { action: 'mark_done' }
+  | { action: 'toggle_read' }
+  | { action: 'open_snooze' }
+  | { action: 'reopen' }
+  | { action: 'open_workbench' }
+  | { action: 'focus_search' }
+  | { action: 'escape' }
+  | { action: 'undo' }
+
+export function resolveInboxShortcut(
+  e: InboxShortcutEventLike,
+  ctx: InboxShortcutContext,
+): InboxShortcutAction {
+  if (!ctx.active || ctx.modalOpen || ctx.menuOpen) return { action: 'ignore' }
+  if (e.isComposing || e.keyCode === 229 || e.repeat) return { action: 'ignore' }
+  if (ctx.inTerminal) return { action: 'ignore' }
+
+  const k = e.key
+  const low = k.toLowerCase()
+
+  // Escape works even from the inbox search input (caller clears search / returns focus to list).
+  if (k === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    return { action: 'escape' }
+  }
+
+  if (ctx.inInput || ctx.inApprovalForm) return { action: 'ignore' }
+
+  // Cmd/Ctrl+Z for 5s Undo (without Shift or Alt).
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && low === 'z') {
+    return ctx.canUndo ? { action: 'undo' } : { action: 'ignore' }
+  }
+
+  // Never hijack any other Ctrl/Meta/Alt shortcuts (e.g. Ctrl+Shift+I, Ctrl+F).
+  if (e.ctrlKey || e.metaKey || e.altKey) return { action: 'ignore' }
+
+  // Explicitly forbidden keys: Backspace, Enter, digits 0-9.
+  if (k === 'Backspace' || k === 'Enter' || /^[0-9]$/.test(k)) {
+    return { action: 'ignore' }
+  }
+
+  if (low === 'j' || k === 'ArrowDown') return { action: 'move', delta: 1 }
+  if (low === 'k' || k === 'ArrowUp') return { action: 'move', delta: -1 }
+  if (k === '/') return { action: 'focus_search' }
+  if (low === 'o') {
+    return ctx.selectedKind ? { action: 'open_workbench' } : { action: 'ignore' }
+  }
+  if (low === 'e') {
+    return ctx.tab === 'pending' && ctx.selectedKind === 'delivery' && !ctx.selectedPinnedCompleted
+      ? { action: 'mark_done' }
+      : { action: 'ignore' }
+  }
+  if (low === 'u') {
+    return ctx.selectedKind === 'delivery' && !ctx.selectedPinnedCompleted
+      ? { action: 'toggle_read' }
+      : { action: 'ignore' }
+  }
+  if (low === 'h') {
+    return ctx.tab === 'pending' && ctx.selectedKind === 'delivery' && ctx.selectedCanSnooze
+      ? { action: 'open_snooze' }
+      : { action: 'ignore' }
+  }
+  if (low === 'r') {
+    return ctx.tab === 'recent' && ctx.selectedKind === 'delivery'
+      ? { action: 'reopen' }
+      : { action: 'ignore' }
+  }
+  return { action: 'ignore' }
+}
+
+// Deep-link compatibility matrix:
+// concrete session (s/pane/inst/host+mux) > alert_tag > group=needs > /inbox > default
+export type InboxDeepLinkDecision =
+  | { action: 'none' }
+  | { action: 'desktop_inbox'; replace: boolean }
+  | { action: 'mobile_inbox_segment'; replacePath?: string }
+
+export function resolveInboxDeepLink(opts: {
+  pathname: string
+  search: string
+  isPhone: boolean
+  defaultHome?: string | null
+}): InboxDeepLinkDecision {
+  const path = (opts.pathname || '/').split('?')[0].split('#')[0] || '/'
+  const q = new URLSearchParams(opts.search.startsWith('?') ? opts.search.slice(1) : opts.search)
+  const hasConcrete =
+    Boolean(q.get('s')?.trim()) ||
+    Boolean(q.get('pane')?.trim()) ||
+    Boolean(q.get('inst')?.trim()) ||
+    (Boolean(q.get('host')?.trim()) && Boolean(q.get('mux')?.trim()))
+  if (hasConcrete) return { action: 'none' }
+  if (q.get('alert_tag')?.trim()) return { action: 'none' }
+
+  if (path === '/inbox') {
+    if (opts.isPhone) {
+      return { action: 'mobile_inbox_segment', replacePath: '/agents' }
+    }
+    return { action: 'none' }
+  }
+
+  const isAgentsPath = path === '/agents' || (path === '/' && opts.defaultHome !== 'hosts')
+  if (isAgentsPath && q.get('group') === 'needs') {
+    if (opts.isPhone) {
+      return { action: 'mobile_inbox_segment', replacePath: path === '/' ? '/' : '/agents' }
+    }
+    return { action: 'desktop_inbox', replace: true }
+  }
+
+  return { action: 'none' }
+}
+
+// ---------------------------------------------------------------------------
+// 2000ms Exit Settle Grace Reducer (retained for compatibility)
 // ---------------------------------------------------------------------------
 
 export interface InboxSettleEntry {
@@ -626,7 +1613,6 @@ export function applyInboxSettleGrace(
     const nextSection: InboxSection = nextCard ? nextCard.section : 'excluded'
     const isBypassed = !!bypass?.has(key)
 
-    // First appearance, urgent transition into 'ask', or explicit user action: immediate.
     if (!prev || nextSection === 'ask' || isBypassed) {
       if (nextCard) {
         nextState[key] = { card: nextCard, section: nextCard.section }
@@ -635,15 +1621,12 @@ export function applyInboxSettleGrace(
       continue
     }
 
-    // Same section: refresh card metadata and clear any cancelled pending flicker.
     if (prev.section === nextSection && nextCard) {
       nextState[key] = { card: nextCard, section: nextCard.section }
       finalByKey.set(key, nextCard)
       continue
     }
 
-    // Leaving 'ask' (e.g. approval resolved externally) or moving from 'outcome' -> 'running_shelf':
-    // commit immediately (settle grace is specifically for working <-> transient idle/done flicker).
     const needsGrace =
       (prev.section === 'running_shelf' && (nextSection === 'outcome' || nextSection === 'excluded')) ||
       (prev.section === 'outcome' && nextSection === 'excluded')
@@ -656,7 +1639,6 @@ export function applyInboxSettleGrace(
       continue
     }
 
-    // Hold in previous section until graceMs elapses.
     const startedAt =
       prev.pendingSection === nextSection && prev.pendingSinceMs !== undefined
         ? prev.pendingSinceMs
@@ -670,7 +1652,6 @@ export function applyInboxSettleGrace(
       continue
     }
 
-    // Still within grace window: preserve previous section and schedule wake-up.
     const heldCard: InboxCard = nextCard
       ? { ...nextCard, section: prev.section, canSnooze: prev.section === 'running_shelf' }
       : prev.card
@@ -707,10 +1688,6 @@ export function applyInboxSettleGrace(
     if (ta !== tb) return tb - ta
     return a.key.localeCompare(b.key)
   })
-  const sortStable = (a: InboxCard, b: InboxCard) =>
-    a.hostName.localeCompare(b.hostName) || a.cwd.localeCompare(b.cwd) || a.key.localeCompare(b.key)
-  runningActive.sort(sortStable)
-  runningSnoozed.sort(sortStable)
 
   return {
     state: nextState,
@@ -747,15 +1724,10 @@ export function resolveInboxActiveSelection(
     return explicitKey ?? null
   }
   if (reason === 'external_wake') {
-    // Never hijack the user's current right-pane review focus when an external
-    // background or snoozed parent wakes into 'ask' at the top of the queue.
     if (prevFocusedKey !== null) return prevFocusedKey
     return firstTargetKey(asks[0]) ?? outcomes[0]?.key ?? null
   }
   if (reason === 'user_resolved_current') {
-    // If the resolved key belongs to a parent ask card that still has another
-    // pending target in the same group (e.g. parent + blocked child or multiple
-    // blocked children), advance directly to that next sibling target first.
     if (prevFocusedKey) {
       const currentCard = asks.find(
         (c) => c.key === prevFocusedKey || c.askTargets?.some((t) => t.key === prevFocusedKey),
@@ -781,7 +1753,6 @@ export function resolveInboxActiveSelection(
     if (nextOutcome) return nextOutcome.key
     return null
   }
-  // 'sync': keep current selection if still in inbox; clear when inbox is empty.
   if (asks.length === 0 && outcomes.length === 0) return null
   if (
     prevFocusedKey &&
@@ -823,7 +1794,6 @@ export function recordRowPositions(
   const nextPositions: Record<string, ShiftGuardRowSnapshot> = {}
   const nextBlocked: Record<string, number> = {}
 
-  // Retain unexpired guards on rows still present.
   for (const r of rows) {
     nextPositions[r.key] = { key: r.key, index: r.index, section: r.section, top: r.top }
     const existing = prev.blockedUntil[r.key]

@@ -161,28 +161,37 @@ function makeInput(overrides = {}) {
     count: 1,
   })
 
-  // Outcomes carry accurate Git landed badges (unknown => null, no false badge!).
+  // Outcomes carry accurate Git landed badges (unknown => null, no false badge!) and canSnooze === true in Inbox v2.
   assert.equal(proj.outcomes.length, 2)
   const docsCard = proj.outcomes.find((c) => c.key === 's1:p-done')
   const scratchCard = proj.outcomes.find((c) => c.key === 's1:p-done-unknown')
-  assert.equal(docsCard.canSnooze, false)
+  assert.equal(docsCard.canSnooze, true)
   assert.deepEqual(docsCard.gitLandedBadge, { kind: 'ahead', tone: 'warn', baseBranch: 'main', count: 3 })
   assert.equal(scratchCard.gitLandedBadge, null, 'unknown git landed state must not show a false badge')
 
-  // Running shelf splits active vs snoozed, both with canSnooze === true, plus wall-clock wake delay.
-  assert.equal(proj.runningActive.length, 1)
-  assert.equal(proj.runningActive[0].key, 's1:p-run-ok')
-  assert.equal(proj.runningActive[0].canSnooze, true)
-  assert.equal(proj.runningSnoozed.length, 1)
-  assert.equal(proj.runningSnoozed[0].key, 's1:p-run-snoozed')
-  assert.equal(proj.runningSnoozed[0].canSnooze, true)
-  assert.equal(proj.nextSnoozeWakeMs, 3_600_000)
+  // Inbox v2 removes the Running Shelf from Inbox completely.
+  assert.equal(proj.runningActive.length, 0)
+  assert.equal(proj.runningSnoozed.length, 0)
+  assert.equal(proj.nextSnoozeWakeMs, null)
 
-  // Wall-clock expiry: at NOW + 3_600_001, p-run-snoozed wakes back into runningActive automatically!
-  const projAfterExpiry = inbox.buildInboxProjection(items, persisted, NOW + 3_600_001)
-  assert.equal(projAfterExpiry.runningSnoozed.length, 0)
-  assert.equal(projAfterExpiry.runningActive.length, 2)
-  assert.equal(projAfterExpiry.nextSnoozeWakeMs, null)
+  // Orphan blocked child worker (whose root parent is absent) MUST be promoted as standalone top-level ask!
+  const orphanProj = inbox.buildInboxProjection(
+    [
+      makeInput({
+        key: 's1:p-orphan-ask',
+        pane: 'p-orphan-ask',
+        parentKey: 's1:p-missing-parent',
+        title: 'Orphan Worker',
+        status: 'blocked',
+        waitKind: 'approve',
+      }),
+    ],
+    undefined,
+    NOW,
+  )
+  assert.equal(orphanProj.asks.length, 1, 'orphan blocked child must be promoted to top-level ask')
+  assert.equal(orphanProj.asks[0].key, 's1:p-orphan-ask')
+  assert.equal(orphanProj.asks[0].isOrphanChild, true)
 
   // Archiving outcomes via readCursor clears outcomes while leaving asks untouched!
   const persistedRead = new Map(persisted)
@@ -238,35 +247,28 @@ function makeInput(overrides = {}) {
 // ============================================================================
 {
   assert.equal(inbox.SETTLE_GRACE_MS, 2000)
-  const workingProj = inbox.buildInboxProjection(
-    [makeInput({ key: 's1:p1', pane: 'p1', status: 'working' })],
-    undefined,
-    NOW,
-  )
-  const r0 = inbox.applyInboxSettleGrace({}, workingProj, NOW)
-  assert.equal(r0.projection.runningActive.length, 1)
-  assert.equal(r0.projection.outcomes.length, 0)
-
-  // Brief flicker to 'done' at NOW + 500ms -> held in running_shelf during 2000ms grace!
   const doneProj = inbox.buildInboxProjection(
     [makeInput({ key: 's1:p1', pane: 'p1', status: 'done' })],
     undefined,
-    NOW + 500,
+    NOW,
   )
-  const r1 = inbox.applyInboxSettleGrace(r0.state, doneProj, NOW + 500)
-  assert.equal(r1.projection.runningActive.length, 1, 'flicker held in running_shelf before 2000ms')
-  assert.equal(r1.projection.outcomes.length, 0)
+  const r0 = inbox.applyInboxSettleGrace({}, doneProj, NOW)
+  assert.equal(r0.projection.outcomes.length, 1)
+
+  // Brief flicker from 'outcome' -> 'excluded' at NOW + 500ms -> held during 2000ms grace!
+  const emptyProj0 = inbox.buildInboxProjection([], undefined, NOW + 500)
+  const r1 = inbox.applyInboxSettleGrace(r0.state, emptyProj0, NOW + 500)
+  assert.equal(r1.projection.outcomes.length, 1, 'outcome flicker held before 2000ms')
   assert.equal(r1.nextCheckDelayMs, 2000)
 
   // Still held at NOW + 2400ms (1900ms elapsed since flicker start at NOW + 500)
-  const r2 = inbox.applyInboxSettleGrace(r1.state, doneProj, NOW + 2400)
-  assert.equal(r2.projection.runningActive.length, 1)
+  const r2 = inbox.applyInboxSettleGrace(r1.state, emptyProj0, NOW + 2400)
+  assert.equal(r2.projection.outcomes.length, 1)
   assert.equal(r2.nextCheckDelayMs, 100)
 
-  // Commits to outcome at NOW + 2500ms (2000ms elapsed)
-  const r3 = inbox.applyInboxSettleGrace(r2.state, doneProj, NOW + 2500)
-  assert.equal(r3.projection.runningActive.length, 0)
-  assert.equal(r3.projection.outcomes.length, 1, 'commits to outcome after 2000ms grace')
+  // Commits to excluded at NOW + 2500ms (2000ms elapsed)
+  const r3 = inbox.applyInboxSettleGrace(r2.state, emptyProj0, NOW + 2500)
+  assert.equal(r3.projection.outcomes.length, 0, 'commits after 2000ms grace')
 
   // Urgent transition into 'ask' bypasses grace immediately (0ms)!
   const askProj = inbox.buildInboxProjection(
@@ -279,7 +281,7 @@ function makeInput(overrides = {}) {
 
   // Explicit user action (bypassKeys) bypasses grace immediately!
   const emptyProj = inbox.buildInboxProjection([], undefined, NOW + 2700)
-  const rBypass = inbox.applyInboxSettleGrace(r3.state, emptyProj, NOW + 2700, {
+  const rBypass = inbox.applyInboxSettleGrace(r0.state, emptyProj, NOW + 2700, {
     bypassKeys: new Set(['s1:p1']),
   })
   assert.equal(rBypass.projection.outcomes.length, 0, 'user mark-read bypasses settle grace immediately')
@@ -461,7 +463,7 @@ function makeInput(overrides = {}) {
   assert.equal(sbEmpty.sessionLabel, '', 'zero stale sessionLabel leftover')
   assert.equal(sbEmpty.sourceLabel, '', 'zero stale sourceLabel leftover')
   assert.equal(sbEmpty.agentTitle, '', 'zero stale agentTitle leftover')
-  assert.equal(sbEmpty.runningCount, 1)
+  assert.equal(sbEmpty.runningCount, 0)
 }
 
 // ============================================================================
@@ -837,44 +839,43 @@ function makeInput(overrides = {}) {
     'non-empty server key B must NEVER fall back to cross-socket empty-server entry for pane %1',
   )
 
-  // End-to-end projection: socket A pane %1 snoozed, socket B pane %1 remains runningActive!
+  // End-to-end projection: socket A pane %1 already read via readCursor, socket B pane %1 stays pending outcome!
   const projMulti = inbox.buildInboxProjection(
     [
-      makeInput({ key: 'a:%1', hostId: 1, server: keyA, sourceLabel: 'tmux:main', pane: '%1', status: 'working' }),
-      makeInput({ key: 'b:%1', hostId: 1, server: keyB, sourceLabel: 'tmux:main', pane: '%1', status: 'working' }),
+      makeInput({ key: 'a:%1', hostId: 1, server: keyA, sourceLabel: 'tmux:main', pane: '%1', agentSession: 'ag-a', mark: 'term#1', status: 'done' }),
+      makeInput({ key: 'b:%1', hostId: 1, server: keyB, sourceLabel: 'tmux:main', pane: '%1', agentSession: 'ag-b', mark: 'term#1', status: 'done' }),
     ],
     persistedMulti,
     NOW,
   )
-  assert.deepEqual(projMulti.runningSnoozed.map((c) => c.key), ['a:%1'])
-  assert.deepEqual(projMulti.runningActive.map((c) => c.key), ['b:%1'])
-  assert.equal(projMulti.runningActive[0].sourceLabel, 'tmux:main', 'UI display label stays readable tmux:main')
+  assert.deepEqual(projMulti.outcomes.map((c) => c.key), ['b:%1'])
+  assert.equal(projMulti.outcomes[0].sourceLabel, 'tmux:main', 'UI display label stays readable tmux:main')
 }
 
 // ============================================================================
-// 9. Static wiring checks on FocusInboxView, HostProjectTree, AgentsChat
+// 9. Static wiring checks on InboxWorkspaceView, InboxDetailPane, HostProjectTree, AgentsChat
 // ============================================================================
 {
-  const inboxSrc = readSrc('../src/terminal/FocusInboxView.tsx')
+  const inboxWsSrc = readSrc('../src/terminal/InboxWorkspaceView.tsx')
+  const inboxDetailSrc = readSrc('../src/terminal/InboxDetailPane.tsx')
   const treeSrc = readSrc('../src/terminal/HostProjectTree.tsx')
   const agentsChatSrc = readSrc('../src/pages/AgentsChat.tsx')
 
-  assert.match(inboxSrc, /shouldBlockShiftedClick\(/, 'FocusInboxView must wire ShiftGuard')
-  assert.match(inboxSrc, /inbox\.markAllOutcomesRead/, 'FocusInboxView must render batch mark-outcomes-read action')
-  assert.match(inboxSrc, /inbox\.markOutcomeDone/, 'FocusInboxView must render inline 办结收起 button')
+  assert.match(inboxWsSrc, /shouldBlockShiftedClick\(/, 'InboxWorkspaceView must wire ShiftGuard')
+  assert.match(inboxWsSrc, /inbox\.markAllResultsDone/, 'InboxWorkspaceView must render batch complete-all-results action')
+  assert.match(inboxWsSrc, /inbox\.action\.markDone/, 'InboxWorkspaceView must render inline done button')
+  assert.match(inboxDetailSrc, /inbox-detail-targets/, 'InboxDetailPane must render multi-target ask tabs')
   assert.match(treeSrc, /computeVirtualTreeWindow\(/, 'HostProjectTree must wire >100-row virtual windowing')
   assert.match(treeSrc, /inbox\.childAskCount/, 'HostProjectTree must render folded child approval badge')
-  assert.match(agentsChatSrc, /wb\.view\.inbox/, 'AgentsChat must render Focus Inbox view switch tab')
-  assert.match(agentsChatSrc, /wb\.view\.tree/, 'AgentsChat must render Host Project Tree view switch tab')
-  assert.match(agentsChatSrc, /resolveWorkbenchStatusBarSummary\(/, 'AgentsChat must synchronize bottom statusbar via resolveWorkbenchStatusBarSummary')
-  assert.match(agentsChatSrc, /applyInboxSettleGrace\(/, 'AgentsChat must apply 2000ms settle grace')
-  assert.match(agentsChatSrc, /resolveInboxActiveSelection\(/, 'AgentsChat must wire auto-advance selection')
+  assert.match(agentsChatSrc, /wb\.view\.inbox/, 'AgentsChat must render mobile Inbox view switch tab')
+  assert.match(agentsChatSrc, /wb\.view\.tree/, 'AgentsChat must render Host Project Tree header/tab')
+  assert.match(agentsChatSrc, /buildInboxV2Projection\(/, 'AgentsChat must wire buildInboxV2Projection')
+  assert.match(agentsChatSrc, /InboxWorkspaceView/, 'AgentsChat must render InboxWorkspaceView')
   assert.match(agentsChatSrc, /canonicalInboxServerKey\(/, 'AgentsChat must use collision-free canonicalInboxServerKey')
   assert.match(agentsChatSrc, /GlobalQuotaOverviewChip/, 'AgentsChat must wire GlobalQuotaOverviewChip in status bar')
   assert.match(treeSrc, /GitFork/, 'HostProjectTree must render GitFork for linked worktree dirs')
   assert.match(treeSrc, /SquareTerminal/, 'HostProjectTree must render SquareTerminal for bg process indicator')
   assert.match(treeSrc, /wb-tree-child-idle-group/, 'HostProjectTree must render single-line child_idle_group')
-  assert.match(inboxSrc, /wb-inbox-ask-targets/, 'FocusInboxView must render multi-target ask chips')
 }
 
 // ============================================================================
@@ -962,8 +963,7 @@ function makeInput(overrides = {}) {
   assert.equal(bgStaleNode.isRunning, false)
   assert.equal(bgStaleNode.bgIndicator?.kind, 'stale')
 
-  // Inbox running shelf ignores idle sessions with only bg cmds or bg === 'stale',
-  // while keeping main-turn working parents AND parents with a working child worker.
+  // Inbox v2 removes the running shelf entirely (working/idle/bg tasks stay out of Inbox).
   const inboxBgProj = inbox.buildInboxProjection(
     [
       makeInput({ key: 's1:p-vite', pane: 'p-vite', status: 'idle', cmdsCount: 1, bgCmdCount: 1 }),
@@ -975,11 +975,9 @@ function makeInput(overrides = {}) {
     undefined,
     NOW,
   )
-  assert.deepEqual(
-    inboxBgProj.runningActive.map((c) => c.key).sort(),
-    ['s1:p-child-owner', 's1:p-real'],
-    'inbox running shelf must include only main-turn working parents or parents with a working child',
-  )
+  assert.deepEqual(inboxBgProj.runningActive, [], 'Inbox v2 must not render a running shelf')
+  assert.deepEqual(inboxBgProj.asks, [])
+  assert.deepEqual(inboxBgProj.outcomes, [])
 
   // 10c. Auto-collapse >=2 finished/idle herdr-child panes into single child_idle_group row
   const childFoldItems = [
