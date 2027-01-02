@@ -426,6 +426,8 @@ export function ChangesBody({
   const [activeFilePath, setActiveFilePath] = useState<string | null>(null)
   const [hintOpen, setHintOpen] = useState(false)
   const focusTimerRef = useRef<number | undefined>(undefined)
+  const jumpRafRef = useRef<number | undefined>(undefined)
+  const programmaticJumpRef = useRef<{ path: string; scrollTop: number | null } | null>(null)
   const lastFocusHandledRef = useRef<string>('')
 
   const scope = useMemo(() => ({ sid, pane, against }), [sid, pane, against])
@@ -465,6 +467,11 @@ export function ChangesBody({
     setPreviewOpen(false)
     setPreviewError('')
     setInlineError('')
+    if (jumpRafRef.current !== undefined) {
+      cancelAnimationFrame(jumpRafRef.current)
+      jumpRafRef.current = undefined
+    }
+    programmaticJumpRef.current = null
     setActiveFilePath(null)
     setHintOpen(false)
   }, [scope, viewedScopeKey])
@@ -472,6 +479,7 @@ export function ChangesBody({
   useEffect(
     () => () => {
       if (focusTimerRef.current !== undefined) window.clearTimeout(focusTimerRef.current)
+      if (jumpRafRef.current !== undefined) cancelAnimationFrame(jumpRafRef.current)
     },
     [],
   )
@@ -481,6 +489,17 @@ export function ChangesBody({
     const container = rootRef.current
     if (!container) return
     const syncActiveOnScroll = () => {
+      const locked = programmaticJumpRef.current
+      if (locked) {
+        if (
+          files.some((f) => f.path === locked.path) &&
+          (locked.scrollTop === null || Math.abs(container.scrollTop - locked.scrollTop) <= 4)
+        ) {
+          setActiveFilePath((prev) => (prev === locked.path ? prev : locked.path))
+          return
+        }
+        programmaticJumpRef.current = null
+      }
       const jumpEl = container.querySelector<HTMLElement>('.gch-mobile-jump')
       const threshold = (jumpEl ? jumpEl.getBoundingClientRect().bottom : container.getBoundingClientRect().top) + 12
       const sections = container.querySelectorAll<HTMLElement>('[data-diff-path]')
@@ -627,16 +646,21 @@ export function ChangesBody({
 
   const jumpToFile = (targetPath: string) => {
     if (!files.some((f) => f.path === targetPath)) return
+    programmaticJumpRef.current = { path: targetPath, scrollTop: null }
     setActiveFilePath(targetPath)
     put(setFolded, targetPath, false)
     setFocusedFilePath(targetPath)
     if (focusTimerRef.current !== undefined) window.clearTimeout(focusTimerRef.current)
-    requestAnimationFrame(() => {
+    if (jumpRafRef.current !== undefined) cancelAnimationFrame(jumpRafRef.current)
+    jumpRafRef.current = requestAnimationFrame(() => {
+      jumpRafRef.current = undefined
       const container = rootRef.current
       if (!container) return
       const sections = container.querySelectorAll<HTMLElement>('[data-diff-path]')
+      let found = false
       for (const sec of sections) {
         if (sec.dataset.diffPath === targetPath) {
+          found = true
           if (isMobilePhone) {
             const jumpEl = container.querySelector<HTMLElement>('.gch-mobile-jump')
             const offset = jumpEl ? jumpEl.offsetHeight + 8 : 8
@@ -646,8 +670,12 @@ export function ChangesBody({
           } else {
             sec.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
           }
+          programmaticJumpRef.current = { path: targetPath, scrollTop: container.scrollTop }
           break
         }
+      }
+      if (!found && programmaticJumpRef.current?.path === targetPath) {
+        programmaticJumpRef.current = null
       }
     })
     focusTimerRef.current = window.setTimeout(() => {
