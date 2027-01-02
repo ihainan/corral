@@ -2438,11 +2438,6 @@ if codex_sids:
 sys.stdout.write(json.dumps({'agy': agy_out, 'codex': codex_out}))
 `
 
-func probeObservedTitlesBatch(ctx context.Context, client *ssh.Client, agySIDs, codexSIDs []string) (map[string]string, map[string]string, error) {
-	agy, codex, _, err := probeObservedTitlesBatchDetail(ctx, client, agySIDs, codexSIDs)
-	return agy, codex, err
-}
-
 func probeObservedTitlesBatchDetail(ctx context.Context, client *ssh.Client, agySIDs, codexSIDs []string) (map[string]string, map[string]string, map[string]bool, error) {
 	if client == nil || (len(agySIDs) == 0 && len(codexSIDs) == 0) {
 		return nil, nil, nil, nil
