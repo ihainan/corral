@@ -17855,5 +17855,235 @@ html.kb-open .new-agent-mascot-wrap {
   }
 }
 
+/* === Mobile Workbench Batch 2 (< 760px) === */
+.agents-list.agents-phone[data-flush='1'] {
+  padding: 0;
+}
+.agents-list.agents-phone[data-flush='1'] > .agents-phone-no-agents {
+  margin: 8px max(12px, env(safe-area-inset-right, 0px)) 8px max(12px, env(safe-area-inset-left, 0px));
+}
+.agents-phone-list-bar[data-mwb-home='1'] {
+  height: 48px;
+  min-height: 48px;
+  padding-top: 0;
+  padding-bottom: 0;
+  padding-left: max(6px, env(safe-area-inset-left, 0px));
+  padding-right: max(6px, env(safe-area-inset-right, 0px));
+  gap: 6px;
+  justify-content: space-between;
+}
+.agents-phone-list-bar[data-mwb-home='1'] .wb-view-switch {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 224px;
+  margin: 0 auto;
+}
+.agents-phone-list-bar[data-mwb-home='1'] .wb-view-switch-btn {
+  height: 34px;
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+}
+.agents-phone-list-bar[data-mwb-home='1'] .wb-view-switch-btn::after {
+  content: '';
+  position: absolute;
+  inset: -6px 0;
+}
+
+.mwb-home-quota-btn {
+  flex: none;
+  width: auto;
+  min-width: 44px;
+  min-height: 44px;
+  height: 44px;
+  padding: 0 2px;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--term-fg-2);
+}
+.mwb-home-quota-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 30px;
+  min-width: 34px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--term-line);
+  background: var(--term-subtle);
+  color: var(--term-fg-2);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.mwb-home-quota-btn:not(.has-pct) .mwb-home-quota-pill {
+  border-color: transparent;
+  background: transparent;
+  padding: 0;
+}
+.mwb-home-quota-btn.is-warn .mwb-home-quota-pill {
+  border-color: color-mix(in srgb, var(--term-warn-text) 42%, var(--term-line));
+  background: color-mix(in srgb, var(--term-warn-text) 14%, transparent);
+  color: var(--term-warn-text);
+  font-weight: 600;
+}
+.mwb-home-quota-btn.is-danger .mwb-home-quota-pill {
+  border-color: color-mix(in srgb, var(--term-danger-text) 45%, var(--term-line));
+  background: color-mix(in srgb, var(--term-danger-text) 16%, transparent);
+  color: var(--term-danger-text);
+  font-weight: 600;
+}
+.mwb-home-quota-pct {
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-variant-numeric: tabular-nums;
+}
+.mwb-home-new-btn {
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--r-sm);
+  color: var(--term-fg);
+}
+
+/* Fix coarse-pointer cascade bug where base .wb-tree-expand (14x16) overrode coarse size */
+@media (pointer: coarse) {
+  .wb-tree-expand {
+    position: relative;
+    width: 28px;
+    height: 28px;
+  }
+  .wb-tree-expand::after {
+    content: '';
+    position: absolute;
+    inset: -8px -2px -8px -10px;
+  }
+}
+
+/* HostProjectTree mobile search row + 44x44 touch target sweep (< 760px) */
+@media (max-width: 759.98px) {
+  .wb-tree-controls {
+    height: 52px;
+    min-height: 52px;
+    padding: 4px 8px;
+  }
+  .wb-tree-search-row {
+    gap: 6px;
+    align-items: center;
+  }
+  .wb-tree-search-row .agents-phone-palette-btn {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    border: 1px solid var(--term-line);
+    border-radius: var(--r-sm);
+    background: var(--term-bg);
+    color: var(--term-fg-2);
+  }
+  .wb-tree-search-row .agents-phone-palette-btn:hover {
+    background: var(--term-hover);
+    color: var(--term-fg);
+  }
+  input.wb-tree-search {
+    height: 44px;
+    min-height: 44px;
+    padding-right: 48px;
+  }
+  input.wb-tree-search.has-query {
+    padding-right: 92px;
+  }
+  input.wb-tree-search.is-filtered {
+    padding-right: 60px;
+  }
+  input.wb-tree-search.has-query.is-filtered {
+    padding-right: 104px;
+  }
+  .wb-tree-search-right {
+    right: 0;
+    gap: 0;
+  }
+  .wb-tree-search-clear {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .wb-tree-filter-trigger {
+    height: 44px;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 8px;
+  }
+  .wb-tree-filter-trigger::after {
+    inset: 0;
+  }
+  .wb-tree-row,
+  .wb-tree-host,
+  .wb-tree-dir,
+  .wb-tree-dormant-group,
+  .wb-tree-more-group,
+  .wb-tree-idle-group,
+  .wb-tree-session,
+  .wb-tree-child-idle-group {
+    min-height: 44px;
+    height: 44px;
+  }
+  .wb-tree-dir .wb-tree-dir-new,
+  .wb-tree-session .wb-tree-menu,
+  .wb-tree-session.is-current .wb-tree-menu {
+    position: static;
+    transform: none;
+    opacity: 1;
+    pointer-events: auto;
+    background: transparent;
+  }
+  .wb-tree-dir-new {
+    position: relative;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .wb-tree-dir-new::after {
+    inset: 0;
+  }
+  .wb-tree-menu-btn {
+    position: relative;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .wb-tree-menu-btn::after {
+    inset: 0;
+  }
+  .wb-tree-expand {
+    position: relative;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .wb-tree-expand::after {
+    inset: 0;
+  }
+  .wb-tree-session.has-children:not(.is-child) {
+    padding-left: 4px;
+    gap: 0;
+  }
+  .wb-tree.is-single-host .wb-tree-session.has-children:not(.is-child) {
+    padding-left: 2px;
+    gap: 0;
+  }
+  .agents-list.agents-phone[data-flush='1'] .wb-tree-scroll {
+    padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+
 
 

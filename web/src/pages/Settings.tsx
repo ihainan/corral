@@ -49,6 +49,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  RotateCw,
   ScrollText,
   Search,
   Send,
@@ -73,7 +74,7 @@ import { setScopedLocationTitle } from '../terminal/agents'
 import { api, ApiError, authGen, beginActiveUpload, errorText, onAuthChange, type Me, type PersonalAccessToken } from '../api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { getI18nRev, getLang, hasKey, setLang, subscribeLang, t, type Lang } from '../i18n'
-import { registerDraftCheck, reloadPage } from '../leaveGuard'
+import { hasTrackedDrafts, registerDraftCheck, reloadPage } from '../leaveGuard'
 import { setPrefs, setPrefsNow, syncUserLang, usePrefs } from '../prefs'
 import { triggerCorraldHintsCheck } from '../corraldApi'
 import { navigate, registerNavGuard, usePath } from '../router'
@@ -86,7 +87,7 @@ import { ConnectionSummary } from '../components/ConnectionSummary'
 import { SPEECH_PROVIDER_PRESETS, describeLlmConnection } from '../lib/llmProviders'
 import { corralDocLinks } from '../lib/docLinks'
 import { AppLink } from '../components/AppLink'
-import { openAppChangelog } from '../components/ChangelogDialog'
+import { formatChangelogVersion, openAppChangelog } from '../components/ChangelogDialog'
 import { isPlainPrimaryClick } from '../linkPolicy'
 import {
   buildSettingsPath,
@@ -2430,6 +2431,14 @@ function SettingsCategoryContent(props: SettingsContentProps) {
   const toast = useToast()
   const isPhoneTouch = useMedia('(pointer: coarse) and (max-width: 759.98px)')
   const [unpinAsk, setUnpinAsk] = useState(false)
+  const [aboutReloadAsk, setAboutReloadAsk] = useState(false)
+  const triggerAboutReload = useCallback(() => {
+    if (hasTrackedDrafts()) {
+      setAboutReloadAsk(true)
+      return
+    }
+    reloadPage()
+  }, [])
 
   const themeId = useId()
   const langId = useId()
@@ -2579,6 +2588,17 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                     <CopyButton text={versionText} label={t('settings.about.copyVersion')} />
                   </div>
                 </Setting>
+                <Setting label={t('settings.mobile.reloadApp')} hint={t('settings.about.reloadAppHint')} icon={<RotateCw {...ROW_ICON} />}>
+                  <button
+                    type="button"
+                    className="btn settings-about-reload-btn"
+                    data-settings-action="reload-app"
+                    onClick={triggerAboutReload}
+                  >
+                    <RotateCw size={15} strokeWidth={1.85} aria-hidden="true" />
+                    <span>{t('settings.mobile.reloadApp')}</span>
+                  </button>
+                </Setting>
                 <AppLink className="setting setting-link" href="/THIRD-PARTY-NOTICES.txt" newTab data-setting-item="notices">
                   <span className="setting-row-ic" aria-hidden="true"><FileText {...ROW_ICON} /></span>
                   <span className="setting-label"><span>{t('settings.notices')}</span></span>
@@ -2651,6 +2671,19 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                 </AppLink>
               </div>
             </section>
+            {aboutReloadAsk && (
+              <Confirm
+                title={t('app.reloadConfirmTitle')}
+                body={t('app.reloadConfirmBody')}
+                confirm={t('app.reloadAnyway')}
+                danger
+                onClose={() => setAboutReloadAsk(false)}
+                onConfirm={() => {
+                  setAboutReloadAsk(false)
+                  reloadPage()
+                }}
+              />
+            )}
           </>
         )
       }
@@ -3856,6 +3889,7 @@ function MobileSettingsPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean)
   const [sysconfDirty, setSysconfDirty] = useState(false)
   const [schemesOpen, setSchemesOpen] = useState(false)
   const [langAsk, setLangAsk] = useState<Lang | null>(null)
+  const [reloadAsk, setReloadAsk] = useState(false)
   const [leaveAction, setLeaveAction] = useState<(() => void) | null>(null)
   const [discardNonce, setDiscardNonce] = useState(0)
   const [query, setQuery] = useState('')
@@ -3906,6 +3940,17 @@ function MobileSettingsPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean)
     }
     run()
   }
+
+  const handleMobileReload = () => {
+    if (hasTrackedDrafts() || hasDirty) {
+      setReloadAsk(true)
+      return
+    }
+    reloadPage()
+  }
+
+  const mobileVersionLabel =
+    formatChangelogVersion(boot?.version, boot?.commit) ?? formatVersionInfo(boot?.version, boot?.commit).display
 
   // OIDC callback lands on /settings?sso=linked or ?sso_error=... — jump to account so SSOSetting handles it.
   useEffect(() => {
@@ -4156,7 +4201,48 @@ function MobileSettingsPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean)
               </button>
             </div>
           </section>
+
+          <footer className="settings-mobile-pwa-foot" data-settings-section="appInfo">
+            <div className="settings-mobile-pwa-ver">
+              <span className="settings-mobile-pwa-name mono">
+                Corral {mobileVersionLabel}
+              </span>
+            </div>
+            <div className="settings-mobile-pwa-acts">
+              <button
+                type="button"
+                className="btn settings-mobile-pwa-btn"
+                data-settings-action="open-changelog"
+                onClick={() => openAppChangelog()}
+              >
+                <History size={15} strokeWidth={1.85} aria-hidden="true" />
+                <span>{t('settings.about.changelog')}</span>
+              </button>
+              <button
+                type="button"
+                className="btn settings-mobile-pwa-btn settings-mobile-reload-btn"
+                data-settings-action="reload-app"
+                onClick={handleMobileReload}
+              >
+                <RotateCw size={15} strokeWidth={1.85} aria-hidden="true" />
+                <span>{t('settings.mobile.reloadApp')}</span>
+              </button>
+            </div>
+          </footer>
         </>
+      )}
+      {reloadAsk && (
+        <Confirm
+          title={t('app.reloadConfirmTitle')}
+          body={t('app.reloadConfirmBody')}
+          confirm={t('app.reloadAnyway')}
+          danger
+          onClose={() => setReloadAsk(false)}
+          onConfirm={() => {
+            setReloadAsk(false)
+            reloadPage()
+          }}
+        />
       )}
     </main>
   )

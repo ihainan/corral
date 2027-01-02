@@ -19,7 +19,9 @@ import { isRouterTraversalPending, isServerRoute, match, navigate, onNavigate, s
 import { BackButton, BrandMark, clearAllToasts, Confirm, Dialog, onClearToasts, ToastProvider, useToast } from './components/ui'
 import { LazyDialogSlot, lazyRetry } from './components/lazyDialog'
 import { OPEN_AGY_ACCOUNT_SWITCH, type AgyAccountSwitchRequest } from './terminal/agyAccountSwitchModal'
-import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
+const CorraldUpdateNotices = lazyRetry(() =>
+  import('./components/CorraldUpdateNotices').then((m) => ({ default: m.CorraldUpdateNotices })),
+)
 import { APP_CHANGELOG_OPEN_EVENT, ChangelogDialog, openAppChangelog, type AppChangelogOpenDetail } from './components/ChangelogDialog'
 import { InPageAlerts } from './components/InPageAlerts'
 import { AppLink, openInNewTab } from './components/AppLink'
@@ -384,7 +386,11 @@ export function App() {
       <ToastProvider>
         <PrefsErrorNotices />
         <PushSync userId={activeUserId} />
-        <CorraldUpdateNotices userId={activeUserId} />
+        {activeUserId && (
+          <LazyDialogSlot reset={CorraldUpdateNotices.reset} fallback={null}>
+            <CorraldUpdateNotices userId={activeUserId} />
+          </LazyDialogSlot>
+        )}
         <InPageAlerts userId={activeUserId} />
         <UpdateNotice loaded={loadedVersion.current} signedIn={Boolean(activeUserId)} />
         <PageTitleSync path={path} signedIn={Boolean(activeUserId)} />

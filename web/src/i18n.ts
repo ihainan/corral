@@ -7028,7 +7028,7 @@ const zh = {
   'readiness.reason.auth_ask_unchecked': '主机设置为每次输入密码，打开一次会话或改用密钥后可完成检查。',
   'readiness.reason.legacy_probe': '缓存的探测结果版本较旧，请重新检查以获取完整状态。',
   'settings.defaultHome': '默认打开首页',
-  'settings.defaultHomeHint': '打开根地址 / 时默认进入的页面，可在左侧栏随时切换。',
+  'settings.defaultHomeHint': '打开根地址 / 时默认进入的页面，也可随时在导航栏切换。',
   'settings.defaultHomeAgents': '智能体工作台（推荐）',
   'settings.defaultHomeHosts': '主机列表',
   'workbench.coldStart.title': '连接你的开发服务器',
@@ -7228,6 +7228,18 @@ const zh = {
   'mobileWb.recentActive': '最近活跃',
   'mobileWb.bgCmdBadge': '{n} 后台',
   'mobileWb.bgCmdToggle': '{n} 条后台命令，点击展开或收起',
+  // === Mobile Workbench Batch 2 ===
+  'mobileWb.quotaBtnAria': '订阅用量',
+  'mobileWb.quotaBtnAriaPct': '订阅用量（最高 {n}%）',
+  'mobileWb.quotaBtnTitle': '查看各平台订阅与额度用量',
+  'mobileWb.quotaBtnTitlePct': '订阅用量：{provider} 已用 {n}%，点击查看全部',
+  'mobileWb.openFullSubscriptions': '前往 设置 → 订阅用量',
+  'settings.mobile.reloadApp': '刷新应用',
+  'settings.mobile.versionTapHint': '查看更新日志',
+  'settings.about.reloadAppHint': '手动重新加载应用以获取最新版本（适合主屏幕独立应用）',
+  'app.reloadConfirmTitle': '有未保存的草稿，仍要刷新？',
+  'app.reloadConfirmBody': '当前页面还有未发送或未保存的输入内容，刷新应用后会丢失。',
+  'app.reloadAnyway': '仍要刷新',
 }
 
 type Key = keyof typeof zh
@@ -14259,7 +14271,7 @@ const en: Record<Key, string> = {
   'readiness.reason.auth_ask_unchecked': 'This host asks for a password each time; open a session or switch to an SSH key to run the check.',
   'readiness.reason.legacy_probe': 'Cached probe data is from an older version; re-check for full readiness details.',
   'settings.defaultHome': 'Default home page',
-  'settings.defaultHomeHint': 'Page shown when opening /. You can still switch pages anytime from the navigation rail.',
+  'settings.defaultHomeHint': 'Page shown when opening /. You can switch anytime from navigation.',
   'settings.defaultHomeAgents': 'Agents Workbench (recommended)',
   'settings.defaultHomeHosts': 'Hosts list',
   'workbench.coldStart.title': 'Connect your development server',
@@ -14459,6 +14471,18 @@ const en: Record<Key, string> = {
   'mobileWb.recentActive': 'Recent',
   'mobileWb.bgCmdBadge': '{n} bg',
   'mobileWb.bgCmdToggle': '{n} background commands, tap to toggle',
+  // === Mobile Workbench Batch 2 ===
+  'mobileWb.quotaBtnAria': 'Subscription usage',
+  'mobileWb.quotaBtnAriaPct': 'Subscription usage (peak {n}%)',
+  'mobileWb.quotaBtnTitle': 'View subscription & quota usage',
+  'mobileWb.quotaBtnTitlePct': 'Quota: {provider} {n}% used — tap to view all',
+  'mobileWb.openFullSubscriptions': 'Open Settings → Subscriptions',
+  'settings.mobile.reloadApp': 'Reload app',
+  'settings.mobile.versionTapHint': 'View changelog',
+  'settings.about.reloadAppHint': 'Manually reload the app window to pick up the latest version (helpful for standalone PWAs)',
+  'app.reloadConfirmTitle': 'Reload with unsaved drafts?',
+  'app.reloadConfirmBody': 'You have unsaved input or drafts that will be lost if you reload now.',
+  'app.reloadAnyway': 'Reload anyway',
 }
 
 const tables: Record<Lang, Partial<Record<Key, string>>> = { 'zh-CN': zh, en }
