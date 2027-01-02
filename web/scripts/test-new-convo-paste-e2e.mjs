@@ -677,10 +677,18 @@ try {
   const openPage = async ({ width = 1440, height = 900, mobile = false, zeroSessions = false, preflightMode = 'ok', route = '/' }) => {
     await setState({ lang: 'en', theme: 'light', zeroSessions, preflightMode, clearCreated: true, clearRequests: true })
     await setViewport(width, height, mobile)
+    const seq = ++navSeq
+    // Navigate to a lightweight same-origin endpoint first so the previous React app
+    // unmounts completely and finishes any pagehide/beforeunload storage writes.
+    await cdp('Page.navigate', { url: `${baseUrl}/api/bootstrap?_blank=${seq}` })
+    await waitFor(`location.href.includes('_blank=${seq}') && document.readyState === 'complete'`, 'unmounted previous React page')
     await evalJson(`(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`)
     const sep = route.includes('?') ? '&' : '?'
-    await cdp('Page.navigate', { url: `${baseUrl}${route}${sep}_t=${++navSeq}` })
-    await waitFor(`document.readyState === 'complete' && Boolean(document.querySelector('.term-root, .app-shell, .convo-page, main'))`, 'page loaded')
+    await cdp('Page.navigate', { url: `${baseUrl}${route}${sep}_t=${seq}` })
+    await waitFor(
+      `!location.pathname.startsWith('/api/bootstrap') && !location.href.includes('_blank=') && document.readyState === 'complete' && Boolean(document.querySelector('.term-root, .app-shell, .convo-page, main'))`,
+      'page loaded',
+    )
     await waitFor(`!document.querySelector('.login-form')`, 'authenticated')
     // Allow initial /api/hosts & /api/sessions fetches to settle
     await pollDelay(250)
@@ -952,7 +960,7 @@ try {
   // TEST 6: Single Draft Tab × Close Protection
   // =========================================================================
   await openPage({ width: 1440, height: 900, mobile: false, zeroSessions: false, route: '/?s=sess-a1&pane=w1%3Ap1' })
-  await waitFor(`document.querySelectorAll(".term-tab").length >= 1 && !document.querySelector(".new-agent-draft-pane")`, 'Initial sess-a1 session tab mounted')
+  await waitFor(`document.querySelectorAll('.term-tab').length === 1 && !document.querySelector('.new-agent-draft-pane')`, 'Initial sess-a1 session tab mounted cleanly')
   await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
   await waitFor(`Boolean(document.querySelector('.new-agent-draft-pane #new-agent-model-select'))`, 'Draft tab 1 opened')
 
@@ -1122,6 +1130,7 @@ try {
 
   // 7b: Mobile 390x844 (.is-composer-sheet, switch to AGY so #new-agent-agy-mode-select.is-default-icon renders)
   await openPage({ width: 390, height: 844, mobile: true, zeroSessions: false, route: '/?s=sess-a1&pane=w1%3Ap1' })
+  await waitFor(`Boolean(document.querySelector('.term-root, .app-shell, .convo-page, main')) && !document.querySelector('.new-agent-dialog.is-composer-sheet') && !document.querySelector('.new-agent-draft-pane')`, 'Mobile initial page loaded cleanly')
   await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
   await waitFor(`Boolean(document.querySelector('.new-agent-dialog.is-composer-sheet #new-agent-model-select'))`, 'Mobile composer sheet toolbar ready')
   await pickAgyHarness()
