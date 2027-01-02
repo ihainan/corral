@@ -36,10 +36,12 @@ import {
   formatInboxShortAgo,
   formatSnoozeUntil,
   inboxItemConversationKey,
+  readInboxQuickReplyDraft,
   recordRowPositions,
   resolveInboxShortcut,
   resolveVisibleInboxSelection,
   shouldBlockShiftedClick,
+  writeInboxQuickReplyDraft,
   type GitLandedBadge,
   type InboxAskItem,
   type InboxDeliveryItem,
@@ -631,16 +633,8 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
     [isSplitLayout, onChangeOpenedItemKey, onScrollTopChange, showDetailOnly],
   )
 
-  const handleQuickReplyDraftChange = useCallback((conversationKey: string, text: string) => {
-    if (!conversationKey) return
-    setQuickReplyDrafts((prev) => {
-      const cur = prev.get(conversationKey) ?? ''
-      if (cur === text) return prev
-      const next = new Map(prev)
-      if (!text) next.delete(conversationKey)
-      else next.set(conversationKey, text)
-      return next
-    })
+  const handleQuickReplyDraftChange = useCallback((itemKey: string, text: string, conversationKey = '') => {
+    setQuickReplyDrafts((prev) => writeInboxQuickReplyDraft(prev, itemKey, conversationKey, text))
   }, [])
 
   const handleFocusSelectedCard = useCallback(() => {
@@ -1514,7 +1508,9 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
 
   const selectedDelivery = selectedItem?.kind === 'delivery' ? selectedItem : null
   const selectedConvKey = selectedItem ? inboxItemConversationKey(selectedItem) : ''
-  const selectedQuickReplyDraft = selectedConvKey ? quickReplyDrafts.get(selectedConvKey) ?? '' : ''
+  const selectedQuickReplyDraft = selectedItem
+    ? readInboxQuickReplyDraft(quickReplyDrafts, selectedItem.itemKey, selectedConvKey)
+    : ''
   const selectedQuotaResetMs = useMemo(
     () => resolveQuotaResetMs(selectedDelivery, subs, nowMs),
     [selectedDelivery, subs, nowMs],

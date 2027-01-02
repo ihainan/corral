@@ -849,6 +849,20 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 				matches = append(matches, row)
 			}
 		}
+		if normalizeDeliveryAgentSessionFilter(d.AgentSession) == "" && len(matches) > 1 {
+			distinctNonEmpty := make(map[string]struct{}, len(matches))
+			hasEmpty := false
+			for _, m := range matches {
+				if ms := normalizeDeliveryAgentSessionFilter(m.AgentSession); ms != "" {
+					distinctNonEmpty[ms] = struct{}{}
+				} else {
+					hasEmpty = true
+				}
+			}
+			if len(distinctNonEmpty) > 1 || (len(distinctNonEmpty) == 1 && hasEmpty) {
+				matches = nil
+			}
+		}
 
 		if len(matches) > 0 {
 			target := matches[0]
@@ -2037,13 +2051,15 @@ func (s *Store) EnrichInboxDeliverySummary(
 // active non-crash delivery for (ownerID, hostID, server, pane) from an
 // already-loaded conversation view without bumping optimistic-lock version.
 // It upgrades fallback/shell/slug titles, fills empty summaries ONLY when
-// turnMark matches the row's turn_mark, and fills an empty agent_session ONLY
-// when turn_mark is compatible and no other active row on the pane owns that
-// agent_session. Returns (true, nil) only when at least one column changed.
+// turnMark matches the row's turn_mark and snapshot/reply freshness holds, and
+// fills an empty agent_session ONLY when turn_mark matches, snapshot freshness
+// holds, and no other active row on the pane owns that agent_session.
+// Returns (true, nil) only when at least one column changed.
 func (s *Store) EnrichActiveInboxDeliveryFromConvo(
 	ctx context.Context,
 	ownerID, hostID int64,
 	server, pane, agentSession, turnMark, cwd, title, summary string,
+	snapAtMs, replyAtMs int64,
 ) (bool, error) {
 	server = strings.TrimSpace(server)
 	pane = strings.TrimSpace(pane)
@@ -2059,10 +2075,10 @@ func (s *Store) EnrichActiveInboxDeliveryFromConvo(
 		return false, nil
 	}
 
-	var id int64
+	var id, curCreatedAt int64
 	var curTurnMark, curSession, curTitle, curCwd, curSummary string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, turn_mark, agent_session, title, cwd, summary
+		`SELECT id, turn_mark, agent_session, title, cwd, summary, created_at
 		 FROM inbox_deliveries
 		 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ?
 		   AND state IN ('pending', 'snoozed')
@@ -2071,7 +2087,7 @@ func (s *Store) EnrichActiveInboxDeliveryFromConvo(
 		 ORDER BY created_at DESC, id DESC
 		 LIMIT 1`,
 		ownerID, hostID, server, pane, agentSession, agentSession,
-	).Scan(&id, &curTurnMark, &curSession, &curTitle, &curCwd, &curSummary)
+	).Scan(&id, &curTurnMark, &curSession, &curTitle, &curCwd, &curSummary, &curCreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -2085,16 +2101,19 @@ func (s *Store) EnrichActiveInboxDeliveryFromConvo(
 	nextSession := curSession
 	changed := false
 
-	if title != "" && !convo.IsShellLaunchTitle(title) && !isFallbackOrShellTitle(title, effCwd) && isFallbackOrShellTitle(curTitle, effCwd) {
+	sameTurnOK := turnMark != "" && curTurnMark == turnMark
+	freshSnap := snapAtMs <= 0 || curCreatedAt <= snapAtMs
+	if sameTurnOK && freshSnap && title != "" && !convo.IsShellLaunchTitle(title) && !isFallbackOrShellTitle(title, effCwd) && isFallbackOrShellTitle(curTitle, effCwd) {
 		nextTitle = title
 		changed = true
 	}
-	if strings.TrimSpace(curSummary) == "" && summary != "" && turnMark != "" && curTurnMark == turnMark {
+	if sameTurnOK && freshSnap && strings.TrimSpace(curSummary) == "" && summary != "" &&
+		(replyAtMs <= 0 || curCreatedAt <= 0 || replyAtMs+15000 >= curCreatedAt) {
 		nextSummary = summary
 		changed = true
 	}
 	upgradeSession := false
-	if strings.TrimSpace(curSession) == "" && agentSession != "" && (turnMark == "" || curTurnMark == "" || curTurnMark == turnMark) {
+	if sameTurnOK && freshSnap && strings.TrimSpace(curSession) == "" && agentSession != "" {
 		var dup int
 		qerr := s.db.QueryRowContext(ctx,
 			`SELECT 1 FROM inbox_deliveries
@@ -2126,7 +2145,7 @@ func (s *Store) EnrichActiveInboxDeliveryFromConvo(
 			 WHERE id = ? AND owner_id = ?
 			   AND state IN ('pending', 'snoozed')
 			   AND outcome_kind != 'abnormal_exit'
-			   AND turn_mark = ? AND title = ? AND summary = ? AND agent_session = ?
+			   AND turn_mark = ? AND created_at = ? AND title = ? AND summary = ? AND agent_session = ?
 			   AND NOT EXISTS (
 			       SELECT 1 FROM inbox_deliveries
 			       WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ?
@@ -2137,7 +2156,7 @@ func (s *Store) EnrichActiveInboxDeliveryFromConvo(
 			   )`,
 			nextTitle, nextSummary, nextSession,
 			id, ownerID,
-			curTurnMark, curTitle, curSummary, curSession,
+			curTurnMark, curCreatedAt, curTitle, curSummary, curSession,
 			ownerID, hostID, server, pane, id, nextSession,
 		)
 	} else {
@@ -2147,10 +2166,10 @@ func (s *Store) EnrichActiveInboxDeliveryFromConvo(
 			 WHERE id = ? AND owner_id = ?
 			   AND state IN ('pending', 'snoozed')
 			   AND outcome_kind != 'abnormal_exit'
-			   AND turn_mark = ? AND title = ? AND summary = ? AND agent_session = ?`,
+			   AND turn_mark = ? AND created_at = ? AND title = ? AND summary = ? AND agent_session = ?`,
 			nextTitle, nextSummary, nextSession,
 			id, ownerID,
-			curTurnMark, curTitle, curSummary, curSession,
+			curTurnMark, curCreatedAt, curTitle, curSummary, curSession,
 		)
 	}
 	if err != nil {

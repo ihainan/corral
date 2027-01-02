@@ -4406,7 +4406,7 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 		ocBoundSID = strings.TrimSpace(st.bind.Session)
 	}
 	ans.Bind = cloneConvoBind(st.bind)
-	if ans.Available && !st.sub && st.reason == "" && st.bind != nil && st.parser != nil && ans.AgentStatus != "busy" {
+	if ans.Available && !ans.More && !st.sub && st.reason == "" && st.bind != nil && st.parser != nil && ans.AgentStatus != "busy" {
 		bindPane := firstNonEmptyStr(st.bind.Pane, pane)
 		bindSess := firstNonEmptyStr(st.bind.Session, ocBoundSID)
 		bindCwd := st.bind.cwd
@@ -4416,15 +4416,22 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 		} else if cleaned, bare := convo.CleanTerminalAgentTitle(st.agent, bindTitle); bare || cleaned == "" {
 			bindTitle = strings.TrimSpace(ans.Title)
 		}
-		var latestText string
-		if ans.AgentStatus == "idle" && len(ans.Running) == 0 {
+		var snapAtMs int64
+		if s.store != nil {
+			snapAtMs = s.store.Now().UnixMilli()
+		} else {
+			snapAtMs = time.Now().UnixMilli()
+		}
+		var latestText, latestReplyTime string
+		if ans.AgentStatus == "idle" && len(ans.Running) == 0 && !hasTrailingUserEntry(ans.Entries) {
 			if rep, ok := convo.LastAssistantReply(st.parser); ok {
 				latestText = rep.Text
+				latestReplyTime = rep.Time
 			}
 		}
 		if bindPane != "" && (bindTitle != "" || latestText != "" || bindSess != "") {
 			postUnlock = append(postUnlock, func() {
-				s.enrichInboxDeliveryFromConvo(sess, bindPane, bindSess, bindCwd, bindTitle, latestText)
+				s.enrichInboxDeliveryFromConvo(sess, bindPane, bindSess, bindCwd, bindTitle, latestText, snapAtMs, latestReplyTime)
 			})
 		}
 	}

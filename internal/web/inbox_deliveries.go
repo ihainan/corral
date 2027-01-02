@@ -1135,10 +1135,26 @@ func (s *Server) enrichInboxDeliverySummaryFromTurn(sess *term.Session, pane, tu
 	}
 }
 
+func hasTrailingUserEntry(entries []convo.Entry) bool {
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		if e.Gone {
+			continue
+		}
+		if e.Role == convo.RoleUser {
+			return true
+		}
+		if e.Role == convo.RoleAssistant {
+			return false
+		}
+	}
+	return false
+}
+
 // enrichInboxDeliveryFromConvo opportunistically enriches the active non-crash
 // delivery on (sess, pane) with a clean title, summary, and agent_session from
 // an already-parsed conversation snapshot (zero SSH cost).
-func (s *Server) enrichInboxDeliveryFromConvo(sess *term.Session, pane, agentSession, cwd, rawTitle, rawReply string) {
+func (s *Server) enrichInboxDeliveryFromConvo(sess *term.Session, pane, agentSession, cwd, rawTitle, rawReply string, snapAtMs int64, latestReplyTime string) {
 	if s == nil || s.store == nil || sess == nil || sess.OwnerID <= 0 || sess.HostID <= 0 {
 		return
 	}
@@ -1194,9 +1210,10 @@ func (s *Server) enrichInboxDeliveryFromConvo(sess *term.Session, pane, agentSes
 	if title == "" && summary == "" && sid == "" {
 		return
 	}
+	replyAtMs := parseConvoReplyTimeMs(latestReplyTime)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	updated, err := s.store.EnrichActiveInboxDeliveryFromConvo(ctx, sess.OwnerID, sess.HostID, server, pane, sid, curTurnMark, cwd, title, summary)
+	updated, err := s.store.EnrichActiveInboxDeliveryFromConvo(ctx, sess.OwnerID, sess.HostID, server, pane, sid, curTurnMark, cwd, title, summary, snapAtMs, replyAtMs)
 	if err == nil && updated && s.events != nil {
 		s.events.BroadcastInboxStateChanged(sess.OwnerID, "delivery_enriched", sess.HostID, pane)
 	}

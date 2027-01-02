@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -2827,7 +2829,8 @@ func TestInboxV3AutoWorkspaceSlugTitleCleaning(t *testing.T) {
 }
 
 func TestInboxV3ApiConversationPostUnlockEnrichment(t *testing.T) {
-	sshSrv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+	sftpRoot := t.TempDir()
+	sshSrv := testutil.StartSSHServer(t, "alice", "alice-pass", sftpRoot)
 	sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
 		return func(ch ssh.Channel) {
 			defer ch.Close()
@@ -2988,5 +2991,157 @@ func TestInboxV3ApiConversationPostUnlockEnrichment(t *testing.T) {
 	byIDSwitched, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rec.ID})
 	if byIDSwitched[rec.ID].Summary != "" {
 		t.Fatalf("switched session in live meta MUST abort summary enrichment, got %q", byIDSwitched[rec.ID].Summary)
+	}
+
+	// 5. Sub-case (d): stale parser snapshot (curCreatedAt > snapAtMs OR old rep.Time > 15s before curCreatedAt)
+	//    MUST NOT write summary even when turn_mark matches and agent is idle!
+	fixedNow := time.UnixMilli(nowMs + 5000)
+	h.store.SetClock(func() time.Time { return fixedNow })
+	recFuture, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00w1:p1", EventKey: "ev-convo-enr-future",
+		Status: "done", AllowBaselineCreate: true, NowMs: nowMs + 60_000,
+		Delivery: store.InboxDelivery{
+			Server: srvKey, Pane: "w1:p1", TurnMark: "tm1:3", AgentSession: "sess-devin-1",
+			Title: "优化 Inbox v3 渲染性能", Cwd: cwd, Summary: "",
+			OutcomeKind: store.InboxOutcomeDone, CreatedAt: nowMs + 60_000,
+		},
+	})
+	if err != nil || !recFuture.Created || recFuture.ID != rec.ID {
+		t.Fatalf("supersede to future tm1:3: %+v %v", recFuture, err)
+	}
+	publishMeta("tm1:3", herdr.StatusDone, "sess-devin-1")
+	rStaleSnap := admin.do("GET", "/api/sessions/"+sess.ID+"/conversation?pane=w1:p1", nil)
+	mustStatus(t, rStaleSnap, http.StatusOK, "GET conversation with stale snapAtMs < curCreatedAt")
+	byIDStaleSnap, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rec.ID})
+	if byIDStaleSnap[rec.ID].Summary != "" {
+		t.Fatalf("stale snapAtMs < curCreatedAt MUST NOT write summary, got %q", byIDStaleSnap[rec.ID].Summary)
+	}
+
+	// Advance clock past curCreatedAt, but give the parser a reply whose rep.Time is 60s BEFORE curCreatedAt!
+	fixedNow = time.UnixMilli(nowMs + 65_000)
+	oldReplyTS := time.UnixMilli(nowMs).UTC().Format(time.RFC3339)
+	dOld := convo.NewDevin()
+	dOld.Feed([]byte(fmt.Sprintf("{\"k\":\"u\",\"n\":1,\"id\":\"u1\",\"c\":\"优化 Inbox v3 渲染性能\"}\n{\"k\":\"a\",\"n\":2,\"id\":\"a1\",\"c\":\"Old Turn 1 reply\",\"t\":%q}\n", oldReplyTS)))
+	st.mu.Lock()
+	st.parser = dOld
+	st.status = "idle"
+	st.located = time.Now()
+	st.mu.Unlock()
+	rOldReply := admin.do("GET", "/api/sessions/"+sess.ID+"/conversation?pane=w1:p1", nil)
+	mustStatus(t, rOldReply, http.StatusOK, "GET conversation with old rep.Time")
+	byIDOldReply, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rec.ID})
+	if byIDOldReply[rec.ID].Summary != "" {
+		t.Fatalf("old rep.Time (>15s before curCreatedAt) MUST NOT write summary, got %q", byIDOldReply[rec.ID].Summary)
+	}
+
+	// 6. Sub-case (e): ans.More == true (partial chunk read from >2 MiB log) MUST skip post-unlock enrichment!
+	const morePane = "w1:p-more"
+	bigLog := filepath.Join(sftpRoot, "big-claude.jsonl")
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf(`{"type":"user","timestamp":%q,"message":{"role":"user","content":"重构日志分片读取"}}`+"\n", time.UnixMilli(nowMs+60_000).UTC().Format(time.RFC3339)))
+	sb.WriteString(fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"role":"assistant","content":[{"type":"text","text":"Partial chunk reply that must not enrich while more=true"}]}}`+"\n", time.UnixMilli(nowMs+60_000).UTC().Format(time.RFC3339)))
+	padLine := fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"role":"assistant","content":[{"type":"text","text":"%s"}]}}`+"\n", time.UnixMilli(nowMs+60_000).UTC().Format(time.RFC3339), strings.Repeat("x", 4096))
+	for sb.Len() < convoStep+16384 {
+		sb.WriteString(padLine)
+	}
+	if err := os.WriteFile(bigLog, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recMore, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00" + morePane, EventKey: "ev-convo-more-1",
+		Status: "done", AllowBaselineCreate: true, NowMs: nowMs + 60_000,
+		Delivery: store.InboxDelivery{
+			Server: srvKey, Pane: morePane, TurnMark: "tm1:more",
+			Title: "ai-zkipf", Cwd: cwd, Summary: "",
+			OutcomeKind: store.InboxOutcomeDone, CreatedAt: nowMs + 60_000,
+		},
+	})
+	if err != nil || !recMore.Created {
+		t.Fatalf("seed recMore: %+v %v", recMore, err)
+	}
+	rawMoreMeta, _ := json.Marshal(herdrSummary{
+		T: "herdr", Session: "default",
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Label: "AI",
+			Agents: []herdrAgent{
+				{PaneID: "w1:p1", Agent: "devin", Status: herdr.StatusDone, Session: "sess-devin-1", TurnMark: "tm1:3"},
+				{PaneID: morePane, Agent: "claude", Status: herdr.StatusDone, Session: "sess-more-1", TurnMark: "tm1:more"},
+			},
+		}},
+	})
+	sess.PublishMeta(rawMoreMeta)
+	stMore := h.srv.convos.get(sess.ID + "\x00" + morePane)
+	stMore.mu.Lock()
+	stMore.bind = &convoBind{Pane: morePane, PID: 11, Start: 21, Session: "sess-more-1", Agent: "claude", cwd: cwd}
+	stMore.agent, stMore.sid, stMore.log, stMore.parser, stMore.status = "claude", "sess-more-1", bigLog, convo.NewClaude(), "idle"
+	stMore.located, stMore.offset, stMore.size, stMore.pane = time.Now(), 0, 0, morePane
+	stMore.mu.Unlock()
+	stMore.done()
+
+	rMore := admin.do("GET", "/api/sessions/"+sess.ID+"/conversation?pane="+morePane, nil)
+	mustStatus(t, rMore, http.StatusOK, "GET conversation with ans.More=true")
+	var moreAns convoAnswer
+	if err := json.Unmarshal([]byte(rMore.Body), &moreAns); err != nil {
+		t.Fatalf("unmarshal more answer: %v", err)
+	}
+	if !moreAns.More {
+		t.Fatalf("expected ans.More=true for >2MiB incremental read")
+	}
+	byIDMore, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{recMore.ID})
+	if byIDMore[recMore.ID].Summary != "" || byIDMore[recMore.ID].AgentSession != "" || byIDMore[recMore.ID].Title != "AI" {
+		t.Fatalf("ans.More=true MUST skip post-unlock enrichment, got %+v", byIDMore[recMore.ID])
+	}
+
+	// 7. Sub-case (f): empty/missing turn_mark in live meta MUST refuse agent_session upgrade!
+	const noTMPane = "w1:p-notm"
+	recNoTM, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00" + noTMPane, EventKey: "ev-convo-notm-1",
+		Status: "done", AllowBaselineCreate: true, NowMs: nowMs + 60_000,
+		Delivery: store.InboxDelivery{
+			Server: srvKey, Pane: noTMPane, TurnMark: "tm1:notm", AgentSession: "",
+			Title: "Already Semantic", Cwd: cwd, Summary: "already filled",
+			OutcomeKind: store.InboxOutcomeDone, CreatedAt: nowMs + 60_000,
+		},
+	})
+	if err != nil || !recNoTM.Created {
+		t.Fatalf("seed recNoTM: %+v %v", recNoTM, err)
+	}
+	rawNoTMMeta, _ := json.Marshal(herdrSummary{
+		T: "herdr", Session: "default",
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Label: "AI",
+			Agents: []herdrAgent{
+				{PaneID: noTMPane, Agent: "devin", Status: herdr.StatusDone, Session: "sess-notm-1", TurnMark: ""},
+			},
+		}},
+	})
+	sess.PublishMeta(rawNoTMMeta)
+	stNoTM := h.srv.convos.get(sess.ID + "\x00" + noTMPane)
+	stNoTM.mu.Lock()
+	stNoTM.bind = &convoBind{Pane: noTMPane, PID: 12, Start: 22, Session: "sess-notm-1", Agent: "devin", cwd: cwd}
+	stNoTM.agent, stNoTM.sid, stNoTM.log, stNoTM.parser, stNoTM.status = "devin", "sess-notm-1", "/tmp/devin.db", d, "idle"
+	stNoTM.located, stNoTM.dvTip, stNoTM.size, stNoTM.pane = time.Now(), 3, 0, noTMPane
+	stNoTM.mu.Unlock()
+	stNoTM.done()
+
+	rNoTM := admin.do("GET", "/api/sessions/"+sess.ID+"/conversation?pane="+noTMPane, nil)
+	mustStatus(t, rNoTM, http.StatusOK, "GET conversation with missing turn_mark")
+	byIDNoTM, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{recNoTM.ID})
+	if byIDNoTM[recNoTM.ID].AgentSession != "" {
+		t.Fatalf("missing turn_mark MUST refuse agent_session upgrade, got %q", byIDNoTM[recNoTM.ID].AgentSession)
+	}
+
+	// 8. Sub-case (g): trailing user prompt after last assistant entry blocks stale reply extraction.
+	if !hasTrailingUserEntry([]convo.Entry{
+		{Role: convo.RoleAssistant, Parts: []convo.Part{{Kind: convo.KindText, Text: "Turn 1 done"}}},
+		{Role: convo.RoleUser, Parts: []convo.Part{{Kind: convo.KindText, Text: "Turn 2 prompt"}}},
+	}) {
+		t.Fatal("hasTrailingUserEntry must return true when a non-gone user entry follows the last assistant entry")
+	}
+	if hasTrailingUserEntry([]convo.Entry{
+		{Role: convo.RoleUser, Parts: []convo.Part{{Kind: convo.KindText, Text: "Turn 1 prompt"}}},
+		{Role: convo.RoleAssistant, Parts: []convo.Part{{Kind: convo.KindText, Text: "Turn 1 done"}}},
+	}) {
+		t.Fatal("hasTrailingUserEntry must return false when the latest non-gone entry is assistant")
 	}
 }

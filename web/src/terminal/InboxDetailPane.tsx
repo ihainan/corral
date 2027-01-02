@@ -114,7 +114,7 @@ export interface InboxDetailPaneProps {
   snoozeMenuTriggerSeq?: number
   replyFocusTriggerSeq?: number
   quickReplyDraft?: string
-  onQuickReplyDraftChange?: (conversationKey: string, text: string) => void
+  onQuickReplyDraftChange?: (itemKey: string, text: string, conversationKey?: string) => void
   onQuickReplySent?: (item: InboxDeliveryItem) => void
   onFocusSelectedCard?: () => void
   onAutoMarkRead: (item: InboxDeliveryItem) => void
@@ -803,7 +803,11 @@ export const InboxDetailPane = memo(function InboxDetailPane({
   const isConnecting = !isAgentBusy && (!liveBind || liveBind.pid <= 0)
   const isSessionMismatch =
     item && item.kind === 'delivery'
-      ? isInboxQuickReplySessionMismatch(item.agentSession, liveBind?.session)
+      ? isInboxQuickReplySessionMismatch(
+          item.agentSession,
+          liveBind?.session,
+          liveBinding?.row?.a.session,
+        )
       : false
   const isQuickReplyDisabled = sendingReply || isAgentBusy || isConnecting || isSessionMismatch
   const canSubmitQuickReply = Boolean(
@@ -843,7 +847,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
           text: prep.text,
           requireInitialSession,
         })
-        onQuickReplyDraftChange?.(convKey, '')
+        onQuickReplyDraftChange?.(item.itemKey, '', convKey)
         setMobileReplyOpen(false)
         readSessionsNow()
         void refreshInboxState()
@@ -1266,7 +1270,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
               disabled={isQuickReplyDisabled}
               placeholder={quickReplyPlaceholder}
               aria-label={t('inbox.quickReply.aria')}
-              onChange={(e) => onQuickReplyDraftChange?.(convKey, e.target.value)}
+              onChange={(e) => onQuickReplyDraftChange?.(item.itemKey, e.target.value, convKey)}
               onKeyDown={handleQuickReplyKeyDown}
             />
             <button
@@ -1298,7 +1302,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
             disabled={isQuickReplyDisabled}
             placeholder={quickReplyPlaceholder}
             aria-label={t('inbox.quickReply.aria')}
-            onChange={(e) => onQuickReplyDraftChange?.(convKey, e.target.value)}
+            onChange={(e) => onQuickReplyDraftChange?.(item.itemKey, e.target.value, convKey)}
             onKeyDown={handleQuickReplyKeyDown}
           />
           <div className="inbox-detail-mobile-reply-acts">

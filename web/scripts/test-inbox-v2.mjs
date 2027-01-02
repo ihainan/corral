@@ -1128,16 +1128,66 @@ function makeDelivery(overrides = {}) {
   assert.match(detailSrc2, /onQuickReplySent\?\.\(item\)/, 'Enter/Send must advance inbox selection via onQuickReplySent on 200 OK')
   assert.match(sendSrc2, /\.\.\.\(requireInitialSession \? \{ require_initial_session: true \} : \{\}\)/, 'buildConversationSendBody must include require_initial_session when true')
 
-  // P1 #2: isInboxQuickReplySessionMismatch unit tests & InboxDetailPane wiring
+  // P1 #2 & R2-P1 #2: isInboxQuickReplySessionMismatch unit tests (incl. liveRowSession) & InboxDetailPane wiring
   assert.equal(inbox.isInboxQuickReplySessionMismatch('sess-a', 'sess-b'), true, 'different non-empty sessions must report mismatch')
   assert.equal(inbox.isInboxQuickReplySessionMismatch(' sess-a ', 'sess-a'), false, 'equal trimmed sessions must match')
-  assert.equal(inbox.isInboxQuickReplySessionMismatch('', 'sess-b'), false, 'empty delivery session must not falsely mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('', 'sess-b'), false, 'empty delivery session without liveRowSession must not falsely mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('', 'sess-B', 'sess-A'), true, 'R2-P1 #2: empty delivery session with liveRowSession !== bindSession must report mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('sess-A', '', 'sess-B'), true, 'R2-P1 #2: delivery session !== liveRowSession must report mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('', 'sess-A', 'sess-A'), false, 'matching liveRowSession and bindSession must not mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('', 'sess-B', '__none__'), false, '__none__ liveRowSession sentinel must not falsely mismatch')
   assert.equal(inbox.isInboxQuickReplySessionMismatch('sess-a', ''), false, 'empty bind session must not falsely mismatch')
   assert.equal(inbox.isInboxQuickReplySessionMismatch('sess-a', '00000000-0000-0000-0000-000000000000'), false, 'CONVO_NO_SESSION UUID sentinel must not falsely mismatch')
   assert.equal(inbox.isInboxQuickReplySessionMismatch('sess-a', '__none__'), false, '__none__ sentinel must not falsely mismatch')
   assert.equal(inbox.isInboxQuickReplySessionMismatch('__none__', 'sess-b'), false, '__none__ delivery sentinel must not falsely mismatch')
-  assert.match(detailSrc2, /isInboxQuickReplySessionMismatch\(item\.agentSession, liveBind\?\.session\)/, 'InboxDetailPane must guard Quick-Reply with isInboxQuickReplySessionMismatch')
+  assert.match(detailSrc2, /isInboxQuickReplySessionMismatch\(\s*item\.agentSession,\s*liveBind\?\.session,\s*liveBinding\?\.row\?\.a\.session,?\s*\)/, 'InboxDetailPane must pass item.agentSession, liveBind?.session, and liveBinding?.row?.a.session')
   assert.match(detailSrc2, /isSessionMismatch \|\|\s*sendingReply/, 'submitQuickReply must reject sending on session mismatch')
+
+  // R2-P2: itemKey-stable draft preservation across async agentSession enrichment (p:X -> s:A) & fallback across ID superseding
+  {
+    let drafts = new Map()
+    const beforeEnrich = {
+      itemKey: 'deliv:901',
+      hostId: 1,
+      server: 'herdr:default',
+      pane: 'p1',
+      agentSession: '',
+      instanceId: 'inst-X',
+      outcomeKind: 'done',
+      eventKey: 'evt-1',
+      pinnedCompleted: false,
+    }
+    const convBefore = inbox.inboxDeliveryConversationKey(beforeEnrich)
+    assert.ok(convBefore.endsWith('\0p:inst-X'))
+    drafts = inbox.writeInboxQuickReplyDraft(drafts, beforeEnrich.itemKey, convBefore, 'continue working on tests')
+    assert.equal(inbox.readInboxQuickReplyDraft(drafts, beforeEnrich.itemKey, convBefore), 'continue working on tests')
+
+    // Async EnrichActiveInboxDeliveryFromConvo enriches agentSession (p:inst-X -> s:sess-A) preserving id 901:
+    const afterEnrich = { ...beforeEnrich, agentSession: 'sess-A' }
+    const convAfter = inbox.inboxDeliveryConversationKey(afterEnrich)
+    assert.ok(convAfter.endsWith('\0s:sess-A'))
+    assert.notEqual(convAfter, convBefore)
+    assert.equal(
+      inbox.readInboxQuickReplyDraft(drafts, afterEnrich.itemKey, convAfter),
+      'continue working on tests',
+      'R2-P2: draft keyed primarily by itemKey must survive async agentSession enrichment (p:X -> s:A)',
+    )
+
+    // Subsequent edit updates both itemKey and new convAfter; cross-ID supersede reads via convAfter fallback:
+    drafts = inbox.writeInboxQuickReplyDraft(drafts, afterEnrich.itemKey, convAfter, 'continue working on tests + lint')
+    assert.equal(
+      inbox.readInboxQuickReplyDraft(drafts, 'deliv:902', convAfter),
+      'continue working on tests + lint',
+      'R2-P2: fallback read by conversationKey preserves draft if superseded across IDs',
+    )
+
+    // Clearing on send removes both itemKey and conversationKey:
+    drafts = inbox.writeInboxQuickReplyDraft(drafts, afterEnrich.itemKey, convAfter, '')
+    assert.equal(inbox.readInboxQuickReplyDraft(drafts, afterEnrich.itemKey, convAfter), '')
+    assert.equal(inbox.readInboxQuickReplyDraft(drafts, 'deliv:902', convAfter), '')
+  }
+  assert.match(wsSrc2, /readInboxQuickReplyDraft\(quickReplyDrafts, selectedItem\.itemKey, selectedConvKey\)/, 'InboxWorkspaceView must read Quick-Reply draft primarily by itemKey with convKey fallback')
+  assert.match(detailSrc2, /onQuickReplyDraftChange\?\.\(item\.itemKey, '', convKey\)/, 'InboxDetailPane must clear both itemKey and convKey on send')
 
   // P1 #4: itemKey-scoped InboxLiveSendState (no parent setLiveSendState(null) clobbering child mount)
   assert.match(detailSrc2, /interface InboxLiveSendState \{\s*itemKey: string/, 'InboxLiveSendState must carry itemKey')

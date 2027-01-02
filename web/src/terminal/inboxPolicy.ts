@@ -589,17 +589,61 @@ const QUICK_REPLY_NO_SESSION_SENTINELS = new Set([
   '__none__',
 ])
 
+function normalizeQuickReplySession(raw: string | undefined): string {
+  const s = (raw ?? '').trim()
+  if (!s || QUICK_REPLY_NO_SESSION_SENTINELS.has(s)) return ''
+  return s
+}
+
 export function isInboxQuickReplySessionMismatch(
   deliveryAgentSession: string | undefined,
   bindSession: string | undefined,
+  liveRowSession?: string | undefined,
 ): boolean {
-  const dSess = (deliveryAgentSession ?? '').trim()
-  const bSess = (bindSession ?? '').trim()
-  if (!dSess || !bSess) return false
-  if (QUICK_REPLY_NO_SESSION_SENTINELS.has(dSess) || QUICK_REPLY_NO_SESSION_SENTINELS.has(bSess)) {
-    return false
+  const dSess = normalizeQuickReplySession(deliveryAgentSession)
+  const bSess = normalizeQuickReplySession(bindSession)
+  const rSess = normalizeQuickReplySession(liveRowSession)
+  if (dSess && bSess && dSess !== bSess) return true
+  if (rSess && bSess && rSess !== bSess) return true
+  if (dSess && rSess && dSess !== rSess) return true
+  return false
+}
+
+export function readInboxQuickReplyDraft(
+  drafts: ReadonlyMap<string, string>,
+  itemKey: string,
+  conversationKey?: string,
+): string {
+  if (itemKey && drafts.has(itemKey)) return drafts.get(itemKey) ?? ''
+  if (conversationKey && conversationKey !== itemKey && drafts.has(conversationKey)) {
+    return drafts.get(conversationKey) ?? ''
   }
-  return dSess !== bSess
+  return ''
+}
+
+export function writeInboxQuickReplyDraft(
+  prev: ReadonlyMap<string, string>,
+  itemKey: string,
+  conversationKey: string,
+  text: string,
+): ReadonlyMap<string, string> {
+  if (!itemKey && !conversationKey) return prev
+  if (!text) {
+    const hasItem = Boolean(itemKey && prev.has(itemKey))
+    const hasConv = Boolean(conversationKey && prev.has(conversationKey))
+    if (!hasItem && !hasConv) return prev
+    const next = new Map(prev)
+    if (itemKey) next.delete(itemKey)
+    if (conversationKey) next.delete(conversationKey)
+    return next
+  }
+  const sameItem = !itemKey || prev.get(itemKey) === text
+  const sameConv = !conversationKey || conversationKey === itemKey || prev.get(conversationKey) === text
+  if (sameItem && sameConv) return prev
+  const next = new Map(prev)
+  if (itemKey) next.set(itemKey, text)
+  if (conversationKey && conversationKey !== itemKey) next.set(conversationKey, text)
+  return next
 }
 
 export function inboxDeliveryConversationKey(

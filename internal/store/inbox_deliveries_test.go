@@ -434,7 +434,7 @@ func TestInboxV3EnrichActiveInboxDeliveryFromConvo(t *testing.T) {
 	}
 
 	// Enrich from convo upgrades title, fills empty summary (when turnMark matches), fills empty session, WITHOUT bumping version!
-	updated, err := st.EnrichActiveInboxDeliveryFromConvo(ctx, uid, hostID, srv, pane, "sess-resolved", "tm1:1", cwd, "修复多主机同步延迟", "已完成全部修复并跑通测试。")
+	updated, err := st.EnrichActiveInboxDeliveryFromConvo(ctx, uid, hostID, srv, pane, "sess-resolved", "tm1:1", cwd, "修复多主机同步延迟", "已完成全部修复并跑通测试。", base+500, base)
 	if err != nil || !updated {
 		t.Fatalf("expected EnrichActiveInboxDeliveryFromConvo updated=true, got %v err=%v", updated, err)
 	}
@@ -445,7 +445,7 @@ func TestInboxV3EnrichActiveInboxDeliveryFromConvo(t *testing.T) {
 	}
 
 	// Second call must NOT overwrite existing semantic title or non-empty summary -> updated=false.
-	updated2, err := st.EnrichActiveInboxDeliveryFromConvo(ctx, uid, hostID, srv, pane, "sess-resolved", "tm1:1", cwd, "另一个标题", "另一段摘要")
+	updated2, err := st.EnrichActiveInboxDeliveryFromConvo(ctx, uid, hostID, srv, pane, "sess-resolved", "tm1:1", cwd, "另一个标题", "另一段摘要", base+600, base)
 	if err != nil || updated2 {
 		t.Fatalf("expected no-op second enrichment, got updated=%v err=%v", updated2, err)
 	}
@@ -462,13 +462,44 @@ func TestInboxV3EnrichActiveInboxDeliveryFromConvo(t *testing.T) {
 	if err != nil || !r2.Created {
 		t.Fatalf("seed turn 2: %+v %v", r2, err)
 	}
-	updatedMismatch, err := st.EnrichActiveInboxDeliveryFromConvo(ctx, uid, hostID, srv, pane, "sess-resolved", "tm1:1", cwd, "", "Turn 1 stale summary")
+	updatedMismatch, err := st.EnrichActiveInboxDeliveryFromConvo(ctx, uid, hostID, srv, pane, "sess-resolved", "tm1:1", cwd, "", "Turn 1 stale summary", base+2000, base+1000)
 	if err != nil || updatedMismatch {
 		t.Fatalf("mismatched turnMark must not write stale summary, got updated=%v err=%v", updatedMismatch, err)
 	}
+	// Stale snapshot (curCreatedAt > snapAtMs) or old reply timestamp (replyAtMs + 15000 < curCreatedAt) MUST NOT write summary even when turnMark matches!
+	updatedStaleSnap, err := st.EnrichActiveInboxDeliveryFromConvo(ctx, uid, hostID, srv, pane, "sess-resolved", "tm1:2", cwd, "", "Stale snapshot summary", base+500, base+1000)
+	if err != nil || updatedStaleSnap {
+		t.Fatalf("stale snapAtMs < curCreatedAt must not write summary, got updated=%v err=%v", updatedStaleSnap, err)
+	}
+	updatedOldReply, err := st.EnrichActiveInboxDeliveryFromConvo(ctx, uid, hostID, srv, pane, "sess-resolved", "tm1:2", cwd, "", "Old reply summary", base+2000, base-20000)
+	if err != nil || updatedOldReply {
+		t.Fatalf("old replyAtMs (>15s before curCreatedAt) must not write summary, got updated=%v err=%v", updatedOldReply, err)
+	}
 	byID2, _ := st.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{r2.ID})
 	if byID2[r2.ID].Summary != "" {
-		t.Fatalf("expected Turn 2 summary to stay empty on turnMark mismatch, got %q", byID2[r2.ID].Summary)
+		t.Fatalf("expected Turn 2 summary to stay empty on turnMark/freshness mismatch, got %q", byID2[r2.ID].Summary)
+	}
+
+	// Empty/missing turnMark MUST refuse agent_session AND title upgrade (R2 #4)!
+	const paneNoTM = "w1:p-notm"
+	rNoTM, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + paneNoTM, EventKey: "ev-notm-1",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 1000,
+		Delivery: InboxDelivery{
+			Server: srv, Pane: paneNoTM, TurnMark: "tm1:99", AgentSession: "",
+			Title: "AI", Cwd: cwd, Summary: "ok", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 1000,
+		},
+	})
+	if err != nil || !rNoTM.Created {
+		t.Fatalf("seed rNoTM: %+v %v", rNoTM, err)
+	}
+	updatedNoTM, err := st.EnrichActiveInboxDeliveryFromConvo(ctx, uid, hostID, srv, paneNoTM, "sess-new", "", cwd, "Semantic Title", "", base+2000, 0)
+	if err != nil || updatedNoTM {
+		t.Fatalf("empty turnMark must refuse agent_session and title upgrade, got updated=%v err=%v", updatedNoTM, err)
+	}
+	byIDNoTM, _ := st.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rNoTM.ID})
+	if byIDNoTM[rNoTM.ID].AgentSession != "" || byIDNoTM[rNoTM.ID].Title != "AI" {
+		t.Fatalf("rNoTM agent_session and title must remain untouched without matching turnMark, got %+v", byIDNoTM[rNoTM.ID])
 	}
 
 	// Empty agent_session row MUST NOT upgrade to a session already owned by another active row in the same pane!
@@ -495,7 +526,7 @@ func TestInboxV3EnrichActiveInboxDeliveryFromConvo(t *testing.T) {
 	if err != nil || !rUnowned.Created || rUnowned.ID == rOwned.ID {
 		t.Fatalf("seed rUnowned: %+v %v", rUnowned, err)
 	}
-	updatedDup, err := st.EnrichActiveInboxDeliveryFromConvo(ctx, uid, hostID, srv, paneDup, "sess-owned", "tm1:11", cwd, "", "")
+	updatedDup, err := st.EnrichActiveInboxDeliveryFromConvo(ctx, uid, hostID, srv, paneDup, "sess-owned", "tm1:11", cwd, "", "", base+3000, 0)
 	if err != nil || updatedDup {
 		t.Fatalf("must not upgrade empty agent_session to a session already owned by another active row, got updated=%v err=%v", updatedDup, err)
 	}
@@ -565,6 +596,41 @@ func TestInboxV3NoWildcardCrossSessionDeletion(t *testing.T) {
 	})
 	if err != nil || !rSolo2.Created || rSolo2.ID != rSolo1.ID {
 		t.Fatalf("sole active row in pane should supersede in-place, got %+v err=%v", rSolo2, err)
+	}
+
+	// 3. Shared instance_id across Session A & Session B (e.g. /resume in same process):
+	//    an incoming empty-session event with the same instance_id MUST NOT overwrite either session!
+	const paneResume = "w1:p-resume"
+	rResA, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + paneResume, EventKey: "ev-res-a",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 1000,
+		Delivery: InboxDelivery{Server: srv, Pane: paneResume, TurnMark: "tm1:ra", AgentSession: "sess-res-A", InstanceID: "inst-shared", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 1000},
+	})
+	if err != nil || !rResA.Created {
+		t.Fatalf("seed rResA: %+v %v", rResA, err)
+	}
+	rResB, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + paneResume, EventKey: "ev-res-b",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 2000,
+		Delivery: InboxDelivery{Server: srv, Pane: paneResume, TurnMark: "tm1:rb", AgentSession: "sess-res-B", InstanceID: "inst-shared", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 2000},
+	})
+	if err != nil || !rResB.Created || rResB.ID == rResA.ID {
+		t.Fatalf("seed rResB: %+v %v", rResB, err)
+	}
+	rResEmpty, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + paneResume, EventKey: "ev-res-empty",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 3000,
+		Delivery: InboxDelivery{Server: srv, Pane: paneResume, TurnMark: "tm1:rempty", AgentSession: "", InstanceID: "inst-shared", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 3000},
+	})
+	if err != nil || !rResEmpty.Created {
+		t.Fatalf("record empty-session shared instance_id: %+v %v", rResEmpty, err)
+	}
+	if rResEmpty.ID == rResA.ID || rResEmpty.ID == rResB.ID {
+		t.Fatalf("empty-session event with shared instance_id MUST NOT overwrite Session A or Session B, got %+v", rResEmpty)
+	}
+	byIDRes, _ := st.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rResA.ID, rResB.ID, rResEmpty.ID})
+	if len(byIDRes) != 3 {
+		t.Fatalf("all 3 rows (sess-res-A, sess-res-B, empty) must survive, got %+v", byIDRes)
 	}
 }
 
