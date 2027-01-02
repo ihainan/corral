@@ -121,6 +121,13 @@ export interface CardData {
   mode?: string
 }
 
+export interface CardGitSummary {
+  repo: boolean
+  status: boolean
+  changed: number
+  untracked: number
+}
+
 export interface CardActs {
   onFolder?: (dir: string) => void // (the file panel, there)
   onChanges: (key: string, path?: string) => void
@@ -543,7 +550,7 @@ function Counts({ add, del }: { add: number; del: number }) {
   )
 }
 
-export function CardBody({ data, acts, quota, close, docked = false }: { data: CardData; acts: CardActs; quota?: ReactNode; close: () => void; docked?: boolean }) {
+export function CardBody({ data, acts, quota, close, docked = false, onGitInfo }: { data: CardData; acts: CardActs; quota?: ReactNode; close: () => void; docked?: boolean; onGitInfo?: (info: CardGitSummary) => void }) {
   const toast = useToast()
   const { git, pr, error, retry } = useGit(data.sid, data.pane, data.hostId, {
     pid: data.pid,
@@ -551,6 +558,15 @@ export function CardBody({ data, acts, quota, close, docked = false }: { data: C
     agentSession: data.sessionId,
     gen: data.gen,
   })
+  useEffect(() => {
+    if (!git || !onGitInfo) return
+    onGitInfo({
+      repo: !!git.repo,
+      status: !!git.status,
+      changed: git.changed ?? 0,
+      untracked: git.untracked ?? 0,
+    })
+  }, [git, onGitInfo])
   const [copiedWtPath, setCopiedWtPath] = useState(false)
   const [copiedId, setCopiedId] = useState<'session' | 'name' | ''>('')
   const [fileMenu, setFileMenu] = useState<{ file: CardFile; anchor: DOMRect; trigger: HTMLElement | null } | null>(null)

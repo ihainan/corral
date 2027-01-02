@@ -1642,9 +1642,9 @@ async function runBrowserTests(bin) {
     assert.ok(m2Code.unwrappedScrollW > m2Code.wrappedClientW + 100, 'M2: unwrapped long code must scroll horizontally')
 
     // ------------------------------------------------------------------------
-    // Test D: O6 (Phone conversation More menu -> Files) + L2 (Insert path in input)
+    // Test D: O6 (Phone Mobile Workspace Sheet -> Files) + L2 (Insert path in input)
     // ------------------------------------------------------------------------
-    stage('Test D: O6 phone conversation More->Files + L2 composer label')
+    stage('Test D: O6 phone conversation Workspace Sheet->Files + L2 composer label')
     await fetch(`${baseUrl}/api/_test/config`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1652,28 +1652,42 @@ async function runBrowserTests(bin) {
     })
     await evalJson(`localStorage.clear()`)
     await cdp('Page.navigate', { url: `${baseUrl}/agents?s=sess-1&pane=pane-1` })
-    await waitFor(`location.pathname === '/agents' && Boolean(document.querySelector('.convo-bar-more'))`, 'phone conversation header mounted')
+    await waitFor(`location.pathname === '/agents' && Boolean(document.querySelector('.convo-bar-wbsheet-btn'))`, 'phone conversation workspace sheet button mounted')
     await new Promise((r) => setTimeout(r, 250))
     const o6l2 = await evalJson(`(async () => {
       const moreBtn0 = document.querySelector('.convo-bar-more');
-      if (!moreBtn0) return { hasFilesEntry: false, missingConvoBarMore: true, url: location.href, rowItems: [] };
-      moreBtn0.click();
-      const menu1Deadline = performance.now() + 5000;
-      while (performance.now() < menu1Deadline) {
-        if (document.querySelector('[role="menuitem"]')) break;
+      let moreMenuHasFiles = false;
+      if (moreBtn0) {
+        moreBtn0.click();
+        const menu1Deadline = performance.now() + 3000;
+        while (performance.now() < menu1Deadline) {
+          if (document.querySelector('[role="menuitem"]')) break;
+          await new Promise(r => setTimeout(r, 25));
+        }
+        const allMoreMenu = [...document.querySelectorAll('[role="menuitem"]')].map(el => el.textContent.trim());
+        moreMenuHasFiles = allMoreMenu.some(s => /^(文件|Files)$/.test(s));
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await new Promise(r => setTimeout(r, 100));
+      }
+      const wbBtn = document.querySelector('.convo-bar-wbsheet-btn');
+      if (!wbBtn) return { hasFilesEntry: false, missingWbSheetBtn: true, moreMenuHasFiles, url: location.href, rowItems: [] };
+      wbBtn.click();
+      const sheetDeadline = performance.now() + 5000;
+      while (performance.now() < sheetDeadline) {
+        if (document.querySelector('.mobile-wb-sheet [data-wb-tab="files"]')) break;
         await new Promise(r => setTimeout(r, 25));
       }
-      const allMenu = [...document.querySelectorAll('[role="menuitem"]')].map(el => el.textContent.trim());
-      const filesItem = [...document.querySelectorAll('[role="menuitem"]')].find(el => /^(文件|Files)$/.test(el.textContent.trim()));
-      const hasFilesEntry = !!filesItem;
-      filesItem?.click();
+      const filesTab = document.querySelector('.mobile-wb-sheet [data-wb-tab="files"]');
+      const hasFilesEntry = !!filesTab && !filesTab.disabled;
+      filesTab?.click();
       const deadline = performance.now() + 5000;
       while (performance.now() < deadline) {
         if (document.querySelector('.files-dialog [data-name="README.md"]')) break;
         await new Promise(r => setTimeout(r, 30));
       }
+      const sheetStillOpen = Boolean(document.querySelector('.mobile-wb-sheet'));
       const moreBtn = document.querySelector('.files-dialog [data-name="README.md"] .files-more');
-      if (!moreBtn) return { hasFilesEntry, allMenu, noMoreBtn: true, rowItems: [] };
+      if (!moreBtn) return { hasFilesEntry, moreMenuHasFiles, sheetStillOpen, noMoreBtn: true, rowItems: [] };
       moreBtn.click();
       const menu2Deadline = performance.now() + 5000;
       while (performance.now() < menu2Deadline) {
@@ -1681,9 +1695,11 @@ async function runBrowserTests(bin) {
         await new Promise(r => setTimeout(r, 25));
       }
       const rowItems = [...document.querySelectorAll('[role="menuitem"]')].map(el => el.textContent.trim());
-      return { hasFilesEntry, allMenu, rowItems };
+      return { hasFilesEntry, moreMenuHasFiles, sheetStillOpen, rowItems };
     })()`)
-    assert.equal(o6l2.hasFilesEntry, true, `O6: phone conversation More menu must include Files entry (got ${JSON.stringify(o6l2)})`)
+    assert.equal(o6l2.moreMenuHasFiles, false, `O6: phone More menu must not duplicate Files once Workspace Sheet is present (got ${JSON.stringify(o6l2)})`)
+    assert.equal(o6l2.hasFilesEntry, true, `O6: phone Mobile Workspace Sheet must expose Files tab (got ${JSON.stringify(o6l2)})`)
+    assert.equal(o6l2.sheetStillOpen, false, `O6: Mobile Workspace Sheet must close cleanly when handing off to FilesDialog`)
     assert.equal(
       o6l2.rowItems.some((s) => /把路径填到输入框|Insert path in input/.test(s)),
       true,

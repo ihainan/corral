@@ -7217,6 +7217,17 @@ const zh = {
   'preview.actualSize': '原始大小（100%）',
   'preview.fullscreen': '全屏查看',
   'preview.backToFiles': '返回文件列表',
+  // === Mobile Workbench Batch 1 ===
+  'mobileWb.title': '工作区',
+  'mobileWb.openSheet': '打开工作区（改动、文件、信息与额度）',
+  'mobileWb.openSheetWithCount': '打开工作区（{n} 处未提交改动）',
+  'mobileWb.tabChanges': '改动',
+  'mobileWb.tabFiles': '文件',
+  'mobileWb.tabInfo': '信息与额度',
+  'mobileWb.allSubscriptions': '查看全部订阅用量',
+  'mobileWb.recentActive': '最近活跃',
+  'mobileWb.bgCmdBadge': '{n} 后台',
+  'mobileWb.bgCmdToggle': '{n} 条后台命令，点击展开或收起',
 }
 
 type Key = keyof typeof zh
@@ -14437,6 +14448,17 @@ const en: Record<Key, string> = {
   'preview.actualSize': 'Actual size (100%)',
   'preview.fullscreen': 'Fullscreen',
   'preview.backToFiles': 'Back to files',
+  // === Mobile Workbench Batch 1 ===
+  'mobileWb.title': 'Workspace',
+  'mobileWb.openSheet': 'Open workspace (Changes, Files, Info & Quota)',
+  'mobileWb.openSheetWithCount': 'Open workspace ({n} uncommitted changes)',
+  'mobileWb.tabChanges': 'Changes',
+  'mobileWb.tabFiles': 'Files',
+  'mobileWb.tabInfo': 'Info & Quota',
+  'mobileWb.allSubscriptions': 'View all subscription usage',
+  'mobileWb.recentActive': 'Recent',
+  'mobileWb.bgCmdBadge': '{n} bg',
+  'mobileWb.bgCmdToggle': '{n} background commands, tap to toggle',
 }
 
 const tables: Record<Lang, Partial<Record<Key, string>>> = { 'zh-CN': zh, en }

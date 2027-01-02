@@ -1257,6 +1257,8 @@ html.has-corrald-banner { scroll-padding-top: var(--corrald-banner-h, 0px); }
   .tab[aria-current='page'] { color: var(--fg); font-weight: 600; }
   .tab[aria-current='page'] svg { stroke-width: 2.25; }
   .content { padding-bottom: calc(49px + env(safe-area-inset-bottom, 0px)); }
+  html.kb-open .tabbar { display: none !important; }
+  html.kb-open .content { padding-bottom: 0; }
 }
 
 /* (A list no wider than it reads well: not 1130 points of row with its time
