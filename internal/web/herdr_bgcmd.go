@@ -828,6 +828,21 @@ func (p *cmdProber) endedSubagents(session string) map[string]int64 {
 // looked for.
 const readForget = cmdKept
 
+// hasFreshScan reports whether the prober currently holds a fresh, complete
+// (non-error, non-truncated) scan snapshot within its retention window.
+func (p *cmdProber) hasFreshScan() bool {
+	if p == nil {
+		return false
+	}
+	viewerAware, viewerActive := p.viewerState()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.at.IsZero() || p.budgetTruncated {
+		return false
+	}
+	return p.nowLocked().Sub(p.at) <= p.effectiveKeptLocked(viewerAware, viewerActive)
+}
+
 // decorate tells each agent done, idle, or at work its background commands and
 // background subagents (including recognized agent CLIs running inside
 // background commands), while what was found is recent.

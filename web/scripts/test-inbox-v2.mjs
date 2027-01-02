@@ -858,6 +858,8 @@ function makeDelivery(overrides = {}) {
     'inbox.returnToInboxShortN',
     'inbox.doneAndNext',
     'inbox.doneAndNextShort',
+    'inbox.nextPending',
+    'inbox.nextPendingShort',
     'inbox.quickReply.aria',
     'inbox.quickReply.placeholder',
     'inbox.quickReply.placeholderMobile',
@@ -1323,6 +1325,275 @@ function makeDelivery(overrides = {}) {
       isSplitLayout: false,
     }),
     { nextKey: 'deliv:B', closeDrill: false },
+  )
+}
+
+// ============================================================================
+// 15. Active Background Work Suppression & Workbench Auto-Archive Matcher
+// ============================================================================
+{
+  assert.equal(inbox.hasActiveInboxBgWork({}), false)
+  assert.equal(inbox.hasActiveInboxBgWork({ bg: 'stale', bgCmds: 0, bgAgents: 0 }), false)
+  assert.equal(inbox.hasActiveInboxBgWork({ bg: 'running' }), true)
+  assert.equal(inbox.hasActiveInboxBgWork({ bg: 'checking' }), true)
+  assert.equal(inbox.hasActiveInboxBgWork({ bgCmds: 1 }), true)
+  assert.equal(inbox.hasActiveInboxBgWork({ bgAgents: 2 }), true)
+
+  // Normal 'done' suppressed when bg work / timers / subagents are running
+  assert.equal(
+    inbox.classifyLocalOutcomeKind(makeLive({ status: 'done', bgCmds: 1 })),
+    null,
+    'bgCmds > 0 must suppress provisional local done fallback',
+  )
+  assert.equal(
+    inbox.classifyLocalOutcomeKind(makeLive({ status: 'done', bgAgents: 1 })),
+    null,
+    'bgAgents > 0 must suppress provisional local done fallback',
+  )
+  assert.equal(
+    inbox.classifyLocalOutcomeKind(makeLive({ status: 'done', bg: 'running' })),
+    null,
+    'bg: running must suppress provisional local done fallback',
+  )
+  assert.equal(
+    inbox.classifyLocalOutcomeKind(makeLive({ status: 'done', bg: 'checking' })),
+    null,
+    'bg: checking must suppress provisional local done fallback',
+  )
+  assert.equal(
+    inbox.classifyLocalOutcomeKind(makeLive({ status: 'done', bg: 'stale', bgCmds: 0, bgAgents: 0 })),
+    'done',
+    'stale bg with 0 bgCmds/bgAgents still classifies normal done',
+  )
+
+  // Abnormal outcomes & blocked asks STILL classify normally even while bgCmds/bgAgents > 0
+  assert.equal(
+    inbox.classifyLocalOutcomeKind(makeLive({ status: 'done', failed: 'server_error', bgCmds: 1 })),
+    'failed',
+  )
+  assert.equal(
+    inbox.classifyLocalOutcomeKind(makeLive({ status: 'done', failed: 'rate_limit', bgAgents: 1 })),
+    'rate_limit',
+  )
+  assert.equal(
+    inbox.classifyLocalOutcomeKind(makeLive({ status: 'done', exited: true, exitAbnormal: true, bgCmds: 1 })),
+    'abnormal_exit',
+  )
+  assert.equal(
+    inbox.isHardAskInput(makeLive({ status: 'blocked', waitKind: 'approve', bgCmds: 1, bgAgents: 2 })),
+    true,
+  )
+
+  // buildInboxV2Projection also produces 0 transient done cards when bgCmds > 0
+  const projBg = inbox.buildInboxV2Projection(
+    [
+      makeLive({ key: 's1:p-bg-done', pane: 'p-bg-done', status: 'done', bgCmds: 1 }),
+      makeLive({ key: 's1:p-bg-ask', pane: 'p-bg-ask', status: 'blocked', waitKind: 'question', bgCmds: 1 }),
+      makeLive({ key: 's1:p-bg-fail', pane: 'p-bg-fail', status: 'done', failed: 'rate_limit', bgAgents: 1 }),
+    ],
+    [],
+    NOW,
+  )
+  assert.equal(projBg.asks.length, 1)
+  assert.equal(projBg.asks[0].key, 's1:p-bg-ask')
+  assert.deepEqual(
+    projBg.pendingDeliveries.map((d) => `${d.pane}:${d.outcomeKind}`),
+    ['p-bg-fail:rate_limit'],
+    'bgCmds/bgAgents suppresses local done card while keeping blocked asks and rate_limit',
+  )
+
+  // findAutoArchiveDoneDeliveries: matches pending normal 'done' on same pane/session/turn,
+  // and NEVER archives snoozed, failed/rate_limit/abnormal_exit, working/blocked/bg-active, or mismatched session/turn
+  const liveIdle = makeLive({ status: 'idle', mark: 'term1#7', agentSession: 'ag-1' })
+  const mixedDeliveries = [
+    makeDelivery({ id: 901, outcome_kind: 'done', state: 'pending', turn_mark: 'term1#7', agent_session: 'ag-1', version: 2 }),
+    makeDelivery({ id: 902, outcome_kind: 'done', state: 'snoozed', turn_mark: 'term1#7', agent_session: 'ag-1' }),
+    makeDelivery({ id: 903, outcome_kind: 'failed', state: 'pending', turn_mark: 'term1#7', agent_session: 'ag-1' }),
+    makeDelivery({ id: 904, outcome_kind: 'rate_limit', state: 'pending', turn_mark: 'term1#7', agent_session: 'ag-1' }),
+    makeDelivery({ id: 905, outcome_kind: 'abnormal_exit', state: 'pending', turn_mark: 'term1#7', agent_session: 'ag-1' }),
+    makeDelivery({ id: 906, outcome_kind: 'done', state: 'pending', turn_mark: 'term1#7', agent_session: 'ag-OTHER' }),
+    makeDelivery({ id: 907, outcome_kind: 'done', state: 'pending', turn_mark: 'term1#8', agent_session: 'ag-1' }),
+    makeDelivery({ id: 908, outcome_kind: 'done', state: 'done', turn_mark: 'term1#7', agent_session: 'ag-1' }),
+  ]
+  assert.deepEqual(
+    inbox.findAutoArchiveDoneDeliveries(mixedDeliveries, liveIdle).map((d) => d.id),
+    [901],
+    'findAutoArchiveDoneDeliveries must match strictly pending done on exact session & turn',
+  )
+  assert.deepEqual(
+    inbox.findAutoArchiveDoneDeliveries(mixedDeliveries, makeLive({ status: 'working', mark: 'term1#7', agentSession: 'ag-1' })),
+    [],
+    'must not auto-archive while working',
+  )
+  assert.deepEqual(
+    inbox.findAutoArchiveDoneDeliveries(mixedDeliveries, makeLive({ status: 'blocked', mark: 'term1#7', agentSession: 'ag-1' })),
+    [],
+    'must not auto-archive while blocked',
+  )
+  assert.deepEqual(
+    inbox.findAutoArchiveDoneDeliveries(mixedDeliveries, makeLive({ status: 'idle', bgCmds: 1, mark: 'term1#7', agentSession: 'ag-1' })),
+    [],
+    'must not auto-archive while bgCmds > 0',
+  )
+  assert.deepEqual(
+    inbox.findAutoArchiveDoneDeliveries(mixedDeliveries, makeLive({ status: 'idle', bgAgents: 1, mark: 'term1#7', agentSession: 'ag-1' })),
+    [],
+    'must not auto-archive while bgAgents > 0',
+  )
+  // Fail-closed positive identity confirmation: never archive an older session's delivery
+  // when viewing a brand-new uninitialized agent on the same pane with empty session/instance/mark.
+  assert.deepEqual(
+    inbox.findAutoArchiveDoneDeliveries(
+      [makeDelivery({ id: 909, outcome_kind: 'done', state: 'pending', agent_session: 'sess-A', instance_id: '', turn_mark: 'term1#7' })],
+      makeLive({ status: 'idle', agentSession: '', instanceId: '', mark: '' }),
+    ),
+    [],
+    'must not auto-archive sess-A when live pane has empty session/instance/mark',
+  )
+  assert.deepEqual(
+    inbox.findAutoArchiveDoneDeliveries(
+      [makeDelivery({ id: 910, outcome_kind: 'done', state: 'pending', agent_session: '', instance_id: '', turn_mark: '' })],
+      makeLive({ status: 'idle', agentSession: '', instanceId: '', mark: '' }),
+    ),
+    [],
+    'must require at least one positive identity anchor (session/instance/mark)',
+  )
+  assert.deepEqual(
+    inbox
+      .findAutoArchiveDoneDeliveries(
+        [makeDelivery({ id: 911, outcome_kind: 'done', state: 'pending', agent_session: 'sess-A', instance_id: 'inst-1', turn_mark: '' })],
+        makeLive({ status: 'idle', agentSession: '', instanceId: 'inst-1', mark: '' }),
+      )
+      .map((d) => d.id),
+    [911],
+    'exact matching instanceId still confirms identity even if live agentSession is empty',
+  )
+}
+
+// ============================================================================
+// 16. InboxReturnBar Auto-Archive Transition & In-Flight Race Idempotency
+// ============================================================================
+{
+  // (a) Pending failure item stays on 'done_and_next'
+  const failOrigin = {
+    targetKey: 'sess-1:p1',
+    agentSession: 'ag-1',
+    expectedItems: [
+      { id: 501, initialVersion: 1, initialReadAt: 0, outcomeKind: 'failed', agentSession: 'ag-1' },
+    ],
+    nextItemKey: 'deliv:502',
+  }
+  const failState = inbox.resolveInboxReturnBarAction({
+    origin: failOrigin,
+    matchesCurrent: true,
+    pendingDeliveries: [
+      { id: 501, version: 2, state: 'pending', outcomeKind: 'failed', agentSession: 'ag-1', readAt: NOW },
+    ],
+    recentDeliveries: [],
+    pendingTotal: 2,
+  })
+  assert.equal(failState.action, 'done_and_next')
+  assert.deepEqual(failState.verifiedItems, [{ id: 501, expected_version: 2 }])
+
+  // (b) Auto-archived Completed ('done') item transitions cleanly to 'next_item' when remaining items exist
+  const doneOrigin = {
+    targetKey: 'sess-1:p1',
+    agentSession: 'ag-1',
+    expectedItems: [
+      { id: 601, initialVersion: 2, initialReadAt: NOW - 1000, outcomeKind: 'done', agentSession: 'ag-1' },
+    ],
+    nextItemKey: 'deliv:602',
+  }
+  const archivedRec = inbox.normalizeReturnDeliveryRecord(
+    makeDelivery({ id: 601, state: 'done', outcome_kind: 'done', agent_session: 'ag-1', version: 3, read_at: NOW - 1000 }),
+  )
+  const archivedState = inbox.resolveInboxReturnBarAction({
+    origin: doneOrigin,
+    matchesCurrent: true,
+    pendingDeliveries: [],
+    recentDeliveries: [archivedRec],
+    pendingTotal: 1,
+  })
+  assert.equal(archivedState.action, 'next_item')
+  assert.equal(archivedState.allExpectedAlreadyArchived, true)
+  assert.equal(
+    inbox.areExpectedReturnItemsArchived(doneOrigin, true, [archivedRec]),
+    true,
+    'in-flight mark_done race against already-archived same turn must be treated as idempotent success',
+  )
+
+  // (c) No remaining items (nextItemKey === null && pendingTotal === 0) -> 'none' (back button suffices)
+  const noNextState = inbox.resolveInboxReturnBarAction({
+    origin: { ...doneOrigin, nextItemKey: null },
+    matchesCurrent: true,
+    pendingDeliveries: [],
+    recentDeliveries: [archivedRec],
+    pendingTotal: 0,
+  })
+  assert.equal(noNextState.action, 'none')
+  assert.equal(noNextState.allExpectedAlreadyArchived, true)
+
+  // (d) Mismatched session, outcomeKind, or reopened/snoozed conflict MUST reject safely
+  assert.equal(
+    inbox.areExpectedReturnItemsArchived(doneOrigin, false, [archivedRec]),
+    false,
+    'session mismatch (matchesCurrent=false) must reject safely',
+  )
+  assert.equal(
+    inbox.areExpectedReturnItemsArchived(doneOrigin, true, [
+      { ...archivedRec, agentSession: 'ag-OTHER' },
+    ]),
+    false,
+    'different agentSession on archived record must reject safely',
+  )
+  assert.equal(
+    inbox.areExpectedReturnItemsArchived(doneOrigin, true, [
+      { ...archivedRec, outcomeKind: 'failed' },
+    ]),
+    false,
+    'different outcomeKind on archived record must reject safely',
+  )
+  assert.equal(
+    inbox.resolveInboxReturnBarAction({
+      origin: doneOrigin,
+      matchesCurrent: true,
+      pendingDeliveries: [
+        { id: 601, version: 4, state: 'pending', outcomeKind: 'done', agentSession: 'ag-1', readAt: NOW },
+      ],
+      recentDeliveries: [],
+      pendingTotal: 2,
+    }).action,
+    'none',
+    'reopened item with unexpected version bump must reject safely without offering Done & next or Next item',
+  )
+
+  // Static wiring checks for lazy dynamic import in AgentsChat.tsx & idempotent race check in InboxReturnBar.tsx
+  const agentsChatSrc3 = readSrc('../src/pages/AgentsChat.tsx')
+  const returnBarSrc3 = readSrc('../src/terminal/InboxReturnBar.tsx')
+  assert.doesNotMatch(
+    agentsChatSrc3,
+    /^import\s+.*from\s+['"]\.\.\/terminal\/inboxStoreActions['"]/m,
+    'AgentsChat.tsx must NEVER statically import inboxStoreActions (must stay dynamically imported for index.js budget)',
+  )
+  assert.match(
+    agentsChatSrc3,
+    /import\('\.\.\/terminal\/inboxStoreActions'\)/,
+    'AgentsChat.tsx workbench auto-archive must dynamically import inboxStoreActions',
+  )
+  assert.match(
+    agentsChatSrc3,
+    /only_outcome_done:\s*true/,
+    'AgentsChat.tsx workbench auto-archive must pass only_outcome_done: true',
+  )
+  assert.match(
+    agentsChatSrc3,
+    /autoArchiveTriedRef\.current\.delete\(k\)/,
+    'AgentsChat.tsx workbench auto-archive must clear tried keys on transient request failure for retry',
+  )
+  assert.match(
+    returnBarSrc3,
+    /areExpectedReturnItemsArchived\(/,
+    'InboxReturnBar.tsx must treat already-archived expected items as idempotent success without conflict toast',
   )
 }
 

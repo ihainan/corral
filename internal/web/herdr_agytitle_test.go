@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1302,8 +1305,13 @@ func TestAgyTitleDirectSessionSwapWithoutShellSnapshot(t *testing.T) {
 		t.Fatalf("direct swap scan #2 state = (proc=%+v, model=%q, title=%q)", gotProc, gotModel, gotTitle)
 	}
 
-	// Part 2: In decorateExitsWithServer, a cached SID_A proc entry MUST NOT be
-	// attributed to a newly observed SID_B on the same pane/term_1.
+	// Part 2: In decorateExitsWithServer:
+	//   (a) When a live AGY pane explicitly pins --conversation sidB in its title,
+	//       a stale cached SID_A proc entry MUST NOT bind to SID_B.
+	//   (b) When a live bare AGY pane ("agy" without --conversation) has a drifted
+	//       herdr-guessed Session (sidB) while /proc agyPaneProcs reports authoritative
+	//       pi.sid == sidA on that exact pane/term_1, decorateExitsWithServer pins
+	//       a.Session = sidA and preserves (pid=10001, start=50001) so InstanceID never drops!
 	h := newHarness(t, func(c *config.Config) { c.ExitedAgents = true })
 	me := h.admin()
 	uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
@@ -1317,12 +1325,129 @@ func TestAgyTitleDirectSessionSwapWithoutShellSnapshot(t *testing.T) {
 	atCached.mu.Unlock()
 	h.srv.herdrSocks.setAgyTitles(sessID, atCached)
 
-	sBOnly := makeLive(sidB)
-	h.srv.herdrSocks.decorateExitsWithServer(h.srv, sessID, &sBOnly)
+	sPinnedB := makeLive(sidB)
+	sPinnedB.Workspaces[0].Agents[0].Title = "agy --conversation " + sidB
+	sPinnedB.Workspaces[0].Agents[0].BareTitle = false
+	h.srv.herdrSocks.decorateExitsWithServer(h.srv, sessID, &sPinnedB)
 	h.srv.herdrSocks.mu.Lock()
-	actB := h.srv.herdrSocks.exitTrack[sessID].active["term:term_1"]
+	actPinnedB := h.srv.herdrSocks.exitTrack[sessID].active["term:term_1"]
 	h.srv.herdrSocks.mu.Unlock()
-	if actB == nil || actB.procPID != 0 {
-		t.Fatalf("stale SID_A proc entry must not bind to SID_B; got act=%+v", actB)
+	if actPinnedB == nil || actPinnedB.procPID != 0 || sPinnedB.Workspaces[0].Agents[0].Session != sidB {
+		t.Fatalf("pinned --conversation SID_B must not bind stale SID_A proc entry; got act=%+v session=%q", actPinnedB, sPinnedB.Workspaces[0].Agents[0].Session)
+	}
+
+	sessBare := "herdr-agy-bare-proc-pin"
+	h.srv.herdrSocks.setExitScope(sessBare, uid, hid, "srv-bare-pin", "default")
+	h.srv.herdrSocks.setAgyTitles(sessBare, atCached)
+	sBareDrifted := makeLive(sidB)
+	h.srv.herdrSocks.decorateExitsWithServer(h.srv, sessBare, &sBareDrifted)
+	h.srv.herdrSocks.mu.Lock()
+	actBare := h.srv.herdrSocks.exitTrack[sessBare].active["term:term_1"]
+	h.srv.herdrSocks.mu.Unlock()
+	if actBare == nil || actBare.procPID != 10001 || actBare.procStart != 50001 || sBareDrifted.Workspaces[0].Agents[0].Session != sidA || sBareDrifted.Workspaces[0].Agents[0].InstanceID == "" {
+		t.Fatalf("bare agy pane must pin authoritative /proc sidA and keep (10001, 50001); got act=%+v ag=%+v", actBare, sBareDrifted.Workspaces[0].Agents[0])
+	}
+}
+
+func TestHerdrAgySessionGuardExclusivityAndSubagentFilter(t *testing.T) {
+	const (
+		parentA  = "11111111-1111-4111-8111-111111111111"
+		subSID   = "22222222-2222-4222-8222-222222222222"
+		emptySID = "33333333-3333-4333-8333-333333333333"
+		codexSID = "44444444-4444-4444-8444-444444444444"
+	)
+
+	// 1. Cross-agent session guard in herdrSessionOK.
+	if herdrSessionOK("agy", "herdr:codex", "codex", codexSID) {
+		t.Fatal("herdrSessionOK must reject codex session on agy pane")
+	}
+	if herdrSessionOK("agy", "herdr:codex", "", codexSID) {
+		t.Fatal("herdrSessionOK must reject herdr:codex source on agy pane even when agent is empty")
+	}
+	if herdrSessionOK("claude", "herdr:devin", "devin", "cuddly-dime") {
+		t.Fatal("herdrSessionOK must reject devin session on claude pane")
+	}
+	if !herdrSessionOK("agy", "herdr:antigravity_cli", "antigravity_cli", parentA) {
+		t.Fatal("herdrSessionOK must accept matching antigravity_cli session on agy pane")
+	}
+	if !herdrSessionOK("agy", "", "", parentA) {
+		t.Fatal("herdrSessionOK must accept agy session with empty source/agent")
+	}
+
+	// 2. Cross-pane AGY SID exclusivity & subagent SID exclusion in decorateExitsWithServer.
+	h := newHarness(t, func(c *config.Config) { c.ExitedAgents = true })
+	me := h.admin()
+	uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
+	hid := mustCreateTestHost(t, me, "agy-excl-host", "10.20.99.4")
+	sessID := "herdr-agy-excl"
+	h.srv.herdrSocks.setExitScope(sessID, uid, hid, "srv-excl", "default")
+
+	at := newAgyTitler(nil, nil, nil)
+	at.mu.Lock()
+	at.procs["w1:p1"] = herdrPaneProcInfo{pid: 20001, start: 70001, termID: "term_a", sid: parentA}
+	at.subagentSIDs[subSID] = true
+	at.mu.Unlock()
+	h.srv.herdrSocks.setAgyTitles(sessID, at)
+
+	sum := herdrSummary{
+		serverLifecycle: "srv-excl",
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Label: "AI", Number: 1,
+			Agents: []herdrAgent{
+				// Pane A: herdr guessed subSID, /proc pins parentA!
+				{PaneID: "w1:p1", TerminalID: "term_a", Agent: "agy", Title: "agy", BareTitle: true, Status: herdr.StatusDone, Session: subSID},
+				// Pane B: bare, no /proc, herdr guessed parentA (owned by Pane A) -> cleared!
+				{PaneID: "w1:p2", TerminalID: "term_b", Agent: "agy", Title: "agy", BareTitle: true, Status: herdr.StatusDone, Session: parentA},
+				// Pane C: bare, no /proc, herdr guessed subSID (known subagent) -> cleared!
+				{PaneID: "w1:p3", TerminalID: "term_c", Agent: "agy", Title: "agy", BareTitle: true, Status: herdr.StatusDone, Session: subSID},
+			},
+		}},
+	}
+	h.srv.herdrSocks.decorateExitsWithServer(h.srv, sessID, &sum)
+	ags := sum.Workspaces[0].Agents
+	if ags[0].Session != parentA || ags[0].InstanceID == "" {
+		t.Fatalf("pane A should pin parentA with stable InstanceID, got %+v", ags[0])
+	}
+	if ags[1].Session != "" {
+		t.Fatalf("pane B must not impersonate pane A's parentA, got session=%q", ags[1].Session)
+	}
+	if ags[2].Session != "" {
+		t.Fatalf("pane C must not adopt confirmed subagent SID, got session=%q", ags[2].Session)
+	}
+
+	// 3. observedTitlesScript detects subagent transcripts while never blacklisting 0-byte transcripts.
+	tmpBase := t.TempDir()
+	mkTranscript := func(sid, content string) {
+		dir := filepath.Join(tmpBase, "brain", sid, ".system_generated", "logs")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "transcript.jsonl"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkTranscript(parentA, `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nFix inbox zombie cards\n</USER_REQUEST>"}`+"\n")
+	mkTranscript(subSID, `{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"[Message] subagent prompt"}`+"\n"+`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"working"}`+"\n")
+	mkTranscript(emptySID, "")
+
+	pyTest := `
+import json, os, sys
+os.environ['ANTIGRAVITY_CLI_HOME'] = sys.argv[1]
+sys.argv = ['script', json.dumps([sys.argv[2], sys.argv[3], sys.argv[4]]), json.dumps([])]
+` + observedTitlesScript
+	out, err := exec.Command("python3", "-I", "-c", pyTest, tmpBase, parentA, subSID, emptySID).CombinedOutput()
+	if err != nil {
+		t.Fatalf("observedTitlesScript failed: %v\n%s", err, out)
+	}
+	titles := parseObservedTitlesBatch(out)
+	subs := parseObservedAgySubagentsBatch(out)
+	if titles[parentA] != "Fix inbox zombie cards" {
+		t.Fatalf("expected user title for parentA, got %q (raw=%s)", titles[parentA], out)
+	}
+	if !subs[subSID] || titles[subSID] != "" {
+		t.Fatalf("expected subSID flagged as subagent with empty title, got subs=%v titles=%v (raw=%s)", subs, titles, out)
+	}
+	if subs[emptySID] {
+		t.Fatalf("brand-new 0-byte transcript must NOT be flagged as subagent, got subs=%v", subs)
 	}
 }

@@ -30,6 +30,7 @@ import {
   DEFAULT_SNOOZE_MS,
   buildInboxV2Projection,
   canonicalInboxServerKey,
+  findAutoArchiveDoneDeliveries,
   lookupInboxPersistedState,
   resolveInboxDeepLink,
   type InboxAgentInput,
@@ -4886,8 +4887,10 @@ export function AgentsChat({
         createdAt: row.createdAt,
         mark: e?.row?.a.turn_mark ?? '',
         round: e?.row?.a.round ?? 0,
-        bg: row.bg,
+        bg: row.bg ?? (!e?.row?.lost && e?.row?.a.bg === 'checking' ? 'checking' : undefined),
         bgN: row.bgN,
+        bgCmds: e?.row?.lost ? undefined : e?.row?.a.bg_cmds,
+        bgAgents: e?.row?.lost ? undefined : (e?.row?.a.bg_agent_list?.length || e?.row?.a.bg_n),
         cmdsCount: row.cmds?.n ?? 0,
         bgCmdCount: bgSummary.bgCmdCount,
         bgNote: bgSummary.bgNote,
@@ -4919,6 +4922,74 @@ export function AgentsChat({
     }, Math.min(nextMs, 60_000))
     return () => window.clearTimeout(timer)
   }, [inboxV2.nextSnoozeWakeMs])
+
+  // Silently auto-archive pending normal 'done' deliveries once the user views
+  // the conversation in Chat Workbench (not /inbox preview) for >= 250ms while visible.
+  const autoArchiveTriedRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    autoArchiveTriedRef.current.clear()
+  }, [user])
+  const chatViewActive = workbenchActive && (!stack || screen === 'chat')
+  const curInboxInput = useMemo(
+    () => (cur ? inboxInputs.find((x) => x.key === cur.key) : undefined),
+    [cur, inboxInputs],
+  )
+  const autoArchiveSig = useMemo(() => {
+    if (
+      !chatViewActive ||
+      !cur ||
+      !curInboxInput ||
+      sendingBy[cur.key] ||
+      cur.row?.status === 'working' ||
+      cur.row?.status === 'blocked' ||
+      cur.row?.a.status === 'working' ||
+      cur.row?.a.status === 'blocked'
+    ) {
+      return ''
+    }
+    return findAutoArchiveDoneDeliveries(inboxSnap.deliveries, curInboxInput)
+      .map((d) => `${d.id}:${d.version}`)
+      .join(',')
+  }, [chatViewActive, cur, curInboxInput, sendingBy, inboxSnap.deliveries])
+
+  useEffect(() => {
+    if (!chatViewActive || !autoArchiveSig) return
+    const pairs = autoArchiveSig
+      .split(',')
+      .filter((k) => k && !autoArchiveTriedRef.current.has(k))
+    if (pairs.length === 0) return
+    let timer: number | undefined
+    const schedule = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer)
+        timer = undefined
+      }
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+      timer = window.setTimeout(() => {
+        timer = undefined
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+        const fresh = pairs.filter((k) => !autoArchiveTriedRef.current.has(k))
+        if (fresh.length === 0) return
+        for (const k of fresh) autoArchiveTriedRef.current.add(k)
+        const items = fresh.map((k) => {
+          const [id, v] = k.split(':')
+          return { id: Number(id), expected_version: Number(v) }
+        })
+        void import('../terminal/inboxStoreActions')
+          .then((m) => m.updateInboxDeliveries({ action: 'mark_done', only_outcome_done: true, items }))
+          .then(() => readSessionsNow())
+          .catch(() => {
+            for (const k of fresh) autoArchiveTriedRef.current.delete(k)
+          })
+      }, 250)
+    }
+    schedule()
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', schedule)
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', schedule)
+    }
+  }, [chatViewActive, autoArchiveSig])
 
   const outcomeKeySet = useMemo(() => {
     const s = new Set<string>()
@@ -5157,6 +5228,7 @@ export function AgentsChat({
           currentKey={cur?.key}
           currentAgentSession={cur?.row?.a.session || ''}
           pendingDeliveries={inboxV2.pendingDeliveries}
+          recentDeliveries={inboxV2.recentDeliveries}
           pendingTotal={inboxV2.pendingTotal}
           onReturnToInbox={handleReturnToInbox}
           onCompleteAndReturn={handleCompleteInboxReturn}

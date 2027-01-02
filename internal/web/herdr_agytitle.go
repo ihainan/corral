@@ -114,6 +114,7 @@ type agyPaneTitleInfo struct {
 	First        string   `json:"first"`
 	Recent       []string `json:"recent"`
 	Model        string   `json:"model,omitempty"`
+	SubagentSIDs []string `json:"subagent_sids,omitempty"`
 }
 
 func agyTitlesCommand(socket string) string {
@@ -207,6 +208,67 @@ def proc_stat(pid):
     except Exception:
         return False, 0
 
+def classify_transcript(base, sid):
+    logs_dir = os.path.join(base, 'brain', sid, '.system_generated', 'logs')
+    tpath = os.path.join(logs_dir, 'transcript.jsonl')
+    if not os.path.isfile(tpath):
+        tpath = os.path.join(logs_dir, 'transcript_full.jsonl')
+    if not os.path.isfile(tpath):
+        return 'unknown'
+    try:
+        sz = os.path.getsize(tpath)
+        if sz <= 0:
+            return 'unknown'
+        first_type = ''
+        first_has_user_req = False
+        has_user_input = False
+        head_cap = 256 * 1024
+        with open(tpath, 'rb') as f:
+            head = f.read(head_cap)
+            for line in head.splitlines():
+                if not line.strip():
+                    continue
+                if first_type and b'"USER_INPUT"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(o, dict):
+                    continue
+                ot = o.get('type') or ''
+                if not first_type and ot:
+                    first_type = ot
+                    c = o.get('content')
+                    if isinstance(c, str) and '<USER_REQUEST>' in c:
+                        first_has_user_req = True
+                if ot == 'USER_INPUT':
+                    has_user_input = True
+                    break
+            if not has_user_input and sz > head_cap:
+                tail_cap = 512 * 1024
+                seek_pos = max(head_cap, sz - tail_cap)
+                f.seek(seek_pos)
+                if seek_pos > head_cap:
+                    f.readline()
+                for line in f:
+                    if b'"USER_INPUT"' not in line:
+                        continue
+                    try:
+                        o = json.loads(line)
+                        if isinstance(o, dict) and o.get('type') == 'USER_INPUT':
+                            has_user_input = True
+                            break
+                    except Exception:
+                        pass
+        if has_user_input:
+            return 'user'
+        if first_type == 'SYSTEM_MESSAGE' and not first_has_user_req:
+            return 'subagent'
+    except Exception:
+        pass
+    return 'unknown'
+
 by_pane = {}
 for name in os.listdir('/proc'):
     if not name.isdigit():
@@ -271,11 +333,15 @@ for name in os.listdir('/proc'):
     except Exception:
         pass
 
+    sub_sids = []
     if sid:
         for lb, lsid in locks:
             if lsid == sid:
-                base = lb
-                break
+                if not base:
+                    base = lb
+            elif classify_transcript(lb, lsid) == 'subagent':
+                if lsid not in sub_sids:
+                    sub_sids.append(lsid)
         if not base and locks:
             base = locks[0][0]
         if not base:
@@ -286,14 +352,29 @@ for name in os.listdir('/proc'):
             else:
                 base = os.path.expanduser('~/.gemini/antigravity-cli')
     elif locks:
-        base, sid = locks[0]
+        user_pick = None
+        unknown_pick = None
+        for lb, lsid in locks:
+            kind = classify_transcript(lb, lsid)
+            if kind == 'subagent':
+                if lsid not in sub_sids:
+                    sub_sids.append(lsid)
+            elif kind == 'user':
+                if user_pick is None:
+                    user_pick = (lb, lsid)
+            else:
+                if unknown_pick is None:
+                    unknown_pick = (lb, lsid)
+        pick = user_pick or unknown_pick
+        if pick is not None:
+            base, sid = pick
 
     if not sid:
         continue
     fg, start = proc_stat(pid)
     prev = by_pane.get(env_pane)
     if prev is None or (fg and not prev[0]) or (fg == prev[0] and pid > prev[1]):
-        by_pane[env_pane] = (fg, pid, start, sid, base)
+        by_pane[env_pane] = (fg, pid, start, sid, base, sub_sids)
 
 db_cache = {}
 meta_cache = {}
@@ -434,10 +515,10 @@ def extract_user_inputs(base, sid):
     return first, recent, model
 
 out = []
-for pane, (_, pid, start, sid, base) in by_pane.items():
+for pane, (_, pid, start, sid, base, sub_sids) in by_pane.items():
     stitle, preview = read_summary(base, sid)
     first, recent, model = extract_user_inputs(base, sid)
-    out.append({
+    row = {
         'pane': pane,
         'sid': sid,
         'pid': pid,
@@ -447,7 +528,10 @@ for pane, (_, pid, start, sid, base) in by_pane.items():
         'first': first,
         'recent': recent,
         'model': model,
-    })
+    }
+    if sub_sids:
+        row['subagent_sids'] = sub_sids
+    out.append(row)
 
 for con, _ in db_cache.values():
     if con is not None:
@@ -666,7 +750,9 @@ type agyTitler struct {
 	modelGen     map[string]uint64            // pane -> current live-instance generation
 	termIDs      map[string]string            // pane -> sanitized terminal_id for proc freshness
 	trackSIDs    map[string]string            // pane -> latest normalized session ID seen by track()
+	pinnedSIDs   map[string]string            // pane -> explicit --conversation UUID from title
 	procs        map[string]herdrPaneProcInfo // pane -> /proc (pid, start, termID, sid) from latest scan
+	subagentSIDs map[string]bool              // normalized subagent transcript UUIDs discovered from /proc locks
 	found        map[string]string            // pane -> resolved subtitle
 	models       map[string]string            // pane -> latest model id
 	paneSID      map[string]string            // pane -> last seen conversation UUID
@@ -693,24 +779,26 @@ func newAgyTitler(
 	genLLM func(context.Context, string, agyPaneTitleInfo) (string, error),
 ) *agyTitler {
 	return &agyTitler{
-		want:       map[string]bool{},
-		wantModel:  map[string]bool{},
-		modelGen:   map[string]uint64{},
-		termIDs:    map[string]string{},
-		trackSIDs:  map[string]string{},
-		procs:      map[string]herdrPaneProcInfo{},
-		found:      map[string]string{},
-		models:     map[string]string{},
-		paneSID:    map[string]string{},
-		digest:     map[string]string{},
-		pendingLLM: map[string]bool{},
-		inFlight:   map[string]bool{},
-		failAt:     map[string]time.Time{},
-		wake:       make(chan struct{}, 1),
-		scan:       scan,
-		resolve:    resolve,
-		genLLM:     genLLM,
-		every:      agyTitleEvery,
+		want:         map[string]bool{},
+		wantModel:    map[string]bool{},
+		modelGen:     map[string]uint64{},
+		termIDs:      map[string]string{},
+		trackSIDs:    map[string]string{},
+		pinnedSIDs:   map[string]string{},
+		procs:        map[string]herdrPaneProcInfo{},
+		subagentSIDs: map[string]bool{},
+		found:        map[string]string{},
+		models:       map[string]string{},
+		paneSID:      map[string]string{},
+		digest:       map[string]string{},
+		pendingLLM:   map[string]bool{},
+		inFlight:     map[string]bool{},
+		failAt:       map[string]time.Time{},
+		wake:         make(chan struct{}, 1),
+		scan:         scan,
+		resolve:      resolve,
+		genLLM:       genLLM,
+		every:        agyTitleEvery,
 	}
 }
 
@@ -867,6 +955,7 @@ func (a *agyTitler) track(sum *herdrSummary) {
 	want := map[string]bool{}
 	wantModel := map[string]bool{}
 	termIDs := map[string]string{}
+	pinnedSIDs := map[string]string{}
 	var needSeed []struct{ pane, sid string }
 	for _, w := range sum.Workspaces {
 		for _, ag := range w.Agents {
@@ -876,6 +965,9 @@ func (a *agyTitler) track(sum *herdrSummary) {
 			wantModel[ag.PaneID] = true
 			tid := sanitizeTermID(ag.TerminalID)
 			termIDs[ag.PaneID] = tid
+			if pin := normalizeSessionID(extractPinnedAgyConversationFromTitle(ag.Title)); pin != "" {
+				pinnedSIDs[ag.PaneID] = pin
+			}
 			newSID := normalizeSessionID(ag.Session)
 			if !a.wantModel[ag.PaneID] {
 				a.nextModelGen++
@@ -939,6 +1031,7 @@ func (a *agyTitler) track(sum *herdrSummary) {
 	a.want = want
 	a.wantModel = wantModel
 	a.termIDs = termIDs
+	a.pinnedSIDs = pinnedSIDs
 	seedFn := a.seedBySID
 	soon := a.soon
 	a.mu.Unlock()
@@ -1013,6 +1106,24 @@ func (a *agyTitler) snapshotProcs() map[string]herdrPaneProcInfo {
 	for k, v := range a.procs {
 		if v.pid > 0 && v.start > 0 {
 			out[k] = v
+		}
+	}
+	return out
+}
+
+func (a *agyTitler) snapshotSubagentSIDs() map[string]bool {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.subagentSIDs) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(a.subagentSIDs))
+	for k, v := range a.subagentSIDs {
+		if v {
+			out[k] = true
 		}
 	}
 	return out
@@ -1114,8 +1225,17 @@ func (a *agyTitler) run(ctx context.Context) {
 		a.mu.Unlock()
 
 		changed := false
-		// Update latest model and /proc (pid, start) for all live AGY panes (including custom-titled panes).
+		// Update latest model, subagent SIDs, and /proc (pid, start) for all live AGY panes (including custom-titled panes).
 		a.mu.Lock()
+		nextSubs := map[string]bool{}
+		for _, info := range got {
+			for _, sub := range info.SubagentSIDs {
+				if ns := normalizeSessionID(sub); ns != "" {
+					nextSubs[ns] = true
+				}
+			}
+		}
+		a.subagentSIDs = nextSubs
 		for _, p := range modelPanes {
 			if !a.wantModel[p] || scanGens[p] == 0 || a.modelGen[p] != scanGens[p] {
 				continue
@@ -1130,7 +1250,7 @@ func (a *agyTitler) run(ctx context.Context) {
 				continue
 			}
 			infoSID := normalizeSessionID(info.SID)
-			if curSID := a.trackSIDs[p]; curSID != "" && infoSID != "" && infoSID != curSID {
+			if pin := a.pinnedSIDs[p]; pin != "" && infoSID != "" && infoSID != pin {
 				continue
 			}
 			if info.PID > 0 && info.Start > 0 {
@@ -1139,6 +1259,9 @@ func (a *agyTitler) run(ctx context.Context) {
 					start:  info.Start,
 					termID: a.termIDs[p],
 					sid:    infoSID,
+				}
+				if infoSID != "" {
+					a.trackSIDs[p] = infoSID
 				}
 			} else {
 				delete(a.procs, p)
@@ -1174,7 +1297,7 @@ func (a *agyTitler) run(ctx context.Context) {
 				a.mu.Unlock()
 				continue
 			}
-			if curSID := a.trackSIDs[p]; curSID != "" && infoSID != "" && infoSID != curSID {
+			if pin := a.pinnedSIDs[p]; pin != "" && infoSID != "" && infoSID != pin {
 				a.mu.Unlock()
 				continue
 			}
@@ -1202,7 +1325,7 @@ func (a *agyTitler) run(ctx context.Context) {
 				a.mu.Unlock()
 				continue
 			}
-			if curSID := a.trackSIDs[p]; curSID != "" && infoSID != "" && infoSID != curSID {
+			if pin := a.pinnedSIDs[p]; pin != "" && infoSID != "" && infoSID != pin {
 				a.mu.Unlock()
 				continue
 			}

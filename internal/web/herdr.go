@@ -640,7 +640,38 @@ func agentSession(p herdr.Pane) string {
 // that pane's (herdr 0.8 drops such a report only for a pane it sees as
 // Devin's). Claude Code's own ids are UUIDs: one that is not, said of Claude
 // Code, is some other agent's, and none is taken.
+func knownCanonicalAgentKind(agent string) string {
+	switch k := canonicalAgentKind(agent); k {
+	case "claude", "codex", "opencode", "agy", "devin", "pi":
+		return k
+	default:
+		return ""
+	}
+}
+
+func inferSourceAgentKind(source string) string {
+	s := strings.ToLower(strings.TrimSpace(source))
+	if s == "" {
+		return ""
+	}
+	if _, after, ok := strings.Cut(s, ":"); ok {
+		if k := knownCanonicalAgentKind(after); k != "" {
+			return k
+		}
+	}
+	return knownCanonicalAgentKind(s)
+}
+
 func herdrSessionOK(paneAgent, source, agent, value string) bool {
+	if paneKind := knownCanonicalAgentKind(paneAgent); paneKind != "" {
+		sessKind := knownCanonicalAgentKind(agent)
+		if sessKind == "" {
+			sessKind = inferSourceAgentKind(source)
+		}
+		if sessKind != "" && sessKind != paneKind {
+			return false
+		}
+	}
 	claude := strings.Contains(strings.ToLower(paneAgent), "claude") || strings.EqualFold(agent, "claude") || strings.EqualFold(source, "herdr:claude")
 	return !claude || convoUUID.MatchString(value)
 }
@@ -1929,18 +1960,79 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 		}
 	}
 	var agyPaneProcs map[string]herdrPaneProcInfo
+	var agySubagentSIDs map[string]bool
 	for _, at := range agyTitlers {
 		am := at.snapshotProcs()
-		if len(am) == 0 {
-			continue
+		if len(am) > 0 {
+			if agyPaneProcs == nil {
+				agyPaneProcs = map[string]herdrPaneProcInfo{}
+			}
+			for paneID, pi := range am {
+				if cur, exists := agyPaneProcs[paneID]; !exists || cur.pid <= 0 || cur.start <= 0 {
+					if pi.pid > 0 && pi.start > 0 {
+						agyPaneProcs[paneID] = pi
+					}
+				}
+			}
 		}
-		if agyPaneProcs == nil {
-			agyPaneProcs = map[string]herdrPaneProcInfo{}
+		if subs := at.snapshotSubagentSIDs(); len(subs) > 0 {
+			if agySubagentSIDs == nil {
+				agySubagentSIDs = map[string]bool{}
+			}
+			for sid := range subs {
+				agySubagentSIDs[sid] = true
+			}
 		}
-		for paneID, pi := range am {
-			if cur, exists := agyPaneProcs[paneID]; !exists || cur.pid <= 0 || cur.start <= 0 {
-				if pi.pid > 0 && pi.start > 0 {
-					agyPaneProcs[paneID] = pi
+	}
+
+	// Pass 1 & 2 across live AGY panes BEFORE exit tracking:
+	//   1) Pin authoritative AGY session IDs from explicit --conversation <uuid>
+	//      in the title, or else from /proc/<pid>/fd .lock on HERDR_PANE_ID
+	//      (which is authoritative over herdr's cwd-mtime guess).
+	//   2) Enforce cross-pane AGY SID exclusivity and subagent SID exclusion so
+	//      a bare pane with an unverified herdr guess never impersonates a
+	//      sibling live pane or adopts an invoke_subagent transcript UUID.
+	authAgySIDOwner := map[string]string{}
+	authAgyPane := map[string]bool{}
+	for i := range sum.Workspaces {
+		for j := range sum.Workspaces[i].Agents {
+			a := &sum.Workspaces[i].Agents[j]
+			if a.Exited || !isAgyAgent(a.Agent) {
+				continue
+			}
+			if pinnedSID := extractPinnedAgyConversationFromTitle(a.Title); pinnedSID != "" {
+				a.Session = pinnedSID
+				if ns := normalizeSessionID(pinnedSID); ns != "" {
+					authAgySIDOwner[ns] = a.PaneID
+				}
+				authAgyPane[a.PaneID] = true
+				continue
+			}
+			if agyPaneProcs != nil {
+				if pi, ok := agyPaneProcs[a.PaneID]; ok && pi.pid > 0 && pi.start > 0 && pi.sid != "" {
+					if a.TerminalID == "" || pi.termID == "" || sanitizeTermID(a.TerminalID) == sanitizeTermID(pi.termID) {
+						a.Session = pi.sid
+						if ns := normalizeSessionID(pi.sid); ns != "" {
+							authAgySIDOwner[ns] = a.PaneID
+						}
+						authAgyPane[a.PaneID] = true
+						continue
+					}
+				}
+			}
+		}
+	}
+	if len(authAgySIDOwner) > 0 || len(agySubagentSIDs) > 0 {
+		for i := range sum.Workspaces {
+			for j := range sum.Workspaces[i].Agents {
+				a := &sum.Workspaces[i].Agents[j]
+				if a.Exited || !isAgyAgent(a.Agent) || authAgyPane[a.PaneID] {
+					continue
+				}
+				if ns := normalizeSessionID(a.Session); ns != "" {
+					if ownerPane, owned := authAgySIDOwner[ns]; (owned && ownerPane != a.PaneID) || agySubagentSIDs[ns] {
+						a.Session = ""
+					}
 				}
 			}
 		}
@@ -3376,13 +3468,14 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 	// The bindings are read beside the watch, not before it: a slow host
 	// holds up no summary. The last summary sent goes again with them.
 	var (
-		mu          sync.Mutex
-		last        *herdrSummary
-		keys        map[string]string
-		keysRead    bool
-		scanSeq     uint64
-		fgInputSeq  uint64
-		focusedDone = newHerdrFocusedDoneTracker()
+		mu             sync.Mutex
+		last           *herdrSummary
+		keys           map[string]string
+		keysRead       bool
+		scanSeq        uint64
+		fgInputSeq     uint64
+		focusedDone    = newHerdrFocusedDoneTracker()
+		deferredBgDone = make(map[string]deferredBgCompletion)
 	)
 	acct := s.hostAccountOf(ctx, sess.OwnerID, sess.HostID, h)
 	alertPrefix := corraldAlertPrefix(sess.OwnerID, acct, socket)
@@ -3429,29 +3522,19 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 		s.agentWorktrees.decorateWorkspaces(sess.OwnerID, sess.HostID, told.Workspaces)
 
 		// Herdr emits working/blocked -> idle (skipping StatusDone) for its
-		// internal FocusedPane. Promote those confirmed non-interrupted
-		// transitions into real Inbox v2 deliveries without fabricating cards
-		// for initial static idle panes.
-		var focusedCompletedPanes map[string]string
-		for _, ws := range told.Workspaces {
-			for _, ag := range ws.Agents {
-				if ag.Exited || ag.PaneID == "" || ag.Status != herdr.StatusIdle {
-					continue
-				}
-				if mk, ok := focusedDone.consume(ag.PaneID); ok {
-					if !ag.Interrupted && !rounds.isPriorSeenOrSuppressed(ag.PaneID, ag.Round, ag.Session, ag.Mark) {
-						rawStatusByPane[ag.PaneID] = herdr.StatusDone
-						if mk != "" && mk != "__wm__" && rawMarkByPane[ag.PaneID] == "" {
-							rawMarkByPane[ag.PaneID] = mk
-						}
-						if focusedCompletedPanes == nil {
-							focusedCompletedPanes = make(map[string]string)
-						}
-						focusedCompletedPanes[ag.PaneID] = ag.Session
-					}
-				}
-			}
-		}
+		// internal FocusedPane, and normal completions while non-daemon bg
+		// tasks/timers/subagents are running must be deferred until bg work
+		// drops to 0 (unless a new active turn starts).
+		focusedCompletedPanes := applyHerdrFocusedAndDeferredBgCompletions(
+			told.Workspaces,
+			rawStatusByPane,
+			rawMarkByPane,
+			skipDeliveryByPane,
+			rounds,
+			focusedDone,
+			deferredBgDone,
+			cmds == nil || cmds.hasFreshScan(),
+		)
 
 		inboxServer := sess.Info().InboxServerKey
 		if inboxServer == "" {
@@ -3479,7 +3562,7 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 			},
 		})
 		for paneID, agentSess := range focusedCompletedPanes {
-			if s.paneWatched(sess.ID, paneID) {
+			if resolvedMarks[paneID] != "" && s.paneWatched(sess.ID, paneID) {
 				s.syncInboxDeliveryReadFromSeen(ctx, sess, paneID, resolvedMarks[paneID], agentSess, "", false)
 			}
 		}

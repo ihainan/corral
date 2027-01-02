@@ -149,8 +149,10 @@ export interface InboxAgentInput {
   createdAt?: number
   mark?: string
   round?: number
-  bg?: 'running' | 'stale'
+  bg?: 'running' | 'checking' | 'stale'
   bgN?: number
+  bgCmds?: number
+  bgAgents?: number
   cmdsCount?: number
   bgCmdCount?: number
   bgNote?: string
@@ -846,7 +848,18 @@ export function evaluateDeliveryLiveMatch(
   }
 }
 
-function classifyLocalOutcomeKind(item: InboxAgentInput): InboxDeliveryOutcomeKind | null {
+export function hasActiveInboxBgWork(
+  item: Pick<InboxAgentInput, 'bg' | 'bgCmds' | 'bgAgents'>,
+): boolean {
+  return (
+    item.bg === 'running' ||
+    item.bg === 'checking' ||
+    (item.bgCmds ?? 0) > 0 ||
+    (item.bgAgents ?? 0) > 0
+  )
+}
+
+export function classifyLocalOutcomeKind(item: InboxAgentInput): InboxDeliveryOutcomeKind | null {
   if (item.lost) return null
   const st = effectiveInboxStatus(item)
   if (st === 'blocked') return null // strictly ask, never delivery
@@ -854,8 +867,52 @@ function classifyLocalOutcomeKind(item: InboxAgentInput): InboxDeliveryOutcomeKi
   const failed = (item.failed ?? '').trim().toLowerCase()
   if (failed === 'rate_limit') return 'rate_limit'
   if (failed.length > 0) return 'failed'
-  if (st === 'done' && !item.interrupted && !item.exited) return 'done'
+  if (st === 'done' && !item.interrupted && !item.exited && !hasActiveInboxBgWork(item)) return 'done'
   return null
+}
+
+export function findAutoArchiveDoneDeliveries(
+  deliveries: readonly InboxDeliveryRecord[],
+  live: Pick<
+    InboxAgentInput,
+    | 'hostId'
+    | 'server'
+    | 'pane'
+    | 'agentSession'
+    | 'instanceId'
+    | 'mark'
+    | 'status'
+    | 'liveStatus'
+    | 'lost'
+    | 'bg'
+    | 'bgCmds'
+    | 'bgAgents'
+  >,
+): InboxDeliveryRecord[] {
+  if (live.lost) return []
+  const st = effectiveInboxStatus(live)
+  if (st === 'working' || st === 'blocked' || hasActiveInboxBgWork(live)) return []
+  const lSess = (live.agentSession ?? '').trim()
+  const lInst = (live.instanceId ?? '').trim()
+  const lMark = (live.mark ?? '').trim()
+  const out: InboxDeliveryRecord[] = []
+  for (const d of deliveries) {
+    if (d.id <= 0 || d.state !== 'pending' || d.outcome_kind !== 'done') continue
+    if (!deliveryMatchesLivePane(d, live)) continue
+    const dInst = (d.instance_id ?? '').trim()
+    if (dInst && lInst && dInst !== lInst) continue
+    const dSess = (d.agent_session ?? '').trim()
+    if (dSess && lSess && dSess !== lSess) continue
+    const dMark = (d.turn_mark ?? '').trim()
+    if (dMark && lMark && dMark !== lMark) continue
+    const sameInst = Boolean(dInst && lInst && dInst === lInst)
+    const sameSess = Boolean(dSess && lSess && dSess === lSess)
+    const sameMark = Boolean(dMark && lMark && dMark === lMark)
+    if (dSess && !lSess && !sameInst) continue
+    if (!sameSess && !sameInst && !sameMark) continue
+    out.push(d)
+  }
+  return out
 }
 
 function serverDeliveryCoversLive(

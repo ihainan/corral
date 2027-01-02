@@ -503,15 +503,15 @@ func TestInboxV2SeenOnlySetsReadAtAndDoesNotClearNextRound(t *testing.T) {
 		Workspaces: sum1.Workspaces, RawMarkByPane: map[string]string{"p1": "term1#10"},
 	})
 
-	// 1. Traditional /seen sync MUST ONLY set read_at and NEVER change state to 'done'.
+	// 1. Exact-turnMark /seen sync on normal 'done' auto-archives into Recent (state='done', read_at > 0).
 	h.srv.syncInboxDeliveryReadFromSeen(ctx, sess, "p1", "term1#10", "s1", "", false)
 	list1, _, err := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
 	if err != nil || len(list1) != 1 {
 		t.Fatalf("expected 1 delivery after /seen, got %+v err=%v", list1, err)
 	}
 	d1 := list1[0]
-	if d1.ReadAt <= 0 || d1.State != store.InboxDeliveryStatePending {
-		t.Fatalf("viewing via /seen MUST set read_at > 0 while keeping state='pending', got %+v", d1)
+	if d1.ReadAt <= 0 || d1.DoneAt <= 0 || d1.State != store.InboxDeliveryStateDone {
+		t.Fatalf("viewing normal 'done' via exact-turnMark /seen MUST archive to state='done' with read_at > 0, got %+v", d1)
 	}
 
 	// 2. Agent starts round N+1 (working -> done with turn_mark="term1#12").
@@ -534,24 +534,24 @@ func TestInboxV2SeenOnlySetsReadAtAndDoesNotClearNextRound(t *testing.T) {
 	raw2, _ := json.Marshal(rs.withSeen(sum2))
 	sess.PublishMeta(raw2)
 
-	// Record round N+1 delivery: supersedes round N in-place (preserving ID,
-	// bumping version, resetting read_at=0, updating turn_mark to term1#12).
+	// Record round N+1 delivery: round N is already archived in Recent, so round N+1
+	// creates a fresh unread pending delivery with turn_mark = term1#12.
 	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
 		OwnerID: uid, HostID: hostID, Server: srvKey, SourceLabel: "herdr:default", SourceKind: "herdr", AllowBaseline: true,
 		Workspaces: sum2.Workspaces, RawMarkByPane: map[string]string{"p1": "term1#12"},
 	})
 
-	// Stale client trying to archive round N (old d1.Version) gets skipped_conflict
+	// Stale client trying to archive round N (stale version 1) gets skipped_conflict
 	// and MUST NOT mark round N+1 ("term1#12") as seen in live seenRounds!
 	respN := alice.do("POST", "/api/inbox/deliveries/update", map[string]any{
 		"action": "mark_done",
-		"items":  []map[string]any{{"id": d1.ID, "expected_version": d1.Version}},
+		"items":  []map[string]any{{"id": d1.ID, "expected_version": 1}},
 	})
 	mustStatus(t, respN, http.StatusOK, "stale mark_done round N")
 	var respNBody inboxDeliveryUpdateResp
 	_ = json.Unmarshal([]byte(respN.Body), &respNBody)
 	if len(respNBody.SkippedConflict) != 1 || respNBody.SkippedConflict[0] != d1.ID {
-		t.Fatalf("expected stale version after supersede to return skipped_conflict=[%d], got %+v", d1.ID, respNBody)
+		t.Fatalf("expected stale version after archive to return skipped_conflict=[%d], got %+v", d1.ID, respNBody)
 	}
 
 	projAfterN := rs.withSeen(sum2)
@@ -559,15 +559,21 @@ func TestInboxV2SeenOnlySetsReadAtAndDoesNotClearNextRound(t *testing.T) {
 		t.Fatalf("stale archive of round N MUST NOT clear round N+1 green dot! got status=%q", projAfterN.Workspaces[0].Agents[0].Status)
 	}
 
-	// Verify the single superseded delivery has round N+1 turn_mark, same ID, pending & unread.
+	// Verify round N stays archived in Recent and round N+1 is pending & unread.
 	list2, counts2, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
-	if counts2.PendingDeliveries != 1 || counts2.RecentDone != 0 || len(list2) != 1 {
-		t.Fatalf("expected 1 superseded pending delivery (N+1) and 0 done, got counts=%+v list=%+v", counts2, list2)
+	if counts2.PendingDeliveries != 1 || counts2.RecentDone != 1 || len(list2) != 2 {
+		t.Fatalf("expected 1 pending delivery (N+1) and 1 done (N), got counts=%+v list=%+v", counts2, list2)
 	}
 	wantMark2 := opaqueTurnMark("term1#12")
-	d2 := list2[0]
-	if d2.ID != d1.ID || d2.TurnMark != wantMark2 || d2.ReadAt != 0 || d2.State != store.InboxDeliveryStatePending || d2.Version <= d1.Version {
-		t.Fatalf("round N+1 delivery should supersede in-place as pending & unread, got %+v", d2)
+	var d2 *store.InboxDelivery
+	for i := range list2 {
+		if list2[i].TurnMark == wantMark2 {
+			d2 = &list2[i]
+			break
+		}
+	}
+	if d2 == nil || d2.ReadAt != 0 || d2.State != store.InboxDeliveryStatePending {
+		t.Fatalf("round N+1 delivery should be pending & unread, got %+v", list2)
 	}
 }
 
@@ -1975,7 +1981,8 @@ func TestInboxV2FocusedPaneWorkingToIdleRecordsDeliveries(t *testing.T) {
 	pIdle1 := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusIdle, AgentSession: sessInfo, TerminalID: "term_fg", StateSeq: 10, Title: "Round 1"}
 	runStep(pIdle1, false, &herdr.Transition{Pane: pIdle1, From: herdr.StatusWorking, To: herdr.StatusIdle})
 
-	// 3. Round 2: working -> idle while user IS watching the pane -> delivery created AND read_at > 0, state still pending!
+	// 3. Round 2: working -> idle while user IS watching the pane -> delivery supersedes
+	//    round 1 and auto-archives to state='done' with read_at > 0 immediately via /seen!
 	h.srv.looks.note(sess.ID, "w1:p1", "look-test-1234")
 	pWork2 := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusWorking, AgentSession: sessInfo, TerminalID: "term_fg", StateSeq: 11}
 	runStep(pWork2, false, &herdr.Transition{Pane: pWork2, From: herdr.StatusIdle, To: herdr.StatusWorking})
@@ -1987,11 +1994,11 @@ func TestInboxV2FocusedPaneWorkingToIdleRecordsDeliveries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if countsMid.PendingDeliveries != 1 || len(listMid) != 1 {
-		t.Fatalf("expected 1 superseded pending delivery right after round 2, got counts=%+v list=%+v", countsMid, listMid)
+	if countsMid.PendingDeliveries != 0 || countsMid.RecentDone != 1 || len(listMid) != 1 {
+		t.Fatalf("expected watched round 2 auto-archived to Recent, got counts=%+v list=%+v", countsMid, listMid)
 	}
-	if listMid[0].TurnMark != wantM2 || listMid[0].ReadAt <= 0 || listMid[0].State != store.InboxDeliveryStatePending || listMid[0].Version < 2 {
-		t.Fatalf("expected watched round 2 superseded in-place as pending with read_at > 0, got %+v", listMid[0])
+	if listMid[0].TurnMark != wantM2 || listMid[0].ReadAt <= 0 || listMid[0].DoneAt <= 0 || listMid[0].State != store.InboxDeliveryStateDone || listMid[0].Version < 3 {
+		t.Fatalf("expected watched round 2 auto-archived with read_at > 0, got %+v", listMid[0])
 	}
 
 	// 4. Round 3: working -> idle with Interrupted=true -> MUST NOT create a new delivery!
@@ -3167,5 +3174,187 @@ func TestInboxV3ApiConversationPostUnlockEnrichment(t *testing.T) {
 		PaneID: morePane, Agent: "claude", Status: herdr.StatusDone, Session: "sess-more-1", Since: nowMs + 60_000,
 	}, true); sum == "" {
 		t.Fatal("complete cache (st.more=false) should return cached summary")
+	}
+}
+
+func TestInboxV3BgCmdsDefersDoneAndDeliversOnDropToZero(t *testing.T) {
+	// 1. Unit check on classifyAgentDelivery: BgCmds > 0 defers normal 'done' (wmStatus='working'),
+	//    while failures still deliver immediately!
+	if k, ok, wm := classifyAgentDelivery(herdrAgent{PaneID: "w1:p1", Status: herdr.StatusDone, BgCmds: 1}, herdr.StatusDone); ok || k != "" || wm != herdr.StatusWorking {
+		t.Fatalf("BgCmds:1 on StatusDone must defer with wmStatus=working, got (%q, %v, %q)", k, ok, wm)
+	}
+	if k, ok, _ := classifyAgentDelivery(herdrAgent{PaneID: "w1:p1", Status: herdr.StatusDone, BgCmds: 1, Failed: "rate_limit"}, herdr.StatusDone); !ok || k != store.InboxOutcomeRateLimit {
+		t.Fatalf("rate_limit with BgCmds:1 must still deliver immediately, got (%q, %v)", k, ok)
+	}
+
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "bg-defer-box")
+	ctx := t.Context()
+
+	const sockPath = "/run/herdr/bg-defer.sock"
+	sess := term.NewObservedSession(term.ObservedSessionSpec{
+		OwnerID: uid, HostID: hostID, HostName: "bg-defer-box",
+		Persistence: store.PersistHerdr, MuxSession: "default", HerdrSession: "default",
+		HerdrSocketPath: sockPath, SourceLabel: "herdr:default",
+		IdentityTuple: term.ObservedIdentity{
+			HostID: hostID, MuxKind: store.PersistHerdr, SocketPath: sockPath, SessionID: "default", SessionName: "default",
+		},
+	})
+	srvKey := sess.Info().InboxServerKey
+
+	rs := newSeenRounds(nil, nil)
+	focusedDone := newHerdrFocusedDoneTracker()
+	deferredBg := make(map[string]deferredBgCompletion)
+
+	step := func(ag herdrAgent, tr *herdr.Transition, cmdsFresh bool) {
+		if tr != nil {
+			focusedDone.recordTransition(*tr)
+			rs.changed(tr.Pane.ID, tr.To, agentSession(tr.Pane))
+		}
+		sum := herdrSummary{
+			T: "herdr", Session: "default",
+			Workspaces: []herdrWorkspace{{ID: "w1", Label: "AI", Agents: []herdrAgent{ag}}},
+		}
+		rs.number(&sum, false)
+		rawStatus := map[string]string{ag.PaneID: ag.Status}
+		rawMark := map[string]string{}
+		if ag.Mark != "" {
+			rawMark[ag.PaneID] = opaqueTurnMark(ag.Mark)
+		}
+		told := rs.withSeen(sum)
+		told.Workspaces[0].Agents[0].BgCmds = ag.BgCmds
+		told.Workspaces[0].Agents[0].Bg = ag.Bg
+		focusedCompleted := applyHerdrFocusedAndDeferredBgCompletions(
+			told.Workspaces, rawStatus, rawMark, nil, rs, focusedDone, deferredBg, cmdsFresh,
+		)
+		resolved := h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+			OwnerID: uid, HostID: hostID, Server: srvKey, SourceLabel: "herdr:default", SourceKind: "herdr",
+			AllowBaseline: true, Workspaces: told.Workspaces, RawStatusByPane: rawStatus, RawMarkByPane: rawMark,
+		})
+		for pid, agSess := range focusedCompleted {
+			if resolved[pid] != "" && h.srv.paneWatched(sess.ID, pid) {
+				h.srv.syncInboxDeliveryReadFromSeen(ctx, sess, pid, resolved[pid], agSess, "", false)
+			}
+		}
+	}
+
+	// Scenario A: Non-focused pane finishes turn with BgCmds=1 (e.g. schedule timer),
+	// transitions to StatusIdle while BgCmds=1, survives a transient cmdProber error
+	// (cmdsFresh=false), then delivers ONCE when BgCmds drops 1 -> 0 with cmdsFresh=true!
+	step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusDone, Session: "s1", Mark: "t1#10", BgCmds: 1}, nil, true)
+	if _, c, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 50); c.PendingDeliveries != 0 {
+		t.Fatalf("done with BgCmds=1 must defer delivery, got %+v", c)
+	}
+	step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusIdle, Session: "s1", Mark: "t1#11", BgCmds: 1}, nil, true)
+	if _, c, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 50); c.PendingDeliveries != 0 {
+		t.Fatalf("idle with BgCmds=1 must stay deferred, got %+v", c)
+	}
+	// Transient SSH error on cmdProber (cmdsFresh=false): must NOT prematurely fire!
+	step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusIdle, Session: "s1", Mark: "t1#11", BgCmds: 0}, nil, false)
+	if _, c, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 50); c.PendingDeliveries != 0 {
+		t.Fatalf("transient cmdProber failure (cmdsFresh=false) must NOT prematurely deliver, got %+v", c)
+	}
+	// Confirmed BgCmds 1 -> 0 (cmdsFresh=true) while staying idle -> delivers ONCE!
+	step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusIdle, Session: "s1", Mark: "t1#11", BgCmds: 0}, nil, true)
+	listA, cA, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 50)
+	if cA.PendingDeliveries != 1 || len(listA) != 1 || listA[0].TurnMark != opaqueTurnMark("t1#10") {
+		t.Fatalf("expected 1 deferred delivery on BgCmds 1->0 with original mark, got counts=%+v list=%+v", cA, listA)
+	}
+	// Subsequent idle frame produces no duplicate.
+	step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusIdle, Session: "s1", Mark: "t1#11", BgCmds: 0}, nil, true)
+	if _, cA2, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 50); cA2.PendingDeliveries != 1 {
+		t.Fatalf("steady idle after deferred delivery must not duplicate, got %+v", cA2)
+	}
+
+	// Scenario B: Focused pane working -> idle with BgCmds=1, then timer wakes agent
+	// into working -> deferred intermediate completion is discarded, only final turn delivers!
+	pWorkB1 := herdr.Pane{ID: "w1:p2", TerminalID: "t2", Agent: "agy", AgentStatus: herdr.StatusWorking, AgentSession: &herdr.AgentSessionInfo{Value: "s2"}, StateSeq: 1}
+	step(herdrAgent{PaneID: "w1:p2", TerminalID: "t2", Agent: "agy", Status: herdr.StatusWorking, Session: "s2", Mark: "t2#1"}, &herdr.Transition{Pane: pWorkB1, From: herdr.StatusIdle, To: herdr.StatusWorking}, true)
+	pIdleB1 := herdr.Pane{ID: "w1:p2", TerminalID: "t2", Agent: "agy", AgentStatus: herdr.StatusIdle, AgentSession: &herdr.AgentSessionInfo{Value: "s2"}, StateSeq: 2}
+	step(herdrAgent{PaneID: "w1:p2", TerminalID: "t2", Agent: "agy", Status: herdr.StatusIdle, Session: "s2", Mark: "t2#2", BgCmds: 1}, &herdr.Transition{Pane: pIdleB1, From: herdr.StatusWorking, To: herdr.StatusIdle}, true)
+	if _, exists := deferredBg["w1:p2"]; !exists {
+		t.Fatal("expected focused working->idle with BgCmds=1 to enter deferredBg")
+	}
+	// Timer wakes pane into working -> clears deferredBg!
+	pWorkB2 := herdr.Pane{ID: "w1:p2", TerminalID: "t2", Agent: "agy", AgentStatus: herdr.StatusWorking, AgentSession: &herdr.AgentSessionInfo{Value: "s2"}, StateSeq: 3}
+	step(herdrAgent{PaneID: "w1:p2", TerminalID: "t2", Agent: "agy", Status: herdr.StatusWorking, Session: "s2", Mark: "t2#3"}, &herdr.Transition{Pane: pWorkB2, From: herdr.StatusIdle, To: herdr.StatusWorking}, true)
+	if _, exists := deferredBg["w1:p2"]; exists {
+		t.Fatal("waking into StatusWorking must clear deferredBg entry")
+	}
+	// Final turn completes with BgCmds=0 -> delivers final mark t2#4!
+	pIdleB2 := herdr.Pane{ID: "w1:p2", TerminalID: "t2", Agent: "agy", AgentStatus: herdr.StatusIdle, AgentSession: &herdr.AgentSessionInfo{Value: "s2"}, StateSeq: 4}
+	step(herdrAgent{PaneID: "w1:p2", TerminalID: "t2", Agent: "agy", Status: herdr.StatusIdle, Session: "s2", Mark: "t2#4", BgCmds: 0}, &herdr.Transition{Pane: pIdleB2, From: herdr.StatusWorking, To: herdr.StatusIdle}, true)
+	listB, cB, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 50)
+	if cB.PendingDeliveries != 2 {
+		t.Fatalf("expected 2 total pending deliveries (p1 + p2 final), got counts=%+v list=%+v", cB, listB)
+	}
+	var gotP2 *store.InboxDelivery
+	for i := range listB {
+		if listB[i].Pane == "w1:p2" {
+			gotP2 = &listB[i]
+		}
+	}
+	if gotP2 == nil || gotP2.TurnMark != opaqueTurnMark("t2#4") {
+		t.Fatalf("expected p2 final mark t2#4, got %+v", gotP2)
+	}
+}
+
+func TestM2ObserverSkipsInboxDeliveryWhenRealWatcherActive(t *testing.T) {
+	sshSrv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+	sshClient, err := ssh.Dial("tcp", sshSrv.Addr.String(), &ssh.ClientConfig{
+		User:            "alice",
+		Auth:            []ssh.AuthMethod{ssh.Password("alice-pass")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial test ssh: %v", err)
+	}
+	t.Cleanup(func() { _ = sshClient.Close() })
+
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "obs-dedup-box")
+
+	const sockPath = "/run/herdr/dedup.sock"
+	obs := term.NewObservedSession(term.ObservedSessionSpec{
+		OwnerID: uid, HostID: hostID, HostName: "obs-dedup-box",
+		Persistence: store.PersistHerdr, MuxSession: "default", HerdrSession: "default",
+		HerdrSocketPath: sockPath, SourceLabel: "herdr:default",
+		IdentityTuple: term.ObservedIdentity{
+			HostID: hostID, MuxKind: store.PersistHerdr, SocketPath: sockPath, SessionID: "default", SessionName: "default",
+		},
+	})
+
+	// Without any real attached watcher, hasActiveReadyWatcher is false.
+	if h.srv.observer.hasActiveReadyWatcher(uid, obs) {
+		t.Fatal("expected hasActiveReadyWatcher=false when no real session is attached")
+	}
+
+	// Register a real running herdr session matching sockPath in s.terms.
+	resv, err := h.terms.Reserve(uid)
+	if err != nil {
+		t.Fatalf("reserve term slot: %v", err)
+	}
+	realSess, err := h.terms.Start(t.Context(), resv, uid, hostID, "obs-dedup-box", sshClient, term.StartOptions{Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatalf("start real session: %v", err)
+	}
+	t.Cleanup(func() { realSess.Close("test cleanup") })
+	realSess.SetPersistence(store.PersistHerdr)
+	realSess.SetHerdrIdentity(sockPath, "")
+	h.srv.herdrSocks.set(realSess.ID, sockPath)
+
+	if !h.srv.observer.hasActiveReadyWatcher(uid, obs) {
+		t.Fatal("expected hasActiveReadyWatcher=true when matching real running herdr session is attached")
+	}
+
+	// Closing the real session flips hasActiveReadyWatcher back to false so HostObserver can take over.
+	realSess.Close("detached")
+	if h.srv.observer.hasActiveReadyWatcher(uid, obs) {
+		t.Fatal("expected hasActiveReadyWatcher=false after real session closed")
 	}
 }

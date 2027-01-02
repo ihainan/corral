@@ -1,6 +1,10 @@
 import {
   inboxDeliveryConversationKey,
+  normalizeOutcomeKind,
   type InboxDeliveryItem,
+  type InboxDeliveryOutcomeKind,
+  type InboxDeliveryRecord,
+  type InboxDeliveryState,
   type InboxQueueItem,
   type InboxTabKind,
 } from './inboxPolicy'
@@ -473,4 +477,128 @@ export function shouldBlockShiftedClick(
 ): boolean {
   const until = state.blockedUntil[key]
   return until !== undefined && until > nowMs
+}
+
+// ---------------------------------------------------------------------------
+// InboxReturnBar Verification & Auto-Archive Transition Helpers
+// ---------------------------------------------------------------------------
+
+export interface InboxReturnExpectedItemLike {
+  id: number
+  initialVersion: number
+  initialReadAt: number
+  outcomeKind: InboxDeliveryOutcomeKind
+  agentSession: string
+}
+
+export interface InboxReturnOriginLike {
+  targetKey: string
+  agentSession: string
+  expectedItems: readonly InboxReturnExpectedItemLike[]
+  nextItemKey: string | null
+}
+
+export interface InboxReturnDeliveryLike {
+  id: number
+  version: number
+  state: InboxDeliveryState
+  outcomeKind: InboxDeliveryOutcomeKind
+  agentSession: string
+  readAt: number
+  pinnedCompleted?: boolean
+}
+
+export type InboxReturnBarAction = 'done_and_next' | 'next_item' | 'none'
+
+export function normalizeReturnDeliveryRecord(
+  d: Pick<InboxDeliveryRecord, 'id' | 'version' | 'state' | 'outcome_kind' | 'agent_session' | 'read_at'>,
+): InboxReturnDeliveryLike {
+  return {
+    id: d.id,
+    version: d.version,
+    state: d.state,
+    outcomeKind: normalizeOutcomeKind(d.outcome_kind),
+    agentSession: d.agent_session,
+    readAt: d.read_at,
+  }
+}
+
+export function resolveVerifiedReturnItems(
+  origin: InboxReturnOriginLike,
+  sessionMatches: boolean,
+  pendingDeliveries: readonly InboxReturnDeliveryLike[],
+): { id: number; expected_version: number }[] {
+  if (!sessionMatches || origin.expectedItems.length === 0) return []
+  const pendingById = new Map<number, InboxReturnDeliveryLike>()
+  for (const d of pendingDeliveries) {
+    if (!d.pinnedCompleted && d.state === 'pending' && d.id > 0) {
+      pendingById.set(d.id, d)
+    }
+  }
+  const verified: { id: number; expected_version: number }[] = []
+  for (const exp of origin.expectedItems) {
+    const live = pendingById.get(exp.id)
+    if (!live) return []
+    if (live.outcomeKind !== exp.outcomeKind) return []
+    if (live.agentSession !== exp.agentSession) return []
+    // Only tolerate a single unread->read (+1) version bump; reject reopen/other mutations.
+    if (live.version !== exp.initialVersion) {
+      if (!(exp.initialReadAt === 0 && live.readAt > 0 && live.version === exp.initialVersion + 1)) {
+        return []
+      }
+    }
+    verified.push({ id: live.id, expected_version: live.version })
+  }
+  return verified
+}
+
+export function areExpectedReturnItemsArchived(
+  origin: InboxReturnOriginLike,
+  sessionMatches: boolean,
+  deliveries: readonly InboxReturnDeliveryLike[],
+): boolean {
+  if (!sessionMatches || origin.expectedItems.length === 0) return false
+  const doneById = new Map<number, InboxReturnDeliveryLike>()
+  for (const d of deliveries) {
+    if (d.state === 'done' && d.id > 0) {
+      doneById.set(d.id, d)
+    }
+  }
+  for (const exp of origin.expectedItems) {
+    const rec = doneById.get(exp.id)
+    if (!rec) return false
+    if (rec.outcomeKind !== exp.outcomeKind) return false
+    if (rec.agentSession !== exp.agentSession) return false
+  }
+  return true
+}
+
+export function resolveInboxReturnBarAction(opts: {
+  origin: InboxReturnOriginLike
+  matchesCurrent: boolean
+  pendingDeliveries: readonly InboxReturnDeliveryLike[]
+  recentDeliveries: readonly InboxReturnDeliveryLike[]
+  pendingTotal: number
+}): {
+  action: InboxReturnBarAction
+  verifiedItems: { id: number; expected_version: number }[]
+  allExpectedAlreadyArchived: boolean
+} {
+  const verifiedItems = resolveVerifiedReturnItems(opts.origin, opts.matchesCurrent, opts.pendingDeliveries)
+  if (opts.matchesCurrent && verifiedItems.length > 0) {
+    return { action: 'done_and_next', verifiedItems, allExpectedAlreadyArchived: false }
+  }
+  const allExpectedAlreadyArchived = areExpectedReturnItemsArchived(
+    opts.origin,
+    opts.matchesCurrent,
+    opts.recentDeliveries,
+  )
+  if (
+    opts.matchesCurrent &&
+    allExpectedAlreadyArchived &&
+    (opts.origin.nextItemKey !== null || opts.pendingTotal > 0)
+  ) {
+    return { action: 'next_item', verifiedItems: [], allExpectedAlreadyArchived: true }
+  }
+  return { action: 'none', verifiedItems: [], allExpectedAlreadyArchived }
 }
