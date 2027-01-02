@@ -25,6 +25,15 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2027-01-02",
+		Zh: []string{
+			"改进主机辅助进程在启动与热升级交接期间对 Antigravity 原生协议（ACP）会话的恢复顺序，确保待处理的授权与表单确认在交接完成前完整同步，避免偶发漏投或重复连接。",
+		},
+		En: []string{
+			"Improved Antigravity native ACP session recovery during host helper startup and live handoff so pending permission and form requests are always restored before handoff completes, preventing intermittent missed prompts or duplicate worker connections.",
+		},
+	},
+	{
 		Version: "2026-12-31",
 		Zh: []string{
 			"改进 Antigravity 终端在斜杠命令自动补全列表展开时的输入框识别，避免误判或漏发；同时提升存在活跃后台任务与倒计时器时的发送校验稳定性，并优化动态计时刷新下体验评价卡片的点击响应稳定性。",
