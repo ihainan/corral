@@ -157,7 +157,13 @@ const toDataUrl = (code) => `data:text/javascript;base64,${Buffer.from(code).toS
   assert.match(agentsSrc, /searchRowTrailing=\{stack \? phonePaletteBtn : undefined\}/, 'AgentsChat.tsx must pass phonePaletteBtn to HostProjectTree searchRowTrailing on phones')
   assert.match(treeSrc, /searchRowTrailing\?: ReactNode/, 'HostProjectTree must accept searchRowTrailing')
   assert.match(settingsSrc, /settings-mobile-pwa-foot/, 'Settings.tsx must render mobile PWA version/reload footer')
+  assert.match(settingsSrc, /function manualReloadGuardReason\(/, 'Settings.tsx must centralize manual reload guard checks')
   assert.match(settingsSrc, /hasTrackedDrafts\(\)/, 'Settings.tsx must guard manual reload with hasTrackedDrafts()')
+  assert.match(settingsSrc, /activeReloadBlocker\(\)/, 'Settings.tsx must guard manual reload with activeReloadBlocker()')
+  assert.match(settingsSrc, /hasActiveUploads\(\)/, 'Settings.tsx must guard manual reload with hasActiveUploads()')
+  assert.match(settingsSrc, /hasActiveDownloads\(\)/, 'Settings.tsx must guard manual reload with hasActiveDownloads()')
+  assert.match(settingsSrc, /triggerAboutReload[\s\S]*?manualReloadGuardReason\(/, 'About reload handler must use manualReloadGuardReason')
+  assert.match(settingsSrc, /handleMobileReload[\s\S]*?manualReloadGuardReason\(hasDirty\)/, 'Mobile footer reload handler must use manualReloadGuardReason(hasDirty)')
   assert.match(settingsSrc, /settings-about-reload-btn/, 'Settings.tsx must expose manual reload button in About subpage')
   assert.match(termCss, /\/\* === Mobile Workbench Batch 2 \(< 760px\) === \*\//, 'terminal.css must include Batch 2 section')
   assert.match(appCss, /\/\* === Mobile Workbench Batch 2 \(< 760px\) === \*\//, 'app.css must include Batch 2 section')
@@ -582,6 +588,7 @@ async function runBrowserChecks() {
 
     await cdp('Page.enable')
     await cdp('Runtime.enable')
+    await cdp('Emulation.setFocusEmulationEnabled', { enabled: true })
 
     // ------------------------------------------------------------------------
     // Scenario 1: 390x844 Mobile Agents Home (Inbox + 1-tap Quota Sheet + Projects)
@@ -877,9 +884,12 @@ async function runBrowserChecks() {
     assert.ok(home360.nRight <= 360, `360px + button must stay inside viewport, got right=${home360.nRight}`)
     await snap('07_home_360x800_light')
 
-    // 390x460 kb-open (soft keyboard open on Agents Home)
+    // 390x460 kb-open (soft keyboard open on Agents Home with focused search input)
     await setViewport(390, 460, true)
-    await evalJson(`document.documentElement.classList.add('kb-open')`)
+    await evalJson(`(() => {
+      document.documentElement.classList.add('kb-open');
+      document.querySelector('input.wb-tree-search, input')?.focus();
+    })()`)
     await new Promise((r) => setTimeout(r, 180))
     const kbHome = await evalJson(`(() => {
       const tabbar = document.querySelector('.tabbar, .agents-phone-tabbar');
@@ -894,7 +904,10 @@ async function runBrowserChecks() {
     assert.equal(kbHome.tabbarDisplay, 'none', `390x460 kb-open must hide tabbar, got ${kbHome.tabbarDisplay}`)
     assert.ok(kbHome.barH > 0 && kbHome.barH <= 54, `390x460 kb-open header must stay <= 54px, got ${kbHome.barH}`)
     await snap('07b_home_kb_390x460_light')
-    await evalJson(`document.documentElement.classList.remove('kb-open')`)
+    await evalJson(`(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      document.documentElement.classList.remove('kb-open');
+    })()`)
 
     // ------------------------------------------------------------------------
     // Scenario 4: Dark Theme 390x844 (Agents Home + Quota Sheet + Settings Footer)

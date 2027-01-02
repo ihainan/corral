@@ -13,7 +13,6 @@ import {
   openCodeDisplayModelName,
   openCodeGroupInfo,
   resolveClaudeAliasModel,
-  shouldShowDualModelGlyph,
   STARTABLE_AGENT_KINDS,
   type AgentCapMap,
   type AgentLaunchInfoResponse,
@@ -65,7 +64,6 @@ export interface NewAgentHarnessModelPickerProps {
   effortOptions?: readonly { value: string; label: string }[]
   onSelectEffort?: (val: string) => void
   agySandbox?: boolean
-  onToggleAgySandbox?: (next: boolean) => void
   acpUnavailableText?: string
   acpSetupBtnLabel?: string
   iconModelStr?: string
@@ -184,11 +182,8 @@ export function NewAgentHarnessModelPicker({
   effortOptions,
   onSelectEffort,
   agySandbox = true,
-  onToggleAgySandbox,
   acpUnavailableText,
   acpSetupBtnLabel,
-  iconModelStr,
-  iconDescStr,
   fetchingCurrentModels,
   onCopyGuide,
   onRecheckAgents,
@@ -350,12 +345,12 @@ export function NewAgentHarnessModelPicker({
       const boundRight = paneRect ? Math.min(vr, paneRect.right) : vr
       const boundW = Math.max(260, boundRight - boundLeft)
       const compact = Boolean(paneRect && boundW < 440)
-      const width = Math.min(512, Math.max(260, boundW - 24))
+      const width = Math.min(540, Math.max(260, boundW - 24))
       const left = Math.max(boundLeft + 12, Math.min(rect.left, boundRight - width - 12))
       const rawAbove = Math.max(0, rect.top - vt - 12)
       const rawBelow = Math.max(0, vb - rect.bottom - 12)
-      if (rawBelow >= 360 || rawBelow >= rawAbove) {
-        const maxHeight = Math.max(140, Math.min(480, rawBelow - 6))
+      if (rawBelow >= 444 || rawBelow >= rawAbove) {
+        const maxHeight = Math.max(140, Math.min(496, rawBelow - 6))
         const top = Math.max(vt + 12, Math.min(vb - Math.min(maxHeight, 140) - 12, rect.bottom + 6))
         setPopPos({
           left,
@@ -365,7 +360,7 @@ export function NewAgentHarnessModelPicker({
           compact,
         })
       } else {
-        const maxHeight = Math.max(140, Math.min(480, rawAbove - 6))
+        const maxHeight = Math.max(140, Math.min(496, rawAbove - 6))
         const bottom = Math.max(window.innerHeight - vb + 12, window.innerHeight - rect.top + 6)
         setPopPos({
           left,
@@ -420,9 +415,6 @@ export function NewAgentHarnessModelPicker({
       window.removeEventListener('keydown', onWinKeyDown, true)
     }
   }, [open, sheetMode, customOpen, closePicker])
-
-  const closedFamily = modelMark(iconModelStr, iconDescStr)?.id
-  const showDualModelIcon = shouldShowDualModelGlyph(kind, closedFamily)
 
   const previewCatalog = catalogs[previewKind] ?? EMPTY_CATALOG
   const previewLaunchModel = launchInfo?.models?.[previewKind]
@@ -503,7 +495,9 @@ export function NewAgentHarnessModelPicker({
   const focusModelRow = (mode: 'active' | 'first' | 'delta', delta = 0, fromEl?: HTMLElement | null) => {
     const list = modelsListRef.current
     if (!list) return false
-    const rows = Array.from(list.querySelectorAll<HTMLButtonElement>('button.new-agent-hm-model-row:not(:disabled)'))
+    const rows = Array.from(
+      list.querySelectorAll<HTMLButtonElement>('button.new-agent-hm-model-row:not(:disabled), button.new-agent-hm-custom-btn:not(:disabled)'),
+    )
     if (rows.length === 0) return false
     if (mode === 'first') {
       rows[0].focus()
@@ -812,6 +806,7 @@ export function NewAgentHarnessModelPicker({
 
     const followActive = kind === previewKind && modelChoice === ''
     const showAgyRuntimeFooter = previewKind === 'agy' && !parent && !inSession
+    const showFooter = (previewKind === kind && Boolean(effortVisible)) || showAgyRuntimeFooter
 
     const renderModelButton = (m: AgentModelChoice) => {
       const display = previewKind === 'opencode' ? openCodeDisplayModelName(m) : m.label || m.value
@@ -950,100 +945,7 @@ export function NewAgentHarnessModelPicker({
               {previewCatalog.notice}
             </p>
           )}
-        </div>
-
-        <div className="new-agent-hm-footer">
-          {previewKind === kind && effortVisible && (
-            <div className="new-agent-hm-effort-row" data-effort-disabled={effortDisabled ? '1' : undefined}>
-              <span className="new-agent-hm-runtime-label">{t('newAgent.thinkingPrefix')}</span>
-              {effortDisabled ? (
-                <span className="new-agent-hm-effort-disabled">{effortDisabledReason || t('newAgent.effortUnsupported')}</span>
-              ) : (
-                <div className="new-agent-hm-seg-mini" role="radiogroup" aria-label={t('newAgent.effort')}>
-                  {(effortOptions ?? []).map((opt) => (
-                    <button
-                      key={opt.value || '__default__'}
-                      type="button"
-                      role="radio"
-                      aria-checked={effortChoice === opt.value}
-                      data-effort-val={opt.value}
-                      className={'new-agent-hm-seg-btn' + (effortChoice === opt.value ? ' is-on' : '')}
-                      disabled={disabled || effortDisabled}
-                      onClick={() => onSelectEffort?.(opt.value)}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-          {showAgyRuntimeFooter && (
-            <>
-              <div className="new-agent-hm-runtime-row">
-                <span className="new-agent-hm-runtime-label">{t('newAgent.runtimePrefix')}</span>
-                <div className="new-agent-hm-seg-mini" role="radiogroup" aria-label={t('newAgent.runtimePrefix')}>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={agyTransport === 'terminal'}
-                    className={'new-agent-hm-seg-btn' + (agyTransport === 'terminal' ? ' is-on' : '')}
-                    disabled={disabled}
-                    onClick={() => onSelectAgyTransport('terminal')}
-                  >
-                    {t('newAgent.runtimeVal.terminal')}
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={agyTransport === 'acp'}
-                    className={'new-agent-hm-seg-btn' + (agyTransport === 'acp' ? ' is-on' : '')}
-                    disabled={disabled || (!acpAvailability.available && !otherHostHasAcp && !(acpSetupAction && canOpenCorraldSetup))}
-                    onClick={() => {
-                      if (acpAvailability.available || otherHostHasAcp) {
-                        onSelectAgyTransport('acp')
-                      } else if (acpSetupAction && canOpenCorraldSetup) {
-                        closePicker(false)
-                        onOpenCorraldSetup()
-                      }
-                    }}
-                  >
-                    {t('newAgent.runtimeVal.acp')}
-                  </button>
-                </div>
-              </div>
-              {onToggleAgySandbox && (
-                <label className="check new-agent-hm-sandbox-row">
-                  <input
-                    type="checkbox"
-                    checked={agySandbox}
-                    disabled={disabled}
-                    onChange={(e) => onToggleAgySandbox(e.target.checked)}
-                  />
-                  <span>{t(agyTransport === 'acp' ? 'newAgent.agyAcpSandbox' : 'newAgent.agySandbox')}</span>
-                </label>
-              )}
-              {!acpAvailability.available && acpUnavailableText && (
-                <div className="new-agent-hm-acp-note" role="status">
-                  <span>{acpUnavailableText}</span>
-                  {acpSetupAction && canOpenCorraldSetup && acpSetupBtnLabel && (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={disabled}
-                      onClick={() => {
-                        closePicker(false)
-                        onOpenCorraldSetup()
-                      }}
-                    >
-                      {acpSetupBtnLabel}
-                    </button>
-                  )}
-                </div>
-              )}
-            </>
-          )}
-
+          <div className="new-agent-hm-divider" role="separator" />
           {customOpen ? (
             <div className="new-agent-hm-custom-editor">
               <input
@@ -1095,9 +997,13 @@ export function NewAgentHarnessModelPicker({
             <button
               type="button"
               className="new-agent-hm-custom-btn"
+              onKeyDown={handleModelRowKeyDown}
               onClick={() => {
                 setCustomOpen(true)
-                requestAnimationFrame(() => customInputRef.current?.focus())
+                requestAnimationFrame(() => {
+                  customInputRef.current?.scrollIntoView({ block: 'nearest' })
+                  customInputRef.current?.focus()
+                })
               }}
             >
               <Plus size={13} aria-hidden="true" />
@@ -1105,6 +1011,91 @@ export function NewAgentHarnessModelPicker({
             </button>
           )}
         </div>
+
+        {showFooter && (
+          <div className="new-agent-hm-footer">
+            {previewKind === kind && effortVisible && (
+              <div className="new-agent-hm-effort-row" data-effort-disabled={effortDisabled ? '1' : undefined}>
+                <span className="new-agent-hm-runtime-label">{t('newAgent.thinkingPrefix')}</span>
+                {effortDisabled ? (
+                  <span className="new-agent-hm-effort-disabled">{effortDisabledReason || t('newAgent.effortUnsupported')}</span>
+                ) : (
+                  <div className="new-agent-hm-seg-mini" role="radiogroup" aria-label={t('newAgent.effort')}>
+                    {(effortOptions ?? []).map((opt) => (
+                      <button
+                        key={opt.value || '__default__'}
+                        type="button"
+                        role="radio"
+                        aria-checked={effortChoice === opt.value}
+                        data-effort-val={opt.value}
+                        className={'new-agent-hm-seg-btn' + (effortChoice === opt.value ? ' is-on' : '')}
+                        disabled={disabled || effortDisabled}
+                        onClick={() => onSelectEffort?.(opt.value)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            {showAgyRuntimeFooter && (
+              <>
+                <div className="new-agent-hm-runtime-row">
+                  <span className="new-agent-hm-runtime-label">{t('newAgent.runtimePrefix')}</span>
+                  <div className="new-agent-hm-seg-mini" role="radiogroup" aria-label={t('newAgent.runtimePrefix')}>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={agyTransport === 'terminal'}
+                      className={'new-agent-hm-seg-btn' + (agyTransport === 'terminal' ? ' is-on' : '')}
+                      disabled={disabled}
+                      onClick={() => onSelectAgyTransport('terminal')}
+                    >
+                      {t('newAgent.runtimeVal.terminal')}
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={agyTransport === 'acp'}
+                      title={!acpAvailability.available && acpUnavailableText ? acpUnavailableText : undefined}
+                      className={'new-agent-hm-seg-btn' + (agyTransport === 'acp' ? ' is-on' : '')}
+                      disabled={disabled || (!acpAvailability.available && !otherHostHasAcp && !(acpSetupAction && canOpenCorraldSetup))}
+                      onClick={() => {
+                        if (acpAvailability.available || otherHostHasAcp) {
+                          onSelectAgyTransport('acp')
+                        } else if (acpSetupAction && canOpenCorraldSetup) {
+                          closePicker(false)
+                          onOpenCorraldSetup()
+                        }
+                      }}
+                    >
+                      {t('newAgent.runtimeVal.acp')}
+                    </button>
+                  </div>
+                </div>
+                {agyTransport === 'acp' && !acpAvailability.available && acpUnavailableText && (
+                  <div className="new-agent-hm-acp-note" role="status">
+                    <span>{acpUnavailableText}</span>
+                    {acpSetupAction && canOpenCorraldSetup && acpSetupBtnLabel && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={disabled}
+                        onClick={() => {
+                          closePicker(false)
+                          onOpenCorraldSetup()
+                        }}
+                      >
+                        {acpSetupBtnLabel}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
       </div>
     )
   }
@@ -1112,7 +1103,7 @@ export function NewAgentHarnessModelPicker({
   const renderDesktopPopover = () => {
     if (!popPos) return null
     const compact = popPos.compact
-    const colMaxH = popPos.maxHeight < 380 ? Math.max(100, popPos.maxHeight - (compact ? 84 : 42)) : undefined
+    const colMaxH = popPos.maxHeight < 442 ? Math.max(160, popPos.maxHeight - (compact ? 84 : 42)) : undefined
     return createPortal(
       <div
         ref={popRef}
@@ -1359,14 +1350,6 @@ export function NewAgentHarnessModelPicker({
           </>
         ) : (
           <>
-            {showDualModelIcon && (
-              <ModelGlyph
-                model={iconModelStr}
-                desc={iconDescStr}
-                size={14}
-                className="convo-model-ic new-agent-hm-model-ic"
-              />
-            )}
             <span className="new-agent-hm-model">{closedModelText}</span>
             {closedEffortText && (
               <>

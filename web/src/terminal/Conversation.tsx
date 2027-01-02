@@ -10,7 +10,7 @@ import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/settingsModal'
 import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, providerIconProgram, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind, type SubQuotaCredits, type SubQuotaScopedLimit, type SubscriptionItem, type SubscriptionsListResponse, type SubQuotaWindow } from './subscriptions'
 import { dropPickInTab, OPEN_PICKER, type OpenPickerDetail } from '../pages/agentTabs'
-import { openPalette } from '../palette'
+import { openPalette, PALETTE_CMD_KEY, PALETTE_KEY } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { ReconnectBanner } from './ReconnectBanner'
 import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isGroupCollapsed, isGroupCollapsedByDefault, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask, visibleChildTasks, waitingBannerTarget } from './agentOrder'
@@ -19,13 +19,13 @@ import { resolvePaneHeader } from './agentTabPolicy'
 import { sanitizeDisplaySnippet } from './displaySanitizer'
 import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, reconcileBgSummaryWithRunning, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, resolveHeaderBgBadge, shouldKeepBgSheetOpen, shouldShowHeaderBgNote, shouldShowRunningStrip, shouldSuppressHeaderBgStatus, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
-import { Confirm, copyText, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
+import { Confirm, copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { placePopoverLeft, shouldCloseOnScroll, type PopoverSide } from '../components/popoverScroll'
 import { AppLink, openInNewTab } from '../components/AppLink'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
 import { StatusItem, usePhoneScreen, useWorkbench } from '../workbench'
-import { CHANGES_PANEL_KEY, changesPanelKey, composing, FILES_PANEL_KEY, filesPanelKey, FIND_IN_CONVO_KEY, findInConvoKey, foldAllKey, helpKey, jumpKey, MODEL_PICK_KEY, modelPickKey, onMac, pickKey, sideKey, switchKey, takenFromTerminal, TERM_VIEW_KEY, terminalHasKeys, termViewKey } from './pageKeys'
+import { CHANGES_PANEL_KEY, changesPanelKey, composing, FILES_PANEL_KEY, filesPanelKey, FIND_IN_CONVO_KEY, findInConvoKey, foldAllKey, helpKey, jumpKey, MODEL_PICK_KEY, modelPickKey, onMac, pickKey, RAIL_KEYS, sideKey, SPLIT_TOGGLE_KEY, SUBS_OPEN_KEY, switchKey, TAB_NEXT_KEY, TAB_PREV_KEY, takenFromTerminal, TERM_VIEW_KEY, terminalHasKeys, termViewKey } from './pageKeys'
 import { PanelWindow, preloadPaneTerminal } from './PanelWindow'
 import { onPaneTerminalClaim, resolveTermViewKeep } from './termViewKeep'
 import { alignRenderFloorForClosedFold, BOTTOM_COLLAPSE_DIST_PX, BOTTOM_COLLAPSE_IDLE_MS, computeQuietTiming, computeRenderFloor, INITIAL_VISIBLE_ITEMS, shouldCollapseWindowAtBottom, sliceOversizedOutput, UNREAD_TAIL_INCLUDE_MAX, VISIBLE_ITEMS_STEP, visibleTailCountForIndex } from './convoPerf'
@@ -44,13 +44,13 @@ import { useSubConvo } from './subagent'
 import { advanceSubagentTrail, supportsSubScan, useSubScan, type SubScanAgent } from './subscan'
 import { deduplicateSubagentTools, isPureSubagentWorkGroup, isSubagentDispatchTool, isSubBatchExpanded, setSubBatchExpanded, subBatchExpandKey, summarizeDispatchedSubagents } from './subagentSummary'
 import { NEW_AGENT } from './newAgentIntent'
+import { NEW_AGENT_KEY } from './newAgentPolicy'
 import { Code } from './Code'
 import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
 const ConvoSearchPanel = lazyRetry(() => import('./convoSearchPanel').then((m) => ({ default: m.ConvoSearchPanel })))
 const ConvoTurnsPanel = lazyRetry(() => import('./convoTurnsPanel').then((m) => ({ default: m.ConvoTurnsPanel })))
 const LazySessionCard = lazyRetry(() => import('./sessionCard').then((m) => ({ default: m.SessionCard })))
 const LazyMobileWorkspaceSheet = lazyRetry(() => import('./MobileWorkspaceSheet').then((m) => ({ default: m.MobileWorkspaceSheet })))
-const LazyPageKeysHelp = lazyRetry(() => import('./PageKeysHelpDialog').then((m) => ({ default: m.PageKeysHelpDialog })))
 const LazyAgyBusyRestartDialog = lazyRetry(() => import('./AgyBusyRestartDialog').then((m) => ({ default: m.AgyBusyRestartDialog })))
 const LazyBgTasksSheetDialog = lazyRetry(() => import('./sessionCard').then((m) => ({ default: m.BgTasksSheetDialog })))
 const LazyQuotaChipPopover = lazyRetry(() => import('./quotaPopover').then((m) => ({ default: m.QuotaChipPopover })))
@@ -5597,22 +5597,14 @@ export function ConversationView({
         />
       )}
       {keysShown && (
-        <LazyDialogSlot
-          reset={LazyPageKeysHelp.reset}
-          onError={(err) => {
-            toast(errorText(err), true)
+        <PageKeysHelp
+          side={!!side}
+          onClose={() => {
+            const from = keysShown
             setKeysShown('')
+            if (from === 'menu') requestAnimationFrame(() => root.current?.querySelector<HTMLElement>('.convo-bar-more')?.focus())
           }}
-        >
-          <LazyPageKeysHelp
-            side={!!side}
-            onClose={() => {
-              const from = keysShown
-              setKeysShown('')
-              if (from === 'menu') requestAnimationFrame(() => root.current?.querySelector<HTMLElement>('.convo-bar-more')?.focus())
-            }}
-          />
-        </LazyDialogSlot>
+        />
       )}
       {!(side && rows.length > 0) && !sideShown && waitingOthers.length > 0 && (
         // (Another agent waits: one tap to it, where the list is not in view.)
@@ -6316,8 +6308,36 @@ function AskDock({ children }: { children: ReactNode }) {
     watch()
     const mo = new MutationObserver(watch)
     mo.observe(el, { childList: true })
+    let rafId = 0
+    let settleTimer: number | undefined
+    const keepFocusedVisible = (node?: EventTarget | null) => {
+      if (window.innerWidth >= 760) return
+      const active = node instanceof HTMLElement ? node : document.activeElement instanceof HTMLElement ? document.activeElement : null
+      if (!active || !el.contains(active)) return
+      if (active.tagName !== 'INPUT' && active.tagName !== 'TEXTAREA') return
+      cancelAnimationFrame(rafId)
+      if (settleTimer !== undefined) window.clearTimeout(settleTimer)
+      const reveal = () => {
+        if (!active.isConnected || !el.contains(active)) return
+        active.scrollIntoView({ block: 'nearest' })
+        look()
+      }
+      rafId = requestAnimationFrame(reveal)
+      settleTimer = window.setTimeout(reveal, 120)
+    }
+    const onFocusIn = (e: FocusEvent) => keepFocusedVisible(e.target)
+    const onViewportResize = () => keepFocusedVisible(document.activeElement)
+    el.addEventListener('focusin', onFocusIn)
+    window.addEventListener('resize', onViewportResize)
+    const vv = window.visualViewport
+    vv?.addEventListener('resize', onViewportResize)
     return () => {
+      cancelAnimationFrame(rafId)
+      if (settleTimer !== undefined) window.clearTimeout(settleTimer)
       el.removeEventListener('scroll', look)
+      el.removeEventListener('focusin', onFocusIn)
+      window.removeEventListener('resize', onViewportResize)
+      vv?.removeEventListener('resize', onViewportResize)
       ro.disconnect()
       mo.disconnect()
     }
@@ -12513,12 +12533,13 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
               i++
             }
             const isParentCollapsed = !query.trim() && parentFolded.includes(r.key)
-            const isIdleOpen = idleExpanded.includes(r.key)
+            const isIdleExpanded = idleExpanded.includes(r.key)
             const allExpandedVisibleTasks = visibleChildTasks(r, query, false, matchQuery)
             const foldedCmdCandidates = foldBgCmds && !query.trim() ? allExpandedVisibleTasks.filter((x) => x.kind === 'cmd') : []
             const bgCmdsFolded = foldedCmdCandidates.length > 0 && !pickerBgExpanded.includes(r.key)
             const bgCmdsExplicitlyExpanded = foldedCmdCandidates.length > 0 && !bgCmdsFolded
-            const expandedVisibleTasks = bgCmdsFolded
+            const isIdleOpen = isIdleExpanded || bgCmdsExplicitlyExpanded
+            const expandedVisibleTasks = foldedCmdCandidates.length > 0
               ? allExpandedVisibleTasks.filter((x) => x.kind !== 'cmd')
               : allExpandedVisibleTasks
             const rowBgCmdFold: SidebarRowBgCmdFold | undefined =
@@ -12542,30 +12563,24 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
                   ? { tasks: (r.tasks ?? []).filter((x) => x.kind !== 'cmd') }
                   : undefined,
             )
-            const rawVisibleTasks = isParentCollapsed
-              ? bgCmdsExplicitlyExpanded
-                ? foldedCmdCandidates
-                : []
-              : expandedVisibleTasks
+            const rawVisibleTasks = isParentCollapsed ? [] : expandedVisibleTasks
             const rawVisibleKids = isParentCollapsed
               ? kidsInList.filter(showWhenParentCollapsed)
               : kidsInList
             const hiddenKids = isParentCollapsed
               ? (childMap.get(r.key) ?? kidsInList).filter((k) => !showWhenParentCollapsed(k))
               : []
-            const mergedChildren = mergeAndSortChildren(rawVisibleKids, rawVisibleTasks)
+            const mergedTasks = bgCmdsExplicitlyExpanded ? [...rawVisibleTasks, ...foldedCmdCandidates] : rawVisibleTasks
+            const mergedChildren = mergeAndSortChildren(rawVisibleKids, mergedTasks)
             const idleSplit =
               !isParentCollapsed && !query.trim()
-                ? splitIdleChildEntries(mergedChildren, isIdleOpen || bgCmdsExplicitlyExpanded, { openTaskIds })
+                ? splitIdleChildEntries(mergedChildren, isIdleOpen, { openTaskIds })
                 : null
             const visibleChildren = idleSplit ? idleSplit.visible : mergedChildren
             const foldedIdleCount = idleSplit ? idleSplit.foldedCount : 0
-            const canCollapseIdle = !!idleSplit && isIdleOpen && !bgCmdsExplicitlyExpanded && idleSplit.foldableCount > IDLE_CHILDREN_KEEP
-            const collapsedPillTasks = foldedCmdCandidates.length > 0
-              ? expandedVisibleTasks.filter((x) => x.kind !== 'cmd')
-              : expandedVisibleTasks
+            const canCollapseIdle = !!idleSplit && isIdleExpanded && !bgCmdsExplicitlyExpanded && idleSplit.foldableCount > IDLE_CHILDREN_KEEP
             const collapsedPill = isParentCollapsed
-              ? collapsedParentCounts(r, hiddenKids, collapsedPillTasks)
+              ? collapsedParentCounts(r, hiddenKids, expandedVisibleTasks)
               : null
             const pillCounts = collapsedPill ? collapsedPill.counts : subCounts
             const subDot = collapsedPill ? collapsedPill.dot : ''
@@ -12684,6 +12699,101 @@ export const SEARCH_FROM = 5
 // (What is said for it: ⌘P, Ctrl+P — "/" and, off the workbench, ⌘K still do it, as before.)
 const keySearch = (_wb?: boolean) => (mac ? '⌘P' : 'Ctrl+P')
 const KEY_SIDE = mac ? '⌘B' : 'Ctrl+B'
+
+// The keys of this page, as this computer has them (plans/4a-shortcuts.md);
+// side: the list of agents beside it, with its own.
+function PageKeysHelp({ onClose, side }: { onClose: () => void; side: boolean }) {
+  const wb = useWorkbench()
+  // (Each key in a box of its own; two that do the same, or go each way, apart: not a chord.)
+  // In groups by where they act, each a heading over its rows.
+  type Row = [string[], I18nKey]
+  const groups: [I18nKey, Row[]][] = [
+    ...(side
+      ? ([
+          [
+            'pageKeys.gAgents',
+            [
+              [mac ? ['⌥↑', '⌥↓'] : ['Alt+↑', 'Alt+↓'], 'pageKeys.switch'],
+              [[keySearch(wb)], 'pageKeys.search'],
+              [[KEY_SIDE], 'pageKeys.side'],
+              [[NEW_AGENT_KEY], 'pageKeys.newAgent'],
+              [[TAB_PREV_KEY, TAB_NEXT_KEY], 'pageKeys.tabStep'],
+              [[SPLIT_TOGGLE_KEY], 'pageKeys.splitToggle'],
+              ...(wb
+                ? ([
+                    [[RAIL_KEYS], 'pageKeys.rail'],
+                    [[TERM_VIEW_KEY], 'pageKeys.termView'],
+                    [[PALETTE_KEY], 'settings.general.scPalette'],
+                    [[PALETTE_CMD_KEY], 'pageKeys.paletteCmd'],
+                    [[SUBS_OPEN_KEY], 'pageKeys.subs'],
+                  ] as Row[])
+                : []),
+            ],
+          ],
+        ] as [I18nKey, Row[]][])
+      : []),
+    [
+      'pageKeys.gConvo',
+      [
+        [[FIND_IN_CONVO_KEY], 'pageKeys.findConvo'],
+        [[FILES_PANEL_KEY], 'pageKeys.filesPanel'],
+        [[CHANGES_PANEL_KEY], 'pageKeys.changesPanel'],
+        [[MODEL_PICK_KEY], 'pageKeys.modelPick'],
+        [['[', ']'], 'pageKeys.jump'],
+        ...(mac ? ([[['Ctrl+O'], 'pageKeys.fold']] as Row[]) : []),
+        [['?'], 'pageKeys.help'],
+      ],
+    ],
+    [
+      'pageKeys.gInput',
+      [
+        [mac ? ['Return', '⌘Return'] : ['Enter', 'Ctrl+Enter'], 'pageKeys.send'],
+        [['Shift+' + (mac ? 'Return' : 'Enter')], 'pageKeys.newline'],
+        [mac ? ['⌘Return', 'Shift+⌘Return'] : ['Ctrl+Enter', 'Ctrl+Shift+Enter'], 'pageKeys.sendNow'],
+        [['↑', '↓'], 'pageKeys.history'],
+        [['Tab'], 'pageKeys.suggestion'],
+        [['Esc'], 'pageKeys.stop'],
+      ],
+    ],
+    ['pageKeys.gCard', [[['1–9', 'Esc'], 'pageKeys.card']]],
+    [
+      'pageKeys.gTerminal',
+      [
+        [[mac ? '⌘C' : 'Ctrl+Shift+C'], 'pageKeys.termCopy'],
+        [[mac ? '⌘V' : 'Ctrl+Shift+V'], 'pageKeys.termPaste'],
+        [[mac ? '⇧⌘Return' : 'Ctrl+Shift+Enter'], 'pageKeys.termComposer'],
+      ],
+    ],
+  ]
+  return (
+    <Dialog title={t('pageKeys.title')} onClose={onClose} hideTitle className="dlg page-keys-dialog">
+      <DialogHead icon={<Keyboard size={16} />} title={t('pageKeys.title')} onClose={onClose} />
+      <div className="dlg-body">
+        {groups.map(([g, rows]) => (
+          <section key={g} className="page-keys-group">
+            <h3 className="page-keys-head">{t(g)}</h3>
+            <dl className="page-keys">
+              {rows.map(([k, what]) => (
+                <div key={what} className="page-keys-row">
+                  <dt>{t(what)}</dt>
+                  <dd>
+                    {k.map((x, i) => (
+                      <Fragment key={x}>
+                        {i > 0 && <span className="page-keys-or">/</span>}
+                        <kbd>{x}</kbd>
+                      </Fragment>
+                    ))}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+        ))}
+        <p className="page-keys-note">{t(mac ? 'pageKeys.noteMac' : 'pageKeys.note')}</p>
+      </div>
+    </Dialog>
+  )
+}
 
 // What the session card shows of the conversation as the page has it: the
 // files its answers changed (by the log, of what is loaded: each with the

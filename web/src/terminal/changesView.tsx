@@ -9,7 +9,7 @@
 // the host's cap left out is read alone on asking.
 import { useEffectOnChange } from '../shown'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, ChevronDown, ChevronRight, Copy, Eye, FolderOpen, GitCompareArrows, MessageSquare, MessageSquarePlus, Pencil, Plus, RotateCw, Send, TextCursorInput, Trash2, Users } from 'lucide-react'
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Eye, FileText, FolderOpen, GitCompareArrows, Info, MessageSquare, MessageSquarePlus, Pencil, Plus, RotateCw, Send, TextCursorInput, Trash2, Users } from 'lucide-react'
 import { api, ApiError } from '../api'
 import { t, type I18nKey, getLang } from '../i18n'
 import { Dialog, DialogHead, HeadTool, Menu, MenuLayer, copyText, useMedia, useToast, type MenuItem } from '../components/ui'
@@ -420,8 +420,12 @@ export function ChangesBody({
   const shownBase = base ?? read?.base // (the dock's: known from the card's git, or from a reading against it)
   // Phone & tablet (< 1024px or coarse pointer) tap a row to reveal the Comment button rather than relying on hover.
   const compactTouch = useMedia('(pointer: coarse), (max-width: 1023px)')
+  const isMobilePhone = useMedia('(max-width: 759.98px)')
   const rootRef = useRef<HTMLDivElement>(null)
   const [focusedFilePath, setFocusedFilePath] = useState<string | null>(null)
+  const [activeFilePath, setActiveFilePath] = useState<string | null>(null)
+  const [hintOpen, setHintOpen] = useState(false)
+  const focusTimerRef = useRef<number | undefined>(undefined)
   const lastFocusHandledRef = useRef<string>('')
 
   const scope = useMemo(() => ({ sid, pane, against }), [sid, pane, against])
@@ -461,7 +465,40 @@ export function ChangesBody({
     setPreviewOpen(false)
     setPreviewError('')
     setInlineError('')
+    setActiveFilePath(null)
+    setHintOpen(false)
   }, [scope, viewedScopeKey])
+
+  useEffect(
+    () => () => {
+      if (focusTimerRef.current !== undefined) window.clearTimeout(focusTimerRef.current)
+    },
+    [],
+  )
+
+  useEffect(() => {
+    if (!isMobilePhone || !read?.repo || files.length <= 1) return
+    const container = rootRef.current
+    if (!container) return
+    const syncActiveOnScroll = () => {
+      const jumpEl = container.querySelector<HTMLElement>('.gch-mobile-jump')
+      const threshold = (jumpEl ? jumpEl.getBoundingClientRect().bottom : container.getBoundingClientRect().top) + 12
+      const sections = container.querySelectorAll<HTMLElement>('[data-diff-path]')
+      let current: string | null = files[0]?.path ?? null
+      for (const sec of sections) {
+        const path = sec.dataset.diffPath
+        if (!path) continue
+        if (sec.getBoundingClientRect().top <= threshold) {
+          current = path
+        } else {
+          break
+        }
+      }
+      if (current) setActiveFilePath((prev) => (prev === current ? prev : current))
+    }
+    container.addEventListener('scroll', syncActiveOnScroll, { passive: true })
+    return () => container.removeEventListener('scroll', syncActiveOnScroll)
+  }, [isMobilePhone, read?.repo, files])
 
   // Auto-expand and scroll to requested file path (exact or suffix match against repo-relative path).
   useEffect(() => {
@@ -588,6 +625,36 @@ export function ChangesBody({
     put(setFolded, f.path, true)
   }
 
+  const jumpToFile = (targetPath: string) => {
+    if (!files.some((f) => f.path === targetPath)) return
+    setActiveFilePath(targetPath)
+    put(setFolded, targetPath, false)
+    setFocusedFilePath(targetPath)
+    if (focusTimerRef.current !== undefined) window.clearTimeout(focusTimerRef.current)
+    requestAnimationFrame(() => {
+      const container = rootRef.current
+      if (!container) return
+      const sections = container.querySelectorAll<HTMLElement>('[data-diff-path]')
+      for (const sec of sections) {
+        if (sec.dataset.diffPath === targetPath) {
+          if (isMobilePhone) {
+            const jumpEl = container.querySelector<HTMLElement>('.gch-mobile-jump')
+            const offset = jumpEl ? jumpEl.offsetHeight + 8 : 8
+            const cRect = container.getBoundingClientRect()
+            const sRect = sec.getBoundingClientRect()
+            container.scrollTo({ top: Math.max(0, container.scrollTop + (sRect.top - cRect.top) - offset), behavior: 'auto' })
+          } else {
+            sec.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+          }
+          break
+        }
+      }
+    })
+    focusTimerRef.current = window.setTimeout(() => {
+      setFocusedFilePath((cur) => (cur === targetPath ? null : cur))
+    }, 2400)
+  }
+
   const jumpToNextUnviewed = () => {
     if (!files.length) return
     const pendingIndices: number[] = []
@@ -599,23 +666,7 @@ export function ChangesBody({
     const nextIdx =
       pendingIndices.find((idx) => idx > lastNextUnviewedIdxRef.current) ?? pendingIndices[0]
     lastNextUnviewedIdxRef.current = nextIdx
-    const target = files[nextIdx]
-    put(setFolded, target.path, false)
-    setFocusedFilePath(target.path)
-    requestAnimationFrame(() => {
-      const container = rootRef.current
-      if (!container) return
-      const sections = container.querySelectorAll<HTMLElement>('[data-diff-path]')
-      for (const sec of sections) {
-        if (sec.dataset.diffPath === target.path) {
-          sec.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-          break
-        }
-      }
-    })
-    window.setTimeout(() => {
-      setFocusedFilePath((cur) => (cur === target.path ? null : cur))
-    }, 2400)
+    jumpToFile(files[nextIdx].path)
   }
   const orphanFileComments = useMemo(
     () => (read?.repo ? sortReviewComments(comments.filter((item) => !filePathSet.has(item.path))) : []),
@@ -866,8 +917,19 @@ export function ChangesBody({
     )
   }
 
+  const showMobileJump = isMobilePhone && !!read?.repo && files.length > 1
+  const activeJumpIdx = showMobileJump
+    ? Math.max(
+        0,
+        files.findIndex((f) => f.path === activeFilePath),
+      )
+    : 0
+  const activeJumpFile = showMobileJump ? files[activeJumpIdx] ?? files[0] : null
+  const activeJumpSlash = activeJumpFile ? activeJumpFile.path.lastIndexOf('/') : -1
+  const activeJumpBase = activeJumpFile ? activeJumpFile.path.slice(activeJumpSlash + 1) : ''
+
   return (
-    <div ref={rootRef} className={'gch term-vars ' + (isDark() ? 'dark' : 'light') + (className ? ' ' + className : '')}>
+    <div ref={rootRef} className={'gch term-vars ' + (isDark() ? 'dark' : 'light') + (showMobileJump ? ' has-mobile-jump' : '') + (className ? ' ' + className : '')}>
       <div className="gch-bar">
         {shownBase ? (
           <div className="gch-tabs" role="tablist" aria-label={t('gch.title')}>
@@ -880,7 +942,21 @@ export function ChangesBody({
         ) : (
           <span className="gch-what">{t('gch.work')}</span>
         )}
-        {read?.repo && files.length > 0 && <Counts add={add} del={del} />}
+        <div className="gch-bar-trail">
+          {read?.repo && files.length > 0 && <Counts add={add} del={del} />}
+          {isMobilePhone && (
+            <button
+              type="button"
+              className={'icon-btn gch-hint-toggle' + (hintOpen ? ' is-open' : '')}
+              aria-label={t('gch.mobile.toggleHint')}
+              title={t('gch.mobile.toggleHint')}
+              aria-expanded={hintOpen}
+              onClick={() => setHintOpen((v) => !v)}
+            >
+              <Info size={16} aria-hidden="true" />
+            </button>
+          )}
+        </div>
       </div>
       {read?.repo && files.length > 0 && (files.length >= 2 || viewedStates.viewedCount > 0 || viewedStates.modifiedCount > 0) && (
         <div className="gch-viewed-bar" role="region" aria-label={t('gch.viewed.progress', { viewed: viewedStates.viewedCount, total: files.length })}>
@@ -956,10 +1032,80 @@ export function ChangesBody({
           )}
         </div>
       )}
-      <p className="gch-hint">
-        {t(against === 'work' ? 'gch.workHint' : 'card.vsBaseHint')}
-        {read?.repo && files.length > 0 && (getLang() === 'en' ? ' ' : '') + t(compactTouch ? 'gch.review.hintTouch' : 'gch.review.hintDesktop')}
-      </p>
+      {(!isMobilePhone || hintOpen) && (
+        <p className="gch-hint">
+          {t(against === 'work' ? 'gch.workHint' : 'card.vsBaseHint')}
+          {read?.repo && files.length > 0 && (getLang() === 'en' ? ' ' : '') + t(compactTouch ? 'gch.review.hintTouch' : 'gch.review.hintDesktop')}
+        </p>
+      )}
+      {showMobileJump && activeJumpFile && (
+        <div className="gch-mobile-jump" role="navigation" aria-label={t('gch.mobile.fileJumpAria')}>
+          <button
+            type="button"
+            className="icon-btn gch-mobile-jump-nav"
+            disabled={activeJumpIdx <= 0}
+            aria-label={t('gch.mobile.prevFile')}
+            title={t('gch.mobile.prevFile')}
+            onClick={() => {
+              const prev = files[activeJumpIdx - 1]
+              if (prev) jumpToFile(prev.path)
+            }}
+          >
+            <ChevronLeft size={18} aria-hidden="true" />
+          </button>
+          <Menu
+            label={t('gch.mobile.fileJumpAria')}
+            heading={t('gch.mobile.fileJumpAria')}
+            items={() =>
+              files.map((f) => {
+                const sl = f.path.lastIndexOf('/')
+                const baseName = f.path.slice(sl + 1)
+                const dirName = sl >= 0 ? f.path.slice(0, sl) : ''
+                const vst = viewedStates.states.get(f.path) ?? 'unviewed'
+                const counts = f.binary ? t('gch.binaryTag') : `+${f.add} −${f.del}`
+                return {
+                  label: baseName,
+                  hint: dirName ? `${dirName} · ${counts}` : counts,
+                  icon: vst === 'viewed' ? <Check size={15} /> : <FileText size={15} />,
+                  checked: f.path === activeJumpFile.path,
+                  onSelect: () => jumpToFile(f.path),
+                }
+              })
+            }
+            button={(open, toggle) => (
+              <button
+                type="button"
+                className="gch-mobile-jump-picker"
+                aria-label={t('gch.mobile.fileJumpAria')}
+                aria-haspopup="menu"
+                aria-expanded={open}
+                onClick={toggle}
+              >
+                <FileText size={14} className="gch-mobile-jump-ic" aria-hidden="true" />
+                <span className="gch-mobile-jump-name">{activeJumpBase}</span>
+                <span className="gch-mobile-jump-pos">
+                  ({activeJumpIdx + 1}/{files.length})
+                </span>
+                {!activeJumpFile.binary && <Counts add={activeJumpFile.add} del={activeJumpFile.del} />}
+                <ChevronDown size={14} className="gch-mobile-jump-chev" aria-hidden="true" />
+              </button>
+            )}
+          />
+          <button
+            type="button"
+            className="icon-btn gch-mobile-jump-nav"
+            disabled={activeJumpIdx >= files.length - 1}
+            aria-label={t('gch.mobile.nextFile')}
+            title={t('gch.mobile.nextFile')}
+            onClick={() => {
+              const next = files[activeJumpIdx + 1]
+              if (next) jumpToFile(next.path)
+            }}
+          >
+            <ChevronRight size={18} aria-hidden="true" />
+          </button>
+        </div>
+      )}
       {error ? (
         <div className="gch-note" role="alert">
           <p>{error}</p>
@@ -1021,7 +1167,7 @@ export function ChangesBody({
                   <button type="button" className="gch-file-btn" aria-expanded={open} onClick={() => put(setFolded, f.path, open)} title={f.from ? f.from + ' → ' + f.path : f.path}>
                     <ChevronRight size={14} className="gch-chev" aria-hidden="true" />
                     <span className={'gch-st is-' + f.status} title={t(stKey)}>{STATUS.has(f.status) ? f.status : 'M'}</span>
-                    {className && /\bis-docked\b/.test(className) ? (() => {
+                    {(isMobilePhone || (className && /\bis-docked\b/.test(className))) ? (() => {
                       const rawDir = slash >= 0 ? f.path.slice(0, slash) : ''
                       const parts = rawDir.split('/').filter(Boolean)
                       const shortDirLabel = parts.length > 3 ? '…/' + parts.slice(-2).join('/') : rawDir

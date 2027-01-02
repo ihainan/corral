@@ -9698,3 +9698,95 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
   }
 }
 
+/* === Mobile Workbench Batch 3 (< 760px) === */
+.onboarding-head-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.onboarding-toggle-btn {
+  flex: none;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 10px;
+  gap: 4px;
+  white-space: nowrap;
+}
+.onboarding-section.is-collapsed {
+  padding-top: 8px;
+  padding-bottom: 4px;
+}
+.onboarding-card.is-collapsed {
+  padding: 6px 10px;
+  gap: 0;
+}
+.onboarding-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.onboarding-banner-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.onboarding-banner-main h2 {
+  margin: 0;
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+  font-weight: 600;
+  color: var(--fg);
+  white-space: nowrap;
+}
+.onboarding-banner-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.onboarding-banner-acts .onboarding-toggle-btn,
+.onboarding-banner-acts .onboarding-hide-btn {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 8px;
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+  white-space: nowrap;
+}
+
+@media (max-width: 759.98px) {
+  /* Eliminate 1x1px phantom .hosts-row-more buttons on running session rows:
+     show a real 44x44px touch overflow button matching HostRow. */
+  .hosts-row-more.is-sr-focus:not(:focus):not(:focus-visible):not([aria-expanded='true']) {
+    position: relative;
+    right: auto;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0;
+    margin: 0;
+    overflow: visible;
+    clip-path: none;
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .hosts-row-more.is-sr-focus:not(:focus):not(:focus-visible):not([aria-expanded='true'])::after {
+    display: block;
+    inset: 0;
+  }
+  .gch-dialog .dlg-head .head-tool,
+  .gch-dialog .dlg-head .dlg-close {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+

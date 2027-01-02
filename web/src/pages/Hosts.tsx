@@ -490,6 +490,7 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
 
   const coarse = useCoarse()
   const desk = useDeskPages()
+  const isMobilePhone = useMedia('(max-width: 759.98px)')
   const overlayInspector = useMedia('(max-width: 1119.98px)')
   const showMoreBtn = useMedia(MORE_BTN_QUERY)
   const showSort = shouldShowHostsSort(hosts?.length ?? 0, !showMoreBtn)
@@ -1549,6 +1550,7 @@ export function HostsPage({ initialTab }: { initialTab?: 'hosts' | 'keys' } = {}
             <GettingStartedCard
               model={onboardingModel}
               busy={busyHost !== null}
+              defaultCollapsed={isMobilePhone && !guideForceOpen && (hosts?.length ?? 0) > 0 && running.length > 0}
               onOpenSession={(hostId, sessionKind) => {
                 const target = hosts?.find((h) => h.id === hostId)
                 if (!target) return
@@ -2008,7 +2010,7 @@ function SessionRow(props: {
               e.stopPropagation()
               lastTriggerRef.current = e.currentTarget
               const rect = e.currentTarget.getBoundingClientRect()
-              setMenuState((cur) => (cur ? null : { anchor: rect, at: 'below', sheet: false }))
+              setMenuState((cur) => (cur ? null : { anchor: rect, at: 'below', sheet: coarse }))
             }}
           >
             <MoreHorizontal size={16} />

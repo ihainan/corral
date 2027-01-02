@@ -3600,7 +3600,11 @@ try {
           mFamily: document.querySelector('#new-agent-model-select .convo-model-ic')?.getAttribute('data-model-family') || null,
           eText: (document.getElementById('new-agent-effort-select') || document.getElementById('new-agent-model-select')).textContent.trim(),
         })`)
-        assert.equal(defCheck.mFamily, 'openai', `${langCase.lang} ${vp.width}: mapped default must use OpenAI icon`)
+        if (defCheck.isDraft) {
+          assert.equal(defCheck.mFamily, null, `${langCase.lang} ${vp.width}: closed single-chamber draft trigger must keep single harness icon`)
+        } else {
+          assert.equal(defCheck.mFamily, 'openai', `${langCase.lang} ${vp.width}: mapped default must use OpenAI icon`)
+        }
         assert.ok(defCheck.mTitle.includes('ANTHROPIC_DEFAULT_FABLE_MODEL'), `${langCase.lang} ${vp.width}: trigger title must name env var`)
         if (!defCheck.isDraft && vp.width >= 820) {
           assert.ok(defCheck.mText.includes(langCase.envLabel), `${langCase.lang} ${vp.width}: expected "${langCase.envLabel}" in "${defCheck.mText}"`)
@@ -3641,7 +3645,11 @@ try {
           mTitle: document.getElementById('new-agent-model-select').getAttribute('title') || '',
           mFamily: document.querySelector('#new-agent-model-select .convo-model-ic')?.getAttribute('data-model-family') || null,
         })`)
-        assert.equal(afterFable.mFamily, 'openai', `${langCase.lang} ${vp.width}: selected Fable trigger must keep OpenAI icon`)
+        if (defCheck.isDraft) {
+          assert.equal(afterFable.mFamily, null, `${langCase.lang} ${vp.width}: closed single-chamber draft trigger must keep single harness icon`)
+        } else {
+          assert.equal(afterFable.mFamily, 'openai', `${langCase.lang} ${vp.width}: selected Fable trigger must keep OpenAI icon`)
+        }
         assert.ok(afterFable.mText.includes('Fable 5.2') && afterFable.mText.includes(langCase.runsPrefix), `${langCase.lang} ${vp.width}: collapsed trigger must show mapping: ${afterFable.mText}`)
         assert.ok(afterFable.mTitle.includes('gpt-6.3-astra') && afterFable.mTitle.includes('ANTHROPIC_DEFAULT_FABLE_MODEL'))
         await assertNoOverflow(`mapped-picked-${langCase.lang}-${vp.width}`)

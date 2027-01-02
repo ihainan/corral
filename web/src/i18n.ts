@@ -7240,6 +7240,13 @@ const zh = {
   'app.reloadConfirmTitle': '有未保存的草稿，仍要刷新？',
   'app.reloadConfirmBody': '当前页面还有未发送或未保存的输入内容，刷新应用后会丢失。',
   'app.reloadAnyway': '仍要刷新',
+  // === Mobile Workbench Batch 3 ===
+  'gch.mobile.fileJumpAria': '跳转到改动文件',
+  'gch.mobile.prevFile': '上一个文件',
+  'gch.mobile.nextFile': '下一个文件',
+  'gch.mobile.toggleHint': '查看改动说明',
+  'onboarding.expand': '展开',
+  'onboarding.collapse': '收起',
 }
 
 type Key = keyof typeof zh
@@ -14483,6 +14490,13 @@ const en: Record<Key, string> = {
   'app.reloadConfirmTitle': 'Reload with unsaved drafts?',
   'app.reloadConfirmBody': 'You have unsaved input or drafts that will be lost if you reload now.',
   'app.reloadAnyway': 'Reload anyway',
+  // === Mobile Workbench Batch 3 ===
+  'gch.mobile.fileJumpAria': 'Jump to changed file',
+  'gch.mobile.prevFile': 'Previous file',
+  'gch.mobile.nextFile': 'Next file',
+  'gch.mobile.toggleHint': 'Toggle diff notes',
+  'onboarding.expand': 'Expand',
+  'onboarding.collapse': 'Collapse',
 }
 
 const tables: Record<Lang, Partial<Record<Key, string>>> = { 'zh-CN': zh, en }

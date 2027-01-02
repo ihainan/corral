@@ -8381,11 +8381,6 @@ export function NewAgentDialog({
                               setEffortChoice(v)
                             }}
                             agySandbox={pickerAgySandbox}
-                            onToggleAgySandbox={(next) => {
-                              cancelPendingStart()
-                              if (effectiveAgyTransport === 'acp') setAgyAcpSandbox(next)
-                              else setAgySandbox(next)
-                            }}
                             acpUnavailableText={
                               !acpAvailability.available
                                 ? t(agyAcpReasonI18nKey(acpAvailability.reason) as I18nKey)
@@ -8493,7 +8488,10 @@ export function NewAgentDialog({
                           ) : null}
                           <button
                             type="button"
-                            className={'new-agent-more-toggle new-agent-draft-more-btn' + (label.trim() ? ' has-value' : '')}
+                            className={
+                              'new-agent-more-toggle new-agent-draft-more-btn' +
+                              (label.trim() || (kind === 'agy' && effectiveAgySandbox) ? ' has-value' : '')
+                            }
                             title={t('newAgent.more')}
                             aria-label={t('newAgent.more')}
                             aria-expanded={moreOpen}
@@ -8501,7 +8499,9 @@ export function NewAgentDialog({
                             onClick={() => setMoreOpen((v) => !v)}
                           >
                             <MoreHorizontal size={15} aria-hidden="true" />
-                            {label.trim() && <span className="new-agent-more-dot" aria-hidden="true" />}
+                            {(label.trim() || (kind === 'agy' && effectiveAgySandbox)) && (
+                              <span className="new-agent-more-dot" aria-hidden="true" />
+                            )}
                           </button>
                         </div>
                         <div className="new-agent-draft-actions dialog-actions">
@@ -8558,19 +8558,19 @@ export function NewAgentDialog({
                       <div className="new-agent-draft-more-panel" id="new-agent-more-panel" hidden={!moreOpen}>
                         {labelField}
                         {isComposerSheet && worktreeField(true)}
-                        {kind === 'agy' && (Boolean(parent) || inSession) && (
+                        {kind === 'agy' && (
                           <label className="check">
                             <input
                               type="checkbox"
-                              checked={effectiveAgySandbox}
+                              checked={pickerAgySandbox}
                               disabled={busy}
                               onChange={(e) => {
                                 cancelPendingStart()
-                                if (isAgyAcpLaunch) setAgyAcpSandbox(e.target.checked)
+                                if (effectiveAgyTransport === 'acp') setAgyAcpSandbox(e.target.checked)
                                 else setAgySandbox(e.target.checked)
                               }}
                             />
-                            <span>{t(isAgyAcpLaunch ? 'newAgent.agyAcpSandbox' : 'newAgent.agySandbox')}</span>
+                            <span>{t(effectiveAgyTransport === 'acp' ? 'newAgent.agyAcpSandbox' : 'newAgent.agySandbox')}</span>
                           </label>
                         )}
                         {kind !== 'agy' && cliDraftCaps.permissionModes.length <= 1 && (

@@ -71,10 +71,11 @@ import {
 } from 'lucide-react'
 import { currentPushEndpoint, disablePush, enablePush, pushState, syncPush, type PushState } from '../push'
 import { setScopedLocationTitle } from '../terminal/agents'
-import { api, ApiError, authGen, beginActiveUpload, errorText, onAuthChange, type Me, type PersonalAccessToken } from '../api'
+import { api, ApiError, authGen, beginActiveUpload, errorText, hasActiveUploads, onAuthChange, type Me, type PersonalAccessToken } from '../api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { getI18nRev, getLang, hasKey, setLang, subscribeLang, t, type Lang } from '../i18n'
-import { hasTrackedDrafts, registerDraftCheck, reloadPage } from '../leaveGuard'
+import { activeReloadBlocker, hasTrackedDrafts, registerDraftCheck, reloadPage } from '../leaveGuard'
+import { hasActiveDownloads } from '../saveFile'
 import { setPrefs, setPrefsNow, syncUserLang, usePrefs } from '../prefs'
 import { triggerCorraldHintsCheck } from '../corraldApi'
 import { navigate, registerNavGuard, usePath } from '../router'
@@ -2423,6 +2424,14 @@ interface SettingsContentProps {
   subscriptionsVia?: string
 }
 
+type ReloadGuardReason = 'draft' | 'active'
+
+function manualReloadGuardReason(hasDirty = false): ReloadGuardReason | null {
+  if (hasDirty || hasTrackedDrafts()) return 'draft'
+  if (Boolean(activeReloadBlocker()) || hasActiveUploads() || hasActiveDownloads()) return 'active'
+  return null
+}
+
 function SettingsCategoryContent(props: SettingsContentProps) {
   const { cat, sub, visibility, modal, onClose, onOpenSub, onSelectCat, onProfileDirty, onTranslateDirty, onSpeechDirty, onWebhookDirty, onSysconfDirty, lang, onRequestLang, onOpenSchemes, push } = props
   const { boot, me, setMe } = useSession()
@@ -2431,10 +2440,11 @@ function SettingsCategoryContent(props: SettingsContentProps) {
   const toast = useToast()
   const isPhoneTouch = useMedia('(pointer: coarse) and (max-width: 759.98px)')
   const [unpinAsk, setUnpinAsk] = useState(false)
-  const [aboutReloadAsk, setAboutReloadAsk] = useState(false)
+  const [aboutReloadAsk, setAboutReloadAsk] = useState<ReloadGuardReason | null>(null)
   const triggerAboutReload = useCallback(() => {
-    if (hasTrackedDrafts()) {
-      setAboutReloadAsk(true)
+    const reason = manualReloadGuardReason()
+    if (reason) {
+      setAboutReloadAsk(reason)
       return
     }
     reloadPage()
@@ -2673,13 +2683,13 @@ function SettingsCategoryContent(props: SettingsContentProps) {
             </section>
             {aboutReloadAsk && (
               <Confirm
-                title={t('app.reloadConfirmTitle')}
-                body={t('app.reloadConfirmBody')}
+                title={t(aboutReloadAsk === 'draft' ? 'app.reloadConfirmTitle' : 'app.reloadActiveTitle')}
+                body={t(aboutReloadAsk === 'draft' ? 'app.reloadConfirmBody' : 'app.reloadActiveBody')}
                 confirm={t('app.reloadAnyway')}
                 danger
-                onClose={() => setAboutReloadAsk(false)}
+                onClose={() => setAboutReloadAsk(null)}
                 onConfirm={() => {
-                  setAboutReloadAsk(false)
+                  setAboutReloadAsk(null)
                   reloadPage()
                 }}
               />
@@ -3889,7 +3899,7 @@ function MobileSettingsPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean)
   const [sysconfDirty, setSysconfDirty] = useState(false)
   const [schemesOpen, setSchemesOpen] = useState(false)
   const [langAsk, setLangAsk] = useState<Lang | null>(null)
-  const [reloadAsk, setReloadAsk] = useState(false)
+  const [reloadAsk, setReloadAsk] = useState<ReloadGuardReason | null>(null)
   const [leaveAction, setLeaveAction] = useState<(() => void) | null>(null)
   const [discardNonce, setDiscardNonce] = useState(0)
   const [query, setQuery] = useState('')
@@ -3942,8 +3952,9 @@ function MobileSettingsPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean)
   }
 
   const handleMobileReload = () => {
-    if (hasTrackedDrafts() || hasDirty) {
-      setReloadAsk(true)
+    const reason = manualReloadGuardReason(hasDirty)
+    if (reason) {
+      setReloadAsk(reason)
       return
     }
     reloadPage()
@@ -4233,13 +4244,13 @@ function MobileSettingsPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean)
       )}
       {reloadAsk && (
         <Confirm
-          title={t('app.reloadConfirmTitle')}
-          body={t('app.reloadConfirmBody')}
+          title={t(reloadAsk === 'draft' ? 'app.reloadConfirmTitle' : 'app.reloadActiveTitle')}
+          body={t(reloadAsk === 'draft' ? 'app.reloadConfirmBody' : 'app.reloadActiveBody')}
           confirm={t('app.reloadAnyway')}
           danger
-          onClose={() => setReloadAsk(false)}
+          onClose={() => setReloadAsk(null)}
           onConfirm={() => {
-            setReloadAsk(false)
+            setReloadAsk(null)
             reloadPage()
           }}
         />

@@ -952,6 +952,7 @@ try {
   // TEST 6: Single Draft Tab × Close Protection
   // =========================================================================
   await openPage({ width: 1440, height: 900, mobile: false, zeroSessions: false, route: '/?s=sess-a1&pane=w1%3Ap1' })
+  await waitFor(`document.querySelectorAll(".term-tab").length >= 1 && !document.querySelector(".new-agent-draft-pane")`, 'Initial sess-a1 session tab mounted')
   await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
   await waitFor(`Boolean(document.querySelector('.new-agent-draft-pane #new-agent-model-select'))`, 'Draft tab 1 opened')
 
