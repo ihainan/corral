@@ -336,12 +336,12 @@ const newAgentTsx = readSrc('../src/terminal/newAgent.tsx')
 const patchedNewAgent = newAgentTsx
   .replace(
     /^import \{[^}]+\} from 'react'\r?\n/m,
-    'const useEffect = (...a) => globalThis.__uxReact.useEffect(...a), useMemo = (...a) => globalThis.__uxReact.useMemo(...a), useRef = (...a) => globalThis.__uxReact.useRef(...a), useState = (...a) => globalThis.__uxReact.useState(...a);\n',
+    'const useCallback = (f) => f, useEffect = (...a) => globalThis.__uxReact.useEffect(...a), useMemo = (...a) => globalThis.__uxReact.useMemo(...a), useRef = (...a) => globalThis.__uxReact.useRef(...a), useState = (...a) => globalThis.__uxReact.useState(...a);\n',
   )
   .replace(/^import \{ createPortal \} from 'react-dom'\r?\n/m, 'const createPortal = (node) => node;\n')
   .replace(
     /^import \{[^}]+\} from 'lucide-react'\r?\n/m,
-    'const ArrowLeft = () => null, Bot = () => null, Check = () => null, ChevronDown = () => null, Copy = () => null, Download = () => null, Folder = () => null, Gauge = () => null, GitBranch = () => null, GitFork = () => null, History = () => null, Lightbulb = () => null, Monitor = () => null, MoreHorizontal = () => null, Plus = () => null, RefreshCw = () => null, RotateCw = () => null, Search = () => null, Shield = () => null, X = () => null;\n',
+    'const ArrowLeft = () => null, Bot = () => null, Check = () => null, ChevronDown = () => null, Copy = () => null, Download = () => null, Folder = () => null, FolderPlus = () => null, Gauge = () => null, GitBranch = () => null, GitFork = () => null, History = () => null, Lightbulb = () => null, Loader2 = () => null, Monitor = () => null, MoreHorizontal = () => null, Paperclip = () => null, Plus = () => null, RefreshCw = () => null, RotateCw = () => null, Search = () => null, Shield = () => null, Square = () => null, X = () => null;\n',
   )
   .replace(
     /^import \{[^}]+\} from '\.\.\/api'\r?\n/m,
@@ -351,15 +351,15 @@ const patchedNewAgent = newAgentTsx
   .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const effortName = (e) => e, formatShortDate = (ms) => String(ms), t = (k, p) => p ? `${k}:${JSON.stringify(p)}` : k;\n')
   .replace(
     /^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m,
-    'const Confirm = (p) => React.createElement("div", { "data-confirm": true, ...p }), copyText = async () => true, Dialog = (p) => React.createElement("div", { role: "dialog", "data-guard": !!p.guard, onClose: p.onClose, onGuardedClose: p.onGuardedClose }, p.children), Menu = ({ button, items }) => React.createElement("div", { "data-menu": true, "data-items": items }, button(false, () => {})), useToast = () => () => {};\n',
+    'const Confirm = (p) => React.createElement("div", { "data-confirm": true, ...p }), copyText = async () => true, Dialog = (p) => React.createElement("div", { role: "dialog", "data-guard": !!p.guard, onClose: p.onClose, onGuardedClose: p.onGuardedClose }, p.children), isCoarse = () => false, Menu = ({ button, items }) => React.createElement("div", { "data-menu": true, "data-items": items }, button(false, () => {})), MenuLayer = () => null, useToast = () => () => {};\n',
   )
   .replace(/^import \{ CorralMascot[^}]*\} from '\.\.\/components\/CorralMascot'\r?\n/m, 'const CorralMascot = () => null;\n')
   .replace(/^import \{ HerdrInstallDialog \} from '\.\.\/components\/HerdrInstallDialog'\r?\n/m, 'const HerdrInstallDialog = () => null;\n')
   .replace(/^import \{ ListboxSelect[^}]*\} from '\.\.\/components\/ListboxSelect'\r?\n/m, 'const ListboxSelect = (p) => React.createElement("div", { "data-listbox": true, ...p }, p.triggerContent ?? null);\n')
   .replace(/^import \{ LlmProviderIcon \} from '\.\.\/components\/LlmProviderIcon'\r?\n/m, 'const LlmProviderIcon = () => null;\n')
   .replace(/^import \{[^}]+\} from '\.\.\/lib\/llmProviders'\r?\n/m, 'const inferModelProvider = () => null, resolveModelProvider = () => null;\n')
-  .replace(/^import \{[^}]+\} from '\.\.\/storage'\r?\n/m, 'const local = globalThis.__uxLocal;\n')
-  .replace(/^import \{ isDark \} from '\.\.\/prefs'\r?\n/m, 'const isDark = () => false;\n')
+  .replace(/^import \{[^}]+\} from '\.\.\/storage'\r?\n/m, 'const local = globalThis.__uxLocal, storageUser = () => 1;\n')
+  .replace(/^import \{[^}]+\} from '\.\.\/prefs'\r?\n/m, 'const isDark = () => false, usePrefs = () => ({ composerEnter: "send" });\n')
   .replace(/^import \{ AgentGlyph, ModelGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null, ModelGlyph = () => null;\n')
   .replace(/^import \{ NewAgentHarnessModelPicker[^}]*\} from '\.\/NewAgentHarnessModelPicker'\r?\n/m, 'const NewAgentHarnessModelPicker = (p) => React.createElement("button", { id: "new-agent-model-select", "data-hm-picker": true, ...p }, p.closedModelText ?? null);\n')
   .replace(/^import \{ SafeMarkdown \} from '\.\/markdown'\r?\n/m, 'const SafeMarkdown = () => null;\n')
@@ -371,6 +371,18 @@ const patchedNewAgent = newAgentTsx
   .replace(/^import \{ LazyDialogSlot, lazyRetry \} from '\.\.\/components\/lazyDialog'\r?\n/m, 'const LazyDialogSlot = ({ children }) => children, lazyRetry = () => { const C = () => null; C.reset = () => {}; return C; };\n')
   .replace(/^import \{ RemoteDirPickerDialog \} from '\.\/RemoteDirPickerDialog'\r?\n/m, 'const RemoteDirPickerDialog = () => null;\n')
   .replace(/^import \{ WorktreePickerDialog \} from '\.\/WorktreePickerDialog'\r?\n/m, 'const WorktreePickerDialog = () => null;\n')
+  .replace(/^import \{[^}]+\} from '\.\/attach'\r?\n/m, 'const ATTACH_LABEL = /$^/, AttachStrip = () => null, takeOut = (d) => d;\n')
+  .replace(/^import \{[^}]+\} from '\.\/autosize'\r?\n/m, 'const useComposerFit = () => {};\n')
+  .replace(/^import \{[^}]+\} from '\.\/conversationSend'\r?\n/m, 'const prepareConversationSendText = ({ rawText }) => ({ ok: true, text: rawText, shown: rawText });\n')
+  .replace(/^import \{[^}]+\} from '\.\/drafts'\r?\n/m, 'const attachedIn = () => [], keepPaste = (s) => s, unsendable = () => null;\n')
+  .replace(/^import \{[^}]+\} from '\.\/fileDragPayload'\r?\n/m, 'const CORRAL_FILE_DRAG_MIME = "x", decodeCorralFileDrag = () => null, hasCorralFileDrag = () => false;\n')
+  .replace(/^import \{[^}]+\} from '\.\/paths'\r?\n/m, 'const geminiPath = (p) => "@" + p, shellPath = (p) => p;\n')
+  .replace(/^import \{[^}]+\} from '\.\/useComposerUploads'\r?\n/m, 'const DRAFT_PASTE_CHARS = 2000, DRAFT_PASTE_LINES = 12, extractClipboardFiles = () => [], resolveDraftUploadTarget = () => null, useDraftUploads = () => ({ items: [], inFlightCount: 0, hasInFlight: false, enqueue: () => {}, retry: () => {}, cancel: () => {} });\n')
+  .replace(/^import \{[^}]+\} from '\.\.\/speech\/DictationBar'\r?\n/m, 'const DictationBar = () => null;\n')
+  .replace(/^import \{[^}]+\} from '\.\.\/speech\/logic'\r?\n/m, 'const hasUnsavedDictation = () => false, isDictationShortcut = () => false;\n')
+  .replace(/^import \{[^}]+\} from '\.\.\/speech\/MicButton'\r?\n/m, 'const MicButton = () => null;\n')
+  .replace(/^import \{[^}]+\} from '\.\.\/speech\/NoticeDialog'\r?\n/m, 'const SpeechNoticeDialog = () => null;\n')
+  .replace(/^import \{[^}]+\} from '\.\.\/speech\/useDictation'\r?\n/m, 'const useDictation = () => ({ visible: false, busy: false, state: { phase: "idle" }, toggle: () => {}, handleEscape: () => false });\n')
   .replace(
     /^import \{[^}]+\} from '\.\/worktreeCache'\r?\n/m,
     'const fetchHostWorktrees = (...a) => globalThis.__uxWorktrees(...a), getCachedWorktreeForDir = () => null, getWorktreeCacheVersion = () => 0, peekCachedWorktrees = () => null, recordCreatedWorktree = () => {}, subscribeWorktreeCache = () => () => {};\n',
@@ -386,14 +398,14 @@ const patchedNewAgent = newAgentTsx
   .replace(/^export \{[^}]*\} from '\.\/newAgentIntent'\r?\n/m, '')
   .replace(/^import type \{[^}]*\} from '\.\/newAgentIntent'\r?\n/m, '')
   .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const { pickInstallHerdrTarget } = globalThis.__uxAccessHint;\n')
-  .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
+  .replace(/^import \{[^}]+\} from '\.\/sendText'\r?\n/m, 'const MAX_SEND_TEXT = 102400, needsPasteNormalize = () => false, normalizeSendText = (s) => s;\n')
   .replace(
     /^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m,
     'const resolveInitialAgentSession = (opts) => ({ sid: opts?.herdrs?.[0]?.id || "" });\n',
   )
   .replace(
     /^import \{[^}]*\} from '\.\/draftTabPolicy'\r?\n/m,
-    `import { getCliDraftCapabilities, resetHighRiskPermissionOnContextChange, resolveLaunchButtonCopyKey, resolveLaunchIntentRecoveryUi } from 'data:text/javascript;base64,${Buffer.from(ts.transpileModule(readFileSync(fileURLToPath(new URL('../src/terminal/draftTabPolicy.ts', import.meta.url)), 'utf8'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText).toString('base64')}';\n`,
+    `import { decideDraftComposerEnterAction, getCliDraftCapabilities, hasSubstantialDraftInput, resetHighRiskPermissionOnContextChange, resolveLaunchButtonCopyKey, resolveLaunchIntentRecoveryUi } from 'data:text/javascript;base64,${Buffer.from(ts.transpileModule(readFileSync(fileURLToPath(new URL('../src/terminal/draftTabPolicy.ts', import.meta.url)), 'utf8'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText).toString('base64')}';\n`,
   )
 
 const naOut = ts.transpileModule(patchedNewAgent, {

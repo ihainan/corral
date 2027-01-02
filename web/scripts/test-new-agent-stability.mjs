@@ -491,7 +491,7 @@ try {
           const browse = dlg ? dlg.querySelector('.new-agent-dir-browse') : null;
           const dirBox = dlg ? dlg.querySelector('.new-agent-dir-box, .new-agent-draft-folder-chip') : null;
           const modelBtn = dlg ? dlg.querySelector('#new-agent-model-select') : null;
-          const effBtn = dlg ? dlg.querySelector('#new-agent-effort-select') : null;
+          const effBtn = dlg ? (dlg.querySelector('#new-agent-effort-select') || modelBtn) : null;
           const kinds = dlg ? dlg.querySelector('.new-agent-kinds') : null;
           if (browse) {
             const br = browse.getBoundingClientRect();
@@ -550,9 +550,9 @@ try {
 
       // Verify Part A rendered values & zero cut text in closed field
       const closedCheck = await evalJson(`(() => {
-        const isDraft = Boolean(document.querySelector('.new-agent-draft-pane'));
+        const isDraft = Boolean(document.querySelector('.new-agent-draft-pane, .new-agent-dialog.is-composer-sheet'));
         const modelBtn = document.querySelector('#new-agent-model-select');
-        const effBtn = document.querySelector('#new-agent-effort-select');
+        const effBtn = document.querySelector('#new-agent-effort-select') || (isDraft ? modelBtn : null);
         const checkCut = (sel) => [...document.querySelectorAll(sel)].filter((el) => {
           const cs = getComputedStyle(el);
           return cs.display !== 'none' && el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1;
@@ -699,35 +699,42 @@ try {
 
           if (targetKind === 'devin') {
             const effCheck = await evalJson(`(() => {
+              const isDraft = Boolean(document.querySelector('.new-agent-draft-pane, .new-agent-dialog.is-composer-sheet'));
+              const modelBtn = document.querySelector('#new-agent-model-select');
               const effBtn = document.querySelector('#new-agent-effort-select');
               const hintP = document.querySelector('p#new-agent-effort-hint');
               const hintSr = document.querySelector('span#new-agent-effort-hint.sr-only');
               return {
-                disabled: effBtn ? effBtn.disabled : false,
+                isDraft,
+                disabled: effBtn ? effBtn.disabled : (modelBtn?.getAttribute('data-effort-disabled') === '1'),
                 text: effBtn ? effBtn.textContent.trim() : '',
                 hasVisibleP: Boolean(hintP),
                 hasSr: Boolean(hintSr && hintSr.textContent.trim().length > 0),
                 describedBy: effBtn ? effBtn.getAttribute('aria-describedby') : null,
               };
             })()`)
-            const wantPick = lang === 'zh-CN' ? '先选模型' : 'Pick a model first'
-            assert.equal(effCheck.disabled, true, `${tag}: effort button must be disabled`)
-            assert.equal(effCheck.text, wantPick, `${tag}: disabled effort text mismatch: ${JSON.stringify(effCheck)}`)
+            assert.equal(effCheck.disabled, true, `${tag}: effort must be disabled for Devin without model`)
             assert.equal(effCheck.hasVisibleP, false, `${tag}: must NOT render visible <p id="new-agent-effort-hint">`)
-            assert.equal(effCheck.hasSr, true, `${tag}: must keep sr-only effort hint`)
-            assert.equal(effCheck.describedBy, 'new-agent-effort-hint', `${tag}: must keep aria-describedby`)
+            if (!effCheck.isDraft) {
+              const wantPick = lang === 'zh-CN' ? '先选模型' : 'Pick a model first'
+              assert.equal(effCheck.text, wantPick, `${tag}: disabled effort text mismatch: ${JSON.stringify(effCheck)}`)
+              assert.equal(effCheck.hasSr, true, `${tag}: must keep sr-only effort hint`)
+              assert.equal(effCheck.describedBy, 'new-agent-effort-hint', `${tag}: must keep aria-describedby`)
+            }
           } else if (targetKind === 'agy') {
             const effCheck = await evalJson(`(() => {
+              const isDraft = Boolean(document.querySelector('.new-agent-draft-pane, .new-agent-dialog.is-composer-sheet'));
+              const modelBtn = document.querySelector('#new-agent-model-select');
               const effBtn = document.querySelector('#new-agent-effort-select');
               const hintP = document.querySelector('p#new-agent-effort-hint');
               return {
-                exists: Boolean(effBtn),
-                disabled: effBtn ? effBtn.disabled : true,
+                exists: Boolean(effBtn || (isDraft && modelBtn?.getAttribute('data-effort-visible') === '1')),
+                disabled: effBtn ? effBtn.disabled : (modelBtn?.getAttribute('data-effort-disabled') === '1'),
                 hasVisibleP: Boolean(hintP),
               };
             })()`)
-            assert.equal(effCheck.exists, true, `${tag}: effort button must exist for agy`)
-            assert.equal(effCheck.disabled, false, `${tag}: agy effort button must be enabled without picking a model`)
+            assert.equal(effCheck.exists, true, `${tag}: effort control must exist for agy`)
+            assert.equal(effCheck.disabled, false, `${tag}: agy effort must be enabled without picking a model`)
             assert.equal(effCheck.hasVisibleP, false, `${tag}: must NOT render visible <p id="new-agent-effort-hint">`)
           }
           await closeDialog()

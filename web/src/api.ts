@@ -855,10 +855,36 @@ export async function api<T>(method: string, path: string, body?: unknown, opts:
   return data as T
 }
 
+export type UploadResult = {
+  path: string
+  bytes?: number
+  type?: string
+  prefix?: string
+}
+
 // prefix: what to type before the path for the program in front ("@" for
 // Gemini CLI), as the gateway saw it.
-export async function uploadFile(sessionId: string, file: Blob, onProgress?: (p: number) => void, signal?: AbortSignal): Promise<{ path: string; prefix?: string }> {
-  return postFile(`/api/sessions/${sessionId}/upload`, file, onProgress, signal)
+export async function uploadFile(sessionId: string, file: Blob, onProgress?: (p: number) => void, signal?: AbortSignal): Promise<UploadResult> {
+  return postFile<UploadResult>(`/api/sessions/${sessionId}/upload`, file, onProgress, signal)
+}
+
+export async function uploadHostFile(
+  hostId: number,
+  file: File | Blob,
+  onProgress?: (loaded: number, total: number) => void,
+  signal?: AbortSignal,
+  hostVersion?: number,
+): Promise<UploadResult> {
+  const qs =
+    typeof hostVersion === 'number' && hostVersion > 0
+      ? `?host_version=${encodeURIComponent(String(hostVersion))}`
+      : ''
+  return postFile<UploadResult>(
+    `/api/hosts/${encodeURIComponent(String(hostId))}/upload${qs}`,
+    file,
+    onProgress ? (_p, loaded, total) => onProgress(loaded, total) : undefined,
+    signal,
+  )
 }
 
 let activePostFiles = 0
@@ -877,7 +903,12 @@ export function beginActiveUpload(): () => void {
 
 // postFile sends one file as a multipart upload, reporting progress; aborting
 // the signal stops it (and rejects with code 'aborted').
-export async function postFile<T = { path: string }>(url: string, file: Blob, onProgress?: (p: number) => void, signal?: AbortSignal): Promise<T> {
+export async function postFile<T = { path: string }>(
+  url: string,
+  file: Blob,
+  onProgress?: (p: number, loaded: number, total: number) => void,
+  signal?: AbortSignal,
+): Promise<T> {
   const sentAt = requestAuthGeneration
   if (signal?.aborted) throw new ApiError(0, 'aborted', '')
   const endUpload = beginActiveUpload()
@@ -887,7 +918,7 @@ export async function postFile<T = { path: string }>(url: string, file: Blob, on
       xhr.open('POST', url)
       xhr.withCredentials = true
       xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total)
+        if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total, e.loaded, e.total)
       }
       xhr.onload = () => {
         noteGatewayVersion(xhr.getResponseHeader?.('X-Corral-Version'))
