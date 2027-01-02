@@ -573,23 +573,11 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 	return resolvedMarks
 }
 
-// recordInboxDeliveriesFromRawMeta parses a published tmux/herdr JSON meta blob
-// and forwards it to the unified delivery pipeline, returning resolved turn_marks.
-func (s *Server) recordInboxDeliveriesFromRawMeta(
-	ownerID, hostID int64,
-	serverKey, sourceLabel, sourceKind string,
-	raw []byte,
-	rawStatusByPane map[string]string,
-	rawMarkByPane map[string]string,
-	allowBaseline bool,
-) map[string]string {
-	return s.recordInboxDeliveriesFromRawMetaForSession(nil, ownerID, hostID, serverKey, sourceLabel, sourceKind, raw, rawStatusByPane, rawMarkByPane, allowBaseline)
-}
-
-// recordInboxDeliveriesFromRawMetaForSession behaves like
-// recordInboxDeliveriesFromRawMeta and, when sess is non-nil, additionally
-// extracts zero-SSH cached conversation summaries and schedules post-INSERT
-// async summary backfill for any newly created empty-summary deliveries.
+// recordInboxDeliveriesFromRawMetaForSession parses a published tmux/herdr
+// JSON meta blob and forwards it to the unified delivery pipeline, returning
+// resolved turn_marks. When sess is non-nil, it also extracts zero-SSH cached
+// conversation summaries and schedules post-INSERT async summary backfill for
+// any newly created empty-summary deliveries.
 func (s *Server) recordInboxDeliveriesFromRawMetaForSession(
 	sess *term.Session,
 	ownerID, hostID int64,

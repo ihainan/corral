@@ -578,6 +578,23 @@ function makeDelivery(overrides = {}) {
   const wbSrc = readSrc('../src/workbench.tsx')
   const paletteSrc = readSrc('../src/palette.tsx')
   const i18nSrc = readSrc('../src/i18n.ts')
+  const termCss = readSrc('../src/styles/terminal.css')
+
+  // CSS Containing Block Guard: .convo uses `position: absolute; inset: 0; z-index: 5`,
+  // so Inbox detail containers MUST establish containing blocks AND constrain `.inbox-detail-live-body > .convo`.
+  for (const sel of ['.inbox-ws-detail', '.inbox-detail', '.inbox-detail-body', '.inbox-detail-live-body']) {
+    const escaped = sel.replace('.', '\\.')
+    assert.match(
+      termCss,
+      new RegExp(`${escaped}\\s*\\{[^}]*position:\\s*relative;`),
+      `${sel} must establish position: relative containing block`,
+    )
+  }
+  assert.match(
+    termCss,
+    /\.inbox-detail-live-body\s*>\s*\.convo\s*\{[^}]*position:\s*relative;[^}]*inset:\s*auto;[^}]*z-index:\s*1;/,
+    '.inbox-detail-live-body > .convo must override absolute inset: 0 so it never covers .inbox-ws-list or .inbox-detail-head',
+  )
 
   // P0 Isolation & P0-01 double-lock: InboxDetailPane must NEVER mount AgentChat, Composer, or delivery approval cards
   assert.equal(detailSrc.includes('<AgentChat'), false, 'InboxDetailPane must NEVER mount <AgentChat>')

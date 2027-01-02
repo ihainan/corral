@@ -15056,6 +15056,7 @@ html.kb-open .new-agent-mascot-wrap {
   background: color-mix(in srgb, var(--term-accent-text) 28%, transparent);
 }
 .inbox-ws-detail {
+  position: relative;
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
@@ -15737,6 +15738,7 @@ html.kb-open .new-agent-mascot-wrap {
 
 /* Right Detail Pane */
 .inbox-detail {
+  position: relative;
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
@@ -15908,6 +15910,7 @@ html.kb-open .new-agent-mascot-wrap {
 }
 
 .inbox-detail-body {
+  position: relative;
   flex: 1 1 auto;
   min-height: 0;
   min-width: 0;
@@ -15916,12 +15919,23 @@ html.kb-open .new-agent-mascot-wrap {
   overflow: clip;
 }
 .inbox-detail-live-body {
+  position: relative;
   flex: 1 1 auto;
   min-height: 0;
   min-width: 0;
   display: flex;
   flex-direction: column;
   overflow: clip;
+}
+/* Contain ConversationView (.convo uses position: absolute; inset: 0; z-index: 5)
+   strictly inside .inbox-detail-live-body so it never overlaps .inbox-ws-list or .inbox-detail-head. */
+.inbox-detail-live-body > .convo {
+  position: relative;
+  inset: auto;
+  z-index: 1;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
 }
 /* Hide ConversationView's own top header & nudge inside InboxDetailPane */
 .inbox-detail-live-body .convo-bar,
