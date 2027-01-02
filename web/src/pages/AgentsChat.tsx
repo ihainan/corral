@@ -23,7 +23,7 @@ import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRe
 import { estimateSize, useConnect } from '../connect'
 import { isObservedSession, observedSourceLabel } from '../terminal/observerDeltaLogic'
 import type { InboxLiveBinding } from '../terminal/InboxDetailPane'
-import type { InboxOpenWorkbenchMeta } from '../terminal/InboxWorkspaceView'
+import type { InboxOpenWorkbenchMeta, InboxReturnExpectedItem } from '../terminal/InboxWorkspaceView'
 import { HostProjectTree } from '../terminal/HostProjectTree'
 import {
   DEFAULT_SNOOZE_MS,
@@ -4645,10 +4645,12 @@ export function AgentsChat({
   const [inboxQuery, setInboxQuery] = useState('')
   const [inboxSnoozedOpen, setInboxSnoozedOpen] = useState(false)
   const inboxScrollTopRef = useRef(0)
+  const inboxAutoDrillCounterRef = useRef(0)
   const [inboxAutoDrillSeq, setInboxAutoDrillSeq] = useState(0)
   const [inboxReturnOrigin, setInboxReturnOrigin] = useState<{
     targetKey: string
-    deliveryIds: number[]
+    agentSession: string
+    expectedItems: InboxReturnExpectedItem[]
     nextItemKey: string | null
   } | null>(null)
   const [inboxReturnBusy, setInboxReturnBusy] = useState(false)
@@ -4659,6 +4661,7 @@ export function AgentsChat({
     setInboxQuery('')
     setInboxSnoozedOpen(false)
     inboxScrollTopRef.current = 0
+    setInboxAutoDrillSeq(0)
     setInboxReturnOrigin(null)
     setOpenedInboxItemKey(null)
   }, [user])
@@ -4669,6 +4672,9 @@ export function AgentsChat({
 
   const handleInboxScrollTopChange = useCallback((top: number) => {
     inboxScrollTopRef.current = top
+  }, [])
+  const handleConsumeInboxAutoDrill = useCallback(() => {
+    setInboxAutoDrillSeq(0)
   }, [])
   const handleRetryInboxLoad = useCallback(() => {
     void refreshInboxState()
@@ -5024,16 +5030,25 @@ export function AgentsChat({
               (e) => e.s.id === binding.session.id && (e.pane ?? e.row?.a.pane_id ?? '') === (binding.pane ?? ''),
             )
           : undefined)
-      const originDeliveryIds =
-        meta?.pendingDeliveryIds ??
+      const originExpectedItems: InboxReturnExpectedItem[] =
+        meta?.expectedItems ??
         (item.kind === 'delivery' && !item.isLocalTransient && item.id > 0 && !item.pinnedCompleted && item.state === 'pending'
-          ? [item.id]
+          ? [
+              {
+                id: item.id,
+                initialVersion: item.version,
+                outcomeKind: item.outcomeKind,
+                agentSession: item.agentSession,
+              },
+            ]
           : [])
+      const originAgentSession = resolvedEntry?.row?.a.session || item.agentSession || ''
       const nextOriginKey = meta?.nextItemKey ?? null
       if (resolvedEntry) {
         setInboxReturnOrigin({
           targetKey: resolvedEntry.key,
-          deliveryIds: originDeliveryIds,
+          agentSession: originAgentSession,
+          expectedItems: originExpectedItems,
           nextItemKey: nextOriginKey,
         })
         choose(resolvedEntry, 'tab')
@@ -5048,7 +5063,8 @@ export function AgentsChat({
       if (binding) {
         setInboxReturnOrigin({
           targetKey: targetKey ?? `${binding.session.id}:${binding.pane ?? ''}`,
-          deliveryIds: originDeliveryIds,
+          agentSession: binding.row?.a.session || item.agentSession || '',
+          expectedItems: originExpectedItems,
           nextItemKey: nextOriginKey,
         })
         const addr = buildAgentAddress({ s: binding.session.id, pane: binding.pane, session: binding.session })
@@ -5064,17 +5080,50 @@ export function AgentsChat({
     [resolveInboxLiveBinding, entryByKey, displayEntries, stack, toast],
   )
 
+  const currentWorkbenchAgentSession = cur?.row?.a.session || ''
   const inboxReturnMatchesCurrent = Boolean(
-    inboxReturnOrigin && cur?.key === inboxReturnOrigin.targetKey,
+    inboxReturnOrigin &&
+      cur?.key === inboxReturnOrigin.targetKey &&
+      (!inboxReturnOrigin.agentSession ||
+        !currentWorkbenchAgentSession ||
+        currentWorkbenchAgentSession === inboxReturnOrigin.agentSession),
   )
 
-  const inboxReturnPendingItems = useMemo(() => {
-    if (!inboxReturnOrigin || !inboxReturnMatchesCurrent || inboxReturnOrigin.deliveryIds.length === 0) return []
-    const idSet = new Set(inboxReturnOrigin.deliveryIds)
-    return inboxV2.pendingDeliveries
-      .filter((d) => !d.pinnedCompleted && d.state === 'pending' && d.id > 0 && idSet.has(d.id))
-      .map((d) => ({ id: d.id, expected_version: d.version }))
-  }, [inboxReturnOrigin, inboxReturnMatchesCurrent, inboxV2.pendingDeliveries])
+  const resolveVerifiedReturnItems = useCallback(
+    (
+      origin: {
+        targetKey: string
+        agentSession: string
+        expectedItems: InboxReturnExpectedItem[]
+      } | null,
+      sessionMatches: boolean,
+    ): { id: number; expected_version: number }[] => {
+      if (!origin || !sessionMatches || origin.expectedItems.length === 0) return []
+      const pendingById = new Map<number, (typeof inboxV2.pendingDeliveries)[number]>()
+      for (const d of inboxV2.pendingDeliveries) {
+        if (!d.pinnedCompleted && d.state === 'pending' && d.id > 0) {
+          pendingById.set(d.id, d)
+        }
+      }
+      const verified: { id: number; expected_version: number }[] = []
+      for (const exp of origin.expectedItems) {
+        const live = pendingById.get(exp.id)
+        if (!live) return []
+        if (live.outcomeKind !== exp.outcomeKind) return []
+        if (live.agentSession !== exp.agentSession) return []
+        // Only tolerate a pure mark-read version bump; reject other unexpected mutations.
+        if (live.version !== exp.initialVersion && live.readAt === 0) return []
+        verified.push({ id: live.id, expected_version: live.version })
+      }
+      return verified
+    },
+    [inboxV2.pendingDeliveries],
+  )
+
+  const inboxReturnPendingItems = useMemo(
+    () => resolveVerifiedReturnItems(inboxReturnOrigin, inboxReturnMatchesCurrent),
+    [inboxReturnOrigin, inboxReturnMatchesCurrent, resolveVerifiedReturnItems],
+  )
 
   const handleReturnToInbox = useCallback(() => {
     setInboxReturnOrigin(null)
@@ -5087,20 +5136,19 @@ export function AgentsChat({
   }, [stack, setMobileView])
 
   const handleReturnDoneAndNext = useCallback(() => {
-    if (
-      !inboxReturnOrigin ||
-      cur?.key !== inboxReturnOrigin.targetKey ||
-      inboxReturnPendingItems.length === 0 ||
-      inboxReturnBusy
-    ) {
+    if (!inboxReturnOrigin || inboxReturnBusy) return
+    const verifiedItems = resolveVerifiedReturnItems(inboxReturnOrigin, inboxReturnMatchesCurrent)
+    if (verifiedItems.length === 0) {
+      toast(t('inbox.updateConflict'), true)
+      void refreshInboxState()
       return
     }
     const origin = inboxReturnOrigin
     setInboxReturnBusy(true)
     void updateInboxDeliveries({
       action: 'mark_done',
-      atomic: inboxReturnPendingItems.length > 1,
-      items: inboxReturnPendingItems,
+      atomic: verifiedItems.length > 1,
+      items: verifiedItems,
     })
       .then(
         (res) => {
@@ -5119,7 +5167,8 @@ export function AgentsChat({
           }
           setOpenedInboxItemKey(origin.nextItemKey)
           if (stack && origin.nextItemKey) {
-            setInboxAutoDrillSeq((n) => n + 1)
+            inboxAutoDrillCounterRef.current += 1
+            setInboxAutoDrillSeq(inboxAutoDrillCounterRef.current)
           }
           setInboxReturnOrigin(null)
           if (stack) {
@@ -5132,7 +5181,7 @@ export function AgentsChat({
         (err) => toast(errorText(err), true),
       )
       .finally(() => setInboxReturnBusy(false))
-  }, [inboxReturnOrigin, cur?.key, inboxReturnPendingItems, inboxReturnBusy, stack, setMobileView, toast])
+  }, [inboxReturnOrigin, inboxReturnMatchesCurrent, inboxReturnBusy, resolveVerifiedReturnItems, stack, setMobileView, toast])
 
   const inboxReturnBar =
     inboxReturnOrigin && workbenchActive ? (
@@ -5316,6 +5365,7 @@ export function AgentsChat({
             initialScrollTop={inboxScrollTopRef.current}
             onScrollTopChange={handleInboxScrollTopChange}
             autoDrillSeq={inboxAutoDrillSeq}
+            onConsumeAutoDrill={handleConsumeInboxAutoDrill}
             openedItemKey={openedInboxItemKey}
             onChangeOpenedItemKey={setOpenedInboxItemKey}
             onPhoneDetailChange={setMobileInboxDetail}
@@ -5341,6 +5391,7 @@ export function AgentsChat({
     inboxSnoozedOpen,
     handleInboxScrollTopChange,
     inboxAutoDrillSeq,
+    handleConsumeInboxAutoDrill,
     treeTotalHostCount,
     openedInboxItemKey,
     resolveInboxLiveBinding,
@@ -7324,7 +7375,6 @@ export function AgentsChat({
       {wbOn && <Rail active={surface === 'inbox' ? 'inbox' : 'agents'} shown={shellActive} />}
       {wbOn && (
         <StatusBar
-          hidePendingDeliveries={surface === 'inbox'}
           right={
             !stack && surface === 'workbench' && cur ? (
               <GlobalQuotaOverviewChip compact />

@@ -2579,3 +2579,95 @@ func TestInboxV2SummaryBackfillSkipsCacheWhenTurnAdvanced(t *testing.T) {
 		t.Fatalf("advanced mark/round pane MUST NOT bleed round 2 cached summary into round 1, got %q", byID[rB.ID].Summary)
 	}
 }
+
+func TestInboxV2R2SyntheticBgWorkingAndPreInsertCacheFreshnessGuards(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "r2-guards-box")
+	ctx := t.Context()
+
+	const sockPath = "/run/herdr/r2-guard.sock"
+	sess := term.NewObservedSession(term.ObservedSessionSpec{
+		OwnerID: uid, HostID: hostID, HostName: "r2-guards-box",
+		Persistence: store.PersistHerdr, MuxSession: "default", HerdrSession: "default",
+		HerdrSocketPath: sockPath, SourceLabel: "herdr:default",
+		IdentityTuple: term.ObservedIdentity{
+			HostID: hostID, MuxKind: store.PersistHerdr, SocketPath: sockPath, SessionID: "default", SessionName: "default",
+		},
+	})
+	srvKey := sess.Info().InboxServerKey
+	nowMs := h.store.Now().UnixMilli()
+
+	// P1-R2-03: Synthetic working watermark produced by ag.Status=="done" + ag.Bg==bgRunning
+	// MUST NOT auto-complete an already-read pending delivery!
+	rDone, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00p-bg", EventKey: "ev-bg-1",
+		Status: "done", AllowBaselineCreate: true, NowMs: nowMs,
+		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-bg", AgentSession: "s-bg", OutcomeKind: store.InboxOutcomeDone, CreatedAt: nowMs},
+	})
+	if err != nil || !rDone.Created {
+		t.Fatalf("seed rDone: %+v %v", rDone, err)
+	}
+	if _, err := h.store.UpdateUserInboxDeliveries(ctx, uid, "mark_read",
+		[]store.InboxDeliveryUpdateItem{{ID: rDone.ID, ExpectedVersion: 1}}, 0, nowMs+100); err != nil {
+		t.Fatal(err)
+	}
+	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+		OwnerID: uid, HostID: hostID, Server: srvKey, SourceLabel: "herdr:default", SourceKind: "herdr",
+		AllowBaseline: true, NowMs: nowMs + 500,
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Agents: []herdrAgent{{
+				PaneID: "p-bg", Agent: "claude", Status: herdr.StatusDone, Bg: bgRunning, Session: "s-bg",
+			}},
+		}},
+	})
+	byIDBg, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rDone.ID})
+	if byIDBg[rDone.ID].State != store.InboxDeliveryStatePending {
+		t.Fatalf("synthetic bgRunning working watermark MUST NOT auto-complete read delivery, got %+v", byIDBg[rDone.ID])
+	}
+
+	// P1-R2-05: collectCachedConvoSummaries MUST fail closed unless st.bind exists,
+	// session matches ag.Session, AND cache/reply timestamp is >= ag.Since.
+	seedSt := func(pane string, bind *convoBind, sid string, grewAt time.Time, replyTS, replyText string) {
+		parser := convo.New("claude")
+		parser.Feed([]byte(fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"role":"assistant","content":[{"type":"text","text":%q}]}}`+"\n", replyTS, replyText)))
+		st := h.srv.convos.get(convoStateKey(sess, pane))
+		st.mu.Lock()
+		st.agent = "claude"
+		st.sid = sid
+		st.bind = bind
+		st.grewAt = grewAt
+		st.parser = parser
+		st.mu.Unlock()
+		st.done()
+	}
+
+	t1 := time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(30 * time.Second)
+
+	// (a) st.bind == nil -> skipped
+	seedSt("p-nobind", nil, "s1", t2, t2.Format(time.RFC3339), "No bind text")
+	// (b) session mismatch -> skipped
+	seedSt("p-wrong-sess", &convoBind{Session: "s-old"}, "s-old", t2, t2.Format(time.RFC3339), "Old session text")
+	// (c) stale cache (t1 < ag.Since=t2) -> skipped
+	seedSt("p-stale", &convoBind{Session: "s-stale"}, "s-stale", t1, t1.Format(time.RFC3339), "Round 1 stale text")
+	// (d) fresh matching cache (t2 >= ag.Since=t2) -> accepted!
+	seedSt("p-fresh", &convoBind{Session: "s-fresh"}, "s-fresh", t2, t2.Format(time.RFC3339), "Round 2 fresh verified reply")
+
+	gotSums := h.srv.collectCachedConvoSummaries(sess, []herdrWorkspace{{
+		ID: "w1",
+		Agents: []herdrAgent{
+			{PaneID: "p-nobind", Agent: "claude", Status: herdr.StatusDone, Session: "s1", Since: t2.UnixMilli()},
+			{PaneID: "p-wrong-sess", Agent: "claude", Status: herdr.StatusDone, Session: "s-new", Since: t2.UnixMilli()},
+			{PaneID: "p-stale", Agent: "claude", Status: herdr.StatusDone, Session: "s-stale", Since: t2.UnixMilli()},
+			{PaneID: "p-fresh", Agent: "claude", Status: herdr.StatusDone, Session: "s-fresh", Since: t2.UnixMilli()},
+		},
+	}})
+	if gotSums["p-nobind"] != "" || gotSums["p-wrong-sess"] != "" || gotSums["p-stale"] != "" {
+		t.Fatalf("collectCachedConvoSummaries MUST skip unbound/mismatched/stale cache, got %+v", gotSums)
+	}
+	if !strings.Contains(gotSums["p-fresh"], "Round 2 fresh verified reply") {
+		t.Fatalf("collectCachedConvoSummaries MUST accept fresh matching cache, got %+v", gotSums)
+	}
+}

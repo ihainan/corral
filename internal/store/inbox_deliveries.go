@@ -865,8 +865,9 @@ func (s *Store) UpgradePendingDeliveryTitle(
 		uRes, uerr := s.db.ExecContext(ctx,
 			`UPDATE inbox_deliveries
 			 SET title = ?
-			 WHERE id = ? AND owner_id = ? AND state IN ('pending', 'snoozed') AND title = ?`,
-			cleanTitle, c.id, ownerID, c.title,
+			 WHERE id = ? AND owner_id = ? AND state IN ('pending', 'snoozed')
+			   AND title = ? AND COALESCE(agent_session, '') = ?`,
+			cleanTitle, c.id, ownerID, c.title, agentSession,
 		)
 		if uerr != nil {
 			return upgraded, uerr

@@ -524,7 +524,13 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 					} else if hadWM && wm.Seq > 0 && !isActiveInboxStatus(wmStatus) {
 						resolvedMarks[ag.PaneID] = "seq:" + strconv.FormatInt(wm.Seq, 10)
 					}
-					if enteredWorking {
+					isRawWorking := strings.TrimSpace(ag.Status) == herdr.StatusWorking
+					if isRawWorking && in.RawStatusByPane != nil {
+						if rawSt := strings.TrimSpace(in.RawStatusByPane[ag.PaneID]); rawSt != "" && rawSt != herdr.StatusWorking {
+							isRawWorking = false
+						}
+					}
+					if enteredWorking && isRawWorking {
 						if n, aerr := s.store.AutoCompletePendingDeliveriesOnContinue(
 							ctx, in.OwnerID, in.HostID, server, ag.PaneID, strings.TrimSpace(ag.Session), true, nowMs, nowMs,
 						); aerr == nil && n > 0 {
@@ -683,15 +689,33 @@ func (s *Server) recordInboxDeliveriesFromRawMetaForSession(
 	})
 }
 
-// latestCachedConvoSummaryAndBranch peeks the in-memory parsed conversation
-// state for (sess, pane) with zero SSH cost and returns the latest sanitized
+func parseConvoReplyTimeMs(raw string) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UnixMilli()
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UnixMilli()
+	}
+	return 0
+}
+
+// latestCachedConvoSummaryForAgent peeks the in-memory parsed conversation
+// state for (sess, ag) with zero SSH cost and returns the latest sanitized
 // assistant reply preview (and cached git branch if available).
-func (s *Server) latestCachedConvoSummaryAndBranch(sess *term.Session, pane string) (summary string, branch string) {
-	if s == nil || sess == nil || pane == "" {
+// When strictPreInsert is true (pre-INSERT collection), it fails closed unless
+// st.bind is present, session ownership matches ag.Session, and the cached
+// state/reply timestamp proves freshness at or after ag.Since; otherwise it
+// returns "" so round-guarded async backfill handles summary enrichment.
+func (s *Server) latestCachedConvoSummaryForAgent(sess *term.Session, ag herdrAgent, strictPreInsert bool) (summary string, branch string) {
+	if s == nil || sess == nil || ag.PaneID == "" {
 		return "", ""
 	}
-	keys := []string{convoStateKey(sess, pane)}
-	alt := sess.ID + "\x00" + pane
+	keys := []string{convoStateKey(sess, ag.PaneID)}
+	alt := sess.ID + "\x00" + ag.PaneID
 	if alt != keys[0] {
 		keys = append(keys, alt)
 	}
@@ -705,15 +729,56 @@ func (s *Server) latestCachedConvoSummaryAndBranch(sess *term.Session, pane stri
 	if st == nil {
 		return "", ""
 	}
+	agSess := strings.TrimSpace(ag.Session)
 	var cwd string
 	st.mu.Lock()
-	if st.parser != nil && st.reason == "" && !st.sub {
-		if reply, ok := convo.LastAssistantReply(st.parser); ok && strings.TrimSpace(reply.Text) != "" {
-			summary = sanitizeInboxSummary(reply.Text)
-		}
-	}
 	if st.bind != nil {
 		cwd = strings.TrimSpace(st.bind.cwd)
+	}
+	allowSummary := st.parser != nil && st.reason == "" && !st.sub
+	if allowSummary {
+		boundSess := strings.TrimSpace(st.sid)
+		if st.bind != nil && strings.TrimSpace(st.bind.Session) != "" {
+			boundSess = strings.TrimSpace(st.bind.Session)
+		}
+		if strictPreInsert && st.bind == nil {
+			allowSummary = false
+		} else if agSess != "" {
+			if boundSess != "" && !isInitialNoSession(boundSess) {
+				if boundSess != agSess {
+					allowSummary = false
+				}
+			} else if strictPreInsert {
+				allowSummary = false
+			}
+		}
+	}
+	if allowSummary {
+		if reply, ok := convo.LastAssistantReply(st.parser); ok && strings.TrimSpace(reply.Text) != "" {
+			freshOK := true
+			if strictPreInsert {
+				var freshAtMs int64
+				if !st.grewAt.IsZero() {
+					if ms := st.grewAt.UnixMilli(); ms > freshAtMs {
+						freshAtMs = ms
+					}
+				}
+				if !st.mtime.IsZero() {
+					if ms := st.mtime.UnixMilli(); ms > freshAtMs {
+						freshAtMs = ms
+					}
+				}
+				if ms := parseConvoReplyTimeMs(reply.Time); ms > freshAtMs {
+					freshAtMs = ms
+				}
+				if ag.Since <= 0 || freshAtMs <= 0 || freshAtMs < ag.Since {
+					freshOK = false
+				}
+			}
+			if freshOK {
+				summary = sanitizeInboxSummary(reply.Text)
+			}
+		}
 	}
 	st.mu.Unlock()
 	if cwd != "" {
@@ -734,7 +799,7 @@ func (s *Server) collectCachedConvoSummaries(sess *term.Session, workspaces []he
 			if ag.Exited || ag.PaneID == "" || strings.TrimSpace(ag.LastSummary) != "" {
 				continue
 			}
-			if sum, _ := s.latestCachedConvoSummaryAndBranch(sess, ag.PaneID); sum != "" {
+			if sum, _ := s.latestCachedConvoSummaryForAgent(sess, ag, true); sum != "" {
 				if out == nil {
 					out = make(map[string]string)
 				}
@@ -812,7 +877,7 @@ func (s *Server) scheduleInboxDeliverySummaryBackfill(sess *term.Session, ag her
 		var said string
 		usedRoundIndexed := false
 		if !turnAdvanced {
-			said, _ = s.latestCachedConvoSummaryAndBranch(sess, ag.PaneID)
+			said, _ = s.latestCachedConvoSummaryForAgent(sess, ag, false)
 		}
 		if said == "" {
 			hp := herdr.Pane{

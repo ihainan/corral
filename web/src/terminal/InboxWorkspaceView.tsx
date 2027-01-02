@@ -60,8 +60,15 @@ const LIST_WIDTH_KEY = 'corral.inboxListWidth'
 const DEFAULT_LIST_WIDTH = 360
 const SPLIT_MIN_WIDTH = 760
 
+export interface InboxReturnExpectedItem {
+  id: number
+  initialVersion: number
+  outcomeKind: InboxDeliveryOutcomeKind
+  agentSession: string
+}
+
 export interface InboxOpenWorkbenchMeta {
-  pendingDeliveryIds: number[]
+  expectedItems: InboxReturnExpectedItem[]
   nextItemKey: string | null
 }
 
@@ -84,6 +91,7 @@ export interface InboxWorkspaceViewProps {
   initialScrollTop?: number
   onScrollTopChange?: (scrollTop: number) => void
   autoDrillSeq?: number
+  onConsumeAutoDrill?: () => void
   openedItemKey: string | null
   onChangeOpenedItemKey: (key: string | null) => void
   onPhoneDetailChange?: (inDetail: boolean) => void
@@ -252,6 +260,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
   initialScrollTop = 0,
   onScrollTopChange,
   autoDrillSeq = 0,
+  onConsumeAutoDrill,
   openedItemKey,
   onChangeOpenedItemKey,
   onPhoneDetailChange,
@@ -488,26 +497,32 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
 
   const navigableKeys = useMemo(() => navigableItems.map((it) => it.itemKey), [navigableItems])
 
-  // Safe batch complete strictly targets normal completed ('done') results only,
-  // never sweeping failed / abnormal_exit / rate_limit items away silently.
+  // Safe batch complete strictly targets persisted server records with normal completed ('done')
+  // outcome only, ensuring 100% server-side `only_outcome_done: true` verification.
   const safeCompletableDeliveries = useMemo(
     () =>
       filteredPendingDeliveries.filter(
-        (d) => !d.pinnedCompleted && d.state === 'pending' && d.outcomeKind === 'done',
+        (d) => !d.isLocalTransient && d.id > 0 && !d.pinnedCompleted && d.state === 'pending' && d.outcomeKind === 'done',
       ),
     [filteredPendingDeliveries],
   )
 
-  // Phone return-bar "Done & next" auto-drill directly into the next item's detail view.
+  // Phone return-bar "Done & next" auto-drill directly into the next item's detail view,
+  // consuming the signal immediately so remounting cannot re-trigger unintended auto-drill.
   useEffect(() => {
+    if (autoDrillSeq === 0) {
+      lastAutoDrillSeqRef.current = 0
+      return
+    }
     if (!active || isSplitLayout) return
     if (autoDrillSeq > 0 && autoDrillSeq !== lastAutoDrillSeqRef.current) {
       lastAutoDrillSeqRef.current = autoDrillSeq
       if (openedItemKey && navigableKeys.includes(openedItemKey)) {
         setDrillOpen(true)
       }
+      onConsumeAutoDrill?.()
     }
-  }, [active, isSplitLayout, autoDrillSeq, openedItemKey, navigableKeys])
+  }, [active, isSplitLayout, autoDrillSeq, openedItemKey, navigableKeys, onConsumeAutoDrill])
 
   // Strict consistency: selected item MUST belong to the currently visible navigable queue.
   useEffect(() => {
@@ -946,47 +961,22 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
     voluntaryMutationRef.current = true
     const prevOpened = selectedKeyRef.current
     setMarkingAll(true)
-    const serverItems = targets.filter((d) => !d.isLocalTransient && d.id > 0)
-    const localItems = targets.filter((d) => d.isLocalTransient || d.id <= 0)
     const targetKeySet = new Set(targets.map((d) => d.itemKey))
     const selectedWillClear = openedItemKey !== null && targetKeySet.has(openedItemKey)
     const remainingAfter = navigableItems.filter((x) => !targetKeySet.has(x.itemKey))
 
-    const tasks: Promise<{ updated: InboxDeliveryUpdatedEntry[]; conflict: number }>[] = []
-    if (serverItems.length > 0) {
-      tasks.push(
-        updateInboxDeliveries({
-          action: 'mark_done',
-          only_outcome_done: true,
-          items: serverItems.map((d) => ({ id: d.id, expected_version: d.version })),
-        }).then((res) => ({ updated: res.updated, conflict: res.skipped_conflict.length })),
-      )
-    }
-    if (localItems.length > 0) {
-      tasks.push(
-        markInboxOutcomesRead(
-          localItems.map((d) => ({
-            host_id: d.hostId,
-            server: d.server,
-            pane: d.pane,
-            session: d.agentSession,
-            session_id: d.sessionId,
-            round: d.round,
-            mark: d.turnMark || d.mark,
-            read_cursor: d.readCursor,
-          })),
-        ).then(() => ({ updated: [], conflict: 0 })),
-      )
-    }
-
-    void Promise.all(tasks)
+    void updateInboxDeliveries({
+      action: 'mark_done',
+      only_outcome_done: true,
+      items: targets.map((d) => ({ id: d.id, expected_version: d.version })),
+    })
       .then(
-        (results) => {
-          const allUpdated = results.flatMap((r) => r.updated)
-          const totalConflict = results.reduce((sum, r) => sum + r.conflict, 0)
-          const totalDone = allUpdated.length + localItems.length
+        (res) => {
+          const allUpdated = res.updated
+          const totalConflict = res.skipped_conflict.length
+          const totalDone = allUpdated.length
           readSessionsNow()
-          if (selectedWillClear && selectedKeyRef.current === openedItemKey) {
+          if (selectedWillClear && selectedKeyRef.current === openedItemKey && totalDone > 0) {
             if (isSplitLayout) {
               onChangeOpenedItemKey(remainingAfter[0]?.itemKey ?? null)
             } else {
@@ -1005,8 +995,6 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
               : t('inbox.markedAllDoneToast', { n: totalDone })
           if (allUpdated.length > 0) {
             registerUndoToast('mark_done', allUpdated, msg, prevOpened)
-          } else if (totalDone > 0) {
-            toast(msg)
           }
         },
         (err) => toast(errorText(err), true),
@@ -1148,7 +1136,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
     (item: InboxQueueItem, explicitTargetKey?: string) => {
       const group = item.kind === 'delivery' ? groupByItemKey.get(item.itemKey) : undefined
       const isGroupLead = Boolean(group && group.lead.itemKey === item.itemKey)
-      const pendingDeliveryIds =
+      const expectedItems: InboxReturnExpectedItem[] =
         item.kind === 'delivery'
           ? (isGroupLead && group
               ? group.actionableTurns
@@ -1157,7 +1145,12 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
                 : []
             )
               .filter((d) => !d.isLocalTransient && d.id > 0)
-              .map((d) => d.id)
+              .map((d) => ({
+                id: d.id,
+                initialVersion: d.version,
+                outcomeKind: d.outcomeKind,
+                agentSession: d.agentSession,
+              }))
           : []
       const skipSet = new Set<string>(
         isGroupLead && group ? group.allTurns.map((tItem) => tItem.itemKey) : [item.itemKey],
@@ -1171,7 +1164,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
             ? remaining[curIdx].itemKey
             : remaining[remaining.length - 1].itemKey
       onOpenInWorkbench(item, explicitTargetKey, {
-        pendingDeliveryIds,
+        expectedItems,
         nextItemKey: nextCandidate,
       })
     },

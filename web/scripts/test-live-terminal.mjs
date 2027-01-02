@@ -235,7 +235,8 @@ for (const unsupported of ['codex', 'opencode', 'devin', 'pi', 'other']) {
   assert.equal(hostHistorySupported(unsupported), false, `hostHistorySupported(${unsupported}) should be false`)
 }
 
-assert.match(chatSrc, /import\s*\{\s*HostHistoryDialog\s*,\s*hostHistorySupported\s*\}\s*from\s*'\.\.\/terminal\/hostHistory'/)
+assert.match(chatSrc, /import\s*\{\s*hostHistorySupported\s*\}\s*from\s*'\.\.\/terminal\/hostHistoryPolicy'/)
+assert.match(chatSrc, /const HostHistoryDialog = lazyRetry\(\(\) => import\('\.\.\/terminal\/hostHistory'\)\.then\(\(m\) => \(\{ default: m\.HostHistoryDialog \}\)\)\)/)
 assert.match(chatSrc, /const canHostHistory = hostHistorySupported\(/)
 assert.match(chatSrc, /\.\.\.\(canHostHistory \? \[\{\s*label:\s*t\('hostHistory\.open'\),\s*icon:/)
 assert.match(chatSrc, /\.\.\.\(canHostHistory \? \[\{\s*label:\s*t\('hostHistory\.open'\),\s*separator:/)

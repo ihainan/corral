@@ -15,6 +15,7 @@ export const SHIFT_GUARD_MS = 500
 export const DEFAULT_SNOOZE_MS = 2 * 60 * 60 * 1000 // 2h
 export const MAX_DELIVERY_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000 // 7d
 export const INBOX_UPDATE_CHUNK_SIZE = 200
+export const MAX_INBOX_ATOMIC_BATCH = 256
 export const INBOX_UNDO_TTL_MS = 5000
 
 export type InboxSection = 'ask' | 'outcome' | 'running_shelf' | 'excluded'

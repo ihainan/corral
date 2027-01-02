@@ -4,6 +4,7 @@ import { useWaitingCount } from './agents'
 import {
   DEFAULT_SNOOZE_MS,
   INBOX_UPDATE_CHUNK_SIZE,
+  MAX_INBOX_ATOMIC_BATCH,
   inboxStateLookupKey,
   inboxStatePaneFallbackKey,
   type InboxCounts,
@@ -259,6 +260,9 @@ export async function updateInboxDeliveries(
       now: serverNowMs || Date.now(),
     }
   }
+  if (payload.atomic && allItems.length > MAX_INBOX_ATOMIC_BATCH) {
+    throw new Error(`atomic inbox update exceeds max batch size (${MAX_INBOX_ATOMIC_BATCH})`)
+  }
   const gen = authGen()
   const updated: InboxDeliveryUpdatedEntry[] = []
   const skippedConflict: number[] = []
@@ -268,8 +272,9 @@ export async function updateInboxDeliveries(
   let lastCounts: InboxCounts | undefined
   let lastNow = Date.now()
 
-  for (let i = 0; i < allItems.length; i += INBOX_UPDATE_CHUNK_SIZE) {
-    const chunk = allItems.slice(i, i + INBOX_UPDATE_CHUNK_SIZE)
+  const chunkSize = payload.atomic ? allItems.length : INBOX_UPDATE_CHUNK_SIZE
+  for (let i = 0; i < allItems.length; i += chunkSize) {
+    const chunk = allItems.slice(i, i + chunkSize)
     const body: Record<string, unknown> = {
       action: payload.action,
       items: chunk,

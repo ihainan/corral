@@ -572,6 +572,24 @@ function makeDelivery(overrides = {}) {
   const batchDoneCall = apiCalls.find((c) => c.method === 'POST' && c.path === '/api/inbox/deliveries/update')
   assert.equal(batchDoneCall?.body?.only_outcome_done, true)
 
+  // (b4) P1-R2-01: atomic: true NEVER splits into 200-item chunks, and rejects > MAX_INBOX_ATOMIC_BATCH before firing any HTTP request
+  apiCalls.length = 0
+  const atomic220 = Array.from({ length: 220 }, (_, idx) => ({ id: idx + 1, expected_version: 1 }))
+  const atomicRes = await store.updateInboxDeliveries({ action: 'mark_done', atomic: true, items: atomic220 })
+  const atomicPosts = apiCalls.filter((c) => c.method === 'POST' && c.path === '/api/inbox/deliveries/update')
+  assert.equal(atomicPosts.length, 1, 'atomic batch <= 256 must fire strictly 1 HTTP request (never split at 200)')
+  assert.equal(atomicPosts[0].body.items.length, 220)
+  assert.equal(atomicRes.updated.length, 220)
+
+  apiCalls.length = 0
+  const atomic257 = Array.from({ length: 257 }, (_, idx) => ({ id: idx + 1, expected_version: 1 }))
+  await assert.rejects(
+    () => store.updateInboxDeliveries({ action: 'mark_done', atomic: true, items: atomic257 }),
+    /max batch size/,
+    'atomic batch > MAX_INBOX_ATOMIC_BATCH (256) must throw before issuing any HTTP request',
+  )
+  assert.equal(apiCalls.length, 0, 'rejected oversized atomic batch must issue 0 HTTP calls')
+
   // (c) Account switch clears store cleanly
   curGen++
   for (const fn of authCbs) fn()
