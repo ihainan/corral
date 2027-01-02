@@ -5037,12 +5037,13 @@ export function AgentsChat({
               {
                 id: item.id,
                 initialVersion: item.version,
+                initialReadAt: item.readAt,
                 outcomeKind: item.outcomeKind,
                 agentSession: item.agentSession,
               },
             ]
           : [])
-      const originAgentSession = resolvedEntry?.row?.a.session || item.agentSession || ''
+      const originAgentSession = item.agentSession || resolvedEntry?.row?.a.session || ''
       const nextOriginKey = meta?.nextItemKey ?? null
       if (resolvedEntry) {
         setInboxReturnOrigin({
@@ -5063,7 +5064,7 @@ export function AgentsChat({
       if (binding) {
         setInboxReturnOrigin({
           targetKey: targetKey ?? `${binding.session.id}:${binding.pane ?? ''}`,
-          agentSession: binding.row?.a.session || item.agentSession || '',
+          agentSession: item.agentSession || binding.row?.a.session || '',
           expectedItems: originExpectedItems,
           nextItemKey: nextOriginKey,
         })
@@ -5111,8 +5112,12 @@ export function AgentsChat({
         if (!live) return []
         if (live.outcomeKind !== exp.outcomeKind) return []
         if (live.agentSession !== exp.agentSession) return []
-        // Only tolerate a pure mark-read version bump; reject other unexpected mutations.
-        if (live.version !== exp.initialVersion && live.readAt === 0) return []
+        // Only tolerate a single unread->read (+1) version bump; reject reopen/other mutations.
+        if (live.version !== exp.initialVersion) {
+          if (!(exp.initialReadAt === 0 && live.readAt > 0 && live.version === exp.initialVersion + 1)) {
+            return []
+          }
+        }
         verified.push({ id: live.id, expected_version: live.version })
       }
       return verified

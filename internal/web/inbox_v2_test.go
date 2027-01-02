@@ -2043,17 +2043,19 @@ func TestInboxV2SummaryBackfillWithoutNotifyPrefsAndWatchedPane(t *testing.T) {
 	// Simulate creating the delivery BEFORE the conversation cache has the final
 	// assistant text, triggering post-INSERT async backfill!
 	mark := opaqueTurnMark("term_bf#3")
+	turnDoneAt := time.Date(2027, 1, 1, 16, 30, 0, 0, time.UTC)
 	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
 		OwnerID: uid, HostID: hostID, Server: srvKey, SourceLabel: "herdr:default", SourceKind: "herdr",
 		AllowBaseline: true,
 		GitLandedByCwd: map[string]*GitLandedInfo{
-			"/home/dev/repo": {State: GitLandedAhead, Branch: "feat/live-summary"},
+			"/home/alice/repo": {State: GitLandedAhead, Branch: "feat/live-summary"},
 		},
 		Workspaces: []herdrWorkspace{{
 			ID: "w1", Label: "repo",
 			Agents: []herdrAgent{{
 				PaneID: "w1:p1", Agent: "claude", Status: herdr.StatusDone,
-				Session: "sess-bf-1", Cwd: "/home/dev/repo", Mark: "term_bf#3", TurnMark: mark,
+				Session: "sess-bf-1", Cwd: "/home/alice/repo", Since: turnDoneAt.UnixMilli(),
+				Mark: "term_bf#3", TurnMark: mark,
 			}},
 		}},
 		OnCreatedWithoutSummary: func(ag herdrAgent, resolvedTurnMark string) {
@@ -2065,6 +2067,8 @@ func TestInboxV2SummaryBackfillWithoutNotifyPrefsAndWatchedPane(t *testing.T) {
 			st.mu.Lock()
 			st.agent = "claude"
 			st.sid = "sess-bf-1"
+			st.bind = &convoBind{Session: "sess-bf-1", cwd: "/home/alice/repo"}
+			st.grewAt = turnDoneAt
 			st.parser = parser
 			st.mu.Unlock()
 			st.done()
@@ -2669,5 +2673,132 @@ func TestInboxV2R2SyntheticBgWorkingAndPreInsertCacheFreshnessGuards(t *testing.
 	}
 	if !strings.Contains(gotSums["p-fresh"], "Round 2 fresh verified reply") {
 		t.Fatalf("collectCachedConvoSummaries MUST accept fresh matching cache, got %+v", gotSums)
+	}
+}
+
+func TestInboxV2R3AsyncBackfillStrictCacheFreshnessAndEmptySessionGuard(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "r3-backfill-box")
+	ctx := t.Context()
+
+	origDelay := inboxSummaryBackfillDelay
+	inboxSummaryBackfillDelay = 10 * time.Millisecond
+	t.Cleanup(func() { inboxSummaryBackfillDelay = origDelay })
+
+	const sockPath = "/run/herdr/r3-bf.sock"
+	sess := term.NewObservedSession(term.ObservedSessionSpec{
+		OwnerID: uid, HostID: hostID, HostName: "r3-backfill-box",
+		Persistence: store.PersistHerdr, MuxSession: "default", HerdrSession: "default",
+		HerdrSocketPath: sockPath, SourceLabel: "herdr:default",
+		IdentityTuple: term.ObservedIdentity{
+			HostID: hostID, MuxKind: store.PersistHerdr, SocketPath: sockPath, SessionID: "default", SessionName: "default",
+		},
+	})
+	srvKey := sess.Info().InboxServerKey
+
+	seedSt := func(pane string, bind *convoBind, sid string, grewAt time.Time, replyTS, replyText string) {
+		parser := convo.New("claude")
+		parser.Feed([]byte(fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"role":"assistant","content":[{"type":"text","text":%q}]}}`+"\n", replyTS, replyText)))
+		st := h.srv.convos.get(convoStateKey(sess, pane))
+		st.mu.Lock()
+		st.agent = "claude"
+		st.sid = sid
+		st.bind = bind
+		st.grewAt = grewAt
+		st.parser = parser
+		st.mu.Unlock()
+		st.done()
+	}
+
+	t1 := time.Date(2027, 1, 2, 11, 0, 0, 0, time.UTC)
+	t2 := t1.Add(45 * time.Second)
+
+	// 1. Direct strict cache check: empty ag.Session MUST NOT reuse a named cached session.
+	seedSt("p-empty-want", &convoBind{Session: "sess-named", cwd: "/home/alice/repo"}, "sess-named", t2, t2.Format(time.RFC3339), "Named session reply that must not leak to unknown session")
+	if sum, branch := h.srv.latestCachedConvoSummaryForAgent(sess, herdrAgent{
+		PaneID: "p-empty-want", Agent: "claude", Status: herdr.StatusDone, Session: "", Since: t2.UnixMilli(),
+	}, true); sum != "" || branch != "" {
+		t.Fatalf("empty ag.Session with named cached bind must return empty in strict mode, got sum=%q branch=%q", sum, branch)
+	}
+
+	// 2. Async backfill MUST skip stale in-memory cache (grewAt/replyTime < ag.Since)
+	//    even when !turnAdvanced and session matches.
+	markStale := opaqueTurnMark("termR3#stale")
+	rStale, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00p-bf-stale", EventKey: "ev-r3-stale",
+		Status: "done", AllowBaselineCreate: true,
+		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-bf-stale", TurnMark: markStale, AgentSession: "s-bf-stale", OutcomeKind: store.InboxOutcomeDone},
+	})
+	if err != nil || !rStale.Created {
+		t.Fatalf("seed rStale: %+v %v", rStale, err)
+	}
+	seedSt("p-bf-stale", &convoBind{Session: "s-bf-stale", cwd: "/home/alice/repo"}, "s-bf-stale", t1, t1.Format(time.RFC3339), "Round 1 stale reply must be skipped by async backfill")
+	h.srv.scheduleInboxDeliverySummaryBackfill(sess, herdrAgent{
+		PaneID: "p-bf-stale", Agent: "claude", Status: herdr.StatusDone,
+		Session: "s-bf-stale", Cwd: "/home/alice/repo", Since: t2.UnixMilli(), Round: 2,
+		Mark: "termR3#stale", TurnMark: markStale,
+	}, markStale)
+
+	// 3. Async backfill MUST skip named cached session when ag.Session is empty.
+	markEmpty := opaqueTurnMark("termR3#empty")
+	rEmpty, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00p-bf-empty", EventKey: "ev-r3-empty",
+		Status: "done", AllowBaselineCreate: true,
+		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-bf-empty", TurnMark: markEmpty, AgentSession: "", OutcomeKind: store.InboxOutcomeDone},
+	})
+	if err != nil || !rEmpty.Created {
+		t.Fatalf("seed rEmpty: %+v %v", rEmpty, err)
+	}
+	seedSt("p-bf-empty", &convoBind{Session: "sess-old-named", cwd: "/home/alice/repo"}, "sess-old-named", t2, t2.Format(time.RFC3339), "Old named session reply must not backfill empty-session delivery")
+	h.srv.scheduleInboxDeliverySummaryBackfill(sess, herdrAgent{
+		PaneID: "p-bf-empty", Agent: "claude", Status: herdr.StatusDone,
+		Session: "", Cwd: "/home/alice/repo", Since: t2.UnixMilli(), Round: 1,
+		Mark: "termR3#empty", TurnMark: markEmpty,
+	}, markEmpty)
+
+	// 4. Async backfill MUST accept fresh matching cache (grewAt/replyTime >= ag.Since).
+	markFresh := opaqueTurnMark("termR3#fresh")
+	rFresh, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00p-bf-fresh", EventKey: "ev-r3-fresh",
+		Status: "done", AllowBaselineCreate: true,
+		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-bf-fresh", TurnMark: markFresh, AgentSession: "s-bf-fresh", OutcomeKind: store.InboxOutcomeDone},
+	})
+	if err != nil || !rFresh.Created {
+		t.Fatalf("seed rFresh: %+v %v", rFresh, err)
+	}
+	seedSt("p-bf-fresh", &convoBind{Session: "s-bf-fresh", cwd: "/home/alice/repo"}, "s-bf-fresh", t2, t2.Format(time.RFC3339), "Round 2 fresh reply accepted by async backfill")
+	h.srv.scheduleInboxDeliverySummaryBackfill(sess, herdrAgent{
+		PaneID: "p-bf-fresh", Agent: "claude", Status: herdr.StatusDone,
+		Session: "s-bf-fresh", Cwd: "/home/alice/repo", Since: t2.UnixMilli(), Round: 2,
+		Mark: "termR3#fresh", TurnMark: markFresh,
+	}, markFresh)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		byID, err := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rFresh.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(byID[rFresh.ID].Summary, "Round 2 fresh reply accepted") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	byID, err := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rStale.ID, rEmpty.ID, rFresh.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if byID[rStale.ID].Summary != "" {
+		t.Fatalf("stale cache MUST be skipped by async backfill, got %q", byID[rStale.ID].Summary)
+	}
+	if byID[rEmpty.ID].Summary != "" {
+		t.Fatalf("named cached session MUST be skipped when ag.Session is empty, got %q", byID[rEmpty.ID].Summary)
+	}
+	if !strings.Contains(byID[rFresh.ID].Summary, "Round 2 fresh reply accepted") {
+		t.Fatalf("fresh matching cache MUST backfill summary, got %+v", byID[rFresh.ID])
 	}
 }

@@ -706,10 +706,11 @@ func parseConvoReplyTimeMs(raw string) int64 {
 // latestCachedConvoSummaryForAgent peeks the in-memory parsed conversation
 // state for (sess, ag) with zero SSH cost and returns the latest sanitized
 // assistant reply preview (and cached git branch if available).
-// When strictPreInsert is true (pre-INSERT collection), it fails closed unless
-// st.bind is present, session ownership matches ag.Session, and the cached
-// state/reply timestamp proves freshness at or after ag.Since; otherwise it
-// returns "" so round-guarded async backfill handles summary enrichment.
+// When strictPreInsert is true (pre-INSERT collection and async cache backfill),
+// it fails closed unless st.bind is present, session ownership strictly matches
+// ag.Session (including rejecting a named cached session when ag.Session is empty),
+// and the cached state/reply timestamp proves freshness at or after ag.Since;
+// otherwise it returns "" so round-guarded lookup or log backfill handles summary enrichment.
 func (s *Server) latestCachedConvoSummaryForAgent(sess *term.Session, ag herdrAgent, strictPreInsert bool) (summary string, branch string) {
 	if s == nil || sess == nil || ag.PaneID == "" {
 		return "", ""
@@ -751,6 +752,9 @@ func (s *Server) latestCachedConvoSummaryForAgent(sess *term.Session, ag herdrAg
 			} else if strictPreInsert {
 				allowSummary = false
 			}
+		} else if strictPreInsert && boundSess != "" && !isInitialNoSession(boundSess) {
+			st.mu.Unlock()
+			return "", ""
 		}
 	}
 	if allowSummary {
@@ -877,7 +881,7 @@ func (s *Server) scheduleInboxDeliverySummaryBackfill(sess *term.Session, ag her
 		var said string
 		usedRoundIndexed := false
 		if !turnAdvanced {
-			said, _ = s.latestCachedConvoSummaryForAgent(sess, ag, false)
+			said, _ = s.latestCachedConvoSummaryForAgent(sess, ag, true)
 		}
 		if said == "" {
 			hp := herdr.Pane{

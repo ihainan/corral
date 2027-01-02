@@ -63,6 +63,7 @@ const SPLIT_MIN_WIDTH = 760
 export interface InboxReturnExpectedItem {
   id: number
   initialVersion: number
+  initialReadAt: number
   outcomeKind: InboxDeliveryOutcomeKind
   agentSession: string
 }
@@ -1148,6 +1149,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
               .map((d) => ({
                 id: d.id,
                 initialVersion: d.version,
+                initialReadAt: d.readAt,
                 outcomeKind: d.outcomeKind,
                 agentSession: d.agentSession,
               }))
