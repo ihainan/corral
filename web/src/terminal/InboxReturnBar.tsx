@@ -1,10 +1,17 @@
 import { useCallback, useMemo, useState } from 'react'
-import { ArrowLeft, Check, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Check, X } from 'lucide-react'
 import { errorText } from '../api'
 import { t } from '../i18n'
 import { readSessionsNow } from './agents'
 import type { InboxDeliveryItem } from './inboxPolicy'
-import { refreshInboxState, updateInboxDeliveries } from './inboxStore'
+import { getInboxStoreSnapshot, refreshInboxState } from './inboxStore'
+import { updateInboxDeliveries } from './inboxStoreActions'
+import {
+  areExpectedReturnItemsArchived,
+  normalizeReturnDeliveryRecord,
+  resolveInboxReturnBarAction,
+  resolveVerifiedReturnItems,
+} from './inboxViewLogic'
 import type { InboxReturnExpectedItem } from './InboxWorkspaceView'
 
 export interface InboxReturnOrigin {
@@ -20,40 +27,12 @@ export interface InboxReturnBarProps {
   currentKey: string | undefined
   currentAgentSession: string
   pendingDeliveries: readonly InboxDeliveryItem[]
+  recentDeliveries: readonly InboxDeliveryItem[]
   pendingTotal: number
   onReturnToInbox: () => void
   onCompleteAndReturn: (nextItemKey: string | null) => void
   onClose: () => void
   toast: (msg: string, err?: boolean) => void
-}
-
-function resolveVerifiedReturnItems(
-  origin: InboxReturnOrigin,
-  sessionMatches: boolean,
-  pendingDeliveries: readonly InboxDeliveryItem[],
-): { id: number; expected_version: number }[] {
-  if (!sessionMatches || origin.expectedItems.length === 0) return []
-  const pendingById = new Map<number, InboxDeliveryItem>()
-  for (const d of pendingDeliveries) {
-    if (!d.pinnedCompleted && d.state === 'pending' && d.id > 0) {
-      pendingById.set(d.id, d)
-    }
-  }
-  const verified: { id: number; expected_version: number }[] = []
-  for (const exp of origin.expectedItems) {
-    const live = pendingById.get(exp.id)
-    if (!live) return []
-    if (live.outcomeKind !== exp.outcomeKind) return []
-    if (live.agentSession !== exp.agentSession) return []
-    // Only tolerate a single unread->read (+1) version bump; reject reopen/other mutations.
-    if (live.version !== exp.initialVersion) {
-      if (!(exp.initialReadAt === 0 && live.readAt > 0 && live.version === exp.initialVersion + 1)) {
-        return []
-      }
-    }
-    verified.push({ id: live.id, expected_version: live.version })
-  }
-  return verified
 }
 
 export function InboxReturnBar({
@@ -62,6 +41,7 @@ export function InboxReturnBar({
   currentKey,
   currentAgentSession,
   pendingDeliveries,
+  recentDeliveries,
   pendingTotal,
   onReturnToInbox,
   onCompleteAndReturn,
@@ -75,15 +55,26 @@ export function InboxReturnBar({
       (!origin.agentSession || !currentAgentSession || currentAgentSession === origin.agentSession),
   )
 
-  const pendingItems = useMemo(
-    () => resolveVerifiedReturnItems(origin, matchesCurrent, pendingDeliveries),
-    [origin, matchesCurrent, pendingDeliveries],
+  const returnState = useMemo(
+    () =>
+      resolveInboxReturnBarAction({
+        origin,
+        matchesCurrent,
+        pendingDeliveries,
+        recentDeliveries,
+        pendingTotal,
+      }),
+    [origin, matchesCurrent, pendingDeliveries, recentDeliveries, pendingTotal],
   )
 
   const handleDoneAndNext = useCallback(() => {
     if (busy) return
     const verifiedItems = resolveVerifiedReturnItems(origin, matchesCurrent, pendingDeliveries)
     if (verifiedItems.length === 0) {
+      if (areExpectedReturnItemsArchived(origin, matchesCurrent, recentDeliveries)) {
+        onCompleteAndReturn(origin.nextItemKey)
+        return
+      }
       toast(t('inbox.updateConflict'), true)
       void refreshInboxState()
       return
@@ -98,6 +89,13 @@ export function InboxReturnBar({
         (res) => {
           readSessionsNow()
           if (res.skipped_conflict.length > 0 && res.updated.length === 0) {
+            const latest = (res.deliveries ?? getInboxStoreSnapshot().deliveries).map(
+              normalizeReturnDeliveryRecord,
+            )
+            if (areExpectedReturnItemsArchived(origin, matchesCurrent, latest)) {
+              onCompleteAndReturn(origin.nextItemKey)
+              return
+            }
             toast(t('inbox.updateConflict'), true)
             void refreshInboxState()
             return
@@ -114,7 +112,7 @@ export function InboxReturnBar({
         (err) => toast(errorText(err), true),
       )
       .finally(() => setBusy(false))
-  }, [busy, origin, matchesCurrent, pendingDeliveries, onCompleteAndReturn, toast])
+  }, [busy, origin, matchesCurrent, pendingDeliveries, recentDeliveries, onCompleteAndReturn, toast])
 
   return (
     <div className={'wb-inbox-return-bar' + (isPhone ? ' is-phone' : '')} role="region" aria-label={t('inbox.returnToInbox')}>
@@ -131,7 +129,7 @@ export function InboxReturnBar({
         </span>
       </button>
       <div className="wb-inbox-return-acts">
-        {matchesCurrent && pendingItems.length > 0 && (
+        {returnState.action === 'done_and_next' && (
           <button
             type="button"
             className="btn btn-sm btn-primary wb-inbox-return-done"
@@ -140,6 +138,16 @@ export function InboxReturnBar({
           >
             <Check size={13} aria-hidden="true" />
             <span>{isPhone ? t('inbox.doneAndNextShort') : t('inbox.doneAndNext')}</span>
+          </button>
+        )}
+        {returnState.action === 'next_item' && (
+          <button
+            type="button"
+            className="btn btn-sm btn-primary wb-inbox-return-done"
+            onClick={() => onCompleteAndReturn(origin.nextItemKey)}
+          >
+            <span>{isPhone ? t('inbox.nextPendingShort') : t('inbox.nextPending')}</span>
+            <ArrowRight size={13} aria-hidden="true" />
           </button>
         )}
         <button

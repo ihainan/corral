@@ -21,13 +21,23 @@ function transpile(rel, replacements = {}) {
 
 const sanitizerUrl = toDataUrl(transpile('../src/terminal/displaySanitizer.ts'))
 const sanitizer = await import(sanitizerUrl)
-const inbox = await import(
+const inboxPolicyUrl = toDataUrl(
+  transpile('../src/terminal/inboxPolicy.ts', {
+    './displaySanitizer': sanitizerUrl,
+  }),
+)
+const inboxPolicy = await import(inboxPolicyUrl)
+const inboxView = await import(
   toDataUrl(
-    transpile('../src/terminal/inboxPolicy.ts', {
-      './displaySanitizer': sanitizerUrl,
+    transpile('../src/terminal/inboxViewLogic.ts', {
+      './inboxPolicy': inboxPolicyUrl,
     }),
   ),
 )
+assert.equal('computeSnoozePresets' in inboxPolicy, false, 'inboxPolicy.ts must stay slim and not re-export /inbox-view-only helpers')
+assert.equal('resolveInboxShortcut' in inboxPolicy, false, 'inboxPolicy.ts must not export resolveInboxShortcut')
+assert.equal(readSrc('../src/terminal/inboxPolicy.ts').includes('inboxViewLogic'), false, 'inboxPolicy.ts must never import inboxViewLogic')
+const inbox = { ...inboxPolicy, ...inboxView }
 const mobilePol = await import(toDataUrl(transpile('../src/terminal/mobileRoundTripPolicy.ts')))
 
 const NOW = 1_798_812_345_000
@@ -334,8 +344,12 @@ function makeDelivery(overrides = {}) {
   assert.deepEqual(inbox.resolveInboxShortcut({ key: 'z', metaKey: true }, baseCtx), { action: 'undo' })
   assert.deepEqual(inbox.resolveInboxShortcut({ key: 'z', ctrlKey: true }, baseCtx), { action: 'undo' })
 
-  // R only works in Recent tab; E/H only work on pending deliveries (not asks or pinnedCompleted)
-  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'r' }, baseCtx), { action: 'ignore' })
+  // R focuses Quick-Reply on pending non-pinned delivery and Reopens on Recent tab;
+  // E/H only work on pending deliveries (not asks or pinnedCompleted)
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'r' }, baseCtx), { action: 'focus_reply' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'R' }, baseCtx), { action: 'focus_reply' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'r' }, { ...baseCtx, selectedKind: 'ask' }), { action: 'ignore' })
+  assert.deepEqual(inbox.resolveInboxShortcut({ key: 'r' }, { ...baseCtx, selectedPinnedCompleted: true }), { action: 'ignore' })
   assert.deepEqual(inbox.resolveInboxShortcut({ key: 'r' }, { ...baseCtx, tab: 'recent' }), { action: 'reopen' })
   assert.deepEqual(inbox.resolveInboxShortcut({ key: 'e' }, { ...baseCtx, selectedKind: 'ask' }), { action: 'ignore' })
   assert.deepEqual(inbox.resolveInboxShortcut({ key: 'e' }, { ...baseCtx, selectedPinnedCompleted: true }), { action: 'ignore' })
@@ -487,17 +501,27 @@ function makeDelivery(overrides = {}) {
       './displaySanitizer': sanitizerUrl,
     }),
   )
-  const store = await import(
+  const storeUrl = toDataUrl(
+    transpile('../src/terminal/inboxStore.ts', {
+      react: reactStub,
+      '../api': apiStub,
+      './agents': agentsStub,
+      './inboxPolicy': inboxPolUrl,
+      './pushEvents': pushStub,
+    }),
+  )
+  const storeBase = await import(storeUrl)
+  const storeActions = await import(
     toDataUrl(
-      transpile('../src/terminal/inboxStore.ts', {
-        react: reactStub,
+      transpile('../src/terminal/inboxStoreActions.ts', {
         '../api': apiStub,
-        './agents': agentsStub,
         './inboxPolicy': inboxPolUrl,
-        './pushEvents': pushStub,
+        './inboxStore': storeUrl,
       }),
     ),
   )
+  assert.equal('updateInboxDeliveries' in storeBase, false, 'inboxStore.ts must keep lazy /inbox mutations out of eager index chunk')
+  const store = { ...storeBase, ...storeActions }
 
   // (a) dirtyWhileLoading: calling refreshInboxState() while first GET is in-flight queues a follow-up GET!
   const p1 = store.refreshInboxState()
@@ -603,6 +627,7 @@ function makeDelivery(overrides = {}) {
 {
   const detailSrc = readSrc('../src/terminal/InboxDetailPane.tsx')
   const wsSrc = readSrc('../src/terminal/InboxWorkspaceView.tsx')
+  const convoSrc = readSrc('../src/terminal/Conversation.tsx')
   const agentsChatSrc = readSrc('../src/pages/AgentsChat.tsx')
   const apiSrc = readSrc('../src/api.ts')
   const tabsSrc = readSrc('../src/pages/TerminalTabs.tsx')
@@ -627,7 +652,6 @@ function makeDelivery(overrides = {}) {
     '.inbox-detail-live-body > .convo must override absolute inset: 0 so it never covers .inbox-ws-list or .inbox-detail-head',
   )
   // Narrow-screen visual polish guards: back button never mixes .icon-btn (no vertical single-char stack)
-  // and phone search placeholder strips desktop "( / )" shortcut hint.
   assert.equal(
     detailSrc.includes('icon-btn inbox-detail-back'),
     false,
@@ -649,10 +673,61 @@ function makeDelivery(overrides = {}) {
     '.inbox-ws-search-input must declare text-overflow: ellipsis',
   )
   assert.match(
-    wsSrc,
-    /isPhone\s*\?\s*t\('inbox\.searchPlaceholder'\)\.replace\(/,
-    'InboxWorkspaceView must strip desktop ( / ) shortcut hint from search placeholder on phone',
+    termCss,
+    /\.md-table\s+th:not\(:first-child\),\s*\.md-table\s+td:not\(:first-child\)\s*\{[^}]*min-width:\s*8em;/,
+    '.md-table non-first cells must declare min-width: 8em so trailing columns never collapse into tall ribbons',
   )
+  assert.match(
+    termCss,
+    /\.md-table\s+td\s*\{[^}]*overflow-wrap:\s*break-word;/,
+    '.md-table td must declare overflow-wrap: break-word',
+  )
+  assert.match(
+    termCss,
+    /\.md-table\s+td\s+code\s*\{[^}]*overflow-wrap:\s*anywhere;/,
+    '.md-table td code must declare overflow-wrap: anywhere to constrain table min-content width',
+  )
+
+  // Inbox v3 Streamlined UI removal guards: no multi-turn pills/subturns, no turn switcher, no filter select, no mobile chips
+  assert.equal(wsSrc.includes('inbox-card-turns-bar'), false, 'must remove .inbox-card-turns-bar (> N turns pill)')
+  assert.equal(wsSrc.includes('inbox-subturns'), false, 'must remove .inbox-subturns')
+  assert.equal(wsSrc.includes('expandedGroups'), false, 'must remove expandedGroups state')
+  assert.equal(wsSrc.includes('inbox-ws-filter-wrap'), false, 'must remove .inbox-ws-filter-wrap select')
+  assert.equal(wsSrc.includes('inbox-mobile-chips'), false, 'must remove .inbox-mobile-chips')
+  assert.equal(detailSrc.includes('inbox-detail-turns'), false, 'must remove .inbox-detail-turns switcher')
+  assert.equal(termCss.includes('.inbox-detail-turns'), false, 'must remove .inbox-detail-turns CSS')
+  assert.equal(termCss.includes('.inbox-card-turns-bar'), false, 'must remove .inbox-card-turns-bar CSS')
+  assert.equal(termCss.includes('.inbox-ws-filter'), false, 'must remove .inbox-ws-filter CSS')
+  assert.equal(termCss.includes('.inbox-mobile-chips'), false, 'must remove .inbox-mobile-chips CSS')
+
+  // Unified header on both desktop & phone, conditional section headers, labeled snooze, empty summary omission
+  assert.doesNotMatch(wsSrc, /\{!isPhone && \(\s*<div className="inbox-ws-head">/, '.inbox-ws-head must render on both desktop and phone')
+  assert.match(wsSrc, /const showSectionHeaders = filteredAsks\.length > 0 && filteredPendingDeliveries\.length > 0/, 'section headers must only render when both asks and deliveries are non-empty')
+  assert.match(wsSrc, /t\('inbox\.section\.deliveriesPlain'\)/, 'deliveries section header must use plain label without count')
+  assert.match(wsSrc, /\{item\.summary && <span className="inbox-card-summary">\{item\.summary\}<\/span>\}/, 'card must omit .inbox-card-summary when summary is empty')
+  assert.match(wsSrc, /formatInboxCardSourceLabel\(item\.sourceLabel\)/, 'card must clean sourceLabel via formatInboxCardSourceLabel')
+  assert.match(detailSrc, /className="btn btn-sm btn-ghost inbox-detail-snooze-btn"/, 'desktop snooze must be a labeled ghost button')
+  assert.match(detailSrc, /inbox-detail-snooze-label/, 'desktop snooze label must support narrow container hiding')
+  assert.match(termCss, /@container inbox-detail-head \(max-width:\s*519\.98px\)/, 'snooze label must hide via container query below 520px')
+
+  // Orphan model label removal + Smart Reading Scroll Anchor + Inline Quick-Reply Composer
+  assert.match(convoSrc, /hideRunsFooter\?: boolean/, 'ConversationView must accept hideRunsFooter prop')
+  assert.match(convoSrc, /initialAnchor\?: 'bottom' \| 'latest-answer'/, 'ConversationView must accept initialAnchor prop')
+  assert.match(convoSrc, /\(!head && hideRunsFooter\)\s*\?\s*null/, 'hideRunsFooter must suppress runsAt(false)')
+  assert.match(convoSrc, /applyLatestAnswerAnchor/, 'ConversationView must implement latest-answer smart scroll anchor')
+  assert.match(detailSrc, /hideRunsFooter=\{true\}/, 'InboxDetailLiveBody must pass hideRunsFooter={true}')
+  assert.match(detailSrc, /initialAnchor=\{isAsk \? 'bottom' : 'latest-answer'\}/, 'InboxDetailLiveBody must pass initialAnchor={isAsk ? "bottom" : "latest-answer"}')
+  assert.match(termCss, /\.inbox-detail-live-body \.convo-runs[\s\S]*?display:\s*none;/, 'terminal.css must hide .convo-runs inside InboxDetailLiveBody')
+  assert.match(detailSrc, /data-inbox-quick-reply="true"/, 'InboxDetailPane must render Quick-Reply textarea with data-inbox-quick-reply="true"')
+  assert.match(detailSrc, /postConversationSend\(\{/, 'InboxDetailPane Quick-Reply must reuse postConversationSend')
+  assert.match(detailSrc, /prepareConversationSendText\(\{/, 'InboxDetailPane Quick-Reply must reuse prepareConversationSendText')
+  assert.match(detailSrc, /CONVO_NO_SESSION/, 'InboxDetailPane Quick-Reply must pass requireInitialSession via CONVO_NO_SESSION')
+  assert.match(detailSrc, /classifyConversationSendError\(/, 'InboxDetailPane Quick-Reply must classify send errors')
+  assert.match(detailSrc, /durationMs:\s*6000/, 'Quick-Reply sent toast must stay visible for 6000ms with View chat action')
+  assert.match(detailSrc, /className="inbox-detail-mobile-reply"/, 'Mobile Quick-Reply must use dedicated .inbox-detail-mobile-reply bar')
+  assert.doesNotMatch(termCss, /html\.kb-open\s+\.inbox-detail-mobile-reply\s*\{[^}]*display:\s*none/, 'html.kb-open must NEVER hide active mobile Quick-Reply bar')
+  assert.doesNotMatch(detailSrc, /inbox\.mobile\.workbenchShort/, 'Mobile bottom bar must use Open chat only when Reply is absent (<=3 buttons in bottom bar)')
+  assert.match(detailSrc, /\{canQuickReply \? \([\s\S]*?inbox\.action\.reply[\s\S]*?\) : \(liveBinding \|\| isAsk\) \? \([\s\S]*?inbox\.openInWorkbench/, 'Mobile bottom bar must show Reply when canQuickReply or Open chat when !canQuickReply && (liveBinding || isAsk)')
 
   // P0 Isolation & P0-01 double-lock: InboxDetailPane must NEVER mount AgentChat, Composer, or delivery approval cards
   assert.equal(detailSrc.includes('<AgentChat'), false, 'InboxDetailPane must NEVER mount <AgentChat>')
@@ -750,7 +825,7 @@ function makeDelivery(overrides = {}) {
   assert.match(wbSrc, /key: 'inbox', href: '\/inbox'/, 'Rail must include /inbox entry')
   assert.match(wbSrc, /i\.key === 'inbox' && n > 0/, 'Desktop Rail numeric badge must live uniquely on inbox')
 
-  // Bilingual i18n parity check for new Inbox v2 keys
+  // Bilingual i18n parity check for Inbox keys
   for (const key of [
     'nav.inbox',
     'nav.inboxPendingN',
@@ -759,8 +834,15 @@ function makeDelivery(overrides = {}) {
     'wb.openInboxN',
     'inbox.tab.pending',
     'inbox.tab.recent',
+    'inbox.section.asks',
+    'inbox.section.deliveriesPlain',
+    'inbox.markAllDone',
+    'inbox.markAllDoneTip',
     'inbox.markAllResultsDone',
     'inbox.action.markDone',
+    'inbox.action.snoozeShort',
+    'inbox.action.reply',
+    'inbox.action.viewChat',
     'inbox.action.undo',
     'inbox.snooze.quotaReset',
     'inbox.snoozedBar',
@@ -769,10 +851,6 @@ function makeDelivery(overrides = {}) {
     'inbox.waitFallback.approve',
     'inbox.outcomeFallback.rateLimit',
     'inbox.recentRetentionHint',
-    'inbox.groupTurnsPill',
-    'inbox.turnLatest',
-    'inbox.turnEarlier',
-    'inbox.markedGroupDoneToast',
     'inbox.statusShortcutHint',
     'inbox.returnToInbox',
     'inbox.returnToInboxRemaining',
@@ -780,13 +858,27 @@ function makeDelivery(overrides = {}) {
     'inbox.returnToInboxShortN',
     'inbox.doneAndNext',
     'inbox.doneAndNextShort',
-    'inbox.mobile.chipDeliveries',
+    'inbox.nextPending',
+    'inbox.nextPendingShort',
+    'inbox.quickReply.aria',
+    'inbox.quickReply.placeholder',
+    'inbox.quickReply.placeholderMobile',
+    'inbox.quickReply.runningPlaceholder',
+    'inbox.quickReply.connectingPlaceholder',
+    'inbox.quickReply.sessionMismatchPlaceholder',
+    'inbox.quickReply.send',
+    'inbox.quickReply.cancel',
+    'inbox.quickReply.sentToast',
     'inbox.syncingTitle',
     'inbox.syncErrorTitle',
   ]) {
     const count = (i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g')) || []).length
     assert.equal(count, 2, `i18n key ${key} must exist in both zh-CN and en (found ${count})`)
   }
+  assert.match(i18nSrc, /'inbox\.statusShortcutHint': 'J\/K 切换 · E 已处理 · R 回复 · H 稍后 · O 打开会话 · \/ 搜索'/)
+  assert.match(i18nSrc, /'inbox\.statusShortcutHint': 'J\/K move · E done · R reply · H snooze · O open chat · \/ search'/)
+  assert.match(i18nSrc, /'inbox\.openInWorkbench': '打开会话'/)
+  assert.match(i18nSrc, /'inbox\.openInWorkbench': 'Open chat'/)
 }
 
 // ============================================================================
@@ -935,34 +1027,208 @@ function makeDelivery(overrides = {}) {
 }
 
 // ============================================================================
-// 12. groupPendingDeliveriesBySession: pure chronological turns & error group promotion
+// 12. 1-Conversation-1-Card Deduplication, abnormal_exit Distinction & Selection Preservation
 // ============================================================================
 {
   const deliveries = [
-    makeDelivery({ id: 701, pane: 'p1', agent_session: 'ag-1', created_at: NOW - 1_000, outcome_kind: 'done' }),
-    makeDelivery({ id: 702, pane: 'p1', agent_session: 'ag-1', created_at: NOW - 10_000, outcome_kind: 'failed' }),
-    makeDelivery({ id: 703, pane: 'p1', agent_session: 'ag-1', created_at: NOW - 20_000, outcome_kind: 'done' }),
-    makeDelivery({ id: 704, pane: 'p2', agent_session: 'ag-2', created_at: NOW - 500, outcome_kind: 'done' }),
+    makeDelivery({ id: 701, pane: 'p1', agent_session: 'ag-1', created_at: NOW - 1_000, outcome_kind: 'done', summary: 'Latest turn reply' }),
+    makeDelivery({ id: 702, pane: 'p1', agent_session: 'ag-1', created_at: NOW - 10_000, outcome_kind: 'failed', summary: 'Older failed turn' }),
+    makeDelivery({ id: 703, pane: 'p1', agent_session: 'ag-1', created_at: NOW - 20_000, outcome_kind: 'done', summary: 'Oldest turn' }),
+    // Same pane + same session, but abnormal_exit MUST stay distinct!
+    makeDelivery({ id: 709, pane: 'p1', agent_session: 'ag-1', event_key: 'exit:p1:1', created_at: NOW - 15_000, outcome_kind: 'abnormal_exit', summary: '' }),
+    // Different session on same pane stays distinct
+    makeDelivery({ id: 704, pane: 'p1', agent_session: 'ag-2', created_at: NOW - 500, outcome_kind: 'done', summary: '' }),
+    // Empty identities stay separate
     makeDelivery({ id: 705, pane: '', agent_session: '', instance_id: '', created_at: NOW - 3_000, outcome_kind: 'done' }),
     makeDelivery({ id: 706, pane: '', agent_session: '', instance_id: '', created_at: NOW - 4_000, outcome_kind: 'done' }),
+    // Older snoozed delivery for same conversation p1/ag-1 is excluded when active pending exists,
+    // while two snoozed deliveries for p3/ag-3 collapse to the newest snoozed card!
+    makeDelivery({ id: 707, pane: 'p1', agent_session: 'ag-1', state: 'snoozed', snoozed_until: NOW + 3_600_000, created_at: NOW - 30_000 }),
+    makeDelivery({ id: 708, pane: 'p3', agent_session: 'ag-3', state: 'snoozed', snoozed_until: NOW + 3_600_000, created_at: NOW - 5_000 }),
+    makeDelivery({ id: 710, pane: 'p3', agent_session: 'ag-3', state: 'snoozed', snoozed_until: NOW + 7_200_000, created_at: NOW - 25_000 }),
   ]
   const proj = inbox.buildInboxV2Projection([], deliveries, NOW)
-  const groups = inbox.groupPendingDeliveriesBySession(proj.pendingDeliveries)
 
-  // p1/ag-1 collapses into 1 group of 3 turns; p2/ag-2 is separate; empty-identity items stay separate
-  assert.equal(groups.length, 4, 'same session collapses while different sessions and empty identities stay separate')
-  const g1 = groups[0]
-  assert.equal(g1.lead.id, 701, 'P2-1: lead MUST be the genuinely newest turn (701), never an older failed turn')
+  // p1/ag-1 collapses to 701 only; 709 (abnormal_exit) stays distinct; 704 (ag-2), 705, 706 stay distinct -> 5 pending deliveries
   assert.deepEqual(
-    g1.olderTurns.map((t) => t.id),
-    [702, 703],
-    'P2-1: olderTurns are strictly reverse-chronological',
+    proj.pendingDeliveries.map((d) => d.id),
+    [709, 704, 701, 705, 706],
+    '1-conversation-1-card must keep newest turn per logical conversation while keeping abnormal_exit & distinct sessions separate',
   )
-  assert.equal(g1.actionableTurns.length, 3, 'actionableTurns collects all pending turns for batch complete')
-  assert.equal(g1.hasError, true, 'error in older turn still sets hasError and promotes the session group ahead of newer clean groups')
-  assert.equal(groups[1].lead.id, 704, 'newer clean group follows error-bearing group')
-  assert.equal(groups[1].allTurns.length, 1)
-  assert.equal(groups[1].hasError, false)
+  assert.equal(proj.pendingDeliveryCount, 5)
+  assert.equal(proj.pendingTotal, 5)
+
+  // Empty summary for normal done is omitted (''), while abnormal_exit retains factual fallback summary!
+  assert.equal(proj.pendingDeliveries.find((d) => d.id === 704)?.summary, '', 'normal done with empty raw summary must omit placeholder summary on card')
+  assert.ok((proj.pendingDeliveries.find((d) => d.id === 709)?.summary ?? '').length > 0, 'abnormal_exit must retain factual fallback summary')
+
+  // Snoozed deduplication: 707 excluded because p1/ag-1 is pending; p3/ag-3 collapses to newest 708
+  assert.deepEqual(
+    proj.snoozedDeliveries.map((d) => d.id),
+    [708],
+    'snoozedDeliveries must dedupe per conversation and exclude conversations already pending',
+  )
+
+  // Selection preservation across superseding: deliv:702 replaced by deliv:701 of same conversation
+  const conv702 = inbox.inboxDeliveryConversationKey({
+    itemKey: 'deliv:702',
+    hostId: 1,
+    server: 'herdr:/run/herdr.sock:default',
+    pane: 'p1',
+    agentSession: 'ag-1',
+    instanceId: '',
+    outcomeKind: 'done',
+    eventKey: 'evt-702',
+    pinnedCompleted: false,
+  })
+  const convMap = new Map(proj.pendingDeliveries.map((d) => [d.itemKey, inbox.inboxDeliveryConversationKey(d)]))
+  assert.deepEqual(
+    inbox.resolveVisibleInboxSelection({
+      openedItemKey: 'deliv:702',
+      navigableKeys: proj.pendingDeliveries.map((d) => d.itemKey),
+      isSplitLayout: true,
+      openedConversationKey: conv702,
+      navigableConversationKeys: convMap,
+    }),
+    { nextKey: 'deliv:701', closeDrill: false },
+    'selection must stay on the same logical conversation when delivery ID is superseded',
+  )
+  assert.deepEqual(
+    inbox.resolveVisibleInboxSelection({
+      openedItemKey: 'deliv:702',
+      navigableKeys: proj.pendingDeliveries.map((d) => d.itemKey),
+      isSplitLayout: false,
+      openedConversationKey: conv702,
+      navigableConversationKeys: convMap,
+    }),
+    { nextKey: 'deliv:701', closeDrill: false },
+    'mobile/single-column drill must NOT close when delivery ID is superseded for same conversation',
+  )
+}
+
+// ============================================================================
+// 12b. Auto-Slug Title Cleanup & Card SourceLabel Formatting
+// ============================================================================
+{
+  assert.equal(sanitizer.isAutoWorkspaceSlugTitle('ai-zkipf', '/home/alice/Projects/AI'), true)
+  assert.equal(sanitizer.isAutoWorkspaceSlugTitle('corral-wbdrs', '/home/alice/Corral'), true)
+  assert.equal(sanitizer.isAutoWorkspaceSlugTitle('api-fixes', '/home/alice/api'), false, 'common 5-letter dev word "fixes" must be preserved')
+  assert.equal(sanitizer.isAutoWorkspaceSlugTitle('web-tests', '/home/alice/web'), false, 'common 5-letter dev word "tests" must be preserved')
+  assert.equal(sanitizer.isAutoWorkspaceSlugTitle('ai-build', '/home/alice/AI'), false, 'common 5-letter dev word "build" must be preserved')
+  assert.equal(sanitizer.sanitizeAgentDisplayTitle('ai-zkipf', '/home/alice/Projects/AI'), 'AI')
+  assert.equal(sanitizer.sanitizeAgentDisplayTitle('corral-wbdrs', '/home/alice/Corral'), 'Corral')
+  assert.equal(sanitizer.sanitizeAgentDisplayTitle('api-fixes', '/home/alice/api'), 'api-fixes')
+
+  const projSlug = inbox.buildInboxV2Projection(
+    [],
+    [
+      makeDelivery({ id: 801, pane: 'p-slug1', title: 'ai-zkipf', cwd: '/home/alice/Projects/AI', summary: '' }),
+      makeDelivery({ id: 802, pane: 'p-slug2', title: 'corral-wbdrs', cwd: '/home/alice/Corral', summary: '' }),
+      makeDelivery({ id: 803, pane: 'p-slug3', title: 'api-fixes', cwd: '/home/alice/api', summary: '' }),
+    ],
+    NOW,
+  )
+  assert.equal(projSlug.pendingDeliveries.find((d) => d.id === 801)?.title, 'AI')
+  assert.equal(projSlug.pendingDeliveries.find((d) => d.id === 802)?.title, 'Corral')
+  assert.equal(projSlug.pendingDeliveries.find((d) => d.id === 803)?.title, 'api-fixes')
+
+  assert.equal(inbox.formatInboxCardSourceLabel('herdr:default'), '', 'herdr:default must be hidden on cards')
+  assert.equal(inbox.formatInboxCardSourceLabel('herdr:corral-dev-3'), 'corral-dev-3', 'herdr: prefix must be stripped on cards')
+  assert.equal(inbox.formatInboxCardSourceLabel('tmux:work'), 'tmux:work', 'non-herdr labels must remain intact')
+  assert.equal(inbox.formatInboxCardSourceLabel(''), '')
+
+  // Quick-Reply draft persistence wiring, send payload construction, session-mismatch guard,
+  // itemKey-scoped liveSendState (no child-before-parent race), and latest-turn-scoped anchor
+  const wsSrc2 = readSrc('../src/terminal/InboxWorkspaceView.tsx')
+  const detailSrc2 = readSrc('../src/terminal/InboxDetailPane.tsx')
+  const convoSrc2 = readSrc('../src/terminal/Conversation.tsx')
+  const sendSrc2 = readSrc('../src/terminal/conversationSend.ts')
+  assert.match(wsSrc2, /const \[quickReplyDrafts, setQuickReplyDrafts\] = useState<ReadonlyMap<string, string>>/, 'InboxWorkspaceView must persist per-conversation Quick-Reply drafts across J/K switches')
+  assert.match(wsSrc2, /handleQuickReplyDraftChange/, 'InboxWorkspaceView must expose draft change handler keyed by logical conversation')
+  assert.match(detailSrc2, /const requireInitialSession = liveBind\.session === CONVO_NO_SESSION \|\| !liveBind\.session/, 'Quick-Reply must compute requireInitialSession from CONVO_NO_SESSION')
+  assert.match(detailSrc2, /openChatAfter[\s\S]*?onOpenInWorkbench\(item\)/, 'Cmd/Ctrl+Enter must open chat on 200 OK')
+  assert.match(detailSrc2, /onQuickReplySent\?\.\(item\)/, 'Enter/Send must advance inbox selection via onQuickReplySent on 200 OK')
+  assert.match(sendSrc2, /\.\.\.\(requireInitialSession \? \{ require_initial_session: true \} : \{\}\)/, 'buildConversationSendBody must include require_initial_session when true')
+
+  // P1 #2 & R2-P1 #2: isInboxQuickReplySessionMismatch unit tests (incl. liveRowSession) & InboxDetailPane wiring
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('sess-a', 'sess-b'), true, 'different non-empty sessions must report mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch(' sess-a ', 'sess-a'), false, 'equal trimmed sessions must match')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('', 'sess-b'), false, 'empty delivery session without liveRowSession must not falsely mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('', 'sess-B', 'sess-A'), true, 'R2-P1 #2: empty delivery session with liveRowSession !== bindSession must report mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('sess-A', '', 'sess-B'), true, 'R2-P1 #2: delivery session !== liveRowSession must report mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('', 'sess-A', 'sess-A'), false, 'matching liveRowSession and bindSession must not mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('', 'sess-B', '__none__'), false, '__none__ liveRowSession sentinel must not falsely mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('sess-a', ''), false, 'empty bind session must not falsely mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('sess-a', '00000000-0000-0000-0000-000000000000'), false, 'CONVO_NO_SESSION UUID sentinel must not falsely mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('sess-a', '__none__'), false, '__none__ sentinel must not falsely mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('__none__', 'sess-b'), false, '__none__ delivery sentinel must not falsely mismatch')
+  assert.match(detailSrc2, /isInboxQuickReplySessionMismatch\(\s*item\.agentSession,\s*liveBind\?\.session,\s*liveBinding\?\.row\?\.a\.session,?\s*\)/, 'InboxDetailPane must pass item.agentSession, liveBind?.session, and liveBinding?.row?.a.session')
+  assert.match(detailSrc2, /isSessionMismatch \|\|\s*sendingReply/, 'submitQuickReply must reject sending on session mismatch')
+
+  // R2-P2 & R3-P2: itemKey-only draft storage (no stale p:X key left behind across agentSession enrichment) + convKey read fallback
+  {
+    let drafts = new Map()
+    const beforeEnrich = {
+      itemKey: 'deliv:901',
+      hostId: 1,
+      server: 'herdr:default',
+      pane: 'p1',
+      agentSession: '',
+      instanceId: 'inst-X',
+      outcomeKind: 'done',
+      eventKey: 'evt-1',
+      pinnedCompleted: false,
+    }
+    const convBefore = inbox.inboxDeliveryConversationKey(beforeEnrich)
+    assert.ok(convBefore.endsWith('\0p:inst-X'))
+    drafts = inbox.writeInboxQuickReplyDraft(drafts, beforeEnrich.itemKey, convBefore, 'continue working on tests')
+    assert.equal(drafts.has(beforeEnrich.itemKey), true, 'draft must be stored under itemKey')
+    assert.equal(drafts.has(convBefore), false, 'R3-P2: writeInboxQuickReplyDraft must NOT leave a p:X conversationKey entry in map')
+    assert.equal(inbox.readInboxQuickReplyDraft(drafts, beforeEnrich.itemKey, convBefore), 'continue working on tests')
+
+    // Async EnrichActiveInboxDeliveryFromConvo enriches agentSession (p:inst-X -> s:sess-A) preserving id 901:
+    const afterEnrich = { ...beforeEnrich, agentSession: 'sess-A' }
+    const convAfter = inbox.inboxDeliveryConversationKey(afterEnrich)
+    assert.ok(convAfter.endsWith('\0s:sess-A'))
+    assert.notEqual(convAfter, convBefore)
+    assert.equal(
+      inbox.readInboxQuickReplyDraft(drafts, afterEnrich.itemKey, convAfter),
+      'continue working on tests',
+      'R2-P2: draft keyed by itemKey must survive async agentSession enrichment (p:X -> s:A)',
+    )
+
+    // Pre-existing conversationKey entry is readable as fallback and cleaned up once written under itemKey or cleared:
+    let legacyDrafts = new Map([[convAfter, 'legacy conv draft']])
+    assert.equal(
+      inbox.readInboxQuickReplyDraft(legacyDrafts, 'deliv:902', convAfter),
+      'legacy conv draft',
+      'readInboxQuickReplyDraft keeps conversationKey fallback when itemKey is absent',
+    )
+    legacyDrafts = inbox.writeInboxQuickReplyDraft(legacyDrafts, 'deliv:902', convAfter, 'updated draft')
+    assert.equal(legacyDrafts.get('deliv:902'), 'updated draft')
+    assert.equal(legacyDrafts.has(convAfter), false, 'R3-P2: writing under itemKey deletes old conversationKey entry')
+
+    // Clearing on send removes both itemKey and any conversationKey entry:
+    legacyDrafts = new Map([
+      ['deliv:902', 'updated draft'],
+      [convAfter, 'stale conv draft'],
+    ])
+    legacyDrafts = inbox.writeInboxQuickReplyDraft(legacyDrafts, 'deliv:902', convAfter, '')
+    assert.equal(legacyDrafts.size, 0, 'clearing removes both itemKey and conversationKey')
+  }
+  assert.match(wsSrc2, /readInboxQuickReplyDraft\(quickReplyDrafts, selectedItem\.itemKey, selectedConvKey\)/, 'InboxWorkspaceView must read Quick-Reply draft primarily by itemKey with convKey fallback')
+  assert.match(detailSrc2, /onQuickReplyDraftChange\?\.\(item\.itemKey, '', convKey\)/, 'InboxDetailPane must clear both itemKey and convKey on send')
+
+  // P1 #4: itemKey-scoped InboxLiveSendState (no parent setLiveSendState(null) clobbering child mount)
+  assert.match(detailSrc2, /interface InboxLiveSendState \{\s*itemKey: string/, 'InboxLiveSendState must carry itemKey')
+  assert.match(detailSrc2, /setLiveSendState\(\(prev\) => \(prev\?\.itemKey === key \? null : prev\)\)/, 'unmount clear must only clear matching itemKey')
+  assert.match(detailSrc2, /const activeLiveSendState = liveSendState && item && liveSendState\.itemKey === item\.itemKey \? liveSendState : null/, 'InboxDetailPane must derive activeLiveSendState synchronously by itemKey')
+  assert.equal(detailSrc2.includes('setLiveSendState(null)'), false, 'parent useEffect must NEVER call bare setLiveSendState(null)')
+
+  // P2 #8: applyLatestAnswerAnchor scoped strictly to latest turn after last .convo-user
+  assert.match(convoSrc2, /if \(kids\[i\]\.classList\.contains\('convo-user'\)\)/, 'applyLatestAnswerAnchor must locate last .convo-user boundary')
+  assert.match(convoSrc2, /const turnKids = lastUserIdx >= 0 \? kids\.slice\(lastUserIdx \+ 1\) : kids/, 'applyLatestAnswerAnchor must slice strictly to latest turn')
+  assert.match(convoSrc2, /turnKids\[prevIdx\]\.classList\.contains\('convo-fold'\)/, 'preceding .convo-fold check must stay inside turnKids')
 }
 
 // ============================================================================
@@ -1059,6 +1325,357 @@ function makeDelivery(overrides = {}) {
       isSplitLayout: false,
     }),
     { nextKey: 'deliv:B', closeDrill: false },
+  )
+}
+
+// ============================================================================
+// 15. Active Background Work Suppression & Workbench Auto-Archive Matcher
+// ============================================================================
+{
+  assert.equal(inbox.hasActiveInboxBgWork({}), false)
+  assert.equal(inbox.hasActiveInboxBgWork({ bg: 'stale', bgCmds: 0, bgAgents: 0 }), false)
+  assert.equal(inbox.hasActiveInboxBgWork({ bg: 'running' }), true)
+  assert.equal(inbox.hasActiveInboxBgWork({ bg: 'checking' }), true)
+  assert.equal(inbox.hasActiveInboxBgWork({ bgCmds: 1 }), true)
+  assert.equal(inbox.hasActiveInboxBgWork({ bgAgents: 2 }), true)
+
+  // Normal 'done' suppressed when bg work / timers / subagents are running
+  assert.equal(
+    inbox.classifyLocalOutcomeKind(makeLive({ status: 'done', bgCmds: 1 })),
+    null,
+    'bgCmds > 0 must suppress provisional local done fallback',
+  )
+  assert.equal(
+    inbox.classifyLocalOutcomeKind(makeLive({ status: 'done', bgAgents: 1 })),
+    null,
+    'bgAgents > 0 must suppress provisional local done fallback',
+  )
+  assert.equal(
+    inbox.classifyLocalOutcomeKind(makeLive({ status: 'done', bg: 'running' })),
+    null,
+    'bg: running must suppress provisional local done fallback',
+  )
+  assert.equal(
+    inbox.classifyLocalOutcomeKind(makeLive({ status: 'done', bg: 'checking' })),
+    null,
+    'bg: checking must suppress provisional local done fallback',
+  )
+  assert.equal(
+    inbox.classifyLocalOutcomeKind(makeLive({ status: 'done', bg: 'stale', bgCmds: 0, bgAgents: 0 })),
+    'done',
+    'stale bg with 0 bgCmds/bgAgents still classifies normal done',
+  )
+
+  // Abnormal outcomes & blocked asks STILL classify normally even while bgCmds/bgAgents > 0
+  assert.equal(
+    inbox.classifyLocalOutcomeKind(makeLive({ status: 'done', failed: 'server_error', bgCmds: 1 })),
+    'failed',
+  )
+  assert.equal(
+    inbox.classifyLocalOutcomeKind(makeLive({ status: 'done', failed: 'rate_limit', bgAgents: 1 })),
+    'rate_limit',
+  )
+  assert.equal(
+    inbox.classifyLocalOutcomeKind(makeLive({ status: 'done', exited: true, exitAbnormal: true, bgCmds: 1 })),
+    'abnormal_exit',
+  )
+  assert.equal(
+    inbox.isHardAskInput(makeLive({ status: 'blocked', waitKind: 'approve', bgCmds: 1, bgAgents: 2 })),
+    true,
+  )
+
+  // buildInboxV2Projection also produces 0 transient done cards when bgCmds > 0
+  const projBg = inbox.buildInboxV2Projection(
+    [
+      makeLive({ key: 's1:p-bg-done', pane: 'p-bg-done', status: 'done', bgCmds: 1 }),
+      makeLive({ key: 's1:p-bg-ask', pane: 'p-bg-ask', status: 'blocked', waitKind: 'question', bgCmds: 1 }),
+      makeLive({ key: 's1:p-bg-fail', pane: 'p-bg-fail', status: 'done', failed: 'rate_limit', bgAgents: 1 }),
+    ],
+    [],
+    NOW,
+  )
+  assert.equal(projBg.asks.length, 1)
+  assert.equal(projBg.asks[0].key, 's1:p-bg-ask')
+  assert.deepEqual(
+    projBg.pendingDeliveries.map((d) => `${d.pane}:${d.outcomeKind}`),
+    ['p-bg-fail:rate_limit'],
+    'bgCmds/bgAgents suppresses local done card while keeping blocked asks and rate_limit',
+  )
+
+  // findAutoArchiveDoneDeliveries: matches pending normal 'done' on same pane/session/turn,
+  // and NEVER archives snoozed, failed/rate_limit/abnormal_exit, working/blocked/bg-active, or mismatched session/turn
+  const liveIdle = makeLive({ status: 'idle', mark: 'term1#7', agentSession: 'ag-1' })
+  const mixedDeliveries = [
+    makeDelivery({ id: 901, outcome_kind: 'done', state: 'pending', turn_mark: 'term1#7', agent_session: 'ag-1', version: 2 }),
+    makeDelivery({ id: 902, outcome_kind: 'done', state: 'snoozed', turn_mark: 'term1#7', agent_session: 'ag-1' }),
+    makeDelivery({ id: 903, outcome_kind: 'failed', state: 'pending', turn_mark: 'term1#7', agent_session: 'ag-1' }),
+    makeDelivery({ id: 904, outcome_kind: 'rate_limit', state: 'pending', turn_mark: 'term1#7', agent_session: 'ag-1' }),
+    makeDelivery({ id: 905, outcome_kind: 'abnormal_exit', state: 'pending', turn_mark: 'term1#7', agent_session: 'ag-1' }),
+    makeDelivery({ id: 906, outcome_kind: 'done', state: 'pending', turn_mark: 'term1#7', agent_session: 'ag-OTHER' }),
+    makeDelivery({ id: 907, outcome_kind: 'done', state: 'pending', turn_mark: 'term1#8', agent_session: 'ag-1' }),
+    makeDelivery({ id: 908, outcome_kind: 'done', state: 'done', turn_mark: 'term1#7', agent_session: 'ag-1' }),
+  ]
+  assert.deepEqual(
+    inbox.findAutoArchiveDoneDeliveries(mixedDeliveries, liveIdle).map((d) => d.id),
+    [901],
+    'findAutoArchiveDoneDeliveries must match strictly pending done on exact session & turn',
+  )
+  assert.deepEqual(
+    inbox.findAutoArchiveDoneDeliveries(mixedDeliveries, makeLive({ status: 'working', mark: 'term1#7', agentSession: 'ag-1' })),
+    [],
+    'must not auto-archive while working',
+  )
+  assert.deepEqual(
+    inbox.findAutoArchiveDoneDeliveries(mixedDeliveries, makeLive({ status: 'blocked', mark: 'term1#7', agentSession: 'ag-1' })),
+    [],
+    'must not auto-archive while blocked',
+  )
+  assert.deepEqual(
+    inbox.findAutoArchiveDoneDeliveries(mixedDeliveries, makeLive({ status: 'idle', bgCmds: 1, mark: 'term1#7', agentSession: 'ag-1' })),
+    [],
+    'must not auto-archive while bgCmds > 0',
+  )
+  assert.deepEqual(
+    inbox.findAutoArchiveDoneDeliveries(mixedDeliveries, makeLive({ status: 'idle', bgAgents: 1, mark: 'term1#7', agentSession: 'ag-1' })),
+    [],
+    'must not auto-archive while bgAgents > 0',
+  )
+  // Fail-closed positive identity confirmation: never archive an older session's delivery
+  // when viewing a brand-new uninitialized agent on the same pane with empty session/instance/mark.
+  assert.deepEqual(
+    inbox.findAutoArchiveDoneDeliveries(
+      [makeDelivery({ id: 909, outcome_kind: 'done', state: 'pending', agent_session: 'sess-A', instance_id: '', turn_mark: 'term1#7' })],
+      makeLive({ status: 'idle', agentSession: '', instanceId: '', mark: '' }),
+    ),
+    [],
+    'must not auto-archive sess-A when live pane has empty session/instance/mark',
+  )
+  assert.deepEqual(
+    inbox.findAutoArchiveDoneDeliveries(
+      [makeDelivery({ id: 910, outcome_kind: 'done', state: 'pending', agent_session: '', instance_id: '', turn_mark: '' })],
+      makeLive({ status: 'idle', agentSession: '', instanceId: '', mark: '' }),
+    ),
+    [],
+    'must require at least one positive identity anchor (session/instance/mark)',
+  )
+  assert.deepEqual(
+    inbox
+      .findAutoArchiveDoneDeliveries(
+        [makeDelivery({ id: 911, outcome_kind: 'done', state: 'pending', agent_session: 'sess-A', instance_id: 'inst-1', turn_mark: '' })],
+        makeLive({ status: 'idle', agentSession: '', instanceId: 'inst-1', mark: '' }),
+      )
+      .map((d) => d.id),
+    [911],
+    'exact matching instanceId still confirms identity even if live agentSession is empty',
+  )
+}
+
+// ============================================================================
+// 16. InboxReturnBar Auto-Archive Transition & In-Flight Race Idempotency
+// ============================================================================
+{
+  // (a) Pending failure item stays on 'done_and_next'
+  const failOrigin = {
+    targetKey: 'sess-1:p1',
+    agentSession: 'ag-1',
+    expectedItems: [
+      { id: 501, initialVersion: 1, initialReadAt: 0, outcomeKind: 'failed', agentSession: 'ag-1' },
+    ],
+    nextItemKey: 'deliv:502',
+  }
+  const failState = inbox.resolveInboxReturnBarAction({
+    origin: failOrigin,
+    matchesCurrent: true,
+    pendingDeliveries: [
+      { id: 501, version: 2, state: 'pending', outcomeKind: 'failed', agentSession: 'ag-1', readAt: NOW },
+    ],
+    recentDeliveries: [],
+    pendingTotal: 2,
+  })
+  assert.equal(failState.action, 'done_and_next')
+  assert.deepEqual(failState.verifiedItems, [{ id: 501, expected_version: 2 }])
+
+  // (b) Auto-archived Completed ('done') item transitions cleanly to 'next_item' when remaining items exist
+  const doneOrigin = {
+    targetKey: 'sess-1:p1',
+    agentSession: 'ag-1',
+    expectedItems: [
+      { id: 601, initialVersion: 2, initialReadAt: NOW - 1000, outcomeKind: 'done', agentSession: 'ag-1' },
+    ],
+    nextItemKey: 'deliv:602',
+  }
+  const archivedRec = inbox.normalizeReturnDeliveryRecord(
+    makeDelivery({ id: 601, state: 'done', outcome_kind: 'done', agent_session: 'ag-1', version: 3, read_at: NOW - 1000 }),
+  )
+  const archivedState = inbox.resolveInboxReturnBarAction({
+    origin: doneOrigin,
+    matchesCurrent: true,
+    pendingDeliveries: [],
+    recentDeliveries: [archivedRec],
+    pendingTotal: 1,
+  })
+  assert.equal(archivedState.action, 'next_item')
+  assert.equal(archivedState.allExpectedAlreadyArchived, true)
+  assert.equal(
+    inbox.areExpectedReturnItemsArchived(doneOrigin, true, [archivedRec]),
+    true,
+    'in-flight mark_done race against already-archived same turn must be treated as idempotent success',
+  )
+
+  // (c) No remaining items (nextItemKey === null && pendingTotal === 0) -> 'none' (back button suffices)
+  const noNextState = inbox.resolveInboxReturnBarAction({
+    origin: { ...doneOrigin, nextItemKey: null },
+    matchesCurrent: true,
+    pendingDeliveries: [],
+    recentDeliveries: [archivedRec],
+    pendingTotal: 0,
+  })
+  assert.equal(noNextState.action, 'none')
+  assert.equal(noNextState.allExpectedAlreadyArchived, true)
+
+  // (d) Mismatched session, outcomeKind, or reopened/snoozed conflict MUST reject safely
+  assert.equal(
+    inbox.areExpectedReturnItemsArchived(doneOrigin, false, [archivedRec]),
+    false,
+    'session mismatch (matchesCurrent=false) must reject safely',
+  )
+  assert.equal(
+    inbox.areExpectedReturnItemsArchived(doneOrigin, true, [
+      { ...archivedRec, agentSession: 'ag-OTHER' },
+    ]),
+    false,
+    'different agentSession on archived record must reject safely',
+  )
+  assert.equal(
+    inbox.areExpectedReturnItemsArchived(doneOrigin, true, [
+      { ...archivedRec, outcomeKind: 'failed' },
+    ]),
+    false,
+    'different outcomeKind on archived record must reject safely',
+  )
+  assert.equal(
+    inbox.resolveInboxReturnBarAction({
+      origin: doneOrigin,
+      matchesCurrent: true,
+      pendingDeliveries: [
+        { id: 601, version: 4, state: 'pending', outcomeKind: 'done', agentSession: 'ag-1', readAt: NOW },
+      ],
+      recentDeliveries: [],
+      pendingTotal: 2,
+    }).action,
+    'none',
+    'reopened item with unexpected version bump must reject safely without offering Done & next or Next item',
+  )
+
+  // Static wiring checks for lazy dynamic import in AgentsChat.tsx & idempotent race check in InboxReturnBar.tsx
+  const agentsChatSrc3 = readSrc('../src/pages/AgentsChat.tsx')
+  const returnBarSrc3 = readSrc('../src/terminal/InboxReturnBar.tsx')
+  assert.doesNotMatch(
+    agentsChatSrc3,
+    /^import\s+.*from\s+['"]\.\.\/terminal\/inboxStoreActions['"]/m,
+    'AgentsChat.tsx must NEVER statically import inboxStoreActions (must stay dynamically imported for index.js budget)',
+  )
+  assert.match(
+    agentsChatSrc3,
+    /import\('\.\.\/terminal\/inboxStoreActions'\)/,
+    'AgentsChat.tsx workbench auto-archive must dynamically import inboxStoreActions',
+  )
+  assert.match(
+    agentsChatSrc3,
+    /only_outcome_done:\s*true/,
+    'AgentsChat.tsx workbench auto-archive must pass only_outcome_done: true',
+  )
+  assert.match(
+    agentsChatSrc3,
+    /autoArchiveTriedRef\.current\.delete\(k\)/,
+    'AgentsChat.tsx workbench auto-archive must clear tried keys on transient request failure for retry',
+  )
+  assert.match(
+    agentsChatSrc3,
+    /convoReadyKey !== cur\.key \|\|\s*manuallyUnreadKeys\.has\(cur\.key\)/,
+    'P1-5: AgentsChat.tsx auto-archive must gate on convoReadyKey and manuallyUnreadKeys',
+  )
+  assert.match(
+    agentsChatSrc3,
+    /someoneHere\(\)/,
+    'P1-5: AgentsChat.tsx auto-archive must require someoneHere()',
+  )
+  assert.match(
+    agentsChatSrc3,
+    /isWorkbenchConvoReadyForAutoArchive\(/,
+    'P1-5: AgentChat must compute inboxConvoReady via isWorkbenchConvoReadyForAutoArchive',
+  )
+
+  // P1-5 unit tests: isWorkbenchConvoReadyForAutoArchive
+  const baseConvoReady = {
+    isExitedRow: false,
+    rowStatus: 'idle',
+    status: 'ready',
+    failing: false,
+    readAt: NOW - 1000,
+    freshSince: NOW,
+    heldUnread: false,
+    someoneHere: true,
+  }
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, status: 'loading', readAt: 0 }),
+    false,
+    'P1-5: loading conversation must block silent auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, failing: true }),
+    false,
+    'P1-5: failing conversation must block silent auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, status: 'error' }),
+    false,
+    'P1-5: error conversation must block silent auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, status: 'ready', readAt: 0 }),
+    false,
+    'P1-5: ready without completed read (readAt=0) must block silent auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, heldUnread: true }),
+    false,
+    'P1-5: manually marked unread conversation must block silent auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, someoneHere: false }),
+    false,
+    'P1-5: unattended window (!someoneHere) must block silent auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive(baseConvoReady),
+    true,
+    'P1-5: idle conversation (after /inbox preview) with loaded ready transcript and !failing allows auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, status: 'none', readAt: 0 }),
+    true,
+    'P1-5: idle conversation with status none and !failing allows auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, rowStatus: 'done', readAt: NOW - 1000, freshSince: NOW }),
+    false,
+    'P1-5: done conversation with stale cached readAt < freshSince must wait for fresh read',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, rowStatus: 'done', readAt: NOW, freshSince: NOW }),
+    true,
+    'P1-5: done conversation once fresh readAt >= freshSince allows auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, isExitedRow: true, status: 'loading', readAt: 0 }),
+    true,
+    'P1-5: standalone exited row allows auto-archive when present and not held unread',
+  )
+  assert.match(
+    returnBarSrc3,
+    /areExpectedReturnItemsArchived\(/,
+    'InboxReturnBar.tsx must treat already-archived expected items as idempotent success without conflict toast',
   )
 }
 

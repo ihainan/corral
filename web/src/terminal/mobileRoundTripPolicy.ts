@@ -28,6 +28,32 @@ export function shouldShowMobileNewAgentFab(opts: {
 
 export type MobileAgentsView = 'inbox' | 'tree'
 
+export function shouldRenderMobilePhoneList(opts: {
+  stack: boolean
+  screen: 'list' | 'chat'
+  sessionsLoaded: boolean
+  entryCount: number
+  coldStartOnboardingHold: boolean
+  mobileView: MobileAgentsView
+}): boolean {
+  return (
+    opts.stack &&
+    opts.screen === 'list' &&
+    !opts.coldStartOnboardingHold &&
+    ((opts.sessionsLoaded && opts.entryCount > 0) || opts.mobileView === 'inbox')
+  )
+}
+
+export function shouldShowMobileEmptyInboxSwitcher(opts: {
+  stack: boolean
+  screen: 'list' | 'chat'
+  coldStartMode: boolean
+  pendingTotal: number
+  deliveriesCount: number
+}): boolean {
+  return opts.stack && opts.screen === 'list' && !opts.coldStartMode && (opts.pendingTotal > 0 || opts.deliveriesCount > 0)
+}
+
 export function mobileAgentsViewStorageKey(userId: number | null | undefined): string {
   const uid = typeof userId === 'number' && Number.isFinite(userId) && userId > 0 ? userId : 0
   return `corral.u${uid}.mobileAgentsView`

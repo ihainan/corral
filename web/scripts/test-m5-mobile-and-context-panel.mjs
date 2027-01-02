@@ -163,9 +163,161 @@ const shellCard = await loadTs('../src/terminal/shellCard.ts')
 
   // Thumb-zone + FAB visible on mobile Agents list when not cold-start.
   assert.equal(mobile.shouldShowMobileNewAgentFab({ isPhone: true, screen: 'list', isColdStart: false }), true)
+  assert.equal(mobile.shouldShowMobileNewAgentFab({ isPhone: true, screen: 'list', isColdStart: false, mobileView: 'inbox' }), false)
   assert.equal(mobile.shouldShowMobileNewAgentFab({ isPhone: true, screen: 'chat', isColdStart: false }), false)
   assert.equal(mobile.shouldShowMobileNewAgentFab({ isPhone: true, screen: 'list', isColdStart: true }), false)
   assert.equal(mobile.shouldShowMobileNewAgentFab({ isPhone: false, screen: 'list', isColdStart: false }), false)
+
+  // Mobile zero-active-sessions Inbox reachability contract:
+  // 1) When mobileView === 'inbox', PhoneList MUST still render even if sessions are loading
+  //    (sessionsLoaded === false) or entryCount === 0 (all overnight agents finished/exited).
+  assert.equal(
+    mobile.shouldRenderMobilePhoneList({
+      stack: true,
+      screen: 'list',
+      sessionsLoaded: true,
+      entryCount: 0,
+      coldStartOnboardingHold: false,
+      mobileView: 'inbox',
+    }),
+    true,
+    'mobile /inbox with 0 active sessions must still render PhoneList',
+  )
+  assert.equal(
+    mobile.shouldRenderMobilePhoneList({
+      stack: true,
+      screen: 'list',
+      sessionsLoaded: false,
+      entryCount: 0,
+      coldStartOnboardingHold: false,
+      mobileView: 'inbox',
+    }),
+    true,
+    'mobile /inbox while sessions are still loading must still render PhoneList',
+  )
+  assert.equal(
+    mobile.shouldRenderMobilePhoneList({
+      stack: true,
+      screen: 'list',
+      sessionsLoaded: true,
+      entryCount: 0,
+      coldStartOnboardingHold: true,
+      mobileView: 'inbox',
+    }),
+    false,
+    'coldStartOnboardingHold suppresses PhoneList',
+  )
+  assert.equal(
+    mobile.shouldRenderMobilePhoneList({
+      stack: true,
+      screen: 'chat',
+      sessionsLoaded: true,
+      entryCount: 0,
+      coldStartOnboardingHold: false,
+      mobileView: 'inbox',
+    }),
+    false,
+    'screen=chat must not render PhoneList',
+  )
+  assert.equal(
+    mobile.shouldRenderMobilePhoneList({
+      stack: true,
+      screen: 'list',
+      sessionsLoaded: true,
+      entryCount: 0,
+      coldStartOnboardingHold: false,
+      mobileView: 'tree',
+    }),
+    false,
+    'mobile Projects tab with 0 active sessions falls through to empty-sessions card',
+  )
+  assert.equal(
+    mobile.shouldRenderMobilePhoneList({
+      stack: true,
+      screen: 'list',
+      sessionsLoaded: true,
+      entryCount: 2,
+      coldStartOnboardingHold: false,
+      mobileView: 'tree',
+    }),
+    true,
+    'mobile Projects tab with active sessions renders PhoneList',
+  )
+  assert.equal(
+    mobile.shouldRenderMobilePhoneList({
+      stack: false,
+      screen: 'list',
+      sessionsLoaded: true,
+      entryCount: 0,
+      coldStartOnboardingHold: false,
+      mobileView: 'inbox',
+    }),
+    false,
+    'non-stack desktop must not render PhoneList',
+  )
+
+  // 2) On mobile Projects empty-sessions screen, show Projects | Inbox switcher whenever
+  //    pendingTotal > 0 or deliveriesCount > 0 (and not in cold-start host setup).
+  assert.equal(
+    mobile.shouldShowMobileEmptyInboxSwitcher({
+      stack: true,
+      screen: 'list',
+      coldStartMode: false,
+      pendingTotal: 1,
+      deliveriesCount: 0,
+    }),
+    true,
+  )
+  assert.equal(
+    mobile.shouldShowMobileEmptyInboxSwitcher({
+      stack: true,
+      screen: 'list',
+      coldStartMode: false,
+      pendingTotal: 0,
+      deliveriesCount: 3,
+    }),
+    true,
+  )
+  assert.equal(
+    mobile.shouldShowMobileEmptyInboxSwitcher({
+      stack: true,
+      screen: 'list',
+      coldStartMode: false,
+      pendingTotal: 0,
+      deliveriesCount: 0,
+    }),
+    false,
+  )
+  assert.equal(
+    mobile.shouldShowMobileEmptyInboxSwitcher({
+      stack: true,
+      screen: 'list',
+      coldStartMode: true,
+      pendingTotal: 2,
+      deliveriesCount: 2,
+    }),
+    false,
+  )
+  assert.equal(
+    mobile.shouldShowMobileEmptyInboxSwitcher({
+      stack: false,
+      screen: 'list',
+      coldStartMode: false,
+      pendingTotal: 2,
+      deliveriesCount: 2,
+    }),
+    false,
+  )
+  assert.equal(
+    mobile.shouldShowMobileEmptyInboxSwitcher({
+      stack: true,
+      screen: 'chat',
+      coldStartMode: false,
+      pendingTotal: 2,
+      deliveriesCount: 2,
+    }),
+    false,
+  )
 
   // Inline [Chat | Terminal] toggle allowed on narrow phones (no 900px gate).
   assert.equal(
@@ -332,6 +484,29 @@ const shellCard = await loadTs('../src/terminal/shellCard.ts')
   assert.match(convoSrc, /convo-review-card/, 'Conversation.tsx must render semantic collapsible review card')
   assert.match(convoSrc, /convo-lines-btn/, 'Conversation.tsx must render clickable +add -del diff jump button')
   assert.match(convoSrc, /buildFailureFixDraft/, 'Conversation.tsx must wire failure fix draft helper')
+
+  // Mobile zero-active-sessions Inbox reachability wiring in AgentsChat.tsx
+  const agentsChatSrc = readSrc('../src/pages/AgentsChat.tsx')
+  assert.match(
+    agentsChatSrc,
+    /shouldRenderMobilePhoneList\(\{[\s\S]*?mobileView,[\s\S]*?\}\)\s*\)\s*\{\s*return\s*\(\s*<PhoneList[\s\S]*?all=\{sessions \?\? EMPTY_SESSIONS\}/,
+    'AgentsChat.tsx must render PhoneList via shouldRenderMobilePhoneList with sessions ?? EMPTY_SESSIONS',
+  )
+  assert.match(
+    agentsChatSrc,
+    /\{!hasAnyAgent && viewKey !== 'inbox' && \(\s*<div className="agents-phone-no-agents">/,
+    'PhoneList must hide .agents-phone-no-agents when viewKey === inbox',
+  )
+  assert.match(
+    agentsChatSrc,
+    /shouldShowMobileEmptyInboxSwitcher\(\{[\s\S]*?pendingTotal:\s*inboxV2\.pendingTotal,[\s\S]*?deliveriesCount:\s*inboxSnap\.deliveries\.length,[\s\S]*?\}\)/,
+    'AgentsChat.tsx must gate empty-sessions mobile Inbox switcher via shouldShowMobileEmptyInboxSwitcher',
+  )
+  assert.match(
+    agentsChatSrc,
+    /\{sidebarViewSwitcher\}\s*<div className="agents-phone-empty-body">\{node\}<\/div>/,
+    'AgentsChat.tsx must stack sidebarViewSwitcher above .agents-phone-empty-body on mobile empty-sessions screen',
+  )
 }
 
 // ============================================================================

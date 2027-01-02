@@ -40,6 +40,71 @@ const SHELL_DASH_C_RE = /^\s*(?:\/\S+\/)?(?:sh|bash|zsh|dash|fish|ksh)\s+-[A-Za-
 const SHELL_BARE_RE = /^\s*(?:\/\S+\/(?:sh|bash|zsh|dash|fish|ksh)|-(?:sh|bash|zsh|dash|fish|ksh))$/i
 const HOME_ROOT_DIR_RE = /^\/(?:home|Users)\/[^/]+$/i
 
+const AUTO_SLUG_SUFFIX_RE = /^[a-z0-9]{5}$/
+const AUTO_SLUG_COMMON_DEV_WORDS = new Set([
+  'fixes',
+  'tests',
+  'build',
+  'debug',
+  'clean',
+  'patch',
+  'draft',
+  'setup',
+  'check',
+  'tools',
+  'agent',
+  'admin',
+  'proxy',
+  'panel',
+  'modal',
+  'inbox',
+  'theme',
+  'types',
+  'utils',
+  'hooks',
+  'store',
+  'views',
+  'pages',
+  'model',
+  'bench',
+  'probe',
+  'audit',
+  'guard',
+  'merge',
+  'split',
+  'shell',
+  'local',
+  'cloud',
+  'infra',
+  'webui',
+  'stage',
+  'alpha',
+  'smoke',
+  'login',
+  'oauth',
+  'token',
+  'cache',
+  'queue',
+  'route',
+  'style',
+  'table',
+  'chart',
+  'image',
+  'video',
+  'audio',
+  'voice',
+  'files',
+  'hosts',
+  'users',
+  'roles',
+  'certs',
+  'ports',
+  'locks',
+  'tasks',
+  'notes',
+  'phase',
+])
+
 export function extractProjectDirName(cwd: string | undefined | null): string {
   const trimmed = (cwd ?? '').trim().replace(/\/+$/, '')
   if (!trimmed || trimmed === '/' || trimmed === '~' || HOME_ROOT_DIR_RE.test(trimmed)) {
@@ -49,6 +114,20 @@ export function extractProjectDirName(cwd: string | undefined | null): string {
   const last = parts[parts.length - 1] ?? ''
   if (!last || last === '~') return ''
   return last
+}
+
+export function isAutoWorkspaceSlugTitle(
+  rawTitle: string | undefined | null,
+  cwd?: string | null,
+): boolean {
+  const title = (rawTitle ?? '').trim()
+  const base = extractProjectDirName(cwd)
+  if (!title || !base) return false
+  const prefix = `${base.toLowerCase()}-`
+  if (!title.toLowerCase().startsWith(prefix)) return false
+  const suffix = title.slice(prefix.length)
+  if (!AUTO_SLUG_SUFFIX_RE.test(suffix)) return false
+  return !AUTO_SLUG_COMMON_DEV_WORDS.has(suffix)
 }
 
 export function isShellLaunchCommandTitle(raw: string | undefined | null): boolean {
@@ -73,7 +152,9 @@ export function sanitizeAgentDisplayTitle(
   rawTitle: string | undefined | null,
   cwd?: string | null,
 ): string {
-  return cleanNonCommandTitle(rawTitle) || extractProjectDirName(cwd)
+  const clean = cleanNonCommandTitle(rawTitle)
+  if (clean && !isAutoWorkspaceSlugTitle(clean, cwd)) return clean
+  return extractProjectDirName(cwd) || clean
 }
 
 const FALLBACK_DIR_AGENT_RE =

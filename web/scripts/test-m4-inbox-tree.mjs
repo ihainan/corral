@@ -12,16 +12,24 @@ const sanitizerUrl = `data:text/javascript;base64,${Buffer.from(
   }).outputText,
 ).toString('base64')}`
 
-function loadModule(rel) {
-  const src = readSrc(rel)
+function transpileUrl(rel, replacements = {}) {
+  let src = readSrc(rel)
+  for (const [spec, target] of Object.entries(replacements)) {
+    src = src.replaceAll(`'${spec}'`, `'${target}'`).replaceAll(`"${spec}"`, `"${target}"`)
+  }
   const { outputText } = ts.transpileModule(src, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   })
-  const patched = outputText.replace(/from\s+['"]\.\/displaySanitizer['"]/g, `from '${sanitizerUrl}'`)
-  return import(`data:text/javascript;base64,${Buffer.from(patched).toString('base64')}`)
+  return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 }
 
-const inbox = await loadModule('../src/terminal/inboxPolicy.ts')
+function loadModule(rel, replacements = {}) {
+  return import(transpileUrl(rel, { './displaySanitizer': sanitizerUrl, ...replacements }))
+}
+
+const inboxPolicyUrl = transpileUrl('../src/terminal/inboxPolicy.ts', { './displaySanitizer': sanitizerUrl })
+const inbox = await import(inboxPolicyUrl)
+const inboxView = await loadModule('../src/terminal/inboxViewLogic.ts', { './inboxPolicy': inboxPolicyUrl })
 const tree = await loadModule('../src/terminal/hostTreePolicy.ts')
 const push = await loadModule('../src/terminal/pushEventsLogic.ts')
 
@@ -327,11 +335,11 @@ function makeInput(overrides = {}) {
 // 5. 500ms Non-Voluntary Displacement ShiftGuard across BOTH asks & outcomes
 // ============================================================================
 {
-  assert.equal(inbox.SHIFT_GUARD_MS, 500)
-  let sg = inbox.createShiftGuardState()
+  assert.equal(inboxView.SHIFT_GUARD_MS, 500)
+  let sg = inboxView.createShiftGuardState()
 
   // Initial layout: 1 ask at index 0, 2 outcomes at index 1 and 2.
-  sg = inbox.recordRowPositions(
+  sg = inboxView.recordRowPositions(
     sg,
     [
       { key: 'ask-1', index: 0, section: 'ask', top: 100 },
@@ -340,11 +348,11 @@ function makeInput(overrides = {}) {
     ],
     NOW,
   )
-  assert.equal(inbox.shouldBlockShiftedClick(sg, 'ask-1', NOW), false)
-  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-1', NOW), false)
+  assert.equal(inboxView.shouldBlockShiftedClick(sg, 'ask-1', NOW), false)
+  assert.equal(inboxView.shouldBlockShiftedClick(sg, 'out-1', NOW), false)
 
   // Non-voluntary external wake inserts 'ask-top' at index 0, displacing ask-1, out-1, out-2!
-  sg = inbox.recordRowPositions(
+  sg = inboxView.recordRowPositions(
     sg,
     [
       { key: 'ask-top', index: 0, section: 'ask', top: 100 },
@@ -356,15 +364,15 @@ function makeInput(overrides = {}) {
     { voluntary: false },
   )
   // Newly inserted top row wasn't displaced; ALL shifted rows in BOTH sections are guarded for 500ms!
-  assert.equal(inbox.shouldBlockShiftedClick(sg, 'ask-top', NOW + 150), false)
-  assert.equal(inbox.shouldBlockShiftedClick(sg, 'ask-1', NOW + 150), true, 'displaced ask row blocked within 500ms')
-  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-1', NOW + 150), true, 'displaced outcome row & archive button blocked within 500ms')
-  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-2', NOW + 599), true, 'still blocked at 499ms')
-  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-2', NOW + 600), false, 'unblocked at exactly 500ms')
-  assert.equal(inbox.shouldBlockShiftedClick(sg, 'ask-1', NOW + 600), false)
+  assert.equal(inboxView.shouldBlockShiftedClick(sg, 'ask-top', NOW + 150), false)
+  assert.equal(inboxView.shouldBlockShiftedClick(sg, 'ask-1', NOW + 150), true, 'displaced ask row blocked within 500ms')
+  assert.equal(inboxView.shouldBlockShiftedClick(sg, 'out-1', NOW + 150), true, 'displaced outcome row & archive button blocked within 500ms')
+  assert.equal(inboxView.shouldBlockShiftedClick(sg, 'out-2', NOW + 599), true, 'still blocked at 499ms')
+  assert.equal(inboxView.shouldBlockShiftedClick(sg, 'out-2', NOW + 600), false, 'unblocked at exactly 500ms')
+  assert.equal(inboxView.shouldBlockShiftedClick(sg, 'ask-1', NOW + 600), false)
 
   // Voluntary user action must NOT arm ShiftGuard!
-  sg = inbox.recordRowPositions(
+  sg = inboxView.recordRowPositions(
     sg,
     [
       { key: 'ask-1', index: 0, section: 'ask', top: 100 },
@@ -373,12 +381,12 @@ function makeInput(overrides = {}) {
     NOW + 1000,
     { voluntary: true },
   )
-  assert.equal(inbox.shouldBlockShiftedClick(sg, 'ask-1', NOW + 1010), false, 'voluntary shift must not block clicks')
-  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-1', NOW + 1010), false)
+  assert.equal(inboxView.shouldBlockShiftedClick(sg, 'ask-1', NOW + 1010), false, 'voluntary shift must not block clicks')
+  assert.equal(inboxView.shouldBlockShiftedClick(sg, 'out-1', NOW + 1010), false)
 
   // Stationary container/banner layout shift (same rows, same index & section, top moves 100 -> 124)
   // must NOT arm ShiftGuard or block clicks on stationary rows!
-  sg = inbox.recordRowPositions(
+  sg = inboxView.recordRowPositions(
     sg,
     [
       { key: 'ask-1', index: 0, section: 'ask', top: 124 },
@@ -387,11 +395,11 @@ function makeInput(overrides = {}) {
     NOW + 1200,
     { voluntary: false },
   )
-  assert.equal(inbox.shouldBlockShiftedClick(sg, 'ask-1', NOW + 1210), false, 'stationary layout top shift must not block ask click')
-  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-1', NOW + 1210), false, 'stationary layout top shift must not block outcome click')
+  assert.equal(inboxView.shouldBlockShiftedClick(sg, 'ask-1', NOW + 1210), false, 'stationary layout top shift must not block ask click')
+  assert.equal(inboxView.shouldBlockShiftedClick(sg, 'out-1', NOW + 1210), false, 'stationary layout top shift must not block outcome click')
 
   // Reordering rows (same set, changed index) still arms 500ms ShiftGuard.
-  sg = inbox.recordRowPositions(
+  sg = inboxView.recordRowPositions(
     sg,
     [
       { key: 'out-1', index: 0, section: 'outcome', top: 124 },
@@ -400,20 +408,20 @@ function makeInput(overrides = {}) {
     NOW + 1500,
     { voluntary: false },
   )
-  assert.equal(inbox.shouldBlockShiftedClick(sg, 'ask-1', NOW + 1510), true, 'reordered ask row must arm ShiftGuard')
-  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-1', NOW + 1510), true, 'reordered outcome row must arm ShiftGuard')
-  assert.equal(inbox.shouldBlockShiftedClick(sg, 'ask-1', NOW + 2000), false, 'reordered ask row unblocks at 500ms')
+  assert.equal(inboxView.shouldBlockShiftedClick(sg, 'ask-1', NOW + 1510), true, 'reordered ask row must arm ShiftGuard')
+  assert.equal(inboxView.shouldBlockShiftedClick(sg, 'out-1', NOW + 1510), true, 'reordered outcome row must arm ShiftGuard')
+  assert.equal(inboxView.shouldBlockShiftedClick(sg, 'ask-1', NOW + 2000), false, 'reordered ask row unblocks at 500ms')
 
   // Removing a row (rowSetChanged === true) that shifts a remaining row's top by >= 12px still arms 500ms ShiftGuard,
   // even if the remaining row's index stays 0.
-  sg = inbox.recordRowPositions(
+  sg = inboxView.recordRowPositions(
     sg,
     [{ key: 'out-1', index: 0, section: 'outcome', top: 100 }],
     NOW + 2100,
     { voluntary: false },
   )
-  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-1', NOW + 2110), true, 'top shift with changed row set must arm ShiftGuard')
-  assert.equal(inbox.shouldBlockShiftedClick(sg, 'out-1', NOW + 2600), false, 'top shift guard expires at 500ms')
+  assert.equal(inboxView.shouldBlockShiftedClick(sg, 'out-1', NOW + 2110), true, 'top shift with changed row set must arm ShiftGuard')
+  assert.equal(inboxView.shouldBlockShiftedClick(sg, 'out-1', NOW + 2600), false, 'top shift guard expires at 500ms')
 }
 
 // ============================================================================

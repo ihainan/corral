@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowUp,
   Check,
   CheckCircle2,
   ChevronLeft,
@@ -12,8 +13,10 @@ import {
   GitBranch,
   History,
   Inbox,
+  Loader,
   Mail,
   MailOpen,
+  MessageSquare,
   MoreHorizontal,
   RotateCcw,
   Server,
@@ -30,17 +33,29 @@ import {
   mergeApprovalReceipts,
   receiptMatchesConversation,
 } from './approvalReceiptLogic'
-import { useConversation, type ConvoPermissionRequest } from './conversation'
+import { useConversation, type ConvoBind, type ConvoPermissionRequest } from './conversation'
 import {
-  computeSnoozePresets,
-  formatInboxShortAgo,
-  formatSnoozeUntil,
+  classifyConversationSendError,
+  CONVO_NO_SESSION,
+  describeConversationRefusal,
+  postConversationSend,
+  prepareConversationSendText,
+} from './conversationSend'
+import {
+  resolveOutcomeFallbackSummary,
   type InboxAskItem,
   type InboxDeliveryItem,
   type InboxDeliveryOutcomeKind,
   type InboxQueueItem,
-  type InboxSnoozePreset,
 } from './inboxPolicy'
+import {
+  computeSnoozePresets,
+  formatSnoozeUntil,
+  inboxItemConversationKey,
+  isInboxQuickReplySessionMismatch,
+  type InboxSnoozePreset,
+} from './inboxViewLogic'
+import { refreshInboxState } from './inboxStore'
 import { onPushApprovalReceipt } from './pushEvents'
 import type { PushApprovalReceipt } from './pushEventsLogic'
 import { convoTarget, herdrTarget, InlineReply } from './ReplyDialog'
@@ -63,6 +78,12 @@ export interface InboxLiveBinding {
   row?: AgentRow
 }
 
+interface InboxLiveSendState {
+  itemKey: string
+  bind: ConvoBind | null
+  agentStatus?: 'idle' | 'busy' | 'waiting'
+}
+
 export interface InboxDetailPaneProps {
   item: InboxQueueItem | null
   active: boolean
@@ -73,8 +94,6 @@ export interface InboxDetailPaneProps {
   onBack?: () => void
   selectedAskTargetKey?: string | null
   onSelectAskTargetKey?: (key: string) => void
-  groupTurns?: readonly InboxDeliveryItem[]
-  onSelectTurn?: (itemKey: string) => void
   canPrev?: boolean
   canNext?: boolean
   onPrev?: () => void
@@ -95,6 +114,11 @@ export interface InboxDetailPaneProps {
   manualUnreadHold?: ReadonlySet<string>
   suppressAutoRead?: boolean
   snoozeMenuTriggerSeq?: number
+  replyFocusTriggerSeq?: number
+  quickReplyDraft?: string
+  onQuickReplyDraftChange?: (itemKey: string, text: string, conversationKey?: string) => void
+  onQuickReplySent?: (item: InboxDeliveryItem) => void
+  onFocusSelectedCard?: () => void
   onAutoMarkRead: (item: InboxDeliveryItem) => void
   onToggleRead: (item: InboxDeliveryItem) => void
   onMarkDone: (item: InboxDeliveryItem) => void
@@ -175,17 +199,21 @@ function formatDateTime(ms: number): string {
 // Mounted ONLY for live asks or exact same-turn live deliveries.
 // Strictly excludes Composer, draft auto-restore, terminal takeover, and tab promotion.
 const InboxDetailLiveBody = memo(function InboxDetailLiveBody({
+  itemKey,
   binding,
   active,
   isAsk,
   summaryFallback,
+  onLiveStateChange,
   onOpenInWorkbench,
   onAskResolved,
 }: {
+  itemKey: string
   binding: InboxLiveBinding
   active: boolean
   isAsk: boolean
   summaryFallback: string
+  onLiveStateChange?: (itemKey: string, state: Omit<InboxLiveSendState, 'itemKey'> | null) => void
   onOpenInWorkbench: () => void
   onAskResolved?: (resolvedKey: string) => void
 }) {
@@ -194,6 +222,29 @@ const InboxDetailLiveBody = memo(function InboxDetailLiveBody({
   const pane = binding.pane ?? binding.row?.a.pane_id
   const hostId = binding.session.host_id
   const convo = useConversation(sid, active, pane, hostId, false)
+
+  useEffect(() => {
+    onLiveStateChange?.(itemKey, {
+      bind: convo.bind ?? null,
+      agentStatus: convo.agentStatus,
+    })
+  }, [
+    onLiveStateChange,
+    itemKey,
+    convo.bind?.pane,
+    convo.bind?.pid,
+    convo.bind?.start,
+    convo.bind?.session,
+    convo.bind?.agent,
+    convo.bind?.transport,
+    convo.agentStatus,
+  ])
+
+  useEffect(() => {
+    return () => {
+      onLiveStateChange?.(itemKey, null)
+    }
+  }, [onLiveStateChange, itemKey])
 
   const [releasedPermIds, setReleasedPermIds] = useState<ReadonlySet<string>>(() => new Set())
   const [liveReceipts, setLiveReceipts] = useState<PushApprovalReceipt[]>([])
@@ -445,6 +496,8 @@ const InboxDetailLiveBody = memo(function InboxDetailLiveBody({
         externalSide={true}
         statusSlotActive={false}
         readOnly={true}
+        hideRunsFooter={true}
+        initialAnchor={isAsk ? 'bottom' : 'latest-answer'}
         onShowTerminal={onOpenInWorkbench}
         onCopied={handleCopied}
       />
@@ -489,7 +542,9 @@ const InboxDetailSnapshotBody = memo(function InboxDetailSnapshotBody({
           )}
         </div>
 
-        <div className="inbox-snapshot-summary">{item.summary}</div>
+        <div className="inbox-snapshot-summary">
+          {item.summary || resolveOutcomeFallbackSummary(item.outcomeKind, (k) => t(k as I18nKey))}
+        </div>
 
         <dl className="inbox-snapshot-meta">
           {item.hostName && (
@@ -559,8 +614,6 @@ export const InboxDetailPane = memo(function InboxDetailPane({
   onBack,
   selectedAskTargetKey,
   onSelectAskTargetKey,
-  groupTurns,
-  onSelectTurn,
   canPrev = false,
   canNext = false,
   onPrev,
@@ -574,6 +627,11 @@ export const InboxDetailPane = memo(function InboxDetailPane({
   manualUnreadHold,
   suppressAutoRead = false,
   snoozeMenuTriggerSeq = 0,
+  replyFocusTriggerSeq = 0,
+  quickReplyDraft = '',
+  onQuickReplyDraftChange,
+  onQuickReplySent,
+  onFocusSelectedCard,
   onAutoMarkRead,
   onToggleRead,
   onMarkDone,
@@ -583,7 +641,9 @@ export const InboxDetailPane = memo(function InboxDetailPane({
   onOpenInWorkbench,
   onAskResolved,
 }: InboxDetailPaneProps) {
+  const toast = useToast()
   const snoozeBtnRef = useRef<HTMLButtonElement>(null)
+  const quickReplyRef = useRef<HTMLTextAreaElement>(null)
   const edgeSwipeRef = useRef<{ x: number; y: number } | null>(null)
   // P1-11: track auto-read strictly per (selectSeq, item.id) — never keyed on
   // `version`, and record the open cycle even when the item starts already-read,
@@ -591,6 +651,18 @@ export const InboxDetailPane = memo(function InboxDetailPane({
   // immediately overwritten back to read by this already-open window.
   const autoReadCycleRef = useRef<string>('')
   const [visTick, setVisTick] = useState(0)
+  const [liveSendState, setLiveSendState] = useState<InboxLiveSendState | null>(null)
+  const [sendingReply, setSendingReply] = useState(false)
+  const [mobileReplyOpen, setMobileReplyOpen] = useState(false)
+  const prevItemKeyRef = useRef<string | null>(item?.itemKey ?? null)
+
+  useEffect(() => {
+    const nextKey = item?.itemKey ?? null
+    if (prevItemKeyRef.current !== nextKey) {
+      prevItemKeyRef.current = nextKey
+      setMobileReplyOpen(false)
+    }
+  }, [item?.itemKey])
 
   useEffect(() => {
     if (!active || typeof document === 'undefined') return
@@ -665,9 +737,203 @@ export const InboxDetailPane = memo(function InboxDetailPane({
     return item.liveMatch.isLive
   }, [item, liveBinding])
 
+  const canQuickReply = Boolean(
+    item &&
+      item.kind === 'delivery' &&
+      item.state !== 'done' &&
+      !item.pinnedCompleted &&
+      canRenderLive &&
+      liveBinding &&
+      !liveBinding.row?.a.exited &&
+      !liveBinding.row?.lost,
+  )
+
+  useEffect(() => {
+    if (!canQuickReply && mobileReplyOpen) {
+      setMobileReplyOpen(false)
+    }
+  }, [canQuickReply, mobileReplyOpen])
+
+  // Focus Quick-Reply composer when user presses 'R' shortcut on a pending delivery.
+  useEffect(() => {
+    if (replyFocusTriggerSeq <= 0 || !canQuickReply) return
+    if (isPhone) {
+      setMobileReplyOpen(true)
+    } else {
+      quickReplyRef.current?.focus()
+    }
+  }, [replyFocusTriggerSeq, canQuickReply, isPhone])
+
+  // Auto-focus mobile Quick-Reply textarea when opened.
+  useEffect(() => {
+    if (!isPhone || !mobileReplyOpen || !canQuickReply) return
+    const frame = window.requestAnimationFrame(() => {
+      quickReplyRef.current?.focus()
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [isPhone, mobileReplyOpen, canQuickReply])
+
+  // Auto-grow Quick-Reply textarea (1 to 4 lines).
+  useEffect(() => {
+    const el = quickReplyRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    const maxHeight = isPhone ? 104 : 96
+    el.style.height = `${Math.min(el.scrollHeight, maxHeight)}px`
+  }, [quickReplyDraft, canQuickReply, mobileReplyOpen, isPhone, item?.itemKey])
+
   const snoozePresets = useMemo(
     () => computeSnoozePresets(Date.now(), { quotaResetMs }),
     [quotaResetMs, item?.itemKey],
+  )
+
+  const handleLiveStateChange = useCallback(
+    (key: string, next: Omit<InboxLiveSendState, 'itemKey'> | null) => {
+      if (next === null) {
+        setLiveSendState((prev) => (prev?.itemKey === key ? null : prev))
+      } else {
+        setLiveSendState({ itemKey: key, ...next })
+      }
+    },
+    [],
+  )
+
+  const convKey = item ? inboxItemConversationKey(item) : ''
+  const activeLiveSendState = liveSendState && item && liveSendState.itemKey === item.itemKey ? liveSendState : null
+  const liveBind = activeLiveSendState?.bind ?? null
+  const isAgentBusy = activeLiveSendState?.agentStatus === 'busy' || liveBinding?.row?.status === 'working'
+  const isConnecting = !isAgentBusy && (!liveBind || liveBind.pid <= 0)
+  const isSessionMismatch =
+    item && item.kind === 'delivery'
+      ? isInboxQuickReplySessionMismatch(
+          item.agentSession,
+          liveBind?.session,
+          liveBinding?.row?.a.session,
+        )
+      : false
+  const isQuickReplyDisabled = sendingReply || isAgentBusy || isConnecting || isSessionMismatch
+  const canSubmitQuickReply = Boolean(
+    canQuickReply && !isQuickReplyDisabled && quickReplyDraft.trim().length > 0,
+  )
+
+  const submitQuickReply = useCallback(
+    async (openChatAfter: boolean) => {
+      if (
+        !item ||
+        item.kind !== 'delivery' ||
+        !canQuickReply ||
+        !liveBinding ||
+        !liveBind ||
+        liveBind.pid <= 0 ||
+        isAgentBusy ||
+        isSessionMismatch ||
+        sendingReply
+      ) {
+        return
+      }
+      const prep = prepareConversationSendText({
+        rawText: quickReplyDraft,
+        hostId: item.hostId,
+        agent: liveBind.agent ?? item.program,
+      })
+      if (!prep.ok) {
+        toast(prep.message, true)
+        return
+      }
+      const requireInitialSession = liveBind.session === CONVO_NO_SESSION || !liveBind.session
+      setSendingReply(true)
+      try {
+        await postConversationSend({
+          sessionId: liveBinding.session.id,
+          bind: liveBind,
+          text: prep.text,
+          requireInitialSession,
+        })
+        onQuickReplyDraftChange?.(item.itemKey, '', convKey)
+        setMobileReplyOpen(false)
+        readSessionsNow()
+        void refreshInboxState()
+        if (openChatAfter) {
+          onOpenInWorkbench(item)
+        } else {
+          onQuickReplySent?.(item)
+          toast(
+            t('inbox.quickReply.sentToast', { title: item.title }),
+            false,
+            {
+              label: t('inbox.action.viewChat'),
+              run: () => onOpenInWorkbench(item),
+            },
+            { durationMs: 6000 },
+          )
+        }
+      } catch (err) {
+        const classified = classifyConversationSendError(err, {
+          agent: liveBind.agent ?? item.program,
+          session: liveBind.session,
+        })
+        toast(
+          classified.message || describeConversationRefusal(err, { agent: liveBind.agent ?? item.program }),
+          true,
+        )
+      } finally {
+        setSendingReply(false)
+      }
+    },
+    [
+      item,
+      canQuickReply,
+      liveBinding,
+      liveBind,
+      isAgentBusy,
+      isSessionMismatch,
+      sendingReply,
+      quickReplyDraft,
+      convKey,
+      onQuickReplyDraftChange,
+      onOpenInWorkbench,
+      onQuickReplySent,
+      toast,
+    ],
+  )
+
+  const quickReplyPlaceholder = isSessionMismatch
+    ? t('inbox.quickReply.sessionMismatchPlaceholder')
+    : isAgentBusy
+      ? t('inbox.quickReply.runningPlaceholder')
+      : isConnecting
+        ? t('inbox.quickReply.connectingPlaceholder')
+        : isPhone
+          ? t('inbox.quickReply.placeholderMobile')
+          : t('inbox.quickReply.placeholder')
+
+  const handleQuickReplyKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (e.nativeEvent.isComposing || e.keyCode === 229) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        e.currentTarget.blur()
+        if (isPhone) {
+          setMobileReplyOpen(false)
+        } else {
+          onFocusSelectedCard?.()
+        }
+        return
+      }
+      if (!isPhone && e.key === 'Enter') {
+        if (e.metaKey || e.ctrlKey) {
+          e.preventDefault()
+          void submitQuickReply(true)
+          return
+        }
+        if (!e.shiftKey && !e.altKey) {
+          e.preventDefault()
+          void submitQuickReply(false)
+        }
+      }
+    },
+    [isPhone, onFocusSelectedCard, submitQuickReply],
   )
 
   if (!item) {
@@ -883,7 +1149,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
                 <button
                   ref={snoozeBtnRef}
                   type="button"
-                  className="icon-btn inbox-detail-icon-btn"
+                  className="btn btn-sm btn-ghost inbox-detail-snooze-btn"
                   disabled={busy}
                   aria-label={t('inbox.snooze.menuLabel')}
                   title={`${t('inbox.snooze.menuLabel')} (H)`}
@@ -891,7 +1157,8 @@ export const InboxDetailPane = memo(function InboxDetailPane({
                   aria-haspopup="menu"
                   onClick={toggle}
                 >
-                  <Clock size={15} aria-hidden="true" />
+                  <Clock size={14} aria-hidden="true" />
+                  <span className="inbox-detail-snooze-label">{t('inbox.action.snoozeShort')}</span>
                 </button>
               )}
             />
@@ -930,41 +1197,6 @@ export const InboxDetailPane = memo(function InboxDetailPane({
         </div>
       </header>
 
-      {delivery && groupTurns && groupTurns.length > 1 && onSelectTurn && (
-        <div
-          className="inbox-detail-turns"
-          role="tablist"
-          aria-label={t('inbox.groupTurnsPill', { n: groupTurns.length })}
-        >
-          {groupTurns.map((turn, idx) => {
-            const on = turn.itemKey === delivery.itemKey
-            const label =
-              idx === 0
-                ? t('inbox.turnLatest')
-                : t('inbox.turnEarlier', { time: formatInboxShortAgo(turn.createdAt, effNow, lang) })
-            const turnTone =
-              turn.outcomeKind === 'rate_limit'
-                ? 'is-warn'
-                : turn.outcomeKind === 'failed' || turn.outcomeKind === 'abnormal_exit'
-                  ? 'is-danger'
-                  : ''
-            return (
-              <button
-                key={turn.itemKey}
-                type="button"
-                role="tab"
-                aria-selected={on}
-                className={'inbox-detail-turn-btn' + (on ? ' is-on' : '')}
-                onClick={() => onSelectTurn(turn.itemKey)}
-              >
-                {turnTone && <span className={'inbox-detail-turn-dot ' + turnTone} aria-hidden="true" />}
-                <span>{label}</span>
-              </button>
-            )
-          })}
-        </div>
-      )}
-
       {askItem && askItem.askTargets.length > 1 && (
         <div
           className="inbox-detail-targets"
@@ -996,10 +1228,12 @@ export const InboxDetailPane = memo(function InboxDetailPane({
         {canRenderLive && liveBinding ? (
           <InboxDetailLiveBody
             key={`${item.itemKey}:${liveBinding.session.id}:${liveBinding.pane ?? ''}`}
+            itemKey={item.itemKey}
             binding={liveBinding}
             active={active}
             isAsk={isAsk}
             summaryFallback={item.summary}
+            onLiveStateChange={handleLiveStateChange}
             onOpenInWorkbench={() => onOpenInWorkbench(item, effectiveAskTarget?.key)}
             onAskResolved={onAskResolved}
           />
@@ -1026,7 +1260,79 @@ export const InboxDetailPane = memo(function InboxDetailPane({
         )}
       </div>
 
-      {isPhone && (
+      {!isPhone && canQuickReply && (
+        <div className="inbox-quick-reply" role="region" aria-label={t('inbox.quickReply.aria')}>
+          <div className="inbox-quick-reply-inner">
+            <textarea
+              ref={quickReplyRef}
+              rows={1}
+              data-inbox-quick-reply="true"
+              className="inbox-quick-reply-input"
+              value={quickReplyDraft}
+              disabled={isQuickReplyDisabled}
+              placeholder={quickReplyPlaceholder}
+              aria-label={t('inbox.quickReply.aria')}
+              onChange={(e) => onQuickReplyDraftChange?.(item.itemKey, e.target.value, convKey)}
+              onKeyDown={handleQuickReplyKeyDown}
+            />
+            <button
+              type="button"
+              className="btn btn-sm btn-primary inbox-quick-reply-send"
+              disabled={!canSubmitQuickReply}
+              aria-busy={sendingReply || undefined}
+              onClick={() => void submitQuickReply(false)}
+            >
+              {sendingReply ? (
+                <Loader size={14} className="spin" aria-hidden="true" />
+              ) : (
+                <ArrowUp size={14} aria-hidden="true" />
+              )}
+              <span>{t('inbox.quickReply.send')}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {isPhone && mobileReplyOpen && canQuickReply ? (
+        <footer className="inbox-detail-mobile-reply" role="region" aria-label={t('inbox.quickReply.aria')}>
+          <textarea
+            ref={quickReplyRef}
+            rows={1}
+            data-inbox-quick-reply="true"
+            className="inbox-quick-reply-input"
+            value={quickReplyDraft}
+            disabled={isQuickReplyDisabled}
+            placeholder={quickReplyPlaceholder}
+            aria-label={t('inbox.quickReply.aria')}
+            onChange={(e) => onQuickReplyDraftChange?.(item.itemKey, e.target.value, convKey)}
+            onKeyDown={handleQuickReplyKeyDown}
+          />
+          <div className="inbox-detail-mobile-reply-acts">
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              disabled={sendingReply}
+              onClick={() => setMobileReplyOpen(false)}
+            >
+              {t('inbox.quickReply.cancel')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary inbox-quick-reply-send"
+              disabled={!canSubmitQuickReply}
+              aria-busy={sendingReply || undefined}
+              onClick={() => void submitQuickReply(false)}
+            >
+              {sendingReply ? (
+                <Loader size={14} className="spin" aria-hidden="true" />
+              ) : (
+                <ArrowUp size={14} aria-hidden="true" />
+              )}
+              <span>{t('inbox.quickReply.send')}</span>
+            </button>
+          </div>
+        </footer>
+      ) : isPhone ? (
         <footer className="inbox-detail-mobile-bar" aria-label={t('inbox.detail.aria')}>
           <div className="inbox-detail-mobile-nav">
             <button
@@ -1089,6 +1395,30 @@ export const InboxDetailPane = memo(function InboxDetailPane({
                 <span>{t('inbox.action.reopen')}</span>
               </button>
             )}
+            {canQuickReply ? (
+              <button
+                type="button"
+                className="btn btn-sm inbox-detail-mobile-btn inbox-detail-mobile-secondary"
+                disabled={busy}
+                aria-label={t('inbox.action.reply')}
+                title={t('inbox.action.reply')}
+                onClick={() => setMobileReplyOpen(true)}
+              >
+                <MessageSquare size={14} aria-hidden="true" />
+                <span>{t('inbox.action.reply')}</span>
+              </button>
+            ) : (liveBinding || isAsk) ? (
+              <button
+                type="button"
+                className="btn btn-sm inbox-detail-mobile-btn inbox-detail-mobile-secondary"
+                aria-label={canRenderLive ? t('inbox.openInWorkbench') : t('inbox.viewCurrentSession')}
+                title={canRenderLive ? t('inbox.openInWorkbench') : t('inbox.viewCurrentSession')}
+                onClick={() => onOpenInWorkbench(item, effectiveAskTarget?.key)}
+              >
+                <ExternalLink size={14} aria-hidden="true" />
+                <span>{canRenderLive ? t('inbox.openInWorkbench') : t('inbox.viewCurrentSession')}</span>
+              </button>
+            ) : null}
             {delivery && delivery.id > 0 && delivery.canSnooze && !delivery.pinnedCompleted && snoozePresets.length > 0 && (
               <Menu
                 label={t('inbox.snooze.menuLabel')}
@@ -1112,21 +1442,9 @@ export const InboxDetailPane = memo(function InboxDetailPane({
                 )}
               />
             )}
-            {(liveBinding || isAsk) && (
-              <button
-                type="button"
-                className="btn btn-sm inbox-detail-mobile-btn inbox-detail-mobile-secondary"
-                aria-label={canRenderLive ? t('inbox.openInWorkbench') : t('inbox.viewCurrentSession')}
-                title={canRenderLive ? t('inbox.openInWorkbench') : t('inbox.viewCurrentSession')}
-                onClick={() => onOpenInWorkbench(item, effectiveAskTarget?.key)}
-              >
-                <ExternalLink size={14} aria-hidden="true" />
-                <span>{t('inbox.mobile.workbenchShort')}</span>
-              </button>
-            )}
           </div>
         </footer>
-      )}
+      ) : null}
     </section>
   )
 })

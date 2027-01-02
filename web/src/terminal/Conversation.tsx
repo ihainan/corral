@@ -893,6 +893,8 @@ export function ConversationView({
   openRunsRequest,
   review,
   readOnly,
+  hideRunsFooter,
+  initialAnchor = 'bottom',
   onRevive,
   reviving,
   dictationActive,
@@ -982,6 +984,8 @@ export function ConversationView({
   } | null
   review?: ChangesReviewSend
   readOnly?: boolean
+  hideRunsFooter?: boolean
+  initialAnchor?: 'bottom' | 'latest-answer'
   openRunsRequest?: { seq: number; kind: 'ctx' | 'model' | 'effort' | 'mode' | 'side' } | null
   onRevive?: () => void
   reviving?: boolean
@@ -1485,6 +1489,81 @@ export function ConversationView({
   // The end put in view (its place noted: the scroll it makes is not theirs).
   // Standalone empty/status cards (without pending messages underneath) are
   // shown from the top so short screens never scroll their heading out of view.
+  const initialAnchorRef = useRef(initialAnchor)
+  initialAnchorRef.current = initialAnchor
+  const pendingLatestAnchorRef = useRef<{ of: string | undefined; gen: number } | null>(null)
+  const applyLatestAnswerAnchor = useCallback(() => {
+    const el = box.current
+    const c = col.current
+    if (!el || !c || el.clientHeight <= 0) return false
+    if (el.scrollHeight <= el.clientHeight + 4) {
+      el.scrollTop = 0
+      did.current.set = 0
+      stuck.current = false
+      setAway(false)
+      return true
+    }
+    const kids = [...c.children] as HTMLElement[]
+    let lastUserIdx = -1
+    for (let i = kids.length - 1; i >= 0; i--) {
+      if (kids[i].classList.contains('convo-user')) {
+        lastUserIdx = i
+        break
+      }
+    }
+    const turnKids = lastUserIdx >= 0 ? kids.slice(lastUserIdx + 1) : kids
+    let anchorIdx = -1
+    for (let i = turnKids.length - 1; i >= 0; i--) {
+      const k = turnKids[i]
+      if (k.classList.contains('convo-answer') && !k.classList.contains('convo-turn-footer')) {
+        anchorIdx = i
+        break
+      }
+    }
+    if (anchorIdx < 0) {
+      for (let i = turnKids.length - 1; i >= 0; i--) {
+        const k = turnKids[i]
+        if (k.classList.contains('convo-mid') && !k.classList.contains('is-brief')) {
+          anchorIdx = i
+          break
+        }
+      }
+    }
+    if (anchorIdx < 0) {
+      for (let i = turnKids.length - 1; i >= 0; i--) {
+        const k = turnKids[i]
+        if (k.classList.contains('convo-answer') || k.classList.contains('convo-fold')) {
+          anchorIdx = i
+          break
+        }
+      }
+    }
+    let anchorEl: HTMLElement | undefined =
+      anchorIdx >= 0 ? turnKids[anchorIdx] : lastUserIdx >= 0 ? kids[lastUserIdx] : undefined
+    if (anchorIdx > 0) {
+      let prevIdx = anchorIdx - 1
+      while (prevIdx >= 0 && turnKids[prevIdx].classList.contains('convo-held')) {
+        prevIdx--
+      }
+      if (prevIdx >= 0 && turnKids[prevIdx].classList.contains('convo-fold')) {
+        anchorEl = turnKids[prevIdx]
+      }
+    }
+    if (anchorEl) {
+      const targetTop = Math.max(
+        0,
+        el.scrollTop + anchorEl.getBoundingClientRect().top - el.getBoundingClientRect().top - 16,
+      )
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+      el.scrollTop = Math.min(maxScroll, targetTop)
+    } else {
+      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
+    }
+    did.current.set = el.scrollTop
+    stuck.current = false
+    setAway(el.scrollHeight - el.scrollTop - el.clientHeight >= 48)
+    return true
+  }, [])
   const pin = useCallback(() => {
     const el = box.current
     if (!el) return
@@ -1864,7 +1943,10 @@ export function ConversationView({
     // display: none lost its scroll; what is open and unfolded stays. Review of 11-25.)
     if (shownOf.current && shownOf.current.of === convo.of && shownOf.current.gen === convo.gen) {
       const p = convo.of ? places.get(convo.of) : undefined
-      if (stuck.current || !p || p.stuck || !p.anchors.length) {
+      if (initialAnchorRef.current === 'latest-answer' && (!p || p.stuck || !p.anchors.length)) {
+        pendingLatestAnchorRef.current = { of: convo.of, gen: convo.gen }
+        stuck.current = false
+      } else if (stuck.current || !p || p.stuck || !p.anchors.length) {
         stuck.current = true // (at its end: kept there as more comes)
         setAway(false)
         pin()
@@ -1935,19 +2017,21 @@ export function ConversationView({
       pinnedFloorKeyRef.current = null
       pinnedFloorIdxRef.current = -1
     }
-    stuck.current = !back
+    const wantLatestAnchor = initialAnchorRef.current === 'latest-answer'
+    pendingLatestAnchorRef.current = wantLatestAnchor ? { of: convo.of, gen: convo.gen } : null
+    stuck.current = wantLatestAnchor ? false : !back
     setAway(back)
     setOpened(sameGen ? p.opened : {})
     setAllOpen(keptExpandLevel(convo.of))
     setUnfolded(sameGen ? p.unfolded : {}) // (keys are of one conversation: never another's)
     setChanges(null)
     setSubs(null)
-    anchors.current = back ? p.anchors : []
-    notedList.current = back ? p.noted : []
-    restoring.current = back ? p : null
-    toUnread.current = !back && after !== null && seen ? { after, until: Date.now() + 8000, readAt: leftRead.get(convo.of!) ?? seen.at } : null
+    anchors.current = !wantLatestAnchor && back ? p.anchors : []
+    notedList.current = !wantLatestAnchor && back ? p.noted : []
+    restoring.current = !wantLatestAnchor && back ? p : null
+    toUnread.current = !wantLatestAnchor && !back && after !== null && seen ? { after, until: Date.now() + 8000, readAt: leftRead.get(convo.of!) ?? seen.at } : null
     setFarUnread(false)
-    if (!back) pin()
+    if (!wantLatestAnchor && !back) pin()
   }, [convo.of, convo.gen])
   useEffect(() => keepPlace, [keepPlace]) // (and as the view goes)
   // (And as it goes to the back: another tab, the page hidden; coming to
@@ -2343,6 +2427,23 @@ export function ConversationView({
         pin()
       }
     }
+    const pla = pendingLatestAnchorRef.current
+    if (
+      pla &&
+      initialAnchorRef.current === 'latest-answer' &&
+      pla.of === convo.of &&
+      pla.gen === convo.gen &&
+      list.length > 0 &&
+      convo.status === 'ready'
+    ) {
+      if (applyLatestAnswerAnchor()) {
+        pendingLatestAnchorRef.current = null
+        if (list[renderFloor]) {
+          pinnedFloorKeyRef.current = itemKey(list[renderFloor])
+          pinnedFloorIdxRef.current = renderFloor
+        }
+      }
+    }
     note()
     if (didBottomCollapse && convo.of) {
       const prevPlace = places.get(convo.of)
@@ -2358,7 +2459,7 @@ export function ConversationView({
       }
     }
     markRead()
-  }, [list, opened, allOpen, unfolded, renderFloor, collapseTick, unreadAfter, unreadAt, unreadJumpTick, searching, active, termShown, convo.of, convo.gen, note, markRead, pin])
+  }, [list, opened, allOpen, unfolded, renderFloor, collapseTick, unreadAfter, unreadAt, unreadJumpTick, searching, active, termShown, convo.of, convo.gen, convo.status, note, markRead, pin, applyLatestAnswerAnchor])
   const showEarlier = useCallback(() => {
     const floor = renderFloorNow.current
     if (expandingWindowRef.current || floor <= 0) return
@@ -2438,7 +2539,9 @@ export function ConversationView({
     const entering = isStandaloneEmptyState && !wasStandaloneRef.current
     wasStandaloneRef.current = isStandaloneEmptyState
     if (entering) {
-      stuck.current = true
+      if (initialAnchorRef.current !== 'latest-answer') {
+        stuck.current = true
+      }
       setAway(false)
       pin()
     } else if (stuck.current) {
@@ -2705,6 +2808,21 @@ export function ConversationView({
     window.addEventListener('keydown', onKey)
     // (What grows after it is laid out, as the answer card once the screen is read, keeps the end in view too.)
     const grows = new ResizeObserver(() => {
+      const pla = pendingLatestAnchorRef.current
+      if (
+        pla &&
+        initialAnchorRef.current === 'latest-answer' &&
+        pla.of === ofNow.current.of &&
+        pla.gen === ofNow.current.gen &&
+        listNow.current.length > 0 &&
+        convoNow.current.status === 'ready'
+      ) {
+        if (applyLatestAnswerAnchor()) {
+          pendingLatestAnchorRef.current = null
+          note()
+          return
+        }
+      }
       if (stuck.current) pin()
       else setAway(!atEnd())
     })
@@ -4653,7 +4771,9 @@ export function ConversationView({
     return () => ro.disconnect()
   }, [hasConvoBar])
   const runsAt = (head: boolean) =>
-    shouldShowRuns({ status: convo.status, reason: convo.reason, hasMeta: !!convo.meta, metaModel: convo.meta?.model, hasModelSwitch: !!model }) ? (
+    (!head && hideRunsFooter)
+      ? null
+      : shouldShowRuns({ status: convo.status, reason: convo.reason, hasMeta: !!convo.meta, metaModel: convo.meta?.model, hasModelSwitch: !!model }) ? (
       <Runs
           head={head}
           statusAt={head && inWb && kActive ? runsSlot : undefined}

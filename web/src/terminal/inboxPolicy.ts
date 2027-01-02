@@ -2,6 +2,7 @@ import type { GitLandedInfo } from '../api'
 import {
   cleanNonCommandTitle,
   extractProjectDirName,
+  isAutoWorkspaceSlugTitle,
   sanitizeAgentDisplayTitle,
   sanitizeDisplaySnippet,
 } from './displaySanitizer'
@@ -11,12 +12,7 @@ import type { MuxKind } from './sessionName'
 // `import type` only for external types so pure-Node transpileModule tests run directly).
 
 export const SETTLE_GRACE_MS = 2000
-export const SHIFT_GUARD_MS = 500
 export const DEFAULT_SNOOZE_MS = 2 * 60 * 60 * 1000 // 2h
-export const MAX_DELIVERY_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000 // 7d
-export const INBOX_UPDATE_CHUNK_SIZE = 200
-export const MAX_INBOX_ATOMIC_BATCH = 256
-export const INBOX_UNDO_TTL_MS = 5000
 
 export type InboxSection = 'ask' | 'outcome' | 'running_shelf' | 'excluded'
 export type InboxDeliveryOutcomeKind = 'done' | 'failed' | 'rate_limit' | 'abnormal_exit'
@@ -153,8 +149,10 @@ export interface InboxAgentInput {
   createdAt?: number
   mark?: string
   round?: number
-  bg?: 'running' | 'stale'
+  bg?: 'running' | 'checking' | 'stale'
   bgN?: number
+  bgCmds?: number
+  bgAgents?: number
   cmdsCount?: number
   bgCmdCount?: number
   bgNote?: string
@@ -576,6 +574,50 @@ export function resolveAskDisplaySummary(
   return resolveWaitFallbackSummary(item.waitKind, translate)
 }
 
+export function inboxDeliveryConversationKey(
+  d: Pick<
+    InboxDeliveryItem,
+    'itemKey' | 'hostId' | 'server' | 'pane' | 'agentSession' | 'instanceId' | 'outcomeKind' | 'eventKey' | 'pinnedCompleted'
+  >,
+): string {
+  if (d.pinnedCompleted) return `pinned:${d.itemKey}`
+  if (d.outcomeKind === 'abnormal_exit' || (d.eventKey ?? '').startsWith('exit:')) {
+    return `exit:${d.itemKey}`
+  }
+  const pane = (d.pane ?? '').trim()
+  const agentSession = (d.agentSession ?? '').trim()
+  const instanceId = (d.instanceId ?? '').trim()
+  if (!pane && !agentSession && !instanceId) {
+    return `single:${d.itemKey}`
+  }
+  const ident = agentSession ? `s:${agentSession}` : `p:${instanceId}`
+  return `${d.hostId}\0${normalizeServerKey(d.server)}\0${pane}\0${ident}`
+}
+
+function isNewerDelivery(candidate: InboxDeliveryItem, existing: InboxDeliveryItem): boolean {
+  if (candidate.createdAt !== existing.createdAt) return candidate.createdAt > existing.createdAt
+  // Prefer persisted server record over local transient on timestamp tie.
+  if (candidate.isLocalTransient !== existing.isLocalTransient) return !candidate.isLocalTransient
+  if (candidate.id !== existing.id) return candidate.id > existing.id
+  return candidate.itemKey.localeCompare(existing.itemKey) > 0
+}
+
+function dedupeDeliveriesByConversation(items: readonly InboxDeliveryItem[]): InboxDeliveryItem[] {
+  const bestByKey = new Map<string, InboxDeliveryItem>()
+  const order: string[] = []
+  for (const item of items) {
+    const convKey = inboxDeliveryConversationKey(item)
+    const prev = bestByKey.get(convKey)
+    if (!prev) {
+      bestByKey.set(convKey, item)
+      order.push(convKey)
+    } else if (isNewerDelivery(item, prev)) {
+      bestByKey.set(convKey, item)
+    }
+  }
+  return order.map((k) => bestByKey.get(k)!)
+}
+
 export function resolveDeliveryDisplaySummary(
   opts: {
     outcomeKind: InboxDeliveryOutcomeKind
@@ -604,6 +646,7 @@ export function resolveDeliveryDisplaySummary(
       if (loc && loc !== reasonKey) return loc
     }
   }
+  if (opts.outcomeKind === 'done') return ''
   return resolveOutcomeFallbackSummary(opts.outcomeKind, translate)
 }
 
@@ -805,7 +848,18 @@ export function evaluateDeliveryLiveMatch(
   }
 }
 
-function classifyLocalOutcomeKind(item: InboxAgentInput): InboxDeliveryOutcomeKind | null {
+export function hasActiveInboxBgWork(
+  item: Pick<InboxAgentInput, 'bg' | 'bgCmds' | 'bgAgents'>,
+): boolean {
+  return (
+    item.bg === 'running' ||
+    item.bg === 'checking' ||
+    (item.bgCmds ?? 0) > 0 ||
+    (item.bgAgents ?? 0) > 0
+  )
+}
+
+export function classifyLocalOutcomeKind(item: InboxAgentInput): InboxDeliveryOutcomeKind | null {
   if (item.lost) return null
   const st = effectiveInboxStatus(item)
   if (st === 'blocked') return null // strictly ask, never delivery
@@ -813,8 +867,71 @@ function classifyLocalOutcomeKind(item: InboxAgentInput): InboxDeliveryOutcomeKi
   const failed = (item.failed ?? '').trim().toLowerCase()
   if (failed === 'rate_limit') return 'rate_limit'
   if (failed.length > 0) return 'failed'
-  if (st === 'done' && !item.interrupted && !item.exited) return 'done'
+  if (st === 'done' && !item.interrupted && !item.exited && !hasActiveInboxBgWork(item)) return 'done'
   return null
+}
+
+export function isWorkbenchConvoReadyForAutoArchive(opts: {
+  isExitedRow?: boolean
+  rowStatus?: string
+  status: 'loading' | 'ready' | 'none' | 'error'
+  failing: boolean
+  readAt: number
+  freshSince: number
+  heldUnread: boolean
+  someoneHere: boolean
+}): boolean {
+  if (opts.heldUnread || !opts.someoneHere) return false
+  if (opts.isExitedRow) return true
+  if (opts.failing) return false
+  if (opts.rowStatus === 'done') {
+    return (opts.status === 'ready' || opts.status === 'none') && opts.readAt >= opts.freshSince
+  }
+  return opts.status === 'none' || (opts.status === 'ready' && opts.readAt > 0)
+}
+
+export function findAutoArchiveDoneDeliveries(
+  deliveries: readonly InboxDeliveryRecord[],
+  live: Pick<
+    InboxAgentInput,
+    | 'hostId'
+    | 'server'
+    | 'pane'
+    | 'agentSession'
+    | 'instanceId'
+    | 'mark'
+    | 'status'
+    | 'liveStatus'
+    | 'lost'
+    | 'bg'
+    | 'bgCmds'
+    | 'bgAgents'
+  >,
+): InboxDeliveryRecord[] {
+  if (live.lost) return []
+  const st = effectiveInboxStatus(live)
+  if (st === 'working' || st === 'blocked' || hasActiveInboxBgWork(live)) return []
+  const lSess = (live.agentSession ?? '').trim()
+  const lInst = (live.instanceId ?? '').trim()
+  const lMark = (live.mark ?? '').trim()
+  const out: InboxDeliveryRecord[] = []
+  for (const d of deliveries) {
+    if (d.id <= 0 || d.state !== 'pending' || d.outcome_kind !== 'done') continue
+    if (!deliveryMatchesLivePane(d, live)) continue
+    const dInst = (d.instance_id ?? '').trim()
+    if (dInst && lInst && dInst !== lInst) continue
+    const dSess = (d.agent_session ?? '').trim()
+    if (dSess && lSess && dSess !== lSess) continue
+    const dMark = (d.turn_mark ?? '').trim()
+    if (dMark && lMark && dMark !== lMark) continue
+    const sameInst = Boolean(dInst && lInst && dInst === lInst)
+    const sameSess = Boolean(dSess && lSess && dSess === lSess)
+    const sameMark = Boolean(dMark && lMark && dMark === lMark)
+    if (dSess && !lSess && !sameInst) continue
+    if (!sameSess && !sameInst && !sameMark) continue
+    out.push(d)
+  }
+  return out
 }
 
 function serverDeliveryCoversLive(
@@ -1048,10 +1165,14 @@ export function buildInboxV2Projection(
     const src = (d.source_label || (live ? defaultSourceLabel(live) : '') || d.server || '').trim()
     const gitLanded = liveMatch.isLive ? live?.gitLanded : undefined
     const effCwd = d.cwd || live?.cwd || ''
+    const dTitle = cleanNonCommandTitle(d.title)
+    const lTitle = cleanNonCommandTitle(live?.title)
     const cleanTitle =
-      cleanNonCommandTitle(d.title) ||
-      cleanNonCommandTitle(live?.title) ||
+      (dTitle && !isAutoWorkspaceSlugTitle(dTitle, effCwd) ? dTitle : '') ||
+      (lTitle && !isAutoWorkspaceSlugTitle(lTitle, effCwd) ? lTitle : '') ||
       extractProjectDirName(effCwd) ||
+      dTitle ||
+      lTitle ||
       d.pane
     return {
       kind: 'delivery',
@@ -1190,7 +1311,16 @@ export function buildInboxV2Projection(
     })
   }
 
-  pendingDeliveries.sort((a, b) => {
+  const dedupedPending = dedupeDeliveriesByConversation(pendingDeliveries)
+  const activePendingConvKeys = new Set<string>()
+  for (const d of dedupedPending) {
+    if (!d.pinnedCompleted) activePendingConvKeys.add(inboxDeliveryConversationKey(d))
+  }
+  const dedupedSnoozed = dedupeDeliveriesByConversation(snoozedDeliveries).filter(
+    (d) => !activePendingConvKeys.has(inboxDeliveryConversationKey(d)),
+  )
+
+  dedupedPending.sort((a, b) => {
     const ra = a.outcomeKind === 'done' ? 1 : 0
     const rb = b.outcomeKind === 'done' ? 1 : 0
     if (ra !== rb) return ra - rb
@@ -1198,7 +1328,7 @@ export function buildInboxV2Projection(
     if (a.id !== b.id) return b.id - a.id
     return a.itemKey.localeCompare(b.itemKey)
   })
-  snoozedDeliveries.sort((a, b) => {
+  dedupedSnoozed.sort((a, b) => {
     if (a.snoozedUntil !== b.snoozedUntil) return a.snoozedUntil - b.snoozedUntil
     if (a.createdAt !== b.createdAt) return b.createdAt - a.createdAt
     return b.id - a.id
@@ -1208,21 +1338,21 @@ export function buildInboxV2Projection(
     return b.id - a.id
   })
 
-  const pendingDeliveryCount = pendingDeliveries.filter((d) => !d.pinnedCompleted).length
+  const pendingDeliveryCount = dedupedPending.filter((d) => !d.pinnedCompleted).length
   const askCount = asks.length
 
   return {
     asks,
-    pendingDeliveries,
-    snoozedDeliveries,
+    pendingDeliveries: dedupedPending,
+    snoozedDeliveries: dedupedSnoozed,
     recentDeliveries,
     askCount,
     pendingDeliveryCount,
-    snoozedCount: snoozedDeliveries.length,
+    snoozedCount: dedupedSnoozed.length,
     recentCount: recentDeliveries.length,
     pendingTotal: askCount + pendingDeliveryCount,
     hasUrgentAsks: askCount > 0,
-    nextSnoozeWakeMs: nextSnoozeExpiryDelayMs(snoozedDeliveries, nowMs),
+    nextSnoozeWakeMs: nextSnoozeExpiryDelayMs(dedupedSnoozed, nowMs),
   }
 }
 
@@ -1443,308 +1573,9 @@ export function buildInboxProjection(
   }
 }
 
-export interface InboxDeliverySessionGroup {
-  groupKey: string
-  lead: InboxDeliveryItem
-  olderTurns: InboxDeliveryItem[]
-  allTurns: InboxDeliveryItem[]
-  actionableTurns: InboxDeliveryItem[]
-  hasError: boolean
-}
-
-export function groupPendingDeliveriesBySession(
-  items: readonly InboxDeliveryItem[],
-): InboxDeliverySessionGroup[] {
-  const buckets = new Map<string, InboxDeliveryItem[]>()
-  const order: string[] = []
-  for (const d of items) {
-    let key: string
-    if (d.pinnedCompleted) {
-      key = `pinned:${d.itemKey}`
-    } else if (!d.pane && !d.agentSession && !d.instanceId) {
-      key = `single:${d.itemKey}`
-    } else {
-      key = `${d.hostId}\0${d.server}\0${d.pane}\0${d.agentSession || d.instanceId || ''}`
-    }
-    let list = buckets.get(key)
-    if (!list) {
-      list = []
-      buckets.set(key, list)
-      order.push(key)
-    }
-    list.push(d)
-  }
-
-  const out: InboxDeliverySessionGroup[] = []
-  for (const groupKey of order) {
-    const list = buckets.get(groupKey)!
-    // Pure chronological order inside each session group so groupTurns[0] / lead
-    // is ALWAYS the genuinely newest turn, never an older failed turn mislabeled as latest.
-    const sortedTurns = [...list].sort((a, b) => {
-      if (a.createdAt !== b.createdAt) return b.createdAt - a.createdAt
-      if (a.id !== b.id) return b.id - a.id
-      return a.itemKey.localeCompare(b.itemKey)
-    })
-    const lead = sortedTurns[0]
-    const olderTurns = sortedTurns.slice(1)
-    const allTurns = sortedTurns
-    const actionableTurns = allTurns.filter((t) => !t.pinnedCompleted && t.state === 'pending')
-    const hasError = allTurns.some((t) => t.outcomeKind !== 'done')
-    out.push({
-      groupKey,
-      lead,
-      olderTurns,
-      allTurns,
-      actionableTurns,
-      hasError,
-    })
-  }
-  out.sort((a, b) => {
-    const ra = a.hasError ? 0 : 1
-    const rb = b.hasError ? 0 : 1
-    if (ra !== rb) return ra - rb
-    if (a.lead.createdAt !== b.lead.createdAt) return b.lead.createdAt - a.lead.createdAt
-    if (a.lead.id !== b.lead.id) return b.lead.id - a.lead.id
-    return a.groupKey.localeCompare(b.groupKey)
-  })
-  return out
-}
-
-export function resolveVisibleInboxSelection(opts: {
-  openedItemKey: string | null
-  navigableKeys: readonly string[]
-  isSplitLayout: boolean
-}): { nextKey: string | null; closeDrill: boolean } {
-  const { openedItemKey, navigableKeys, isSplitLayout } = opts
-  if (openedItemKey && navigableKeys.includes(openedItemKey)) {
-    return { nextKey: openedItemKey, closeDrill: false }
-  }
-  if (isSplitLayout) {
-    return { nextKey: navigableKeys[0] ?? null, closeDrill: false }
-  }
-  return { nextKey: null, closeDrill: true }
-}
-
 // ---------------------------------------------------------------------------
-// Snooze Presets, Resizable Split Clamp, Keyboard Guard & Deep-Link Matrix
+// Deep-Link Matrix
 // ---------------------------------------------------------------------------
-
-export interface InboxSnoozePreset {
-  id: 'quota_reset' | '30m' | '2h' | 'tomorrow_9am'
-  untilMs: number
-  durationMs: number
-  timeLabel?: string
-}
-
-export function formatLocalHHMM(ms: number): string {
-  const d = new Date(ms)
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
-}
-
-export function formatSnoozeUntil(
-  untilMs: number,
-  nowMs = Date.now(),
-  lang = 'zh',
-): string {
-  if (!untilMs || !Number.isFinite(untilMs)) return ''
-  const u = new Date(untilMs)
-  const n = new Date(nowMs)
-  const hhmm = formatLocalHHMM(untilMs)
-  if (
-    u.getFullYear() === n.getFullYear() &&
-    u.getMonth() === n.getMonth() &&
-    u.getDate() === n.getDate()
-  ) {
-    return hhmm
-  }
-  const tomorrow = new Date(n.getFullYear(), n.getMonth(), n.getDate() + 1)
-  if (
-    u.getFullYear() === tomorrow.getFullYear() &&
-    u.getMonth() === tomorrow.getMonth() &&
-    u.getDate() === tomorrow.getDate()
-  ) {
-    return lang.toLowerCase().startsWith('zh') ? `明天 ${hhmm}` : `Tomorrow ${hhmm}`
-  }
-  const mm = String(u.getMonth() + 1).padStart(2, '0')
-  const dd = String(u.getDate()).padStart(2, '0')
-  return `${mm}-${dd} ${hhmm}`
-}
-
-export function formatInboxShortAgo(
-  ts: number | undefined,
-  nowMs: number,
-  lang = 'zh',
-): string {
-  if (!ts || ts <= 0 || !Number.isFinite(ts)) return ''
-  const ms = ts < 1e11 ? ts * 1000 : ts
-  const diff = Math.max(0, nowMs - ms)
-  const isZh = lang.toLowerCase().startsWith('zh')
-  if (diff < 60_000) return isZh ? '刚刚' : 'now'
-  if (diff < 3_600_000) {
-    const m = Math.floor(diff / 60_000)
-    return isZh ? `${m} 分钟` : `${m}m`
-  }
-  if (diff < 86_400_000) {
-    const h = Math.floor(diff / 3_600_000)
-    return isZh ? `${h} 小时` : `${h}h`
-  }
-  if (diff < 30 * 86_400_000) {
-    const d = Math.floor(diff / 86_400_000)
-    return isZh ? `${d} 天` : `${d}d`
-  }
-  const mo = Math.floor(diff / (30 * 86_400_000))
-  return isZh ? `${mo} 个月` : `${mo}mo`
-}
-
-export function computeSnoozePresets(
-  nowMs: number,
-  opts?: { quotaResetMs?: number | null },
-): InboxSnoozePreset[] {
-  const presets: InboxSnoozePreset[] = []
-  const maxUntil = nowMs + MAX_DELIVERY_SNOOZE_MS
-  const quotaMs = opts?.quotaResetMs
-  if (typeof quotaMs === 'number' && Number.isFinite(quotaMs) && quotaMs > nowMs + 60_000) {
-    const clamped = Math.min(quotaMs, maxUntil)
-    presets.push({
-      id: 'quota_reset',
-      untilMs: clamped,
-      durationMs: clamped - nowMs,
-      timeLabel: formatLocalHHMM(clamped),
-    })
-  }
-  const d30 = 30 * 60_000
-  presets.push({ id: '30m', untilMs: nowMs + d30, durationMs: d30 })
-  const d2h = 2 * 3600_000
-  presets.push({ id: '2h', untilMs: nowMs + d2h, durationMs: d2h })
-
-  const tomorrow = new Date(nowMs)
-  tomorrow.setDate(tomorrow.getDate() + 1)
-  tomorrow.setHours(9, 0, 0, 0)
-  const tomorrowMs = Math.min(tomorrow.getTime(), maxUntil)
-  if (tomorrowMs > nowMs) {
-    presets.push({
-      id: 'tomorrow_9am',
-      untilMs: tomorrowMs,
-      durationMs: tomorrowMs - nowMs,
-      timeLabel: '09:00',
-    })
-  }
-  return presets
-}
-
-// Dynamic desktop split-pane clamp:
-// list width in [300, Math.min(500, Math.max(300, containerWidth - 445))],
-// guaranteeing the right detail pane always keeps >= 440px (+ 5px grip) at >= 860px.
-export function clampInboxListWidth(desired: number, containerWidth: number): number {
-  const maxWidth = Math.min(500, Math.max(300, Math.floor(containerWidth) - 445))
-  const safeDesired = Number.isFinite(desired) ? desired : 360
-  return Math.max(300, Math.min(maxWidth, Math.round(safeDesired)))
-}
-
-export interface InboxShortcutEventLike {
-  key: string
-  code?: string
-  ctrlKey?: boolean
-  metaKey?: boolean
-  altKey?: boolean
-  shiftKey?: boolean
-  repeat?: boolean
-  isComposing?: boolean
-  keyCode?: number
-}
-
-export interface InboxShortcutContext {
-  active: boolean
-  modalOpen: boolean
-  menuOpen: boolean
-  inInput: boolean
-  inTerminal: boolean
-  inApprovalForm: boolean
-  tab: InboxTabKind
-  selectedKind: 'ask' | 'delivery' | null
-  selectedPinnedCompleted?: boolean
-  selectedCanSnooze?: boolean
-  canOpenDetail?: boolean
-  canUndo: boolean
-}
-
-export type InboxShortcutAction =
-  | { action: 'ignore' }
-  | { action: 'move'; delta: 1 | -1 }
-  | { action: 'mark_done' }
-  | { action: 'toggle_read' }
-  | { action: 'open_snooze' }
-  | { action: 'reopen' }
-  | { action: 'open_workbench' }
-  | { action: 'open_detail' }
-  | { action: 'focus_search' }
-  | { action: 'escape' }
-  | { action: 'undo' }
-
-export function resolveInboxShortcut(
-  e: InboxShortcutEventLike,
-  ctx: InboxShortcutContext,
-): InboxShortcutAction {
-  if (!ctx.active || ctx.modalOpen || ctx.menuOpen) return { action: 'ignore' }
-  if (e.isComposing || e.keyCode === 229 || e.repeat) return { action: 'ignore' }
-  if (ctx.inTerminal) return { action: 'ignore' }
-
-  const k = e.key
-  const low = k.toLowerCase()
-
-  // Escape works even from the inbox search input (caller clears search / returns focus to list).
-  if (k === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-    return { action: 'escape' }
-  }
-
-  if (ctx.inInput || ctx.inApprovalForm) return { action: 'ignore' }
-
-  // Cmd/Ctrl+Z for 5s Undo (without Shift or Alt).
-  if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && low === 'z') {
-    return ctx.canUndo ? { action: 'undo' } : { action: 'ignore' }
-  }
-
-  // Never hijack any other Ctrl/Meta/Alt shortcuts (e.g. Ctrl+Shift+I, Ctrl+F).
-  if (e.ctrlKey || e.metaKey || e.altKey) return { action: 'ignore' }
-
-  // Single-column list drill-down on Enter (only when explicitly enabled by caller).
-  if (k === 'Enter') {
-    return ctx.canOpenDetail && ctx.selectedKind ? { action: 'open_detail' } : { action: 'ignore' }
-  }
-
-  // Explicitly forbidden keys: Backspace, digits 0-9.
-  if (k === 'Backspace' || /^[0-9]$/.test(k)) {
-    return { action: 'ignore' }
-  }
-
-  if (low === 'j' || k === 'ArrowDown') return { action: 'move', delta: 1 }
-  if (low === 'k' || k === 'ArrowUp') return { action: 'move', delta: -1 }
-  if (k === '/') return { action: 'focus_search' }
-  if (low === 'o') {
-    return ctx.selectedKind ? { action: 'open_workbench' } : { action: 'ignore' }
-  }
-  if (low === 'e') {
-    return ctx.tab === 'pending' && ctx.selectedKind === 'delivery' && !ctx.selectedPinnedCompleted
-      ? { action: 'mark_done' }
-      : { action: 'ignore' }
-  }
-  if (low === 'u') {
-    return ctx.selectedKind === 'delivery' && !ctx.selectedPinnedCompleted
-      ? { action: 'toggle_read' }
-      : { action: 'ignore' }
-  }
-  if (low === 'h') {
-    return ctx.tab === 'pending' && ctx.selectedKind === 'delivery' && ctx.selectedCanSnooze
-      ? { action: 'open_snooze' }
-      : { action: 'ignore' }
-  }
-  if (low === 'r') {
-    return ctx.tab === 'recent' && ctx.selectedKind === 'delivery'
-      ? { action: 'reopen' }
-      : { action: 'ignore' }
-  }
-  return { action: 'ignore' }
-}
 
 // Deep-link compatibility matrix:
 // concrete session (s/pane/inst/host+mux) > alert_tag > group=needs > /inbox > default
@@ -1979,76 +1810,6 @@ export function resolveInboxActiveSelection(
     return prevFocusedKey
   }
   return firstTargetKey(asks[0]) ?? outcomes[0]?.key ?? null
-}
-
-// ---------------------------------------------------------------------------
-// 500ms Non-Voluntary Displacement ShiftGuard
-// ---------------------------------------------------------------------------
-
-export interface ShiftGuardRowSnapshot {
-  key: string
-  index: number
-  section: 'ask' | 'outcome'
-  top?: number
-}
-
-export interface ShiftGuardState {
-  positions: Record<string, ShiftGuardRowSnapshot>
-  blockedUntil: Record<string, number>
-}
-
-export function createShiftGuardState(): ShiftGuardState {
-  return { positions: {}, blockedUntil: {} }
-}
-
-export function recordRowPositions(
-  prev: ShiftGuardState,
-  rows: readonly ShiftGuardRowSnapshot[],
-  nowMs: number,
-  opts?: { voluntary?: boolean; guardMs?: number },
-): ShiftGuardState {
-  const guardMs = opts?.guardMs ?? SHIFT_GUARD_MS
-  const nextPositions: Record<string, ShiftGuardRowSnapshot> = {}
-  const nextBlocked: Record<string, number> = {}
-
-  for (const r of rows) {
-    nextPositions[r.key] = { key: r.key, index: r.index, section: r.section, top: r.top }
-    const existing = prev.blockedUntil[r.key]
-    if (existing && existing > nowMs) {
-      nextBlocked[r.key] = existing
-    }
-  }
-
-  if (!opts?.voluntary && guardMs > 0) {
-    const prevKeys = Object.keys(prev.positions)
-    const rowSetChanged =
-      prevKeys.length !== rows.length || rows.some((r) => prev.positions[r.key] === undefined)
-    for (const r of rows) {
-      const before = prev.positions[r.key]
-      if (!before) continue
-      const indexMoved = before.index !== r.index
-      const sectionMoved = before.section !== r.section
-      const topMoved =
-        rowSetChanged &&
-        before.top !== undefined &&
-        r.top !== undefined &&
-        Math.abs(before.top - r.top) >= 12
-      if (indexMoved || sectionMoved || topMoved) {
-        nextBlocked[r.key] = Math.max(nextBlocked[r.key] ?? 0, nowMs + guardMs)
-      }
-    }
-  }
-
-  return { positions: nextPositions, blockedUntil: nextBlocked }
-}
-
-export function shouldBlockShiftedClick(
-  state: ShiftGuardState,
-  key: string,
-  nowMs: number,
-): boolean {
-  const until = state.blockedUntil[key]
-  return until !== undefined && until > nowMs
 }
 
 // ---------------------------------------------------------------------------

@@ -63,16 +63,26 @@ for (const [url, wantPath] of [
   ['/hosts', '/hosts'],
   ['/hosts/new', '/hosts/new'],
   ['/hosts/12/edit', '/hosts/12/edit'],
+  ['/hosts/12/diagnostics', '/hosts/12/diagnostics'],
   ['/agents', '/agents'],
+  ['/inbox', '/inbox'],
+  ['/inbox?tab=recent', '/inbox?tab=recent'],
+  ['/subscriptions', '/subscriptions'],
+  ['/subscriptions?via=chat', '/subscriptions?via=chat'],
   ['/t', '/t'],
   ['/t/sess1', '/t/sess1'],
   ['/w/sess1', '/w/sess1'],
   ['/keys', '/keys'],
   ['/settings', '/settings'],
+  ['/settings/chat', '/settings/chat'],
+  ['/settings/chat/voice', '/settings/chat/voice'],
   ['/recordings', '/recordings'],
   ['/recordings/99', '/recordings/99'],
   ['/admin/users', '/admin/users'],
+  ['/admin/users/2', '/admin/users/2'],
   ['/admin/audit', '/admin/audit'],
+  ['/admin/settings', '/admin/settings'],
+  ['/invite/tok123', '/invite/tok123'],
   ['./keys', '/keys'],
   ['../settings', '/settings'],
   ['?s=next', '/agents?s=next'],
@@ -176,10 +186,87 @@ assert.deepEqual(linkTargetProps('http://localhost:3000/', 'http://localhost:808
 
 // 9. isAppRoutePath trailing slash and unknown path checks.
 assert.equal(isAppRoutePath('/agents/'), true)
+assert.equal(isAppRoutePath('/inbox/'), true)
+assert.equal(isAppRoutePath('/subscriptions/'), true)
+assert.equal(isAppRoutePath('/hosts/12/diagnostics/'), true)
+assert.equal(isAppRoutePath('/admin/users/2/'), true)
 assert.equal(isAppRoutePath('/invite/tok-123'), true)
 assert.equal(isAppRoutePath('/api/me'), false)
 assert.equal(isAppRoutePath('/THIRD-PARTY-NOTICES.txt'), false)
 assert.equal(isAppRoutePath('/hosts/1/edit/extra'), false)
+assert.equal(isAppRoutePath('/hosts/1/diagnostics/extra'), false)
+assert.equal(isAppRoutePath('/admin/users/2/extra'), false)
+
+// 9b. Source-level parity contract: EVERY SPA route declared in web/src/app.tsx
+//     function route(...) MUST be recognized by isAppRoutePath() so <AppLink>
+//     never degrades a client-side SPA route into a full-page reload / beforeunload.
+{
+  const appPath = fileURLToPath(new URL('../src/app.tsx', import.meta.url))
+  const appSrc = readFileSync(appPath, 'utf8')
+  const sf = ts.createSourceFile(appPath, appSrc, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX)
+  let routeFn = null
+  ts.forEachChild(sf, (node) => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === 'route') {
+      routeFn = node
+    }
+  })
+  assert.ok(routeFn, 'expected function route(...) in web/src/app.tsx')
+
+  const patterns = new Set()
+  const visit = (node) => {
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken
+    ) {
+      if (ts.isIdentifier(node.left) && node.left.text === 'path' && ts.isStringLiteral(node.right)) {
+        patterns.add(node.right.text)
+      } else if (ts.isIdentifier(node.right) && node.right.text === 'path' && ts.isStringLiteral(node.left)) {
+        patterns.add(node.left.text)
+      }
+    } else if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 'match' &&
+      node.arguments.length >= 2 &&
+      ts.isStringLiteral(node.arguments[0]) &&
+      ts.isIdentifier(node.arguments[1]) &&
+      node.arguments[1].text === 'path'
+    ) {
+      patterns.add(node.arguments[0].text)
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(routeFn)
+
+  const paramSamples = {
+    ':id': '42',
+    ':token': 'tok',
+    ':cat': 'general',
+    ':sub': 'profile',
+  }
+  const spaPatterns = [...patterns].filter((p) => !/^\/fwd(?:\/|$)/.test(p))
+  assert.ok(
+    spaPatterns.length >= 20,
+    `expected at least 20 SPA routes in app.tsx route(), found ${spaPatterns.length}: ${spaPatterns.join(', ')}`,
+  )
+  for (const pat of spaPatterns) {
+    const sample = pat.replace(/:[A-Za-z_]\w*/g, (param) => paramSamples[param] ?? 'sample')
+    assert.equal(
+      isAppRoutePath(sample),
+      true,
+      `app.tsx route ${JSON.stringify(pat)} (sample ${JSON.stringify(sample)}) is missing from linkPolicy.ts isAppRoutePath()`,
+    )
+    const info = classifyLink(sample, BASE)
+    assert.equal(
+      info.kind,
+      'internal-app',
+      `app.tsx route ${JSON.stringify(pat)} (sample ${JSON.stringify(sample)}) must classify as internal-app, got ${info.kind}`,
+    )
+    assert.equal(info.external, false)
+    assert.equal(info.openInNewTab, false)
+    assert.equal(info.spaPath, sample)
+  }
+}
 
 // 10. isPlainPrimaryClick preserves Cmd/Ctrl/Shift/Alt+click and middle-click for native new-tab opening.
 const click = (over = {}) => ({

@@ -4406,34 +4406,37 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 		ocBoundSID = strings.TrimSpace(st.bind.Session)
 	}
 	ans.Bind = cloneConvoBind(st.bind)
-	var enrichPane, enrichSID, enrichReply string
-	if ans.Available && st.parser != nil && st.reason == "" && !st.sub && ans.AgentStatus != "busy" && len(ans.Running) == 0 {
-		if reply, ok := convo.LastAssistantReply(st.parser); ok && strings.TrimSpace(reply.Text) != "" {
-			enrichPane = pane
-			if enrichPane == "" && st.bind != nil {
-				enrichPane = st.bind.Pane
+	if ans.Available && !ans.More && !st.sub && st.reason == "" && st.bind != nil && st.parser != nil && ans.AgentStatus != "busy" {
+		bindPane := firstNonEmptyStr(st.bind.Pane, pane)
+		bindSess := firstNonEmptyStr(st.bind.Session, ocBoundSID)
+		bindCwd := st.bind.cwd
+		bindTitle := firstNonEmptyStr(st.bind.SessionName)
+		if bindTitle == "" {
+			bindTitle = strings.TrimSpace(ans.Title)
+		} else if cleaned, bare := convo.CleanTerminalAgentTitle(st.agent, bindTitle); bare || cleaned == "" {
+			bindTitle = strings.TrimSpace(ans.Title)
+		}
+		var snapAtMs int64
+		if s.store != nil {
+			snapAtMs = s.store.Now().UnixMilli()
+		} else {
+			snapAtMs = time.Now().UnixMilli()
+		}
+		var latestText, latestReplyTime string
+		if ans.AgentStatus == "idle" && len(ans.Running) == 0 && !hasTrailingUserEntry(ans.Entries) {
+			if rep, ok := convo.LastAssistantReply(st.parser); ok {
+				latestText = rep.Text
+				latestReplyTime = rep.Time
 			}
-			enrichSID = ocBoundSID
-			enrichReply = reply.Text
+		}
+		if bindPane != "" && (bindTitle != "" || latestText != "" || bindSess != "") {
+			postUnlock = append(postUnlock, func() {
+				s.enrichInboxDeliveryFromConvo(sess, bindPane, bindSess, bindCwd, bindTitle, latestText, snapAtMs, latestReplyTime)
+			})
 		}
 	}
 	st.mu.Unlock()
 	stLocked = false
-	if enrichPane != "" && enrichReply != "" {
-		var curMark string
-		var env inboxMetaEnvelope
-		if json.Unmarshal(sess.Info().Meta, &env) == nil {
-			for _, ws := range env.Workspaces {
-				for _, ag := range ws.Agents {
-					if !ag.Exited && ag.PaneID == enrichPane && ag.TurnMark != "" {
-						curMark = ag.TurnMark
-						break
-					}
-				}
-			}
-		}
-		s.enrichInboxDeliverySummaryFromTurn(sess, enrichPane, curMark, enrichSID, enrichReply)
-	}
 	if hasOpenCodePermissionRequests(ans.PermissionRequests) {
 		if liveStrictPaneFailed {
 			stripOpenCodePermissionRequests(&ans)

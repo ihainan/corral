@@ -191,6 +191,7 @@ type hostObserver struct {
 	lastEmittedShell  int
 	metaCache         hostMetaCache
 	probedTitleSIDs   map[string]time.Time // "agy:"+sid or "codex:"+sid -> last probed at
+	knownAgySubagents map[string]time.Time // confirmed AGY invoke_subagent UUID -> last observed at
 	lastTitleProbeAt  time.Time
 	hasActiveAgent    bool
 }
@@ -715,6 +716,33 @@ func (m *hostObserverManager) isDeduplicated(ownerID int64, obs *term.Session) b
 	}
 	for _, rs := range m.s.terms.Active(ownerID, obs.HostID) {
 		if observedMatchesRealSession(obs, rs) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasActiveReadyWatcher reports whether ownerID already has a live, running
+// real terminal session matching obs so HostObserver skips raw inst=” Inbox
+// delivery recording while the attached watcher owns the session.
+func (m *hostObserverManager) hasActiveReadyWatcher(ownerID int64, obs *term.Session) bool {
+	if m == nil || m.s == nil || m.s.terms == nil || obs == nil {
+		return false
+	}
+	for _, rs := range m.s.terms.Active(ownerID, obs.HostID) {
+		if rs == nil || rs.Observed || !observedMatchesRealSession(obs, rs) {
+			continue
+		}
+		if rs.State() != term.StateRunning {
+			continue
+		}
+		if rs.Client() != nil {
+			return true
+		}
+		if obs.CurrentPersistence() == store.PersistHerdr && m.s.herdrSocks.get(rs.ID) != "" {
+			return true
+		}
+		if len(rs.Meta()) > 0 {
 			return true
 		}
 	}
@@ -1399,9 +1427,10 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 		o.mu.Unlock()
 
 		// Backfill missing Session IDs on observed herdr panes strictly from
-		// located /proc lp.sid (never argv resumeOf, which can go stale after
-		// in-process /new) so cold-start SQLite seeding and batch title lookup
-		// match the live session.
+		// located /proc lp.sid matching canonicalAgentKind(lp.agent) (never argv
+		// resumeOf, which can go stale after in-process /new, and never a child
+		// process of another agent kind sharing HERDR_PANE_ID) so cold-start
+		// SQLite seeding and batch title lookup match the live session.
 		procSIDByPane := map[string]string{}
 		rawAt := map[string]int64{}
 		for _, lp := range located.procs {
@@ -1413,8 +1442,10 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 			}
 			hasLiveSID := lp.sid != "" && !isZeroSessionUUID(lp.sid)
 			if hasLiveSID {
-				if _, exists := procSIDByPane[lp.herdrPane]; !exists {
-					procSIDByPane[lp.herdrPane] = lp.sid
+				if k := procSIDPaneAgentKey(lp.herdrPane, lp.agent); k != "" {
+					if _, exists := procSIDByPane[k]; !exists {
+						procSIDByPane[k] = lp.sid
+					}
 				}
 			}
 			// Timestamp priority:
@@ -1450,7 +1481,7 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 				}
 				sid := agentSession(p)
 				if sid == "" {
-					sid = procSIDByPane[p.ID]
+					sid = procSIDByPane[procSIDPaneAgentKey(p.ID, p.Agent)]
 				}
 				if sid != "" && !isZeroSessionUUID(sid) {
 					if w := candWroteBySID[strings.ToLower(sid)]; w > 0 {
@@ -1517,6 +1548,8 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 		sum := summarize(muxSession, snap, times, false, false)
 		times.prime()
 
+		applyObservedHerdrProcSIDs(&sum, procSIDByPane)
+
 		agentCount := 0
 		for wi := range sum.Workspaces {
 			for ai := range sum.Workspaces[wi].Agents {
@@ -1524,11 +1557,6 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 				agentCount++
 				if ag.Status == herdr.StatusWorking || ag.Status == herdr.StatusBlocked {
 					hasActive = true
-				}
-				if ag.Session == "" {
-					if psid := procSIDByPane[ag.PaneID]; psid != "" {
-						ag.Session = psid
-					}
 				}
 				normalizeObservedAgentTitle(ag, "")
 				o.applyHostMetaCache(ag, now)
@@ -1833,7 +1861,7 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 		b := &herdrBuilds[i]
 		info := b.sess.Info()
 		rawMeta := herdrMeta[i]
-		if o.mgr.s != nil {
+		if o.mgr.s != nil && !o.mgr.hasActiveReadyWatcher(o.key.ownerID, b.sess) {
 			resolved := o.mgr.s.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
 				OwnerID:        o.key.ownerID,
 				HostID:         h.ID,
@@ -1867,7 +1895,7 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 		b := &tmuxBuilds[i]
 		info := b.sess.Info()
 		rawMeta := tmuxMeta[i]
-		if o.mgr.s != nil {
+		if o.mgr.s != nil && !o.mgr.hasActiveReadyWatcher(o.key.ownerID, b.sess) {
 			resolved := o.mgr.s.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
 				OwnerID:         o.key.ownerID,
 				HostID:          h.ID,
@@ -1996,7 +2024,8 @@ func (o *hostObserver) enrichObservedTitles(ctx context.Context, client *ssh.Cli
 	if o == nil || o.mgr == nil {
 		return
 	}
-	// Step 1: Collect bare agy/codex panes missing ThreadTitle and seed from
+	// Step 1: Collect bare agy/codex panes missing ThreadTitle (and live agy
+	// panes with UUID sessions for subagent transcript filtering) and seed from
 	// SQLite at 0 SSH cost.
 	agyKeys := map[string]struct{}{}
 	codexKeys := map[string]struct{}{}
@@ -2004,7 +2033,7 @@ func (o *hostObserver) enrichObservedTitles(ctx context.Context, client *ssh.Cli
 		for wi := range wsList {
 			for ai := range wsList[wi].Agents {
 				ag := &wsList[wi].Agents[ai]
-				if ag.Exited || !ag.BareTitle || ag.ThreadTitle != "" || ag.Session == "" {
+				if ag.Exited || ag.Session == "" {
 					continue
 				}
 				sid := strings.ToLower(strings.TrimSpace(ag.Session))
@@ -2013,7 +2042,7 @@ func (o *hostObserver) enrichObservedTitles(ctx context.Context, client *ssh.Cli
 				}
 				if isAgyAgent(ag.Agent) {
 					agyKeys[sid] = struct{}{}
-				} else if isCodexAgent(ag.Agent) {
+				} else if ag.BareTitle && ag.ThreadTitle == "" && isCodexAgent(ag.Agent) {
 					codexKeys[sid] = struct{}{}
 				}
 			}
@@ -2058,10 +2087,18 @@ func (o *hostObserver) enrichObservedTitles(ctx context.Context, client *ssh.Cli
 	if o.probedTitleSIDs == nil {
 		o.probedTitleSIDs = map[string]time.Time{}
 	}
+	if o.knownAgySubagents == nil {
+		o.knownAgySubagents = map[string]time.Time{}
+	}
 	// Prune stale probe entries.
 	for k, ts := range o.probedTitleSIDs {
 		if now.Sub(ts) >= observerTitleProbeEvery*2 {
 			delete(o.probedTitleSIDs, k)
+		}
+	}
+	for k, ts := range o.knownAgySubagents {
+		if now.Sub(ts) >= observerTitleProbeEvery*2 {
+			delete(o.knownAgySubagents, k)
 		}
 	}
 	for sid := range agyKeys {
@@ -2102,15 +2139,29 @@ func (o *hostObserver) enrichObservedTitles(ctx context.Context, client *ssh.Cli
 	if (len(missingAgy) > 0 || len(missingCodex) > 0) && (client != nil || o.mgr.obsTitlesFn != nil) {
 		pctx, pcancel := context.WithTimeout(ctx, 10*time.Second)
 		var probedAgy, probedCodex map[string]string
+		var probedSubagents map[string]bool
 		var err error
 		if o.mgr.obsTitlesFn != nil {
 			probedAgy, probedCodex, err = o.mgr.obsTitlesFn(pctx, client, missingAgy, missingCodex)
 		} else {
-			probedAgy, probedCodex, err = probeObservedTitlesBatch(pctx, client, missingAgy, missingCodex)
+			probedAgy, probedCodex, probedSubagents, err = probeObservedTitlesBatchDetail(pctx, client, missingAgy, missingCodex)
 		}
 		pcancel()
 		if err == nil {
+			if len(probedSubagents) > 0 {
+				o.mu.Lock()
+				if o.knownAgySubagents == nil {
+					o.knownAgySubagents = map[string]time.Time{}
+				}
+				for sid := range probedSubagents {
+					o.knownAgySubagents[sid] = now
+				}
+				o.mu.Unlock()
+			}
 			for sid, title := range probedAgy {
+				if probedSubagents[sid] {
+					continue
+				}
 				if title != "" && !convo.IsGenericGeneratedTitle(title) {
 					agyTitles[sid] = title
 					if o.mgr.s != nil && o.mgr.s.store != nil && o.key.ownerID > 0 {
@@ -2133,15 +2184,30 @@ func (o *hostObserver) enrichObservedTitles(ctx context.Context, client *ssh.Cli
 		}
 	}
 
-	// Step 3: Populate ThreadTitle and metaCache on all matching panes.
+	o.mu.Lock()
+	subagentsSnap := make(map[string]bool, len(o.knownAgySubagents))
+	for sid := range o.knownAgySubagents {
+		subagentsSnap[sid] = true
+	}
+	o.mu.Unlock()
+
+	// Step 3: Clear confirmed AGY subagent session IDs and populate ThreadTitle
+	// and metaCache on all matching panes.
 	for _, wsList := range groups {
 		for wi := range wsList {
 			for ai := range wsList[wi].Agents {
 				ag := &wsList[wi].Agents[ai]
-				if ag.Exited || !ag.BareTitle || ag.ThreadTitle != "" || ag.Session == "" {
+				if ag.Exited || ag.Session == "" {
 					continue
 				}
 				sid := strings.ToLower(strings.TrimSpace(ag.Session))
+				if isAgyAgent(ag.Agent) && subagentsSnap[sid] {
+					ag.Session = ""
+					continue
+				}
+				if !ag.BareTitle || ag.ThreadTitle != "" {
+					continue
+				}
 				var title string
 				if isAgyAgent(ag.Agent) {
 					title = agyTitles[sid]
@@ -2254,30 +2320,70 @@ if agy_sids:
         stitle = m_title if (m_title.strip() and (not db_title.strip() or m_ts > db_mtime)) else (db_title or m_title)
         preview = m_preview or db_preview
         first = ''
-        if not stitle.strip():
-            logs_dir = os.path.join(base, 'brain', sid, '.system_generated', 'logs')
-            tpath = os.path.join(logs_dir, 'transcript.jsonl')
-            if not os.path.isfile(tpath):
-                tpath = os.path.join(logs_dir, 'transcript_full.jsonl')
-            if os.path.isfile(tpath):
-                try:
+        is_subagent = False
+        logs_dir = os.path.join(base, 'brain', sid, '.system_generated', 'logs')
+        tpath = os.path.join(logs_dir, 'transcript.jsonl')
+        if not os.path.isfile(tpath):
+            tpath = os.path.join(logs_dir, 'transcript_full.jsonl')
+        if os.path.isfile(tpath):
+            try:
+                sz = os.path.getsize(tpath)
+                if sz > 0:
+                    first_type = ''
+                    first_has_user_req = False
+                    has_user_input = False
+                    head_cap = 256 * 1024
                     with open(tpath, 'rb') as f:
-                        head = f.read(256 * 1024)
-                    for line in head.splitlines():
-                        if b'"USER_INPUT"' not in line:
-                            continue
-                        try:
-                            o = json.loads(line)
-                            if o.get('type') == 'USER_INPUT' and isinstance(o.get('content'), str):
-                                txt = extract_req(o['content'])
-                                if txt:
-                                    first = txt
+                        head = f.read(head_cap)
+                        for line in head.splitlines():
+                            if not line.strip():
+                                continue
+                            if first_type and b'"USER_INPUT"' not in line:
+                                continue
+                            try:
+                                o = json.loads(line)
+                            except Exception:
+                                continue
+                            if not isinstance(o, dict):
+                                continue
+                            ot = o.get('type') or ''
+                            if not first_type and ot:
+                                first_type = ot
+                                c = o.get('content')
+                                if isinstance(c, str) and '<USER_REQUEST>' in c:
+                                    first_has_user_req = True
+                            if ot == 'USER_INPUT':
+                                has_user_input = True
+                                if not first and not stitle.strip() and isinstance(o.get('content'), str):
+                                    txt = extract_req(o['content'])
+                                    if txt:
+                                        first = txt
+                                if first or stitle.strip():
                                     break
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-        agy_out[sid] = {'summary_title': stitle, 'preview': preview, 'first': first}
+                        if not has_user_input and sz > head_cap:
+                            tail_cap = 512 * 1024
+                            seek_pos = max(head_cap, sz - tail_cap)
+                            f.seek(seek_pos)
+                            if seek_pos > head_cap:
+                                f.readline()
+                            for line in f:
+                                if b'"USER_INPUT"' not in line:
+                                    continue
+                                try:
+                                    o = json.loads(line)
+                                    if isinstance(o, dict) and o.get('type') == 'USER_INPUT':
+                                        has_user_input = True
+                                        break
+                                except Exception:
+                                    pass
+                    if not has_user_input and first_type == 'SYSTEM_MESSAGE' and not first_has_user_req:
+                        is_subagent = True
+            except Exception:
+                pass
+        row_out = {'summary_title': '' if is_subagent else stitle, 'preview': '' if is_subagent else preview, 'first': '' if is_subagent else first}
+        if is_subagent:
+            row_out['subagent'] = True
+        agy_out[sid] = row_out
     if con is not None:
         try:
             con.close()
@@ -2332,15 +2438,15 @@ if codex_sids:
 sys.stdout.write(json.dumps({'agy': agy_out, 'codex': codex_out}))
 `
 
-func probeObservedTitlesBatch(ctx context.Context, client *ssh.Client, agySIDs, codexSIDs []string) (map[string]string, map[string]string, error) {
+func probeObservedTitlesBatchDetail(ctx context.Context, client *ssh.Client, agySIDs, codexSIDs []string) (map[string]string, map[string]string, map[string]bool, error) {
 	if client == nil || (len(agySIDs) == 0 && len(codexSIDs) == 0) {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	res, err := sshx.Exec(ctx, client, observedTitlesCommand(agySIDs, codexSIDs), observerTitleProbeOutMax, sshx.ExecOptions{Interactive: false, AwaitSlot: 0})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return parseObservedTitlesBatch(res.Out), parseObservedCodexTitlesBatch(res.Out), nil
+	return parseObservedTitlesBatch(res.Out), parseObservedCodexTitlesBatch(res.Out), parseObservedAgySubagentsBatch(res.Out), nil
 }
 
 func parseObservedTitlesBatch(raw []byte) map[string]string {
@@ -2349,6 +2455,7 @@ func parseObservedTitlesBatch(raw []byte) map[string]string {
 			SummaryTitle string `json:"summary_title"`
 			Preview      string `json:"preview"`
 			First        string `json:"first"`
+			Subagent     bool   `json:"subagent"`
 		} `json:"agy"`
 	}
 	if json.Unmarshal(raw, &parsed) != nil || len(parsed.Agy) == 0 {
@@ -2356,6 +2463,9 @@ func parseObservedTitlesBatch(raw []byte) map[string]string {
 	}
 	out := make(map[string]string, len(parsed.Agy))
 	for sid, row := range parsed.Agy {
+		if row.Subagent {
+			continue
+		}
 		sid = strings.ToLower(strings.TrimSpace(sid))
 		if !sessionUUID.MatchString(sid) {
 			continue
@@ -2368,6 +2478,32 @@ func parseObservedTitlesBatch(raw []byte) map[string]string {
 		}); t != "" {
 			out[sid] = t
 		}
+	}
+	return out
+}
+
+func parseObservedAgySubagentsBatch(raw []byte) map[string]bool {
+	var parsed struct {
+		Agy map[string]struct {
+			Subagent bool `json:"subagent"`
+		} `json:"agy"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil || len(parsed.Agy) == 0 {
+		return nil
+	}
+	var out map[string]bool
+	for sid, row := range parsed.Agy {
+		if !row.Subagent {
+			continue
+		}
+		sid = strings.ToLower(strings.TrimSpace(sid))
+		if !sessionUUID.MatchString(sid) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]bool)
+		}
+		out[sid] = true
 	}
 	return out
 }
@@ -2394,6 +2530,72 @@ func parseObservedCodexTitlesBatch(raw []byte) map[string]string {
 		}
 	}
 	return out
+}
+
+func procSIDPaneAgentKey(paneID, agent string) string {
+	paneID = strings.TrimSpace(paneID)
+	kind := canonicalAgentKind(agent)
+	if paneID == "" || kind == "" {
+		return ""
+	}
+	return paneID + "\x00" + kind
+}
+
+// applyObservedHerdrProcSIDs binds authoritative /proc session IDs (matched by
+// both pane ID and canonicalAgentKind so a child codex/claude process never
+// overwrites an agy pane's session) and enforces cross-pane AGY SID exclusivity.
+func applyObservedHerdrProcSIDs(sum *herdrSummary, procSIDByPane map[string]string) {
+	if sum == nil {
+		return
+	}
+	authAgySIDOwner := map[string]string{}
+	authAgyPane := map[string]bool{}
+	for wi := range sum.Workspaces {
+		for ai := range sum.Workspaces[wi].Agents {
+			ag := &sum.Workspaces[wi].Agents[ai]
+			if ag.Exited {
+				continue
+			}
+			if isAgyAgent(ag.Agent) {
+				if pinnedSID := extractPinnedAgyConversationFromTitle(ag.Title); pinnedSID != "" {
+					ag.Session = pinnedSID
+					if ns := normalizeSessionID(pinnedSID); ns != "" {
+						authAgySIDOwner[ns] = ag.PaneID
+					}
+					authAgyPane[ag.PaneID] = true
+					continue
+				}
+				if psid := procSIDByPane[procSIDPaneAgentKey(ag.PaneID, ag.Agent)]; psid != "" {
+					ag.Session = psid
+					if ns := normalizeSessionID(psid); ns != "" {
+						authAgySIDOwner[ns] = ag.PaneID
+					}
+					authAgyPane[ag.PaneID] = true
+				}
+				continue
+			}
+			if ag.Session == "" {
+				if psid := procSIDByPane[procSIDPaneAgentKey(ag.PaneID, ag.Agent)]; psid != "" {
+					ag.Session = psid
+				}
+			}
+		}
+	}
+	if len(authAgySIDOwner) > 0 {
+		for wi := range sum.Workspaces {
+			for ai := range sum.Workspaces[wi].Agents {
+				ag := &sum.Workspaces[wi].Agents[ai]
+				if ag.Exited || !isAgyAgent(ag.Agent) || authAgyPane[ag.PaneID] {
+					continue
+				}
+				if ns := normalizeSessionID(ag.Session); ns != "" {
+					if ownerPane, owned := authAgySIDOwner[ns]; owned && ownerPane != ag.PaneID {
+						ag.Session = ""
+					}
+				}
+			}
+		}
+	}
 }
 
 func (o *hostObserver) noteTransitionToDone(obsID, paneID, status string) bool {

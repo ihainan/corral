@@ -77,6 +77,195 @@ func (t *herdrFocusedDoneTracker) consume(paneID string) (string, bool) {
 	return mk, ok
 }
 
+// deferredBgCompletion remembers a live pane's completed turn that was
+// deferred because non-daemon background commands, timers, or subagents were
+// still running when the turn ended, so when BgCmds/Bg drops 1 -> 0 while the
+// pane stays idle (without waking into a new working turn), the deferred
+// completion is delivered once cleanly.
+type deferredBgCompletion struct {
+	session     string
+	termID      string
+	mark        string
+	fromFocused bool
+	hadBgCmd    bool
+}
+
+// hasActiveInboxBgWork reports whether an agent still has active non-daemon
+// background commands, timers, or subagents running or being probed.
+func hasActiveInboxBgWork(ag herdrAgent) bool {
+	return ag.Bg == bgRunning || ag.Bg == bgChecking ||
+		ag.BgN > 0 || ag.BgCmds > 0 ||
+		len(ag.BgCmdList) > 0 || len(ag.BgAgentList) > 0
+}
+
+func hasInboxBgCmdWork(ag herdrAgent) bool {
+	return ag.BgCmds > 0 || len(ag.BgCmdList) > 0 || len(ag.BgAgentList) > 0
+}
+
+func normalizeDeferredBgMark(vals ...string) string {
+	for _, v := range vals {
+		s := strings.TrimSpace(v)
+		if s == "" || s == "__wm__" {
+			continue
+		}
+		return opaqueTurnMark(s)
+	}
+	return ""
+}
+
+// applyHerdrFocusedAndDeferredBgCompletions reconciles focused working->idle
+// completions and bg-deferred completions on told.Workspaces before Inbox v2
+// delivery recording. Returns focusedCompletedPanes (paneID -> session) only
+// for panes that actually promote to a deliverable completion on this frame.
+func applyHerdrFocusedAndDeferredBgCompletions(
+	workspaces []herdrWorkspace,
+	rawStatusByPane map[string]string,
+	rawMarkByPane map[string]string,
+	skipDeliveryByPane map[string]bool,
+	rounds *seenRounds,
+	focusedDone *herdrFocusedDoneTracker,
+	deferredBgDone map[string]deferredBgCompletion,
+	cmdsFresh bool,
+) map[string]string {
+	var focusedCompletedPanes map[string]string
+	livePanes := make(map[string]bool)
+
+	for wi := range workspaces {
+		for ai := range workspaces[wi].Agents {
+			ag := &workspaces[wi].Agents[ai]
+			if ag.PaneID == "" || ag.Exited {
+				continue
+			}
+			livePanes[ag.PaneID] = true
+
+			if ag.Interrupted || strings.TrimSpace(ag.Failed) != "" {
+				delete(deferredBgDone, ag.PaneID)
+				continue
+			}
+
+			effStatus := strings.TrimSpace(rawStatusByPane[ag.PaneID])
+			if effStatus == "" {
+				effStatus = strings.TrimSpace(ag.Status)
+			}
+			if isActiveInboxStatus(effStatus) || isActiveInboxStatus(ag.Status) {
+				delete(deferredBgDone, ag.PaneID)
+				continue
+			}
+
+			priorSuppressed := func(mark string) bool {
+				if skipDeliveryByPane != nil && skipDeliveryByPane[ag.PaneID] {
+					return true
+				}
+				if rounds != nil && rounds.isPriorSeenOrSuppressed(ag.PaneID, ag.Round, ag.Session, mark) {
+					return true
+				}
+				return false
+			}
+
+			if hasActiveInboxBgWork(*ag) {
+				if mk, ok := focusedDone.consume(ag.PaneID); ok {
+					if !priorSuppressed(ag.Mark) {
+						deferredBgDone[ag.PaneID] = deferredBgCompletion{
+							session:     ag.Session,
+							termID:      sanitizeTermID(ag.TerminalID),
+							mark:        normalizeDeferredBgMark(mk, rawMarkByPane[ag.PaneID], ag.TurnMark, ag.Mark),
+							fromFocused: true,
+							hadBgCmd:    hasInboxBgCmdWork(*ag),
+						}
+					}
+					continue
+				}
+				if (effStatus == herdr.StatusDone || ag.Status == herdr.StatusDone) && !priorSuppressed(ag.Mark) {
+					prev := deferredBgDone[ag.PaneID]
+					deferredBgDone[ag.PaneID] = deferredBgCompletion{
+						session:     firstNonEmptyStr(ag.Session, prev.session),
+						termID:      firstNonEmptyStr(sanitizeTermID(ag.TerminalID), prev.termID),
+						mark:        firstNonEmptyStr(normalizeDeferredBgMark(rawMarkByPane[ag.PaneID], ag.TurnMark, ag.Mark), prev.mark),
+						fromFocused: prev.fromFocused,
+						hadBgCmd:    prev.hadBgCmd || hasInboxBgCmdWork(*ag),
+					}
+				} else if prev, exists := deferredBgDone[ag.PaneID]; exists {
+					if hasInboxBgCmdWork(*ag) && !prev.hadBgCmd {
+						prev.hadBgCmd = true
+						deferredBgDone[ag.PaneID] = prev
+					}
+				}
+				continue
+			}
+
+			if ag.Status == herdr.StatusIdle {
+				if mk, ok := focusedDone.consume(ag.PaneID); ok {
+					delete(deferredBgDone, ag.PaneID)
+					if !priorSuppressed(ag.Mark) {
+						rawStatusByPane[ag.PaneID] = herdr.StatusDone
+						if mk != "" && mk != "__wm__" && rawMarkByPane[ag.PaneID] == "" {
+							rawMarkByPane[ag.PaneID] = mk
+						}
+						if focusedCompletedPanes == nil {
+							focusedCompletedPanes = make(map[string]string)
+						}
+						focusedCompletedPanes[ag.PaneID] = ag.Session
+					}
+					continue
+				}
+			}
+
+			if def, ok := deferredBgDone[ag.PaneID]; ok {
+				if def.hadBgCmd && !cmdsFresh {
+					// Transient cmdProber probe error: keep deferred (hold raw
+					// StatusDone panes as working AND annotate ag.Bg = bgChecking
+					// on published Meta so frontend suppresses provisional done
+					// cards) until a fresh scan confirms background tasks ended.
+					rawStatusByPane[ag.PaneID] = herdr.StatusWorking
+					if ag.Bg != bgRunning {
+						ag.Bg = bgChecking
+					}
+					continue
+				}
+				delete(deferredBgDone, ag.PaneID)
+				termOK := def.termID == "" || sanitizeTermID(ag.TerminalID) == "" || def.termID == sanitizeTermID(ag.TerminalID)
+				sessOK := def.session == "" || ag.Session == "" || normalizeSessionID(def.session) == normalizeSessionID(ag.Session)
+				if !termOK || !sessOK {
+					continue
+				}
+				checkMark := firstNonEmptyStr(def.mark, ag.Mark)
+				if priorSuppressed(checkMark) {
+					continue
+				}
+				if ag.Status == herdr.StatusIdle {
+					rawStatusByPane[ag.PaneID] = herdr.StatusDone
+					if def.mark != "" && def.mark != "__wm__" {
+						rawMarkByPane[ag.PaneID] = def.mark
+					}
+					if def.fromFocused {
+						if focusedCompletedPanes == nil {
+							focusedCompletedPanes = make(map[string]string)
+						}
+						focusedCompletedPanes[ag.PaneID] = ag.Session
+					}
+				} else if ag.Status == herdr.StatusDone || effStatus == herdr.StatusDone {
+					if def.mark != "" && def.mark != "__wm__" && rawMarkByPane[ag.PaneID] == "" {
+						rawMarkByPane[ag.PaneID] = def.mark
+					}
+					if def.fromFocused {
+						if focusedCompletedPanes == nil {
+							focusedCompletedPanes = make(map[string]string)
+						}
+						focusedCompletedPanes[ag.PaneID] = ag.Session
+					}
+				}
+			}
+		}
+	}
+
+	for paneID := range deferredBgDone {
+		if !livePanes[paneID] {
+			delete(deferredBgDone, paneID)
+		}
+	}
+	return focusedCompletedPanes
+}
+
 // opaqueTurnMark converts a raw internal turn identifier (e.g. herdr's
 // "term_6600...#200" or tmux's "4242:987654#turn-abc") into a deterministic,
 // opaque public token ("tm1:<24 hex>") so raw internal terminal IDs are never
@@ -220,6 +409,9 @@ func cleanInboxTitleCandidates(agent, cwd string, candidates ...string) string {
 			continue
 		}
 		if cleaned, isBare := convo.CleanTerminalAgentTitle(agent, cand); !isBare && cleaned != "" {
+			if convo.IsAutoWorkspaceSlugTitle(cleaned, cwd) {
+				continue
+			}
 			return truncate(cleaned, 120)
 		}
 	}
@@ -400,8 +592,9 @@ func classifyAgentDelivery(ag herdrAgent, rawStatus string) (outcomeKind string,
 	}
 
 	if status == herdr.StatusDone {
-		// While native subagents are still running or being probed, the parent turn is not finished yet.
-		if ag.Bg == bgRunning || ag.Bg == bgChecking {
+		// While native subagents or non-daemon background commands/timers are
+		// still running or being probed, the parent turn is not finished yet.
+		if hasActiveInboxBgWork(ag) {
 			return "", false, herdr.StatusWorking
 		}
 		return store.InboxOutcomeDone, true, herdr.StatusDone
@@ -502,7 +695,7 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 					return
 				}
 				cleaned, isBare := convo.CleanTerminalAgentTitle(ag.Agent, ag.ThreadTitle)
-				if isBare || cleaned == "" {
+				if isBare || cleaned == "" || convo.IsAutoWorkspaceSlugTitle(cleaned, ag.Cwd) {
 					return
 				}
 				if base := cwdBaseName(ag.Cwd); base != "" && cleaned == base {
@@ -736,7 +929,7 @@ func (s *Server) latestCachedConvoSummaryForAgent(sess *term.Session, ag herdrAg
 	if st.bind != nil {
 		cwd = strings.TrimSpace(st.bind.cwd)
 	}
-	allowSummary := st.parser != nil && st.reason == "" && !st.sub
+	allowSummary := st.parser != nil && st.reason == "" && !st.sub && !st.more
 	if allowSummary {
 		boundSess := strings.TrimSpace(st.sid)
 		if st.bind != nil && strings.TrimSpace(st.bind.Session) != "" {
@@ -1005,9 +1198,11 @@ func (s *Server) recordExitedAgentInboxDelivery(rec store.ExitedAgent) {
 	}
 }
 
-// syncInboxDeliveryReadFromSeen records read_at on the matching delivery row
-// when traditional /seen succeeds. It NEVER archives (state remains unchanged).
-func (s *Server) syncInboxDeliveryReadFromSeen(ctx context.Context, sess *term.Session, pane, turnMark, agentSession, instanceID string, isExited bool) {
+// syncInboxDeliveryReadFromSeen synchronizes Chat Workbench /seen with
+// inbox_deliveries: exact-turn matches on normal 'done' pending deliveries
+// auto-archive to Recent (state = 'done'), while failure outcomes, snoozed
+// rows, and empty-turnMark fallbacks only set read_at without archiving.
+func (s *Server) syncInboxDeliveryReadFromSeen(ctx context.Context, sess *term.Session, pane, turnMark, agentSession, instanceID string, isExited, allowAutoArchive bool) {
 	if s == nil || s.store == nil || sess == nil || sess.OwnerID <= 0 || sess.HostID <= 0 {
 		return
 	}
@@ -1017,6 +1212,7 @@ func (s *Server) syncInboxDeliveryReadFromSeen(ctx context.Context, sess *term.S
 		server = canonicalInboxServerForInfo(info, inboxMetaEnvelope{})
 	}
 	normMark := opaqueTurnMark(turnMark)
+	effectiveAllow := allowAutoArchive && (isExited || normMark != "")
 	if !isExited && normMark == "" && server != "" && pane != "" {
 		if wm, hadWM, werr := s.store.GetInboxScopeWatermark(ctx, sess.OwnerID, sess.HostID, server+"\x00"+pane); werr == nil && hadWM && wm.Seq > 0 && !isActiveInboxStatus(wm.LastStatus) {
 			normMark = "seq:" + strconv.FormatInt(wm.Seq, 10)
@@ -1026,7 +1222,7 @@ func (s *Server) syncInboxDeliveryReadFromSeen(ctx context.Context, sess *term.S
 	n, err := s.store.MarkInboxDeliveryReadByTurn(
 		ctx, sess.OwnerID, sess.HostID, server, pane,
 		normMark, strings.TrimSpace(agentSession), strings.TrimSpace(instanceID),
-		isExited, nowMs,
+		isExited, effectiveAllow, nowMs,
 	)
 	if err == nil && n > 0 && s.events != nil {
 		s.events.BroadcastInboxStateChanged(sess.OwnerID, "mark_read", sess.HostID, pane)
@@ -1042,7 +1238,7 @@ func (s *Server) syncInboxDeliveryReadFromExitedSeen(ctx context.Context, ownerI
 	nowMs := s.store.Now().UnixMilli()
 	n, err := s.store.MarkInboxDeliveryReadByTurn(
 		ctx, ownerID, rec.HostID, rec.ServerKey, rec.PaneID,
-		"", rec.AgentSession, rec.InstanceID, true, nowMs,
+		"", rec.AgentSession, rec.InstanceID, true, true, nowMs,
 	)
 	if err == nil && n > 0 && s.events != nil {
 		s.events.BroadcastInboxStateChanged(ownerID, "mark_read", rec.HostID, rec.PaneID)
@@ -1127,6 +1323,90 @@ func (s *Server) enrichInboxDeliverySummaryFromTurn(sess *term.Session, pane, tu
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	updated, err := s.store.EnrichInboxDeliverySummary(ctx, sess.OwnerID, sess.HostID, server, pane, opaqueTurnMark(turnMark), strings.TrimSpace(agentSession), summary)
+	if err == nil && updated && s.events != nil {
+		s.events.BroadcastInboxStateChanged(sess.OwnerID, "delivery_enriched", sess.HostID, pane)
+	}
+}
+
+func hasTrailingUserEntry(entries []convo.Entry) bool {
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		if e.Gone {
+			continue
+		}
+		if e.Role == convo.RoleUser {
+			return true
+		}
+		if e.Role == convo.RoleAssistant {
+			return false
+		}
+	}
+	return false
+}
+
+// enrichInboxDeliveryFromConvo opportunistically enriches the active non-crash
+// delivery on (sess, pane) with a clean title, summary, and agent_session from
+// an already-parsed conversation snapshot (zero SSH cost).
+func (s *Server) enrichInboxDeliveryFromConvo(sess *term.Session, pane, agentSession, cwd, rawTitle, rawReply string, snapAtMs int64, latestReplyTime string) {
+	if s == nil || s.store == nil || sess == nil || sess.OwnerID <= 0 || sess.HostID <= 0 {
+		return
+	}
+	pane = strings.TrimSpace(pane)
+	if pane == "" {
+		return
+	}
+	info := sess.Info()
+	server := strings.TrimSpace(info.InboxServerKey)
+	if server == "" {
+		server = canonicalInboxServerForInfo(info, inboxMetaEnvelope{})
+	}
+	if server == "" {
+		return
+	}
+	cwd = strings.TrimSpace(cwd)
+	var title string
+	if rt := strings.TrimSpace(rawTitle); rt != "" {
+		if cleaned, isBare := convo.CleanTerminalAgentTitle("", rt); !isBare && cleaned != "" && !convo.IsAutoWorkspaceSlugTitle(cleaned, cwd) {
+			title = truncate(cleaned, 120)
+		}
+	}
+	summary := sanitizeInboxSummary(rawReply)
+	sid := strings.TrimSpace(agentSession)
+	if isInitialNoSession(sid) {
+		sid = ""
+	}
+	var curTurnMark string
+	if len(info.Meta) > 0 {
+		var env inboxMetaEnvelope
+		if json.Unmarshal(info.Meta, &env) == nil && !env.Lost {
+			for _, ws := range env.Workspaces {
+				for _, ag := range ws.Agents {
+					if ag.Exited || ag.PaneID != pane {
+						continue
+					}
+					agSess := strings.TrimSpace(ag.Session)
+					if isInitialNoSession(agSess) {
+						agSess = ""
+					}
+					if agSess != "" && sid != "" && agSess != sid {
+						return
+					}
+					if isActiveInboxStatus(ag.Status) {
+						summary = ""
+					}
+					curTurnMark = opaqueTurnMark(firstNonEmptyStr(ag.TurnMark, ag.Mark))
+					break
+				}
+			}
+		}
+	}
+	if title == "" && summary == "" && sid == "" {
+		return
+	}
+	replyAtMs := parseConvoReplyTimeMs(latestReplyTime)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	updated, err := s.store.EnrichActiveInboxDeliveryFromConvo(ctx, sess.OwnerID, sess.HostID, server, pane, sid, curTurnMark, cwd, title, summary, snapAtMs, replyAtMs)
 	if err == nil && updated && s.events != nil {
 		s.events.BroadcastInboxStateChanged(sess.OwnerID, "delivery_enriched", sess.HostID, pane)
 	}

@@ -5,17 +5,19 @@ import { t, type I18nKey } from '../i18n'
 import { AgentIcon } from './agentIcons'
 import { extractCleanTaskFromWhere, formatTreeShortAgo } from './hostTreePolicy'
 import {
-  SHIFT_GUARD_MS,
-  createShiftGuardState,
   formatInboxAskSummary,
-  recordRowPositions,
-  shouldBlockShiftedClick,
   type GitLandedBadge,
   type InboxCard,
   type InboxProjection,
+} from './inboxPolicy'
+import {
+  SHIFT_GUARD_MS,
+  createShiftGuardState,
+  recordRowPositions,
+  shouldBlockShiftedClick,
   type ShiftGuardRowSnapshot,
   type ShiftGuardState,
-} from './inboxPolicy'
+} from './inboxViewLogic'
 
 export interface FocusInboxViewProps {
   projection: InboxProjection

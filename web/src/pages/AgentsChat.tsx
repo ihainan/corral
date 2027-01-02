@@ -30,6 +30,8 @@ import {
   DEFAULT_SNOOZE_MS,
   buildInboxV2Projection,
   canonicalInboxServerKey,
+  findAutoArchiveDoneDeliveries,
+  isWorkbenchConvoReadyForAutoArchive,
   lookupInboxPersistedState,
   resolveInboxDeepLink,
   type InboxAgentInput,
@@ -71,6 +73,8 @@ import {
 } from '../terminal/draftTabPolicy'
 import {
   readMobileAgentsView,
+  shouldRenderMobilePhoneList,
+  shouldShowMobileEmptyInboxSwitcher,
   shouldShowMobileNewAgentFab,
   writeMobileAgentsView,
   type MobileAgentsView,
@@ -123,7 +127,9 @@ import { saveTranslateConfig, useTranslateConfig } from '../terminal/thoughtTran
 import { useCode } from '../terminal/CodeDialog'
 
 import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
+import { LoadFailed } from './lazyPages'
 
+const EMPTY_SESSIONS: SessionInfo[] = []
 const ColdStartHostCard = lazyRetry(() => import('../components/ColdStartHostCard').then((m) => ({ default: m.ColdStartHostCard })))
 const HerdrInstallDialog = lazyRetry(() => import('../components/HerdrInstallDialog').then((m) => ({ default: m.HerdrInstallDialog })))
 const BroadcastDialog = lazyRetry(() => import('../terminal/BroadcastDialog').then((m) => ({ default: m.BroadcastDialog })))
@@ -4890,8 +4896,10 @@ export function AgentsChat({
         createdAt: row.createdAt,
         mark: e?.row?.a.turn_mark ?? '',
         round: e?.row?.a.round ?? 0,
-        bg: row.bg,
+        bg: row.bg ?? (!e?.row?.lost && e?.row?.a.bg === 'checking' ? 'checking' : undefined),
         bgN: row.bgN,
+        bgCmds: e?.row?.lost ? undefined : e?.row?.a.bg_cmds,
+        bgAgents: e?.row?.lost ? undefined : (e?.row?.a.bg_agent_list?.length || e?.row?.a.bg_n),
         cmdsCount: row.cmds?.n ?? 0,
         bgCmdCount: bgSummary.bgCmdCount,
         bgNote: bgSummary.bgNote,
@@ -4923,6 +4931,91 @@ export function AgentsChat({
     }, Math.min(nextMs, 60_000))
     return () => window.clearTimeout(timer)
   }, [inboxV2.nextSnoozeWakeMs])
+
+  // Silently auto-archive pending normal 'done' deliveries once the focused
+  // conversation is loaded, non-failing, not held unread, and viewed >= 250ms.
+  const [convoReadyKey, setConvoReadyKey] = useState<string | null>(null)
+  const handleConvoReady = useCallback((key: string, ready: boolean) => {
+    setConvoReadyKey((prev) => (ready ? key : prev === key ? null : prev))
+  }, [])
+  const autoArchiveTriedRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    autoArchiveTriedRef.current.clear()
+    setConvoReadyKey(null)
+  }, [user])
+  const chatViewActive = workbenchActive && (!stack || screen === 'chat')
+  const curInboxInput = useMemo(
+    () => (cur ? inboxInputs.find((x) => x.key === cur.key) : undefined),
+    [cur, inboxInputs],
+  )
+  const autoArchiveSig = useMemo(() => {
+    if (
+      !chatViewActive ||
+      !cur ||
+      !curInboxInput ||
+      convoReadyKey !== cur.key ||
+      manuallyUnreadKeys.has(cur.key) ||
+      sendingBy[cur.key] ||
+      cur.row?.status === 'working' ||
+      cur.row?.status === 'blocked' ||
+      cur.row?.a.status === 'working' ||
+      cur.row?.a.status === 'blocked'
+    ) {
+      return ''
+    }
+    return findAutoArchiveDoneDeliveries(inboxSnap.deliveries, curInboxInput)
+      .map((d) => `${d.id}:${d.version}`)
+      .join(',')
+  }, [chatViewActive, cur, curInboxInput, convoReadyKey, sendingBy, inboxSnap.deliveries])
+
+  useEffect(() => {
+    if (!chatViewActive || !autoArchiveSig || !curKey) return
+    const pairs = autoArchiveSig
+      .split(',')
+      .filter((k) => k && !autoArchiveTriedRef.current.has(k))
+    if (pairs.length === 0) return
+    let timer: number | undefined
+    const canFire = () =>
+      (typeof document === 'undefined' || document.visibilityState === 'visible') &&
+      someoneHere() &&
+      !manuallyUnreadKeys.has(curKey)
+    const sync = () => {
+      if (!canFire()) {
+        if (timer !== undefined) {
+          window.clearTimeout(timer)
+          timer = undefined
+        }
+        return
+      }
+      if (timer !== undefined) return
+      timer = window.setTimeout(() => {
+        timer = undefined
+        if (!canFire()) return
+        const fresh = pairs.filter((k) => !autoArchiveTriedRef.current.has(k))
+        if (fresh.length === 0) return
+        for (const k of fresh) autoArchiveTriedRef.current.add(k)
+        const items = fresh.map((k) => {
+          const [id, v] = k.split(':')
+          return { id: Number(id), expected_version: Number(v) }
+        })
+        void import('../terminal/inboxStoreActions')
+          .then((m) => m.updateInboxDeliveries({ action: 'mark_done', only_outcome_done: true, items }))
+          .then(() => readSessionsNow())
+          .catch(() => {
+            for (const k of fresh) autoArchiveTriedRef.current.delete(k)
+          })
+      }, 250)
+    }
+    sync()
+    const winEvs = ['focus', 'pointerdown', 'keydown'] as const
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', sync)
+    for (const ev of winEvs) window.addEventListener(ev, sync, { passive: true })
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', sync)
+      for (const ev of winEvs) window.removeEventListener(ev, sync)
+    }
+  }, [chatViewActive, autoArchiveSig, curKey])
 
   const outcomeKeySet = useMemo(() => {
     const s = new Set<string>()
@@ -5161,6 +5254,7 @@ export function AgentsChat({
           currentKey={cur?.key}
           currentAgentSession={cur?.row?.a.session || ''}
           pendingDeliveries={inboxV2.pendingDeliveries}
+          recentDeliveries={inboxV2.recentDeliveries}
           pendingTotal={inboxV2.pendingTotal}
           onReturnToInbox={handleReturnToInbox}
           onCompleteAndReturn={handleCompleteInboxReturn}
@@ -5308,6 +5402,7 @@ export function AgentsChat({
         <LazyDialogSlot
           reset={LazyInboxWorkspaceView.reset}
           onError={(err) => toast(errorText(err), true)}
+          errorFallback={<LoadFailed />}
           fallback={
             <div className="inbox-ws-empty" role="status">
               <p className="hint">{t('common.loading')}</p>
@@ -5945,11 +6040,20 @@ export function AgentsChat({
         </LazyDialogSlot>
       )
     }
-    if (stack && screen === 'list' && sessions !== null && displayEntries.length && !(isFocused && coldStartOnboardingHold)) {
+    if (
+      shouldRenderMobilePhoneList({
+        stack,
+        screen,
+        sessionsLoaded: sessions !== null,
+        entryCount: displayEntries.length,
+        coldStartOnboardingHold: isFocused && coldStartOnboardingHold,
+        mobileView,
+      })
+    ) {
       return (
         <PhoneList
           entries={displayEntries}
-          all={sessions}
+          all={sessions ?? EMPTY_SESSIONS}
           query={sideQuery}
           onQuery={setSideQuery}
           onPick={choose}
@@ -6240,9 +6344,25 @@ export function AgentsChat({
         (emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts)) ||
         (emptyKind === 'none' && herdrReadyHosts.length > 0) ||
         showInstallHerdr
+      const showMobileInboxSwitcher = shouldShowMobileEmptyInboxSwitcher({
+        stack,
+        screen,
+        coldStartMode: false,
+        pendingTotal: inboxV2.pendingTotal,
+        deliveriesCount: inboxSnap.deliveries.length,
+      })
+      const wrapEmptyForPhone = (node: ReactNode) =>
+        showMobileInboxSwitcher ? (
+          <>
+            {sidebarViewSwitcher}
+            <div className="agents-phone-empty-body">{node}</div>
+          </>
+        ) : (
+          node
+        )
       const isQuietEmptySessions = sessions !== null && missingKind === 'empty_sessions'
       if (!isQuietEmptySessions) {
-        return (
+        return wrapEmptyForPhone(
           <div className="agents-chat-empty">
             <p>{emptyMessageText}</p>
             {sessions !== null && held && (
@@ -6250,10 +6370,10 @@ export function AgentsChat({
                 {t('agents.holdStop')}
               </button>
             )}
-          </div>
+          </div>,
         )
       }
-      return (
+      return wrapEmptyForPhone(
         <div className="agents-chat-empty is-empty-card">
           <div className="agents-empty-card-wrap">
             <div className="agents-empty-perch" aria-hidden="true">
@@ -6347,7 +6467,7 @@ export function AgentsChat({
               )}
             </div>
           </div>
-        </div>
+        </div>,
       )
     }
     const k = gEntry.key
@@ -6439,6 +6559,7 @@ export function AgentsChat({
         onMoveToNewWindow={!stack && gFrontTab && !isDraftTabKey(gFrontTab.key) ? () => moveTabToNewWindow(gFrontTab) : undefined}
         onNewSubagent={(p) => setNewAgent(p)}
         onHead={isFocused ? onHead : undefined}
+        onConvoReady={isFocused ? handleConvoReady : undefined}
         onLiveMark={onLiveMark}
         onLiveStatus={onLiveStatus}
         toast={toast}
@@ -7306,6 +7427,7 @@ export function AgentsChat({
               <LazyDialogSlot
                 reset={LazyInboxWorkspaceView.reset}
                 onError={(err) => toast(errorText(err), true)}
+                errorFallback={<LoadFailed />}
                 fallback={
                   <div className="inbox-ws-empty" role="status">
                     <p className="hint">{t('common.loading')}</p>
@@ -8018,8 +8140,9 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, externalSideDrawerOpen, onOpenExternalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onMoveToNewWindow, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, convertingKeys, onConvertAgyMode, onSetupCorraldForAcp, resolveAgyConvertFor, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
+function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, externalSideDrawerOpen, onOpenExternalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onMoveToNewWindow, onNewSubagent, onHead, onConvoReady, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, convertingKeys, onConvertAgyMode, onSetupCorraldForAcp, resolveAgyConvertFor, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
+  onConvoReady?: (key: string, ready: boolean) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
   cur: Entry
@@ -8601,12 +8724,34 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
     isExitedRow ||
     ((exitedAbnormalDone || exitedRowDone) && !convo.failing && (convo.status === 'none' || convo.status === 'ready')) ||
     canMarkConvoSeen({ status: convo.status, failing: convo.failing, readAt: convo.readAt(), freshSince })
+  const inboxConvoReady = isWorkbenchConvoReadyForAutoArchive({
+    isExitedRow,
+    rowStatus: row?.status,
+    status: convo.status,
+    failing: convo.failing,
+    readAt: convo.readAt(),
+    freshSince,
+    heldUnread: heldUnreadHere,
+    someoneHere: true,
+  })
+  useEffect(() => {
+    if (!onConvoReady) return
+    onConvoReady(cur.key, active && inboxConvoReady)
+    return () => onConvoReady(cur.key, false)
+  }, [onConvoReady, cur.key, active, inboxConvoReady])
   const doneHere = canSeen && active && !heldUnreadHere && !document.hidden && someoneHere() && seenConvoReady && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' && row.a.bg !== 'checking' ? { pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '', instanceId: row.a.instance_id ?? '', hostId: cur.s.host_id, standalone: isStandaloneExited, fresh: freshSince } : undefined
   const doneKey = doneHere && JSON.stringify(doneHere)
   // (Done and in front, its fresh read not in yet: looked at again every 2s —
   // a read that brought nothing new draws nothing, so nothing else asks.)
   const [, recheck] = useReducer((n: number) => n + 1, 0)
-  const awaitingRead = canSeen && active && !heldUnreadHere && !doneHere && row.status === 'done' && row.a.status === 'done' && row.bg !== 'stale'
+  const awaitingRead =
+    active &&
+    !heldUnreadHere &&
+    !!row &&
+    !row.lost &&
+    row.bg !== 'stale' &&
+    row.status === 'done' &&
+    ((canSeen && !doneHere && row.a.status === 'done') || (!inboxConvoReady && !convo.failing))
   useEffect(() => {
     if (!awaitingRead) return
     const timer = setInterval(recheck, 2000)
@@ -15531,7 +15676,7 @@ function PhoneList({
         }
       }}
     >
-      {!hasAnyAgent && (
+      {!hasAnyAgent && viewKey !== 'inbox' && (
         <div className="agents-phone-no-agents">
           <p>{t('agents.noneInMux')}</p>
           <button type="button" className="btn btn-primary" onClick={() => askNewAgent()}>
