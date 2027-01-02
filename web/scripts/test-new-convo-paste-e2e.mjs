@@ -1011,6 +1011,125 @@ try {
   await waitFor(`!document.querySelector('[role="dialog"]') && !document.querySelector('.new-agent-draft-pane')`, 'Confirm closes dirty draft tab')
   console.log('PASS 6: Single draft tab close protection (effort-only closes silently; typed draft shows dot + Confirm Cancel/Confirm)')
 
+  // =========================================================================
+  // TEST 7: Draft Toolbar Icon Button Geometry & Centering (Desktop 1440x900 + Mobile 390x844)
+  // =========================================================================
+  const assertToolbarIconsCentered = async (scopeSel, expectedSizes, label) => {
+    const metrics = await evalJson(`(() => {
+      const root = document.querySelector(${JSON.stringify(scopeSel)});
+      if (!root) throw new Error('Toolbar scope not found: ' + ${JSON.stringify(scopeSel)});
+      const sels = [
+        '.new-agent-attach-btn',
+        '.new-agent-perm-trigger.is-default-icon',
+        '.new-agent-draft-more-btn',
+      ];
+      return sels.map((sel) => {
+        const btn = root.querySelector(sel);
+        if (!btn) throw new Error('Button not found: ' + sel);
+        const svg = btn.querySelector('svg');
+        if (!svg) throw new Error('SVG not found inside: ' + sel);
+        const b = btn.getBoundingClientRect();
+        const s = svg.getBoundingClientRect();
+        const cs = getComputedStyle(btn);
+        const svgCs = getComputedStyle(svg);
+        const dx = Math.abs((s.left + s.right) / 2 - (b.left + b.right) / 2);
+        const dy = Math.abs((s.top + s.bottom) / 2 - (b.top + b.bottom) / 2);
+        return {
+          sel,
+          id: btn.id || '',
+          w: b.width,
+          h: b.height,
+          svgW: s.width,
+          svgH: s.height,
+          dx,
+          dy,
+          radius: cs.borderRadius,
+          svgColor: svgCs.color,
+          cx: (b.left + b.right) / 2,
+          cy: (b.top + b.bottom) / 2,
+        };
+      });
+    })()`)
+    const radii = new Set(metrics.map((m) => m.radius))
+    assert.equal(radii.size, 1, `${label}: all 3 icon buttons must share border-radius, got ${JSON.stringify(metrics)}`)
+    for (const m of metrics) {
+      assert.ok(
+        Math.abs(m.w - m.h) <= 0.5,
+        `${label} ${m.sel}: button must be square (got ${m.w}x${m.h})`,
+      )
+      assert.ok(
+        expectedSizes.some((sz) => Math.abs(m.w - sz) <= 0.5 && Math.abs(m.h - sz) <= 0.5),
+        `${label} ${m.sel}: expected size in ${JSON.stringify(expectedSizes)}, got ${m.w}x${m.h}`,
+      )
+      assert.ok(
+        m.dx <= 0.75 && m.dy <= 0.75,
+        `${label} ${m.sel}: SVG must be centered within <=0.75px (got dx=${m.dx.toFixed(3)}px, dy=${m.dy.toFixed(3)}px)`,
+      )
+    }
+    return metrics
+  }
+
+  const pickAgyHarness = async () => {
+    await evalJson(`document.getElementById('new-agent-model-select').click()`)
+    await waitFor(`Boolean(document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet'))`, 'HM picker opened for AGY')
+    // On mobile sheet, it may open on the current harness's models view with a back button to harness list
+    const needBack = await evalJson(`Boolean(document.querySelector('.new-agent-hm-sheet') && !document.querySelector('.new-agent-hm-sheet-harness-row'))`)
+    if (needBack) {
+      await evalJson(`(() => {
+        const back = document.querySelector('.new-agent-hm-sheet button[aria-label], .new-agent-hm-sheet .new-agent-hm-sheet-back, .new-agent-hm-sheet header button');
+        if (!back) throw new Error('Mobile HM sheet back button not found');
+        back.click();
+      })()`)
+      await waitFor(`Boolean(document.querySelector('.new-agent-hm-sheet-harness-row'))`, 'Mobile HM sheet harness list shown')
+    }
+    await evalJson(`(() => {
+      const btn = [...document.querySelectorAll('.new-agent-hm-rail-item, .new-agent-hm-sheet-harness-row')].find((b) => /Antigravity/i.test(b.textContent || ''));
+      if (!btn) throw new Error('Antigravity harness button not found');
+      btn.click();
+    })()`)
+    await waitFor(`[...document.querySelectorAll('.new-agent-hm-model-row')].some((r) => /Gemini/i.test(r.textContent || ''))`, 'AGY Gemini model visible')
+    await evalJson(`(() => {
+      const row = [...document.querySelectorAll('.new-agent-hm-model-row')].find((r) => /Gemini/i.test(r.textContent || ''));
+      row.click();
+    })()`)
+    await waitFor(`!document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet')`, 'HM picker closed after AGY pick')
+  }
+
+  // 7a: Desktop 1440x900 (switch to AGY so #new-agent-agy-mode-select.is-default-icon renders + hover color check)
+  await openPage({ width: 1440, height: 900, mobile: false, zeroSessions: false, route: '/?s=sess-a1&pane=w1%3Ap1' })
+  await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+  await waitFor(`Boolean(document.querySelector('.new-agent-draft-pane #new-agent-model-select'))`, 'Desktop draft pane toolbar ready')
+  await pickAgyHarness()
+  await waitFor(`Boolean(document.querySelector('.new-agent-draft-pane #new-agent-agy-mode-select.is-default-icon'))`, 'Desktop AGY default shield trigger rendered')
+  const desktopAgyMetrics = await assertToolbarIconsCentered('.new-agent-draft-pane', [30], 'Desktop 1440x900')
+
+  // Verify hovering the shield button darkens <svg> to --term-fg (matching hovered attach button)
+  const shieldDesktop = desktopAgyMetrics.find((m) => m.sel.includes('perm-trigger'))
+  const attachDesktop = desktopAgyMetrics.find((m) => m.sel.includes('attach-btn'))
+  const restShieldColor = shieldDesktop.svgColor
+  await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: attachDesktop.cx, y: attachDesktop.cy })
+  await pollDelay(180)
+  const attachHoverColor = await evalJson(`getComputedStyle(document.querySelector('.new-agent-draft-pane .new-agent-attach-btn svg')).color`)
+  await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: shieldDesktop.cx, y: shieldDesktop.cy })
+  await pollDelay(180)
+  const shieldHoverColor = await evalJson(`getComputedStyle(document.querySelector('.new-agent-draft-pane .new-agent-perm-trigger.is-default-icon svg')).color`)
+  assert.notEqual(shieldHoverColor, restShieldColor, `Desktop hovered shield SVG color must darken from resting ${restShieldColor}`)
+  assert.equal(
+    shieldHoverColor,
+    attachHoverColor,
+    `Desktop hovered shield SVG color (${shieldHoverColor}) must match hovered attach SVG color (${attachHoverColor})`,
+  )
+
+  // 7b: Mobile 390x844 (.is-composer-sheet, switch to AGY so #new-agent-agy-mode-select.is-default-icon renders)
+  await openPage({ width: 390, height: 844, mobile: true, zeroSessions: false, route: '/?s=sess-a1&pane=w1%3Ap1' })
+  await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+  await waitFor(`Boolean(document.querySelector('.new-agent-dialog.is-composer-sheet #new-agent-model-select'))`, 'Mobile composer sheet toolbar ready')
+  await pickAgyHarness()
+  await waitFor(`Boolean(document.querySelector('.new-agent-dialog.is-composer-sheet #new-agent-agy-mode-select.is-default-icon'))`, 'Mobile AGY default shield trigger rendered')
+  const mobileAgyMetrics = await assertToolbarIconsCentered('.new-agent-dialog.is-composer-sheet', [32, 36], 'Mobile 390x844')
+  const fmtMetrics = (arr) => arr.map((m) => `${m.sel}:${m.w}x${m.h}(dx=${m.dx.toFixed(2)},dy=${m.dy.toFixed(2)})`).join(' ')
+  console.log(`PASS 7: Draft toolbar icon buttons square & centered | desktop=[${fmtMetrics(desktopAgyMetrics)}] | mobile=[${fmtMetrics(mobileAgyMetrics)}]`)
+
   console.log('test-new-convo-paste-e2e: all tests passed')
 } finally {
   if (ws) {

@@ -11161,7 +11161,8 @@ html.kb-open .new-agent-mascot-wrap {
   line-height: inherit;
 }
 .new-agent.is-draft-tab .new-agent-model-trigger:not(.new-agent-hm-trigger) .listbox-select-val,
-.new-agent.is-draft-tab .new-agent-effort-trigger .listbox-select-val {
+.new-agent.is-draft-tab .new-agent-effort-trigger .listbox-select-val,
+.new-agent.is-draft-tab .new-agent-perm-field .listbox-select-val {
   flex: 0 1 auto;
 }
 .new-agent.is-draft-tab .new-agent-model-trigger:not(.new-agent-hm-trigger):hover:not(:disabled),
@@ -11207,6 +11208,13 @@ html.kb-open .new-agent-mascot-wrap {
   gap: 0;
   justify-content: center;
   color: var(--term-fg-3);
+}
+.new-agent.is-draft-tab .new-agent-perm-trigger.is-default-icon .listbox-select-val {
+  flex: 0 1 auto;
+  justify-content: center;
+}
+.new-agent.is-draft-tab .new-agent-perm-trigger.is-default-icon .new-agent-trigger-ic {
+  color: currentColor;
 }
 .new-agent.is-draft-tab .new-agent-perm-trigger.is-default-icon .listbox-select-caret {
   display: none;
@@ -11274,17 +11282,22 @@ html.kb-open .new-agent-mascot-wrap {
 }
 .new-agent-draft-more-btn {
   position: relative;
-  height: 30px;
+  flex: none;
+  width: 30px;
   min-width: 30px;
-  padding: 0 6px;
+  height: 30px;
+  padding: 0;
   border: 1px solid transparent;
-  border-radius: var(--r);
+  border-radius: var(--r-sm);
   background: transparent;
   color: var(--term-fg-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-size: var(--fs-note);
   line-height: var(--lh-note);
   font-weight: 500;
-  justify-content: center;
+  transition: background-color 0.12s var(--ease), color 0.12s var(--ease);
 }
 .new-agent-draft-more-btn:hover,
 .new-agent-draft-more-btn[aria-expanded='true'] {
@@ -11666,6 +11679,15 @@ html.kb-open .new-agent-mascot-wrap {
   .new-agent.is-draft-tab .new-agent-perm-trigger.is-default-icon {
     width: 32px;
     min-width: 32px;
+    height: 32px;
+    min-height: 32px;
+  }
+  @media (pointer: coarse) {
+    .new-agent.is-draft-tab .new-agent-attach-btn::after,
+    .new-agent.is-draft-tab .new-agent-draft-more-btn::after,
+    .new-agent.is-draft-tab .new-agent-perm-trigger.is-default-icon::after {
+      inset: -6px;
+    }
   }
   .new-agent.is-draft-tab .new-agent-hm-trigger.new-agent-model-trigger {
     padding: 0 8px;
