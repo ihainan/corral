@@ -130,8 +130,9 @@ func applyHerdrFocusedAndDeferredBgCompletions(
 	var focusedCompletedPanes map[string]string
 	livePanes := make(map[string]bool)
 
-	for _, ws := range workspaces {
-		for _, ag := range ws.Agents {
+	for wi := range workspaces {
+		for ai := range workspaces[wi].Agents {
+			ag := &workspaces[wi].Agents[ai]
 			if ag.PaneID == "" || ag.Exited {
 				continue
 			}
@@ -161,7 +162,7 @@ func applyHerdrFocusedAndDeferredBgCompletions(
 				return false
 			}
 
-			if hasActiveInboxBgWork(ag) {
+			if hasActiveInboxBgWork(*ag) {
 				if mk, ok := focusedDone.consume(ag.PaneID); ok {
 					if !priorSuppressed(ag.Mark) {
 						deferredBgDone[ag.PaneID] = deferredBgCompletion{
@@ -169,7 +170,7 @@ func applyHerdrFocusedAndDeferredBgCompletions(
 							termID:      sanitizeTermID(ag.TerminalID),
 							mark:        normalizeDeferredBgMark(mk, rawMarkByPane[ag.PaneID], ag.TurnMark, ag.Mark),
 							fromFocused: true,
-							hadBgCmd:    hasInboxBgCmdWork(ag),
+							hadBgCmd:    hasInboxBgCmdWork(*ag),
 						}
 					}
 					continue
@@ -181,10 +182,10 @@ func applyHerdrFocusedAndDeferredBgCompletions(
 						termID:      firstNonEmptyStr(sanitizeTermID(ag.TerminalID), prev.termID),
 						mark:        firstNonEmptyStr(normalizeDeferredBgMark(rawMarkByPane[ag.PaneID], ag.TurnMark, ag.Mark), prev.mark),
 						fromFocused: prev.fromFocused,
-						hadBgCmd:    prev.hadBgCmd || hasInboxBgCmdWork(ag),
+						hadBgCmd:    prev.hadBgCmd || hasInboxBgCmdWork(*ag),
 					}
 				} else if prev, exists := deferredBgDone[ag.PaneID]; exists {
-					if hasInboxBgCmdWork(ag) && !prev.hadBgCmd {
+					if hasInboxBgCmdWork(*ag) && !prev.hadBgCmd {
 						prev.hadBgCmd = true
 						deferredBgDone[ag.PaneID] = prev
 					}
@@ -211,10 +212,14 @@ func applyHerdrFocusedAndDeferredBgCompletions(
 
 			if def, ok := deferredBgDone[ag.PaneID]; ok {
 				if def.hadBgCmd && !cmdsFresh {
-					// Transient cmdProber probe error: keep deferred (and hold raw
-					// StatusDone panes as working) until a fresh scan confirms
-					// background tasks actually ended.
+					// Transient cmdProber probe error: keep deferred (hold raw
+					// StatusDone panes as working AND annotate ag.Bg = bgChecking
+					// on published Meta so frontend suppresses provisional done
+					// cards) until a fresh scan confirms background tasks ended.
 					rawStatusByPane[ag.PaneID] = herdr.StatusWorking
+					if ag.Bg == "" {
+						ag.Bg = bgChecking
+					}
 					continue
 				}
 				delete(deferredBgDone, ag.PaneID)
@@ -1197,7 +1202,7 @@ func (s *Server) recordExitedAgentInboxDelivery(rec store.ExitedAgent) {
 // inbox_deliveries: exact-turn matches on normal 'done' pending deliveries
 // auto-archive to Recent (state = 'done'), while failure outcomes, snoozed
 // rows, and empty-turnMark fallbacks only set read_at without archiving.
-func (s *Server) syncInboxDeliveryReadFromSeen(ctx context.Context, sess *term.Session, pane, turnMark, agentSession, instanceID string, isExited bool) {
+func (s *Server) syncInboxDeliveryReadFromSeen(ctx context.Context, sess *term.Session, pane, turnMark, agentSession, instanceID string, isExited, allowAutoArchive bool) {
 	if s == nil || s.store == nil || sess == nil || sess.OwnerID <= 0 || sess.HostID <= 0 {
 		return
 	}
@@ -1207,7 +1212,7 @@ func (s *Server) syncInboxDeliveryReadFromSeen(ctx context.Context, sess *term.S
 		server = canonicalInboxServerForInfo(info, inboxMetaEnvelope{})
 	}
 	normMark := opaqueTurnMark(turnMark)
-	allowAutoArchive := isExited || normMark != ""
+	effectiveAllow := allowAutoArchive && (isExited || normMark != "")
 	if !isExited && normMark == "" && server != "" && pane != "" {
 		if wm, hadWM, werr := s.store.GetInboxScopeWatermark(ctx, sess.OwnerID, sess.HostID, server+"\x00"+pane); werr == nil && hadWM && wm.Seq > 0 && !isActiveInboxStatus(wm.LastStatus) {
 			normMark = "seq:" + strconv.FormatInt(wm.Seq, 10)
@@ -1217,7 +1222,7 @@ func (s *Server) syncInboxDeliveryReadFromSeen(ctx context.Context, sess *term.S
 	n, err := s.store.MarkInboxDeliveryReadByTurn(
 		ctx, sess.OwnerID, sess.HostID, server, pane,
 		normMark, strings.TrimSpace(agentSession), strings.TrimSpace(instanceID),
-		isExited, allowAutoArchive, nowMs,
+		isExited, effectiveAllow, nowMs,
 	)
 	if err == nil && n > 0 && s.events != nil {
 		s.events.BroadcastInboxStateChanged(sess.OwnerID, "mark_read", sess.HostID, pane)

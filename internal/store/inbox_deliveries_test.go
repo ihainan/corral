@@ -1436,14 +1436,45 @@ func TestInboxV3Migration0073HistoricalAgyDriftAndContinueCleanup(t *testing.T) 
 		t.Fatalf("id=500 newer AGY row after older done auth row must survive 0073, got %+v", byID[500])
 	}
 
-	// AutoCompletePendingDeliveriesOnContinue on w63:p1 (which has inst_old AGY row)
-	// cleans up older AGY inst='' pending 'done' drift row id=500 when continuing!
-	n, err := st.AutoCompletePendingDeliveriesOnContinue(ctx, 1, 10, srv, "w63:p1", "s-old", true, 25000, 25000)
-	if err != nil || n != 1 {
-		t.Fatalf("AutoCompletePendingDeliveriesOnContinue expected to archive drift row id=500 (n=1), got n=%d err=%v", n, err)
+	// R2-P1-4: AutoCompletePendingDeliveriesOnContinue MUST NOT archive newer unread
+	// distinct-session AGY inst='' row id=500 (created_at=20000 > id=501's 5000) when
+	// another session (s-old) continues working (neither with requireRead=true nor false)!
+	if n, err := st.AutoCompletePendingDeliveriesOnContinue(ctx, 1, 10, srv, "w63:p1", "s-old", true, 25000, 25000); err != nil || n != 0 {
+		t.Fatalf("R2-P1-4: requireRead=true must not archive newer unread distinct-session id=500, got n=%d err=%v", n, err)
 	}
-	byID2, _ := st.GetUserInboxDeliveriesByIDs(ctx, 1, []int64{500})
-	if byID2[500].State != InboxDeliveryStateDone {
-		t.Fatalf("expected id=500 archived on continue, got %+v", byID2[500])
+	if n, err := st.AutoCompletePendingDeliveriesOnContinue(ctx, 1, 10, srv, "w63:p1", "s-old", false, 25000, 25000); err != nil || n != 0 {
+		t.Fatalf("R2-P1-4: requireRead=false must not archive newer distinct-session id=500 based on older done id=501, got n=%d err=%v", n, err)
+	}
+	byID500, _ := st.GetUserInboxDeliveriesByIDs(ctx, 1, []int64{500})
+	if byID500[500].State != InboxDeliveryStatePending {
+		t.Fatalf("expected id=500 to stay pending, got %+v", byID500[500])
+	}
+
+	// Now seed a genuine older AGY inst='' drift row on w64:p1 (created_at=10000) alongside
+	// a newer active/done authoritative AGY row (created_at=15000, agent_session='s-auth64').
+	if _, err := st.db.ExecContext(ctx,
+		`INSERT INTO inbox_deliveries (id, owner_id, host_id, event_key, server, pane, turn_mark, agent_session, instance_id, agent_kind, title, outcome_kind, created_at, read_at, state, snoozed_until, done_at, version)
+		 VALUES
+		   (600, 1, 10, 'ev-m73-600', ?, 'w64:p1', 'tm:600', 's-drift64', '',           'agy', 'Drift64', 'done', 10000, 0,     'pending', 0, 0,     1),
+		   (601, 1, 10, 'ev-m73-601', ?, 'w64:p1', 'tm:601', 's-auth64',  'inst_auth64','agy', 'Auth64',  'done', 15000, 15500, 'done',    0, 15500, 2)`,
+		srv, srv,
+	); err != nil {
+		t.Fatal(err)
+	}
+	// Unread drift row id=600 MUST NOT be archived when requireRead=true!
+	if n, err := st.AutoCompletePendingDeliveriesOnContinue(ctx, 1, 10, srv, "w64:p1", "s-auth64", true, 25000, 25000); err != nil || n != 0 {
+		t.Fatalf("R2-P1-4: requireRead=true must not archive unread drift row id=600, got n=%d err=%v", n, err)
+	}
+	// A different unrelated session continuing on w64:p1 MUST NOT archive id=600!
+	if n, err := st.AutoCompletePendingDeliveriesOnContinue(ctx, 1, 10, srv, "w64:p1", "s-other", false, 25000, 25000); err != nil || n != 0 {
+		t.Fatalf("R2-P1-4: unrelated session must not archive id=600, got n=%d err=%v", n, err)
+	}
+	// Direct send (requireRead=false) for s-auth64 DOES archive older drift row id=600!
+	if n, err := st.AutoCompletePendingDeliveriesOnContinue(ctx, 1, 10, srv, "w64:p1", "s-auth64", false, 25000, 25000); err != nil || n != 1 {
+		t.Fatalf("direct send for s-auth64 should archive older drift row id=600 (n=1), got n=%d err=%v", n, err)
+	}
+	byID600, _ := st.GetUserInboxDeliveriesByIDs(ctx, 1, []int64{600})
+	if byID600[600].State != InboxDeliveryStateDone {
+		t.Fatalf("expected id=600 archived on direct continue for s-auth64, got %+v", byID600[600])
 	}
 }

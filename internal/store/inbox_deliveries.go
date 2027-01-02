@@ -1332,8 +1332,8 @@ func (s *Store) AutoCompletePendingDeliveriesOnContinue(
 	n, _ := res.RowsAffected()
 
 	// Also clean up any older low-confidence AGY inst='' pending 'done' drift
-	// row on this pane when an authoritative AGY (inst != '') row exists on
-	// the same pane and the conversation resumes working.
+	// row on this pane when an active or newer-done authoritative AGY (inst != '')
+	// row exists on the same pane and the conversation resumes working.
 	driftQuery := `UPDATE inbox_deliveries
 		 SET state = 'done', done_at = ?, snoozed_until = 0,
 		     read_at = CASE WHEN read_at = 0 THEN ? ELSE read_at END,
@@ -1352,11 +1352,22 @@ func (s *Store) AutoCompletePendingDeliveriesOnContinue(
 		         AND auth.agent_kind = 'agy'
 		         AND TRIM(auth.instance_id) != ''
 		         AND auth.outcome_kind != 'abnormal_exit'
-		   )`
+		         AND (
+		             auth.state IN ('pending', 'snoozed')
+		             OR (auth.state = 'done' AND auth.created_at >= inbox_deliveries.created_at)
+		         )`
 	driftArgs := []any{nowMs, nowMs, ownerID, hostID, server, pane}
+	if agentSession != "" {
+		driftQuery += ` AND (inbox_deliveries.agent_session = '' OR inbox_deliveries.agent_session = ? OR auth.agent_session = ?)`
+		driftArgs = append(driftArgs, agentSession, agentSession)
+	}
+	driftQuery += `)`
 	if maxCreatedAt > 0 {
 		driftQuery += ` AND created_at <= ?`
 		driftArgs = append(driftArgs, maxCreatedAt)
+	}
+	if requireRead {
+		driftQuery += ` AND read_at > 0`
 	}
 	dres, derr := tx.ExecContext(ctx, driftQuery, driftArgs...)
 	if derr != nil {

@@ -3563,7 +3563,7 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 		})
 		for paneID, agentSess := range focusedCompletedPanes {
 			if resolvedMarks[paneID] != "" && s.paneWatched(sess.ID, paneID) {
-				s.syncInboxDeliveryReadFromSeen(ctx, sess, paneID, resolvedMarks[paneID], agentSess, "", false)
+				s.syncInboxDeliveryReadFromSeen(ctx, sess, paneID, resolvedMarks[paneID], agentSess, "", false, false)
 			}
 		}
 		applyResolvedTurnMarksToWorkspaces(told.Workspaces, resolvedMarks)
@@ -4744,7 +4744,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 			} else {
 				s.onPaneMarkedSeen(sess, pane)
 			}
-			s.syncInboxDeliveryReadFromSeen(r.Context(), sess, pane, turnMarkBefore, session, markedInstID, markedExited)
+			s.syncInboxDeliveryReadFromSeen(r.Context(), sess, pane, turnMarkBefore, session, markedInstID, markedExited, true)
 			s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"seen": marked})
@@ -4773,7 +4773,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		if matchedExit {
 			if exitMarked {
 				s.onInstanceMarkedSeen(sess, pane, matchedInstID, true)
-				s.syncInboxDeliveryReadFromSeen(r.Context(), sess, pane, "", session, matchedInstID, true)
+				s.syncInboxDeliveryReadFromSeen(r.Context(), sess, pane, "", session, matchedInstID, true, true)
 				s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 			}
 			writeJSON(w, http.StatusOK, map[string]bool{"seen": exitMarked})
@@ -4793,6 +4793,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 			session = cur.session
 		}
 	}
+	hadNativeMark := turnMarkBefore != ""
 	if turnMarkBefore == "" {
 		var env inboxMetaEnvelope
 		if json.Unmarshal(sess.Info().Meta, &env) == nil {
@@ -4806,6 +4807,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	allowAutoArchive := hadNativeMark || !strings.HasPrefix(turnMarkBefore, "seq:")
 	marked, wasHerdrDone, err := rs.markSeenWithSource(pane, round, session)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
@@ -4821,7 +4823,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		} else {
 			s.onPaneMarkedSeen(sess, pane)
 		}
-		s.syncInboxDeliveryReadFromSeen(r.Context(), sess, pane, turnMarkBefore, session, liveInst, false)
+		s.syncInboxDeliveryReadFromSeen(r.Context(), sess, pane, turnMarkBefore, session, liveInst, false, allowAutoArchive)
 		s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 		if wasHerdrDone {
 			go s.syncHerdrSeen(sess, socket, pane)

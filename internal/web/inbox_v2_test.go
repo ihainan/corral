@@ -504,7 +504,7 @@ func TestInboxV2SeenOnlySetsReadAtAndDoesNotClearNextRound(t *testing.T) {
 	})
 
 	// 1. Exact-turnMark /seen sync on normal 'done' auto-archives into Recent (state='done', read_at > 0).
-	h.srv.syncInboxDeliveryReadFromSeen(ctx, sess, "p1", "term1#10", "s1", "", false)
+	h.srv.syncInboxDeliveryReadFromSeen(ctx, sess, "p1", "term1#10", "s1", "", false, true)
 	list1, _, err := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
 	if err != nil || len(list1) != 1 {
 		t.Fatalf("expected 1 delivery after /seen, got %+v err=%v", list1, err)
@@ -1824,8 +1824,8 @@ func TestInboxV2R3SeenDoesNotSkipReadLatestTurnToMarkOlderTurn(t *testing.T) {
 	// Mark latest (r3) read once via /seen with empty turnMark, then call /seen AGAIN
 	// (both via watermark resolution AND direct empty-turnMark store fallback).
 	// P1-6: empty turnMark synthesizing seq:3 MUST only set read_at and NEVER archive r3!
-	h.srv.syncInboxDeliveryReadFromSeen(ctx, sess, "%1", "", "s1", "", false)
-	h.srv.syncInboxDeliveryReadFromSeen(ctx, sess, "%1", "", "s1", "", false)
+	h.srv.syncInboxDeliveryReadFromSeen(ctx, sess, "%1", "", "s1", "", false, true)
+	h.srv.syncInboxDeliveryReadFromSeen(ctx, sess, "%1", "", "s1", "", false, true)
 	if _, err := h.store.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "%1", "", "s1", "", false, false, baseMs+5000); err != nil {
 		t.Fatal(err)
 	}
@@ -1961,7 +1961,7 @@ func TestInboxV2FocusedPaneWorkingToIdleRecordsDeliveries(t *testing.T) {
 		})
 		for pid, agSess := range focusedCompleted {
 			if h.srv.paneWatched(sess.ID, pid) {
-				h.srv.syncInboxDeliveryReadFromSeen(ctx, sess, pid, resolved[pid], agSess, "", false)
+				h.srv.syncInboxDeliveryReadFromSeen(ctx, sess, pid, resolved[pid], agSess, "", false, false)
 			}
 		}
 		return resolved
@@ -1982,8 +1982,9 @@ func TestInboxV2FocusedPaneWorkingToIdleRecordsDeliveries(t *testing.T) {
 	pIdle1 := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusIdle, AgentSession: sessInfo, TerminalID: "term_fg", StateSeq: 10, Title: "Round 1"}
 	runStep(pIdle1, false, &herdr.Transition{Pane: pIdle1, From: herdr.StatusWorking, To: herdr.StatusIdle})
 
-	// 3. Round 2: working -> idle while user IS watching the pane -> delivery supersedes
-	//    round 1 and auto-archives to state='done' with read_at > 0 immediately via /seen!
+	// 3. Round 2: working -> idle while user IS watching the pane (paneWatched == true) ->
+	//    R2-P1-2: focusedCompletedPanes passes allowAutoArchive=false so it sets read_at > 0
+	//    while keeping state='pending' (since /inbox split-pane preview also sets paneWatched!).
 	h.srv.looks.note(sess.ID, "w1:p1", "look-test-1234")
 	pWork2 := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusWorking, AgentSession: sessInfo, TerminalID: "term_fg", StateSeq: 11}
 	runStep(pWork2, false, &herdr.Transition{Pane: pWork2, From: herdr.StatusIdle, To: herdr.StatusWorking})
@@ -1995,11 +1996,11 @@ func TestInboxV2FocusedPaneWorkingToIdleRecordsDeliveries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if countsMid.PendingDeliveries != 0 || countsMid.RecentDone != 1 || len(listMid) != 1 {
-		t.Fatalf("expected watched round 2 auto-archived to Recent, got counts=%+v list=%+v", countsMid, listMid)
+	if countsMid.PendingDeliveries != 1 || countsMid.RecentDone != 0 || len(listMid) != 1 {
+		t.Fatalf("R2-P1-2: watched focusedCompletedPanes must keep round 2 pending (read_at > 0), got counts=%+v list=%+v", countsMid, listMid)
 	}
-	if listMid[0].TurnMark != wantM2 || listMid[0].ReadAt <= 0 || listMid[0].DoneAt <= 0 || listMid[0].State != store.InboxDeliveryStateDone || listMid[0].Version < 3 {
-		t.Fatalf("expected watched round 2 auto-archived with read_at > 0, got %+v", listMid[0])
+	if listMid[0].TurnMark != wantM2 || listMid[0].ReadAt <= 0 || listMid[0].DoneAt != 0 || listMid[0].State != store.InboxDeliveryStatePending || listMid[0].Version < 3 {
+		t.Fatalf("R2-P1-2: expected watched round 2 pending with read_at > 0, got %+v", listMid[0])
 	}
 
 	// 4. Round 3: working -> idle with Interrupted=true -> MUST NOT create a new delivery!
@@ -3209,7 +3210,7 @@ func TestInboxV3BgCmdsDefersDoneAndDeliversOnDropToZero(t *testing.T) {
 	focusedDone := newHerdrFocusedDoneTracker()
 	deferredBg := make(map[string]deferredBgCompletion)
 
-	step := func(ag herdrAgent, tr *herdr.Transition, cmdsFresh bool, extraAgents ...herdrAgent) {
+	step := func(ag herdrAgent, tr *herdr.Transition, cmdsFresh bool, extraAgents ...herdrAgent) herdrAgent {
 		if tr != nil {
 			focusedDone.recordTransition(*tr)
 			rs.changed(tr.Pane.ID, tr.To, agentSession(tr.Pane))
@@ -3237,9 +3238,10 @@ func TestInboxV3BgCmdsDefersDoneAndDeliversOnDropToZero(t *testing.T) {
 		})
 		for pid, agSess := range focusedCompleted {
 			if resolved[pid] != "" && h.srv.paneWatched(sess.ID, pid) {
-				h.srv.syncInboxDeliveryReadFromSeen(ctx, sess, pid, resolved[pid], agSess, "", false)
+				h.srv.syncInboxDeliveryReadFromSeen(ctx, sess, pid, resolved[pid], agSess, "", false, false)
 			}
 		}
+		return told.Workspaces[0].Agents[0]
 	}
 
 	// Scenario A: Non-focused pane finishes turn with BgCmds=1 (e.g. schedule timer),
@@ -3254,9 +3256,13 @@ func TestInboxV3BgCmdsDefersDoneAndDeliversOnDropToZero(t *testing.T) {
 	if _, ok := deferredBg["w1:p1"]; !ok {
 		t.Fatal("P1-3 regression: historical Exited row on same PaneID wiped live deferredBg entry")
 	}
-	// P1-2: Transient SSH error on cmdProber (cmdsFresh=false) while pane is STILL StatusDone:
-	// MUST hold delivery (rawStatusByPane overridden to working) and NOT deliver prematurely!
-	step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusDone, Session: "s1", Mark: "t1#10", BgCmds: 0}, nil, false, histExited)
+	// P1-2 + R2-P1-1: Transient SSH error on cmdProber (cmdsFresh=false) while pane is STILL StatusDone:
+	// MUST hold delivery (rawStatusByPane overridden to working), set ag.Bg = bgChecking on published Meta,
+	// and NOT deliver prematurely!
+	agErr := step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusDone, Session: "s1", Mark: "t1#10", BgCmds: 0}, nil, false, histExited)
+	if agErr.Bg != bgChecking {
+		t.Fatalf("R2-P1-1 regression: expected ag.Bg=%q on published Meta during !cmdsFresh hold, got %q", bgChecking, agErr.Bg)
+	}
 	if _, c, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 50); c.PendingDeliveries != 0 {
 		t.Fatalf("P1-2 regression: non-focused StatusDone during !cmdsFresh delivered prematurely, got %+v", c)
 	}
@@ -3527,5 +3533,82 @@ func TestM2ObserverProcSIDRequiresMatchingAgentKind(t *testing.T) {
 	}
 	if got := sum2.Workspaces[0].Agents[1].Session; got != "" {
 		t.Fatalf("expected cross-pane exclusivity to clear w1:p2's unverified duplicate agySID, got %q", got)
+	}
+}
+
+func TestInboxV3R2HerdrSeenSeqFallbackDoesNotAutoArchive(t *testing.T) {
+	sshSrv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+	sshClient, err := ssh.Dial("tcp", sshSrv.Addr.String(), &ssh.ClientConfig{
+		User:            "alice",
+		Auth:            []ssh.AuthMethod{ssh.Password("alice-pass")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial test ssh: %v", err)
+	}
+	t.Cleanup(func() { _ = sshClient.Close() })
+
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "r2-seen-seq-box")
+	ctx := t.Context()
+
+	resv, err := h.terms.Reserve(uid)
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	sess, err := h.terms.Start(ctx, resv, uid, hostID, "r2-seen-seq-box", sshClient, term.StartOptions{Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { sess.Close("cleanup") })
+	const sockPath = "/run/herdr/r2-seq.sock"
+	sess.SetPersistence(store.PersistHerdr)
+	sess.SetHerdrIdentity(sockPath, "")
+	srvKey := sess.Info().InboxServerKey
+
+	rs := newSeenRounds(nil, nil)
+	// Pane w1:p1 has NO native cur.mark (empty Mark), only watermark-synthesized TurnMark="seq:1" in Meta!
+	sum1 := herdrSummary{
+		T: "herdr", Session: "default",
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Label: "app",
+			Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "agy", Status: herdr.StatusDone, Session: "s-seq", Mark: "", TurnMark: "seq:1"}},
+		}},
+	}
+	rs.number(&sum1, false)
+	told := rs.withSeen(sum1)
+	told.Workspaces[0].Agents[0].TurnMark = "seq:1"
+	rawMeta, _ := json.Marshal(told)
+	sess.PublishMeta(rawMeta)
+
+	h.srv.herdrSocks.set(sess.ID, sockPath)
+	h.srv.herdrSocks.setRounds(sess.ID, rs)
+
+	rec, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00w1:p1", EventKey: "herdr:" + srvKey + ":w1:p1:seq1",
+		Status: "done", AllowBaselineCreate: true, NowMs: h.store.Now().UnixMilli(),
+		Delivery: store.InboxDelivery{
+			Server: srvKey, Pane: "w1:p1", TurnMark: "seq:1", AgentSession: "s-seq",
+			AgentKind: "agy", Title: "Seq Fallback Task", OutcomeKind: store.InboxOutcomeDone,
+		},
+	})
+	if err != nil || !rec.Created {
+		t.Fatalf("seed delivery: %+v %v", rec, err)
+	}
+
+	// POST /api/sessions/{id}/herdr/panes/w1:p1/seen with round=1:
+	// Because cur.mark is empty and Meta fallback TurnMark is watermark-synthesized "seq:1",
+	// R2-P1-3 MUST only set read_at > 0 and NEVER auto-archive to state='done'!
+	resp := alice.do("POST", "/api/sessions/"+sess.ID+"/herdr/panes/w1:p1/seen", map[string]any{
+		"round":   told.Workspaces[0].Agents[0].Round,
+		"session": "s-seq",
+	})
+	mustStatus(t, resp, http.StatusOK, "herdr seen with seq fallback")
+	byID, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rec.ID})
+	if g := byID[rec.ID]; g.ReadAt <= 0 || g.State != store.InboxDeliveryStatePending || g.DoneAt != 0 {
+		t.Fatalf("R2-P1-3 regression: seq:1 meta fallback must only set read_at > 0 and stay pending, got %+v", g)
 	}
 }
