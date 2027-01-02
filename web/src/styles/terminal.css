@@ -4956,6 +4956,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .agents-diag-link:hover { text-decoration: underline; }
 .agents-chat-empty-acts { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; }
 .agents-chat-empty.is-empty-card { width: 100%; max-width: 460px; }
+.agents-phone-empty-body { flex: 1 1 0%; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; overscroll-behavior: contain; }
 .agents-empty-card-wrap {
   position: relative;
   width: min(420px, 100%);

@@ -71,6 +71,8 @@ import {
 } from '../terminal/draftTabPolicy'
 import {
   readMobileAgentsView,
+  shouldRenderMobilePhoneList,
+  shouldShowMobileEmptyInboxSwitcher,
   shouldShowMobileNewAgentFab,
   writeMobileAgentsView,
   type MobileAgentsView,
@@ -125,6 +127,7 @@ import { useCode } from '../terminal/CodeDialog'
 import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
 import { LoadFailed } from './lazyPages'
 
+const EMPTY_SESSIONS: SessionInfo[] = []
 const ColdStartHostCard = lazyRetry(() => import('../components/ColdStartHostCard').then((m) => ({ default: m.ColdStartHostCard })))
 const HerdrInstallDialog = lazyRetry(() => import('../components/HerdrInstallDialog').then((m) => ({ default: m.HerdrInstallDialog })))
 const BroadcastDialog = lazyRetry(() => import('../terminal/BroadcastDialog').then((m) => ({ default: m.BroadcastDialog })))
@@ -5914,11 +5917,20 @@ export function AgentsChat({
         </LazyDialogSlot>
       )
     }
-    if (stack && screen === 'list' && sessions !== null && displayEntries.length && !(isFocused && coldStartOnboardingHold)) {
+    if (
+      shouldRenderMobilePhoneList({
+        stack,
+        screen,
+        sessionsLoaded: sessions !== null,
+        entryCount: displayEntries.length,
+        coldStartOnboardingHold: isFocused && coldStartOnboardingHold,
+        mobileView,
+      })
+    ) {
       return (
         <PhoneList
           entries={displayEntries}
-          all={sessions}
+          all={sessions ?? EMPTY_SESSIONS}
           query={sideQuery}
           onQuery={setSideQuery}
           onPick={choose}
@@ -6209,9 +6221,25 @@ export function AgentsChat({
         (emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts)) ||
         (emptyKind === 'none' && herdrReadyHosts.length > 0) ||
         showInstallHerdr
+      const showMobileInboxSwitcher = shouldShowMobileEmptyInboxSwitcher({
+        stack,
+        screen,
+        coldStartMode: false,
+        pendingTotal: inboxV2.pendingTotal,
+        deliveriesCount: inboxSnap.deliveries.length,
+      })
+      const wrapEmptyForPhone = (node: ReactNode) =>
+        showMobileInboxSwitcher ? (
+          <>
+            {sidebarViewSwitcher}
+            <div className="agents-phone-empty-body">{node}</div>
+          </>
+        ) : (
+          node
+        )
       const isQuietEmptySessions = sessions !== null && missingKind === 'empty_sessions'
       if (!isQuietEmptySessions) {
-        return (
+        return wrapEmptyForPhone(
           <div className="agents-chat-empty">
             <p>{emptyMessageText}</p>
             {sessions !== null && held && (
@@ -6219,10 +6247,10 @@ export function AgentsChat({
                 {t('agents.holdStop')}
               </button>
             )}
-          </div>
+          </div>,
         )
       }
-      return (
+      return wrapEmptyForPhone(
         <div className="agents-chat-empty is-empty-card">
           <div className="agents-empty-card-wrap">
             <div className="agents-empty-perch" aria-hidden="true">
@@ -6316,7 +6344,7 @@ export function AgentsChat({
               )}
             </div>
           </div>
-        </div>
+        </div>,
       )
     }
     const k = gEntry.key
@@ -15464,7 +15492,7 @@ function PhoneList({
         }
       }}
     >
-      {!hasAnyAgent && (
+      {!hasAnyAgent && viewKey !== 'inbox' && (
         <div className="agents-phone-no-agents">
           <p>{t('agents.noneInMux')}</p>
           <button type="button" className="btn btn-primary" onClick={() => askNewAgent()}>
