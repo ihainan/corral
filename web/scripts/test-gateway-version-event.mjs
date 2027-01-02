@@ -23,7 +23,7 @@ globalThis.window = win
 
 const i18nUrl = loadTs('../src/i18n.ts')
 const apiUrl = loadTs('../src/api.ts', { './i18n': i18nUrl })
-const { api, probeBootstrap, VERSION_EVENT } = await import(apiUrl)
+const { api, noteGatewayVersion, probeBootstrap, VERSION_EVENT } = await import(apiUrl)
 
 const received = []
 win.addEventListener(VERSION_EVENT, (e) => {
@@ -76,6 +76,15 @@ assert.deepEqual(received, ['v1.0.0', 'v1.1.0', 'v1.2.0'])
 nextResponse = () => makeRes({ instance: 'def', user: { id: 1 } }, { version: 'v1.3.0' })
 await probeBootstrap()
 assert.deepEqual(received, ['v1.0.0', 'v1.1.0', 'v1.2.0', 'v1.3.0'])
+
+// 6b. Exported noteGatewayVersion dispatches on change, deduplicates repeats, and ignores blanks.
+noteGatewayVersion('')
+noteGatewayVersion('   ')
+noteGatewayVersion('v1.3.0')
+assert.deepEqual(received, ['v1.0.0', 'v1.1.0', 'v1.2.0', 'v1.3.0'])
+noteGatewayVersion('v1.4.0')
+noteGatewayVersion('v1.4.0')
+assert.deepEqual(received, ['v1.0.0', 'v1.1.0', 'v1.2.0', 'v1.3.0', 'v1.4.0'])
 
 // 7. No circular dependency: VERSION_EVENT is exported from api.ts and imported by app.tsx and Terminal.tsx.
 const apiSrc = readFileSync(fileURLToPath(new URL('../src/api.ts', import.meta.url)), 'utf8')

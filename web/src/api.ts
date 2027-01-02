@@ -784,7 +784,7 @@ export function syncGatewayVersion(raw: string | null | undefined) {
   const v = raw?.trim() ?? ''
   if (v) lastDispatchedVersion = v
 }
-function noteGatewayVersion(raw: string | null | undefined) {
+export function noteGatewayVersion(raw: string | null | undefined) {
   const v = raw?.trim() ?? ''
   if (!v || v === lastDispatchedVersion) return
   lastDispatchedVersion = v

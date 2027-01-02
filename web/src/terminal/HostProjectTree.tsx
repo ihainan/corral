@@ -1,5 +1,5 @@
 import { Check, ChevronDown, ChevronRight, Copy, Folder, GitBranch, GitFork, MoreHorizontal, Pause, Pencil, Play, Plus, Search, Server, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { navigate } from '../router'
 import { copyText, Menu, MenuLayer, useToast, type MenuItem } from '../components/ui'
 import { t } from '../i18n'
@@ -30,11 +30,12 @@ export interface HostProjectTreeProps {
   onSnoozeKey?: (key: string) => void
   onUnsnoozeKey?: (key: string) => void
   showNew?: boolean
+  searchRowTrailing?: ReactNode
 }
 
 const TREE_HEADER_HEIGHT = 28
 const TREE_SESSION_HEIGHT = 28
-const TREE_COARSE_HEADER_HEIGHT = 40
+const TREE_COARSE_HEADER_HEIGHT = 44
 const TREE_COARSE_SESSION_HEIGHT = 44
 const ORDER_LATCH_RELEASE_MS = 150
 const SORT_MODE_STORAGE_KEY = 'corral.tree.sortMode'
@@ -91,6 +92,7 @@ export const HostProjectTree = memo(function HostProjectTree({
   onSnoozeKey,
   onUnsnoozeKey,
   showNew = false,
+  searchRowTrailing,
 }: HostProjectTreeProps) {
   const [filter, setFilterState] = useState<HostTreeFilter>(() => persistedTreeState.filter)
   const [sortMode, setSortModeState] = useState<HostTreeSortMode>(() => readSavedSortMode())
@@ -139,7 +141,7 @@ export const HostProjectTree = memo(function HostProjectTree({
   const releaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [coarsePointer, setCoarsePointer] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      ? window.matchMedia('(pointer: coarse)').matches
+      ? window.matchMedia('(pointer: coarse), (max-width: 759.98px)').matches
       : false,
   )
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -244,7 +246,7 @@ export const HostProjectTree = memo(function HostProjectTree({
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
-    const mq = window.matchMedia('(pointer: coarse)')
+    const mq = window.matchMedia('(pointer: coarse), (max-width: 759.98px)')
     const sync = () => setCoarsePointer(mq.matches)
     sync()
     mq.addEventListener('change', sync)
@@ -788,6 +790,7 @@ export const HostProjectTree = memo(function HostProjectTree({
               <Plus size={15} aria-hidden="true" />
             </button>
           )}
+          {searchRowTrailing}
         </div>
       </div>
 

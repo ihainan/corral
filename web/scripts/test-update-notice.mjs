@@ -1414,4 +1414,70 @@ function makeHarness(overrides = {}) {
   assert.equal(bypassCount, 1, 'plain primary click on SSO link must bypass leave guard')
 }
 
+// 28. Online recovery check after offline wake failure: prompts without auto-reload, respects dismissal & in-flight checks.
+{
+  // 28a. Wake check after >= 30m fails while offline -> onOnline() succeeds with new version -> prompts (no auto-reload).
+  let shouldFail = true
+  const h = makeHarness({
+    loaded: '0.6.0',
+    onFetch: async () => {
+      if (shouldFail) throw new Error('offline')
+      return '0.7.0'
+    },
+  })
+  h.setHidden(true)
+  h.ctl.onVisibilityChange()
+  h.advance(35 * 60 * 1000)
+  h.setHidden(false)
+  h.ctl.onVisibilityChange()
+  await flush()
+  assert.equal(h.fetchCount, 1)
+  assert.equal(h.toastCount, 0, 'offline wake failure leaves toast unshown')
+  assert.equal(h.reloadCount, 0)
+
+  // Network returns -> onOnline() runs prompt-only check -> shows update toast without auto-reloading.
+  shouldFail = false
+  h.ctl.onOnline()
+  await flush()
+  assert.equal(h.fetchCount, 2)
+  assert.equal(h.toastCount, 1, 'onOnline recovery check must show update toast')
+  assert.equal(h.reloadCount, 0, 'onOnline recovery check must never surprise auto-reload')
+  assert.deepEqual(h.logs.at(-1), { action: 'prompt', from: '0.6.0', to: '0.7.0' })
+
+  // 28b. User dismisses toast while staying visible -> subsequent onOnline() for same version does NOT spam-reprompt.
+  h.ctl.onToastDismiss()
+  h.ctl.onOnline()
+  await flush()
+  assert.equal(h.fetchCount, 3)
+  assert.equal(h.toastCount, 1, 'onOnline must not spam-reprompt a toast dismissed while staying visible')
+  assert.equal(h.reloadCount, 0)
+
+  // Hidden tab ignores onOnline() completely (no fetch).
+  h.setHidden(true)
+  h.ctl.onOnline()
+  await flush()
+  assert.equal(h.fetchCount, 3, 'hidden tab must not run onOnline fetch')
+
+  // 28c. In-flight check is not duplicated by onOnline(), and rollback on online clears stale state.
+  let resolveInFlight
+  const h2 = makeHarness({
+    loaded: '0.6.0',
+    onFetch: () => new Promise((resolve) => { resolveInFlight = resolve }),
+  })
+  h2.ctl.onVersion('0.7.0')
+  assert.equal(h2.toastCount, 1)
+  h2.ctl.onOnline()
+  assert.equal(h2.fetchCount, 1)
+  h2.ctl.onOnline()
+  assert.equal(h2.fetchCount, 1, 'onOnline must not start a duplicate check while one is in flight')
+  resolveInFlight('0.6.0')
+  await flush()
+  assert.equal(h2.hideToastCount, 1, 'onOnline returning loaded version clears stale update toast')
+
+  // 28d. Wiring check in app.tsx: online event listener added and cleaned up.
+  const appSrc = readSrc('../src/app.tsx')
+  assert.match(appSrc, /window\.addEventListener\('online',\s*onOnline\)/, 'app.tsx must listen for online event in UpdateNotice')
+  assert.match(appSrc, /window\.removeEventListener\('online',\s*onOnline\)/, 'app.tsx must remove online event listener on cleanup')
+}
+
 console.log('update-notice: all tests passed')

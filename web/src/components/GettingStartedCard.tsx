@@ -1,4 +1,5 @@
-import { Bot, Check, Download, Plus, SquareTerminal, Stethoscope } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { Bot, Check, ChevronDown, ChevronUp, Download, Plus, SquareTerminal, Stethoscope } from 'lucide-react'
 import { t } from '../i18n'
 import { navigate } from '../router'
 import { AppLink } from './AppLink'
@@ -8,17 +9,74 @@ import { isDesktopSettings, openSettingsModal } from '../pages/settingsModal'
 export function GettingStartedCard({
   model,
   busy = false,
+  defaultCollapsed = false,
   onOpenSession,
   onInstallHerdr,
   onHide,
 }: {
   model: OnboardingChecklistModel
   busy?: boolean
+  defaultCollapsed?: boolean
   onOpenSession?: (hostId: number, sessionKind: 'herdr' | 'tmux' | 'picker') => void
   onInstallHerdr?: (hostId: number) => void
   onHide: () => void
 }) {
+  const userToggledRef = useRef(false)
+  const [expanded, setExpanded] = useState(!defaultCollapsed)
+
+  useEffect(() => {
+    if (!defaultCollapsed) {
+      setExpanded(true)
+      userToggledRef.current = false
+    } else if (!userToggledRef.current) {
+      setExpanded(false)
+    }
+  }, [defaultCollapsed])
+
   if (!model.visible) return null
+
+  const isCollapsed = defaultCollapsed && !expanded
+  if (isCollapsed) {
+    return (
+      <section className="onboarding-section is-collapsed" aria-labelledby="onboarding-title">
+        <div className="onboarding-card is-collapsed">
+          <div className="onboarding-banner-row">
+            <div className="onboarding-banner-main">
+              <h2 id="onboarding-title">{t('onboarding.title')}</h2>
+              <span className="onboarding-progress">
+                {t('onboarding.progress', {
+                  done: model.completedCoreCount,
+                  total: model.totalCoreCount,
+                })}
+              </span>
+            </div>
+            <div className="onboarding-banner-acts">
+              <button
+                type="button"
+                className="btn btn-ghost onboarding-toggle-btn"
+                aria-expanded={false}
+                onClick={() => {
+                  userToggledRef.current = true
+                  setExpanded(true)
+                }}
+              >
+                <span>{t('onboarding.expand')}</span>
+                <ChevronDown size={15} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost onboarding-hide-btn"
+                title={t('onboarding.hideHint')}
+                onClick={onHide}
+              >
+                {t('onboarding.hide')}
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+    )
+  }
 
   const act = model.nextAction
   const coreSteps = model.steps.filter((s) => !s.optional)
@@ -128,14 +186,30 @@ export function GettingStartedCard({
               {model.coreDone ? t('onboarding.allDone') : t('onboarding.subtitle')}
             </p>
           </div>
-          <button
-            type="button"
-            className="btn btn-ghost onboarding-hide-btn"
-            title={t('onboarding.hideHint')}
-            onClick={onHide}
-          >
-            {t('onboarding.hide')}
-          </button>
+          <div className="onboarding-head-acts">
+            {defaultCollapsed && (
+              <button
+                type="button"
+                className="btn btn-ghost onboarding-toggle-btn"
+                aria-expanded={true}
+                onClick={() => {
+                  userToggledRef.current = true
+                  setExpanded(false)
+                }}
+              >
+                <span>{t('onboarding.collapse')}</span>
+                <ChevronUp size={15} aria-hidden="true" />
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-ghost onboarding-hide-btn"
+              title={t('onboarding.hideHint')}
+              onClick={onHide}
+            >
+              {t('onboarding.hide')}
+            </button>
+          </div>
         </div>
 
         <ol className="onboarding-steps">

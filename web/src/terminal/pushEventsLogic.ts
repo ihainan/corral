@@ -84,7 +84,7 @@ export interface PushInboxStateChangedMsg {
 export type PushServerMsg =
   | { t: 'convo'; session: string; pane: string }
   | { t: 'agents'; host: number }
-  | { t: 'cover'; hosts: number[] }
+  | { t: 'cover'; hosts: number[]; version?: string }
   | { t: 'alert_dismiss'; tag: string; seq?: number }
   | PushInPageAlertMsg
   | PushSessionStateMsg
@@ -139,7 +139,8 @@ export function parsePushMessage(raw: string): PushServerMsg | null {
           const hosts = v.hosts
             .filter((x): x is number => typeof x === 'number' && Number.isFinite(x) && x > 0)
             .sort((a, b) => a - b)
-          return { t: 'cover', hosts }
+          const version = typeof v.version === 'string' ? v.version.trim() : ''
+          return version ? { t: 'cover', hosts, version } : { t: 'cover', hosts }
         }
         return null
       case 'alert_dismiss':
@@ -495,6 +496,7 @@ export interface PushEventClientOptions {
   isFocused?: () => boolean
   getSubHash?: () => string
   getLastInputAt?: () => number
+  onVersion?: (version: string) => void
   now?: () => number
   focusIdleMs?: number
   timers?: TimerAPI
@@ -534,6 +536,7 @@ export class PushEventClient {
   private approvalReceiptListeners = new Set<(receipt: PushApprovalReceipt) => void>()
   private hostAgentsDeltaListeners = new Set<(msg: PushHostAgentsDeltaMsg) => void>()
   private inboxStateListeners = new Set<(msg: PushInboxStateChangedMsg) => void>()
+  private versionListeners = new Set<(version: string) => void>()
   private stateListeners = new Set<() => void>()
   private readonly createSocket: () => SocketLike
   private readonly isHidden: () => boolean
@@ -559,6 +562,7 @@ export class PushEventClient {
     this.timers = opts.timers ?? defaultTimers
     this.pingEveryMs = opts.pingEveryMs ?? PUSH_PING_EVERY
     this.pongTimeoutMs = opts.pongTimeoutMs ?? PUSH_PONG_TIMEOUT
+    if (opts.onVersion) this.versionListeners.add(opts.onVersion)
   }
 
   isConnected(): boolean {
@@ -650,6 +654,11 @@ export class PushEventClient {
   onInboxStateChanged(fn: (msg: PushInboxStateChangedMsg) => void): () => void {
     this.inboxStateListeners.add(fn)
     return () => void this.inboxStateListeners.delete(fn)
+  }
+
+  onVersion(fn: (version: string) => void): () => void {
+    this.versionListeners.add(fn)
+    return () => void this.versionListeners.delete(fn)
   }
 
   onStateChange(fn: () => void): () => void {
@@ -790,6 +799,9 @@ export class PushEventClient {
       if (!msg) return
       switch (msg.t) {
         case 'cover':
+          if (msg.version) {
+            this.versionListeners.forEach((fn) => fn(msg.version!))
+          }
           if (!sameNumberSet(this.coveredHosts, msg.hosts)) {
             this.coveredHosts = new Set(msg.hosts)
             this.notifyState()

@@ -1411,11 +1411,13 @@ func (h *eventHub) sendCoverIfChanged(sub *eventSub, force bool) {
 	sub.mu.Unlock()
 
 	b, err := json.Marshal(struct {
-		T     string  `json:"t"`
-		Hosts []int64 `json:"hosts"`
+		T       string  `json:"t"`
+		Hosts   []int64 `json:"hosts"`
+		Version string  `json:"version,omitempty"`
 	}{
-		T:     "cover",
-		Hosts: covered,
+		T:       "cover",
+		Hosts:   covered,
+		Version: Version,
 	})
 	if err == nil {
 		sub.setCoverPayload(b)
@@ -1905,7 +1907,7 @@ func (h *eventHub) deliverHint(key coalesceKey) {
 // Per-tab browser push channel delivering hint-only notifications:
 //   - {"t":"convo","session":"<id>","pane":"<pane>"}
 //   - {"t":"agents","host":<id>}
-//   - {"t":"cover","hosts":[<id>,...]}
+//   - {"t":"cover","hosts":[<id>,...],"version":"<ver>"}
 //   - {"t":"session_state","session":"<id>","host":<id>,"state":"...","attempt":<n>,"next_retry_at":<ms>}
 //
 // Browser -> gateway:

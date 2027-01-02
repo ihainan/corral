@@ -62,6 +62,7 @@ export interface UpdateNoticeDeps {
 export interface UpdateNoticeController {
   onVersion: (raw: string | null | undefined) => void
   onVisibilityChange: () => void
+  onOnline: () => void
   onUserInteraction: () => void
   onToastDismiss: () => void
   onToastsCleared: () => void
@@ -141,6 +142,7 @@ export function createUpdateNoticeController(deps: UpdateNoticeDeps): UpdateNoti
   let hiddenSince: number | null = deps.isHidden() ? now() : null
   let pendingReturnCheck: {
     token: number
+    mode: 'return' | 'event'
     hiddenMs: number
     expiresAt: number
     autoReloadEligible: boolean
@@ -235,7 +237,7 @@ export function createUpdateNoticeController(deps: UpdateNoticeDeps): UpdateNoti
     }
     latestVersion = v
     const allowAutoReload = canAutoReloadFor(pending)
-    tryHandleUpdate('return', pending?.hiddenMs ?? 0, allowAutoReload)
+    tryHandleUpdate(pending?.mode ?? 'return', pending?.hiddenMs ?? 0, allowAutoReload)
   }
 
   const handleEventVersion = (raw: string | null | undefined) => {
@@ -267,27 +269,17 @@ export function createUpdateNoticeController(deps: UpdateNoticeDeps): UpdateNoti
     tryHandleUpdate('event', 0, false)
   }
 
-  const onVisibilityChange = () => {
-    if (disposed || !loaded) return
-    if (deps.isHidden()) {
-      if (hiddenSince === null) hiddenSince = now()
-      checkSeq++
-      abortActiveCheck()
-      pendingReturnCheck = null
-      return
-    }
-    const hiddenMs = hiddenSince !== null ? Math.max(0, now() - hiddenSince) : 0
-    hiddenSince = null
-
+  const startCheck = (mode: 'return' | 'event', hiddenMs: number, autoReloadEligible: boolean) => {
     const token = ++checkSeq
     abortActiveCheck()
     const ctl = typeof AbortController === 'function' ? new AbortController() : null
     activeAbort = ctl
     pendingReturnCheck = {
       token,
+      mode,
       hiddenMs,
       expiresAt: now() + returnWindowMs,
-      autoReloadEligible: hiddenMs >= threshold,
+      autoReloadEligible,
       fallbackVersion: '',
       rolledBackDuringCheck: false,
       dismissedDuringCheck: false,
@@ -312,15 +304,36 @@ export function createUpdateNoticeController(deps: UpdateNoticeDeps): UpdateNoti
             return
           }
           // Never auto-reload when the fresh version check failed; prompt only.
-          tryHandleUpdate('return', pending?.hiddenMs ?? 0, false)
+          tryHandleUpdate(pending?.mode ?? 'return', pending?.hiddenMs ?? 0, false)
         }
       },
     )
   }
 
+  const onVisibilityChange = () => {
+    if (disposed || !loaded) return
+    if (deps.isHidden()) {
+      if (hiddenSince === null) hiddenSince = now()
+      checkSeq++
+      abortActiveCheck()
+      pendingReturnCheck = null
+      return
+    }
+    const hiddenMs = hiddenSince !== null ? Math.max(0, now() - hiddenSince) : 0
+    hiddenSince = null
+
+    startCheck('return', hiddenMs, hiddenMs >= threshold)
+  }
+
+  const onOnline = () => {
+    if (disposed || reloading || !loaded || deps.isHidden() || activeAbort || pendingReturnCheck) return
+    startCheck('event', 0, false)
+  }
+
   return {
     onVersion: (raw) => handleEventVersion(raw),
     onVisibilityChange,
+    onOnline,
     onUserInteraction: () => {
       if (disposed || !pendingReturnCheck) return
       pendingReturnCheck.autoReloadEligible = false

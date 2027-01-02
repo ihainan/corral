@@ -19,7 +19,9 @@ import { isRouterTraversalPending, isServerRoute, match, navigate, onNavigate, s
 import { BackButton, BrandMark, clearAllToasts, Confirm, Dialog, onClearToasts, ToastProvider, useToast } from './components/ui'
 import { LazyDialogSlot, lazyRetry } from './components/lazyDialog'
 import { OPEN_AGY_ACCOUNT_SWITCH, type AgyAccountSwitchRequest } from './terminal/agyAccountSwitchModal'
-import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
+const CorraldUpdateNotices = lazyRetry(() =>
+  import('./components/CorraldUpdateNotices').then((m) => ({ default: m.CorraldUpdateNotices })),
+)
 import { APP_CHANGELOG_OPEN_EVENT, ChangelogDialog, openAppChangelog, type AppChangelogOpenDetail } from './components/ChangelogDialog'
 import { InPageAlerts } from './components/InPageAlerts'
 import { AppLink, openInNewTab } from './components/AppLink'
@@ -384,7 +386,11 @@ export function App() {
       <ToastProvider>
         <PrefsErrorNotices />
         <PushSync userId={activeUserId} />
-        <CorraldUpdateNotices userId={activeUserId} />
+        {activeUserId && (
+          <LazyDialogSlot reset={CorraldUpdateNotices.reset} fallback={null}>
+            <CorraldUpdateNotices userId={activeUserId} />
+          </LazyDialogSlot>
+        )}
         <InPageAlerts userId={activeUserId} />
         <UpdateNotice loaded={loadedVersion.current} signedIn={Boolean(activeUserId)} />
         <PageTitleSync path={path} signedIn={Boolean(activeUserId)} />
@@ -1218,6 +1224,7 @@ function UpdateNotice({ loaded, signedIn = false }: { loaded: string; signedIn?:
     ctlRef.current = ctl
     const onVersion = (e: Event) => ctl.onVersion((e as CustomEvent<string>).detail)
     const onVisible = () => ctl.onVisibilityChange()
+    const onOnline = () => ctl.onOnline()
     const onInteract = () => ctl.onUserInteraction()
     const offClear = onClearToasts(() => {
       closeUpdateToastRef.current = null
@@ -1226,6 +1233,7 @@ function UpdateNotice({ loaded, signedIn = false }: { loaded: string; signedIn?:
     })
     window.addEventListener(VERSION_EVENT, onVersion)
     document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('online', onOnline)
     window.addEventListener('pointerdown', onInteract, { capture: true, passive: true })
     window.addEventListener('keydown', onInteract, { capture: true, passive: true })
     window.addEventListener('wheel', onInteract, { capture: true, passive: true })
@@ -1239,6 +1247,7 @@ function UpdateNotice({ loaded, signedIn = false }: { loaded: string; signedIn?:
       offClear()
       window.removeEventListener(VERSION_EVENT, onVersion)
       document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('online', onOnline)
       window.removeEventListener('pointerdown', onInteract, true)
       window.removeEventListener('keydown', onInteract, true)
       window.removeEventListener('wheel', onInteract, true)

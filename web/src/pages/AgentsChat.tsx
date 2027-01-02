@@ -1,7 +1,7 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
 import { memo, useCallback, useContext, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, Check, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, ExternalLink, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, RotateCw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink } from 'lucide-react'
+import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, Check, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, ExternalLink, Eye, FoldVertical, Gauge, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, RotateCw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink } from 'lucide-react'
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
 import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
@@ -150,6 +150,12 @@ const LazyInboxWorkspaceView = lazyRetry(() =>
 )
 const LazyInboxReturnBar = lazyRetry(() =>
   import('../terminal/InboxReturnBar').then((m) => ({ default: m.InboxReturnBar })),
+)
+const LazyMobileQuotaTriggerButton = lazyRetry(() =>
+  import('../terminal/MobileQuotaSheet').then((m) => ({ default: m.MobileQuotaTriggerButton })),
+)
+const LazyMobileQuotaSheet = lazyRetry(() =>
+  import('../terminal/MobileQuotaSheet').then((m) => ({ default: m.MobileQuotaSheet })),
 )
 const SpeechNoticeDialog = lazyRetry(() =>
   import('../speech/NoticeDialog').then((m) => ({ default: m.SpeechNoticeDialog })),
@@ -1093,6 +1099,8 @@ export function AgentsChat({
   const surfaceRef = useRef(surface)
   surfaceRef.current = surface
   const [mobileView, setMobileViewState] = useState<MobileAgentsView>(() => readMobileAgentsView(user))
+  const [mobileQuotaOpen, setMobileQuotaOpen] = useState(false)
+  const mobileQuotaTriggerRef = useRef<HTMLButtonElement>(null)
   const [mobileInboxDetail, setMobileInboxDetail] = useState(false)
   useEffect(() => {
     setMobileViewState(readMobileAgentsView(user))
@@ -5174,8 +5182,66 @@ export function AgentsChat({
     [entryByKey, stack],
   )
 
+  const hasMobileHomeTabs = Boolean(
+    stack &&
+      screen === 'list' &&
+      !(mobileView === 'inbox' && mobileInboxDetail) &&
+      sessions !== null &&
+      displayEntries.length > 0 &&
+      !coldStartOnboardingHold,
+  )
+
+  const mobileViewSwitchTabs = useMemo(
+    () => (
+      <div className="wb-view-switch" role="tablist" aria-label={t('wb.viewSwitchAria')}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobileView === 'inbox'}
+          className={'wb-view-switch-btn' + (mobileView === 'inbox' ? ' is-on' : '')}
+          onClick={(e) => {
+            if (e.detail > 0) e.currentTarget.blur()
+            setMobileView('inbox')
+          }}
+        >
+          <span className="wb-view-switch-label">{t('wb.view.inbox')}</span>
+          {inboxV2.pendingTotal > 0 && (
+            <span className={'wb-view-switch-badge' + (inboxV2.hasUrgentAsks ? ' is-urgent' : '')}>
+              {inboxV2.pendingTotal > 99 ? '99+' : inboxV2.pendingTotal}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobileView === 'tree'}
+          className={'wb-view-switch-btn' + (mobileView === 'tree' ? ' is-on' : '')}
+          onClick={(e) => {
+            if (e.detail > 0) e.currentTarget.blur()
+            setMobileView('tree')
+          }}
+        >
+          <span className="wb-view-switch-label">{t('wb.view.tree')}</span>
+        </button>
+      </div>
+    ),
+    [mobileView, setMobileView, inboxV2.pendingTotal, inboxV2.hasUrgentAsks, i18nRev],
+  )
+
+  const phonePaletteBtn = (
+    <button
+      type="button"
+      className="icon-btn agents-phone-palette-btn"
+      onClick={openPalette}
+      aria-label={t('palette.title')}
+      title={t('palette.title')}
+    >
+      <SquareSlash size={16} strokeWidth={1.75} aria-hidden="true" />
+    </button>
+  )
+
   // Desktop `/agents` sidebar header: pure Projects header + optional compact pending Inbox pill + `+` button.
-  // Phone `< 760px` list header: segmented `[ 收件箱 (N) | 项目 ]` stored in per-user sessionStorage.
+  // Phone `< 760px` list header merges the segmented `[ 收件箱 (N) | 项目 ]` control into the single-row top bar.
   const sidebarViewSwitcher = useMemo(() => {
     if (!stack) {
       return (
@@ -5205,43 +5271,9 @@ export function AgentsChat({
         </div>
       )
     }
-    if (mobileInboxDetail) return null
-    return (
-      <div className="wb-side-top">
-        <div className="wb-view-switch" role="tablist" aria-label={t('wb.viewSwitchAria')}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mobileView === 'inbox'}
-            className={'wb-view-switch-btn' + (mobileView === 'inbox' ? ' is-on' : '')}
-            onClick={(e) => {
-              if (e.detail > 0) e.currentTarget.blur()
-              setMobileView('inbox')
-            }}
-          >
-            <span className="wb-view-switch-label">{t('wb.view.inbox')}</span>
-            {inboxV2.pendingTotal > 0 && (
-              <span className={'wb-view-switch-badge' + (inboxV2.hasUrgentAsks ? ' is-urgent' : '')}>
-                {inboxV2.pendingTotal > 99 ? '99+' : inboxV2.pendingTotal}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mobileView === 'tree'}
-            className={'wb-view-switch-btn' + (mobileView === 'tree' ? ' is-on' : '')}
-            onClick={(e) => {
-              if (e.detail > 0) e.currentTarget.blur()
-              setMobileView('tree')
-            }}
-          >
-            <span className="wb-view-switch-label">{t('wb.view.tree')}</span>
-          </button>
-        </div>
-      </div>
-    )
-  }, [stack, mobileView, mobileInboxDetail, setMobileView, inboxV2.pendingTotal, inboxV2.hasUrgentAsks, i18nRev])
+    if (mobileInboxDetail || hasMobileHomeTabs) return null
+    return <div className="wb-side-top">{mobileViewSwitchTabs}</div>
+  }, [stack, mobileInboxDetail, hasMobileHomeTabs, mobileViewSwitchTabs, inboxV2.pendingTotal, inboxV2.hasUrgentAsks, i18nRev])
 
   const treeTotalHostCount = useMemo(
     () => Math.max(hostCount(entries), emptyHostsLoaded ? emptyHosts.length : 0),
@@ -5264,9 +5296,10 @@ export function AgentsChat({
         onSnoozeKey={(key) => handleSnoozeByKey(key, DEFAULT_SNOOZE_MS)}
         onUnsnoozeKey={(key) => handleSnoozeByKey(key, 0)}
         showNew={false}
+        searchRowTrailing={stack ? phonePaletteBtn : undefined}
       />
     ),
-    [treeInputs, treeTotalHostCount, sideQuery, handleSelectTreeKey, entryByKey, handleSnoozeByKey, i18nRev],
+    [treeInputs, treeTotalHostCount, sideQuery, handleSelectTreeKey, entryByKey, handleSnoozeByKey, stack, i18nRev],
   )
 
   const sidebarCustomBody = useMemo(() => {
@@ -6895,17 +6928,6 @@ export function AgentsChat({
     </div>
   )
 
-  const phonePaletteBtn = (
-    <button
-      type="button"
-      className="icon-btn agents-phone-palette-btn"
-      onClick={openPalette}
-      aria-label={t('palette.title')}
-      title={t('palette.title')}
-    >
-      <SquareSlash size={19} strokeWidth={1.75} aria-hidden="true" />
-    </button>
-  )
   const phoneHeaderBar =
     stack && screen === 'list' && mobileView === 'inbox' && mobileInboxDetail ? null :
     stack && screen === 'chat' && cur ? null : stack && screen === 'chat' ? (
@@ -6915,6 +6937,40 @@ export function AgentsChat({
         </button>
         <span className="agents-chat-title">{t('nav.agents')}</span>
         {phonePaletteBtn}
+      </header>
+    ) : hasMobileHomeTabs ? (
+      <header className="term-bar agents-phone-list-bar" data-mwb-home="1">
+        <LazyDialogSlot
+          reset={LazyMobileQuotaTriggerButton.reset}
+          fallback={
+            <button
+              ref={mobileQuotaTriggerRef}
+              type="button"
+              className="icon-btn mwb-home-quota-btn"
+              onClick={() => setMobileQuotaOpen(true)}
+              aria-label={t('mobileWb.quotaBtnAria')}
+              title={t('mobileWb.quotaBtnTitle')}
+            >
+              <Gauge size={15} strokeWidth={1.85} aria-hidden="true" />
+            </button>
+          }
+        >
+          <LazyMobileQuotaTriggerButton
+            active={stack && screen === 'list' && active}
+            buttonRef={mobileQuotaTriggerRef}
+            onOpen={() => setMobileQuotaOpen(true)}
+          />
+        </LazyDialogSlot>
+        {mobileViewSwitchTabs}
+        <button
+          type="button"
+          className="icon-btn mwb-home-new-btn"
+          onClick={() => askNewAgent()}
+          aria-label={t('newAgent.title')}
+          title={t('newAgent.title')}
+        >
+          <Plus size={20} strokeWidth={2} aria-hidden="true" />
+        </button>
       </header>
     ) : (
       <header className="term-bar agents-phone-list-bar">
@@ -7290,7 +7346,7 @@ export function AgentsChat({
           {screen === 'chat' && inboxReturnBar}
           {banners}
           <div className="term-body">{phoneBody}</div>
-          {shouldShowMobileNewAgentFab({
+          {!hasMobileHomeTabs && shouldShowMobileNewAgentFab({
             isPhone: stack,
             screen,
             isColdStart: coldStartOnboardingHold || (emptyHostsLoaded && emptyHosts.length === 0 && displayEntries.length === 0),
@@ -7305,6 +7361,24 @@ export function AgentsChat({
             >
               <Plus size={22} strokeWidth={2} aria-hidden="true" />
             </button>
+          )}
+          {mobileQuotaOpen && (
+            <LazyDialogSlot
+              reset={LazyMobileQuotaSheet.reset}
+              onError={(err) => {
+                toast(errorText(err), true)
+                setMobileQuotaOpen(false)
+              }}
+            >
+              <LazyMobileQuotaSheet
+                onClose={() => setMobileQuotaOpen(false)}
+                onOpenSettingsSubscriptions={() => {
+                  setMobileQuotaOpen(false)
+                  navigate('/settings/subscriptions')
+                }}
+                returnFocus={() => mobileQuotaTriggerRef.current}
+              />
+            </LazyDialogSlot>
           )}
           {screen === 'list' && !(mobileView === 'inbox' && mobileInboxDetail) && <PhoneTabBar active="agents" />}
         </>
@@ -15067,19 +15141,14 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           }}
         />
         <div className="composer-tools">
-          {/* (A phone: the three as one "+", its menu a sheet of large rows — workbench 11-23.) */}
+          {/* (A phone / narrow pane: upload and commands under one "+", its menu a sheet of large rows.) */}
           <span className="composer-plus">
             <Menu
               label={t('composer.more')}
-              items={() => {
-                const recent = [...sessionHistory].reverse().slice(0, 5)
-                return [
-                  { label: t('term.upload'), icon: <Paperclip size={16} />, onSelect: () => fileRef.current?.click() },
-                  { label: t('term.commands'), icon: <SquareSlash size={16} />, onSelect: pressCommands },
-                  ...recent.map((h, i) => ({ label: h.trim().replace(/\s*\n\s*/g, ' ⏎ ').slice(0, 80), icon: i === 0 ? <History size={16} /> : <span className="menu-ic-gap" aria-hidden="true" />, separator: i === 0, onSelect: () => putBack(h) })),
-                  ...(canHostHistory ? [{ label: t('hostHistory.open'), icon: recent.length ? <span className="menu-ic-gap" aria-hidden="true" /> : <History size={16} />, separator: recent.length === 0, onSelect: () => onHostHistoryOpenChange(true) }] : []),
-                ]
-              }}
+              items={() => [
+                { label: t('term.upload'), icon: <Paperclip size={16} />, onSelect: () => fileRef.current?.click() },
+                { label: t('term.commands'), icon: <SquareSlash size={16} />, onSelect: pressCommands },
+              ]}
               button={(open, toggle) => (
                 <button type="button" className="icon-btn" disabled={composerDisabled} aria-expanded={open} aria-haspopup="menu" onClick={toggle} aria-label={t('composer.more')} title={t('composer.more')}>
                   <Plus size={20} />
@@ -15452,6 +15521,7 @@ function PhoneList({
   return (
     <div
       className="agents-list agents-phone"
+      data-flush={customListBody ? '1' : undefined}
       ref={box}
       onScrollCapture={(e) => {
         const target = e.target as HTMLElement | null

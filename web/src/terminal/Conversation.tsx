@@ -2,7 +2,7 @@ import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, ArrowDown, ArrowDownAZ, ArrowLeftRight, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, ExternalLink, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitCompareArrows, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquare, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, Wrench, X } from 'lucide-react'
+import { Activity, ArrowDown, ArrowDownAZ, ArrowLeftRight, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, ExternalLink, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitCompareArrows, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, Layers, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquare, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, Shield, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, Wrench, X } from 'lucide-react'
 import { effortName, getI18nRev, getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
 import { api, ApiError, authGen, errorText, onAuthChange, type Forward } from '../api'
 import { useSession } from '../app'
@@ -11,7 +11,6 @@ import { openSettingsModal } from '../pages/settingsModal'
 import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, providerIconProgram, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind, type SubQuotaCredits, type SubQuotaScopedLimit, type SubscriptionItem, type SubscriptionsListResponse, type SubQuotaWindow } from './subscriptions'
 import { dropPickInTab, OPEN_PICKER, type OpenPickerDetail } from '../pages/agentTabs'
 import { openPalette, PALETTE_CMD_KEY, PALETTE_KEY } from '../palette'
-import { NEW_AGENT_KEY } from './newAgentPolicy'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { ReconnectBanner } from './ReconnectBanner'
 import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isGroupCollapsed, isGroupCollapsedByDefault, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask, visibleChildTasks, waitingBannerTarget } from './agentOrder'
@@ -25,7 +24,6 @@ import { placePopoverLeft, shouldCloseOnScroll, type PopoverSide } from '../comp
 import { AppLink, openInNewTab } from '../components/AppLink'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
-import { saveFile } from '../saveFile'
 import { StatusItem, usePhoneScreen, useWorkbench } from '../workbench'
 import { CHANGES_PANEL_KEY, changesPanelKey, composing, FILES_PANEL_KEY, filesPanelKey, FIND_IN_CONVO_KEY, findInConvoKey, foldAllKey, helpKey, jumpKey, MODEL_PICK_KEY, modelPickKey, onMac, pickKey, RAIL_KEYS, sideKey, SPLIT_TOGGLE_KEY, SUBS_OPEN_KEY, switchKey, TAB_NEXT_KEY, TAB_PREV_KEY, takenFromTerminal, TERM_VIEW_KEY, terminalHasKeys, termViewKey } from './pageKeys'
 import { PanelWindow, preloadPaneTerminal } from './PanelWindow'
@@ -46,11 +44,14 @@ import { useSubConvo } from './subagent'
 import { advanceSubagentTrail, supportsSubScan, useSubScan, type SubScanAgent } from './subscan'
 import { deduplicateSubagentTools, isPureSubagentWorkGroup, isSubagentDispatchTool, isSubBatchExpanded, setSubBatchExpanded, subBatchExpandKey, summarizeDispatchedSubagents } from './subagentSummary'
 import { NEW_AGENT } from './newAgentIntent'
+import { NEW_AGENT_KEY } from './newAgentPolicy'
 import { Code } from './Code'
 import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
 const ConvoSearchPanel = lazyRetry(() => import('./convoSearchPanel').then((m) => ({ default: m.ConvoSearchPanel })))
 const ConvoTurnsPanel = lazyRetry(() => import('./convoTurnsPanel').then((m) => ({ default: m.ConvoTurnsPanel })))
 const LazySessionCard = lazyRetry(() => import('./sessionCard').then((m) => ({ default: m.SessionCard })))
+const LazyMobileWorkspaceSheet = lazyRetry(() => import('./MobileWorkspaceSheet').then((m) => ({ default: m.MobileWorkspaceSheet })))
+const LazyAgyBusyRestartDialog = lazyRetry(() => import('./AgyBusyRestartDialog').then((m) => ({ default: m.AgyBusyRestartDialog })))
 const LazyBgTasksSheetDialog = lazyRetry(() => import('./sessionCard').then((m) => ({ default: m.BgTasksSheetDialog })))
 const LazyQuotaChipPopover = lazyRetry(() => import('./quotaPopover').then((m) => ({ default: m.QuotaChipPopover })))
 const LazyGlobalQuotaOverviewPopover = lazyRetry(() => import('./quotaPopover').then((m) => ({ default: m.GlobalQuotaOverviewPopover })))
@@ -80,7 +81,7 @@ import { categoryIcon, stepIcon, taskIcon, ThinkIcon, WorkIcon } from './stepIco
 import { shouldShowSwarmCard, SwarmCard } from './SwarmCard'
 import { deduplicateToolCalls, taskEventMeta, toolObjectIsCode, type FoldStepSummary } from './stepFormat'
 import { computeFolds } from './convoFolds'
-import type { CardActs, CardData } from './sessionCard'
+import type { CardActs, CardData, CardGitSummary } from './sessionCard'
 import type { AgyOtherAccountQuota, Convo, ConvoAcpLive, ConvoAnswer, ConvoBind, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
 import { agentName } from './askText'
 import { duration, hhmm, when } from './convoTime'
@@ -129,7 +130,7 @@ import {
 import { canMarkModelAsCurrent, modelChipView, shouldShowRuns } from './modelChipPolicy'
 import { initialPickerHighlight, nextPickerHighlight, rankSearchMatches } from './pickerNav'
 import { disambiguateCostModels, formatDevinCostParts } from './costFormat'
-import { formatPeerPlain, peerClickHow, resolvePeerSender, type ConvoPeerInfo, type PeerPickHow } from './peerSender'
+import { peerClickHow, resolvePeerSender, type ConvoPeerInfo, type PeerPickHow } from './peerSender'
 import { buildFailureFixDraft, isClaudeAgent, parsePendingBangCommand, type BangCardData } from './shellCard'
 import { parseReviewCommentsMessage } from './reviewComments'
 import { ShellCommandCard } from './ShellCommandCard'
@@ -1011,6 +1012,7 @@ export function ConversationView({
   // status bar (its slot, in this page's root) — not under the composer.
   const wbWide = useWorkbench()
   const isPhone = usePhoneScreen()
+  const isMobileWb = !wbWide
   const [wbSlot, setWbSlot] = useState<Element | null>(null)
   const [wbSideSlot, setWbSideSlot] = useState<Element | null>(null)
   const slotDisconnected = Boolean(wbSlot && !wbSlot.isConnected)
@@ -1148,7 +1150,7 @@ export function ConversationView({
       const seen = (e: Element | null | undefined): e is HTMLElement => !!e && e.getClientRects().length > 0
       const box = m.querySelector<HTMLElement>('.convo-dock .composer-input')
       const other = [...m.querySelectorAll<HTMLElement>('.convo-dock button:not([disabled]), .convo-dock textarea, .convo-dock input')].find(seen)
-      const bar = m.querySelector<HTMLElement>('.convo-viewseg-btn.is-on') ?? m.querySelector<HTMLElement>('.convo-bar-more')
+      const bar = m.querySelector<HTMLElement>('.convo-viewseg-btn.is-on') ?? m.querySelector<HTMLElement>('.convo-bar-viewtoggle') ?? m.querySelector<HTMLElement>('.convo-bar-more')
       ;(seen(box) ? box : other ?? bar)?.focus()
     })
     return () => cancelAnimationFrame(frame)
@@ -3413,9 +3415,17 @@ export function ConversationView({
   useEffectOnChange(() => {
     setGitChanges(null)
     setBgSheet(false)
+    setWbSheetOpen(false)
   }, [convo.of]) // (another agent's: not this one's changes)
   const cardBtn = useRef<HTMLButtonElement>(null)
+  const wbSheetBtn = useRef<HTMLButtonElement>(null)
+  const [wbSheetOpen, setWbSheetOpen] = useState(false)
+  const [wbGitCount, setWbGitCount] = useState<{ of: string; count: number } | null>(null)
   if (card && !active) setCard('') // (behind a terminal tab: shut)
+  if (wbSheetOpen && (!active || !isMobileWb || dockable)) setWbSheetOpen(false)
+  useEffect(() => {
+    if (active && selfKey) recordRecentConvoVisit(selfKey)
+  }, [active, selfKey])
   const bgSheetOpen = shouldKeepBgSheetOpen({
     open: bgSheet,
     active,
@@ -3880,76 +3890,19 @@ export function ConversationView({
   // What is read in, as a Markdown file to keep (see convoExport).
   const toast = useToast()
   const exporting = useRef<() => void>(() => {})
-  const paren = (x: string) => (getLang() === 'zh-CN' ? '（' + x + '）' : '(' + x + ')')
   const doExport = () => {
     exporting.current()
     const title = name[0] || t('convo.title')
-    const when = (ts?: string | number) => (ts ? new Date(ts).toLocaleString(getLang()) : '')
     let cancelled = false
     let cancelInner = () => {}
     exporting.current = () => {
       cancelled = true
       cancelInner()
     }
-    void import('./convoExport').then(
-      ({ exportMarkdown }) => {
+    void import('./convoExportAction').then(
+      ({ exportConversationFile }) => {
         if (cancelled) return
-        cancelInner = exportMarkdown(
-          list,
-          {
-            title,
-            exported: when(Date.now()),
-            from: convo.older ? when(convo.entries[0]?.ts) || '?' : undefined,
-            you: t('convoExport.you'),
-            agent: t('convoExport.agent'),
-            summary: t('convoExport.summary'),
-            note: t('convoExport.note'),
-            thinking: t('convoExport.thinking'),
-            cut: t('convoExport.cut'),
-            image: t('convoExport.image'),
-            gone: t('convoExport.gone'),
-            tool: (n, what, state) => t('convoExport.tool', { name: n, what: what ? (getLang() === 'zh-CN' ? '：' : ': ') + what : '', state: t(state === 'running' ? 'convoExport.running' : state === 'failed' ? 'convoExport.failed' : 'convoExport.ok') }),
-            event: (p) => {
-              const ev = p.event
-              if (!ev) return ''
-              if (ev.kind === 'peer') {
-                const resolved = resolvePeerSender({
-                  from: ev.from,
-                  peerPid: ev.peer_pid,
-                  peerStart: ev.peer_start,
-                  peers: convo.peers,
-                  peerTitles,
-                  failing: convo.failing,
-                })
-                const head = formatPeerPlain(resolved, {
-                  from: (name) => t('convo.peerFrom', { name }),
-                  fromSession: (name) => t('convo.queuedFromName', { name }),
-                  notInCorral: t('convo.peerNotInCorral'),
-                })
-                return paren(head) + (ev.text ? ' ' + ev.text : '')
-              }
-              // (Background work ended: as its line says it, its state and exit code.)
-              if (ev.kind === 'task')
-                return paren(t(`convo.task.${ev.task ?? 'cmd'}.${ev.status ?? 'done'}` as Parameters<typeof t>[0]) + (ev.code ? t('convo.task.code', { n: ev.code }) : '')) + (ev.text ? ' ' + ev.text : '')
-              const said = [ev.text, ev.goal, ev.why].filter(Boolean).join(' · ')
-              return paren(t(('convoExport.ev.' + ev.kind) as Parameters<typeof t>[0])) + (said ? ' ' + said : '')
-            },
-            trouble: (p) => {
-              const tr = p.trouble
-              if (!tr) return ''
-              return paren(t(('convoExport.tr.' + tr.kind) as Parameters<typeof t>[0])) + [tr.name, tr.text].filter(Boolean).map((x) => ' ' + x).join('')
-            },
-            head: (tt, ex, from) => `# ${tt}\n\n${t('convoExport.head', { at: ex })}${from ? t('convoExport.from', { from }) : t('convoExport.whole')}`,
-          },
-          (md) => {
-            const name = (title.replace(/[\\/:*?"<>|\s]+/g, '-').slice(0, 60) || 'conversation') + '-' + new Date().toISOString().slice(0, 10) + '.md'
-            void saveFile(name, md).then((saved) => {
-              if (saved.how === 'saved') toast(t('file.saved', { name: saved.as }))
-              else if (saved.how === 'started') toast(t('file.started', { name }))
-              else if (saved.how === 'failed') toast(t('file.saveFailed'), true)
-            })
-          },
-        )
+        cancelInner = exportConversationFile({ title, list, convo, peerTitles, toast })
       },
       () => {
         if (!cancelled) toast(t('file.saveFailed'), true)
@@ -4117,11 +4070,39 @@ export function ConversationView({
     .filter(Boolean)
     .filter((v, i, arr) => arr.indexOf(v) === i)
     .join('\n')
+  const curRowForLineage = rowShown
+  const lineageParent = lineageBar
+    ? lineageBar.parent
+    : curRowForLineage?.parentKey
+      ? (() => {
+          const p = rows.find((r) => r.key === curRowForLineage.parentKey)
+          return p ? { key: p.key, title: p.title, status: p.liveStatus ?? p.status, onPick: p.onPick } : undefined
+        })()
+      : undefined
+  const lineageChildren = lineageBar
+    ? lineageBar.children
+    : curRowForLineage
+      ? rows
+          .filter((r) => r.parentKey === curRowForLineage.key)
+          .map((c) => ({
+            key: c.key,
+            title: c.title,
+            where: c.where,
+            status: c.liveStatus ?? c.status,
+            lost: c.lost,
+            waitKind: c.waitKind,
+            lineageSource: c.lineageSource,
+            onPick: c.onPick,
+          }))
+      : []
+  const waitingChildren = selectWaitingConfirmedChildren(lineageChildren)
   const excludeWaitingKeys = (() => {
-    if (!lineageBar?.splitKey && !waitingSubagentKeys?.size) return undefined
+    const dedupeMobileChildren = isMobileWb && !termShown && waitingChildren.length > 0
+    if (!lineageBar?.splitKey && !waitingSubagentKeys?.size && !dedupeMobileChildren) return undefined
     const set = new Set<string>()
     if (lineageBar?.splitKey) set.add(lineageBar.splitKey)
     if (waitingSubagentKeys) for (const k of waitingSubagentKeys) set.add(k)
+    if (dedupeMobileChildren) for (const c of waitingChildren) set.add(c.key)
     return set
   })()
   const waitingOthers = otherWaitingAgents(rows, selfKey ?? null, excludeWaitingKeys)
@@ -4240,9 +4221,37 @@ export function ConversationView({
   const openTaskIds = useVisibleOpenTaskIds(active ? localOpenTaskIds : undefined)
   const dockInfoVisible =
     active && dockable && dockOpen && !(changes && shownEdits) && !subs?.length && !bgCmd && dockTab === 'info'
+  const passiveMobileGitCount = (() => {
+    if (!isMobileWb || dockable || !convo.of || convo.status !== 'ready') return 0
+    if (wbGitCount && wbGitCount.of === convo.of) return wbGitCount.count
+    const [sid, ofPane] = convo.of.split(' ')
+    const pane = ofPane || convo.bind?.pane || ''
+    const swrKey = formatSwrKey({
+      accountGen: authGen(),
+      sessionId: sid,
+      pane,
+      pid: convo.bind?.pid,
+      start: convo.bind?.start,
+      agentSession: convo.bind?.session,
+      gen: convo.gen,
+    })
+    const cached = gitSwrCache.read(swrKey, Date.now(), { freshMs: GIT_SWR_FRESH_MS })
+    if (!cached.hit || !cached.value) return 0
+    const snap = cached.value as GitSwrSnapshot & { changed?: number; status?: boolean }
+    if (!snap.repo || snap.status === false) return 0
+    return (snap.changed ?? snap.dirty ?? 0) + (snap.untracked ?? 0)
+  })()
+  const handleMobileWbGitInfo = useCallback(
+    (info: CardGitSummary) => {
+      if (!convo.of) return
+      const next = info.repo && info.status ? info.changed + info.untracked : 0
+      setWbGitCount((cur) => (cur && cur.of === convo.of && cur.count === next ? cur : { of: convo.of!, count: next }))
+    },
+    [convo.of],
+  )
   const sessionCardData = useMemo(
     () =>
-      convo.of && convo.status === 'ready' && (card || dockInfoVisible)
+      convo.of && convo.status === 'ready' && (card || wbSheetOpen || dockInfoVisible)
         ? cardData(convo, list, mode, effort, hostCmds, runningItems, {
             live: bgSummary.live,
             ended: bgSummary.ended,
@@ -4250,39 +4259,14 @@ export function ConversationView({
             openTaskIds,
           }, agent?.hostId)
         : null,
-    [convo.of, convo.status, card, dockInfoVisible, convo, list, mode, effort, hostCmds, runningItems, bgSummary.live, bgSummary.ended, bgOverflowCount, openTaskIds, agent?.hostId],
+    [convo.of, convo.status, card, wbSheetOpen, dockInfoVisible, convo, list, mode, effort, hostCmds, runningItems, bgSummary.live, bgSummary.ended, bgOverflowCount, openTaskIds, agent?.hostId],
   )
   const quotaWhere = convo.bind?.via || (convo.bind?.auth === 'bedrock' ? 'Amazon Bedrock' : convo.bind?.auth === 'vertex' ? 'Google Vertex AI' : '')
   const sessionCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} passive active={active && !!card} /> : undefined
+  const mobileWbSheetQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} passive active={active && wbSheetOpen} /> : undefined
   const dockCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} passive active={dockInfoVisible} /> : undefined
   const hideDesktopLineage = !!(sideShown && !isTouchOnly)
-  const curRowForLineage = rowShown
-  const lineageParent = lineageBar
-    ? lineageBar.parent
-    : curRowForLineage?.parentKey
-      ? (() => {
-          const p = rows.find((r) => r.key === curRowForLineage.parentKey)
-          return p ? { key: p.key, title: p.title, status: p.liveStatus ?? p.status, onPick: p.onPick } : undefined
-        })()
-      : undefined
-  const lineageChildren = lineageBar
-    ? lineageBar.children
-    : curRowForLineage
-      ? rows
-          .filter((r) => r.parentKey === curRowForLineage.key)
-          .map((c) => ({
-            key: c.key,
-            title: c.title,
-            where: c.where,
-            status: c.liveStatus ?? c.status,
-            lost: c.lost,
-            waitKind: c.waitKind,
-            lineageSource: c.lineageSource,
-            onPick: c.onPick,
-          }))
-      : []
   const canSplitNow = !!lineageBar?.canSplit && (viewW === 0 || viewW >= SPLIT_MIN_W)
-  const waitingChildren = selectWaitingConfirmedChildren(lineageChildren)
   const runningChildren = useMemo(() => selectRunningConfirmedChildren(lineageChildren), [lineageChildren])
 
   const agySwitchCtx = useMemo(() => {
@@ -4933,6 +4917,7 @@ export function ConversationView({
                     return
                   }
                   setCard('')
+                  setWbSheetOpen(false)
                   setBgSheet((open) => !open)
                 }}
               >
@@ -5020,23 +5005,37 @@ export function ConversationView({
           )}
           {agent?.hostId && agent.hostId > 0 && <HostPortForwardChip hostId={agent.hostId} active={active} />}
           {canTermView && (!splitShown || termShown) && (
-            <div className="convo-viewseg" role="radiogroup" aria-label={t('convo.view.label')}>
-              {([false, true] as const).map((on) => (
-                <button
-                  key={String(on)}
-                  type="button"
-                  role="radio"
-                  aria-checked={termShown === on}
-                  className={'convo-viewseg-btn' + (termShown === on ? ' is-on' : '')}
-                  onClick={() => termShown !== on && showTermView(on)}
-                  aria-label={t(on ? 'convo.view.term' : 'convo.view.chat')}
-                  aria-keyshortcuts="Control+`"
-                  title={`${t(on ? 'convo.view.term' : 'convo.view.chat')} (${TERM_VIEW_KEY})`}
-                >
-                  {on ? <SquareTerminal size={15} strokeWidth={1.75} aria-hidden="true" /> : <MessagesSquare size={15} strokeWidth={1.75} aria-hidden="true" />}
-                </button>
-              ))}
-            </div>
+            isMobileWb ? (
+              <button
+                type="button"
+                className="icon-btn convo-bar-viewtoggle"
+                aria-pressed={termShown}
+                onClick={() => showTermView(!termShown)}
+                aria-label={t(termShown ? 'convo.view.toChat' : 'convo.view.toTerm')}
+                aria-keyshortcuts="Control+`"
+                title={`${t(termShown ? 'convo.view.toChat' : 'convo.view.toTerm')} (${TERM_VIEW_KEY})`}
+              >
+                {termShown ? <MessagesSquare size={16} strokeWidth={1.75} aria-hidden="true" /> : <SquareTerminal size={16} strokeWidth={1.75} aria-hidden="true" />}
+              </button>
+            ) : (
+              <div className="convo-viewseg" role="radiogroup" aria-label={t('convo.view.label')}>
+                {([false, true] as const).map((on) => (
+                  <button
+                    key={String(on)}
+                    type="button"
+                    role="radio"
+                    aria-checked={termShown === on}
+                    className={'convo-viewseg-btn' + (termShown === on ? ' is-on' : '')}
+                    onClick={() => termShown !== on && showTermView(on)}
+                    aria-label={t(on ? 'convo.view.term' : 'convo.view.chat')}
+                    aria-keyshortcuts="Control+`"
+                    title={`${t(on ? 'convo.view.term' : 'convo.view.chat')} (${TERM_VIEW_KEY})`}
+                  >
+                    {on ? <SquareTerminal size={15} strokeWidth={1.75} aria-hidden="true" /> : <MessagesSquare size={15} strokeWidth={1.75} aria-hidden="true" />}
+                  </button>
+                ))}
+              </div>
+            )
           )}
           {!isAcpConvo && (!canTermView || (splitShown && !termShown)) && dockTerminal?.onFull && (
             <button
@@ -5092,18 +5091,46 @@ export function ConversationView({
             </button>
           )}
           {convo.of && convo.status === 'ready' && !dockable && (
-            <button
-              ref={cardBtn}
-              type="button"
-              className="icon-btn convo-card-btn"
-              aria-expanded={card === 'pop'}
-              aria-haspopup="dialog"
-              onClick={() => setCard(card ? '' : cardMode())}
-              aria-label={t('card.open')}
-              title={t('card.open')}
-            >
-              <Info size={16} strokeWidth={1.75} aria-hidden="true" />
-            </button>
+            isMobileWb ? (
+              <button
+                ref={wbSheetBtn}
+                type="button"
+                className="icon-btn convo-bar-wbsheet-btn"
+                aria-expanded={wbSheetOpen}
+                aria-haspopup="dialog"
+                onClick={() => {
+                  setCard('')
+                  setBgSheet(false)
+                  setWbSheetOpen((v) => !v)
+                }}
+                aria-label={
+                  passiveMobileGitCount > 0
+                    ? t('mobileWb.openSheetWithCount', { n: passiveMobileGitCount })
+                    : t('mobileWb.openSheet')
+                }
+                title={t('mobileWb.openSheet')}
+              >
+                <Layers size={16} strokeWidth={1.75} aria-hidden="true" />
+                {passiveMobileGitCount > 0 && (
+                  <span className="convo-bar-wbsheet-badge" aria-hidden="true">
+                    {passiveMobileGitCount > 99 ? '99+' : passiveMobileGitCount}
+                  </span>
+                )}
+              </button>
+            ) : (
+              <button
+                ref={cardBtn}
+                type="button"
+                className="icon-btn convo-card-btn"
+                aria-expanded={card === 'pop'}
+                aria-haspopup="dialog"
+                onClick={() => setCard(card ? '' : cardMode())}
+                aria-label={t('card.open')}
+                title={t('card.open')}
+              >
+                <Info size={16} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            )
           )}
           {barExtra}
           {onStop && (
@@ -5128,26 +5155,28 @@ export function ConversationView({
                   { label: t('convoExport.item'), icon: <Download size={16} />, disabled: !list.length, onSelect: () => doExport() },
                   ...(!isPhone ? [{ label: t('pageKeys.item'), icon: <Keyboard size={16} />, keys: ['?'], onSelect: () => setKeysShown('menu') }] : []),
                 ].filter(Boolean) as MenuItem[]
+                const hasMobileWbSheet = isMobileWb && !dockable && !!convo.of && convo.status === 'ready'
+                const hidePhoneTermToggleInMore = isMobileWb && canTermView && (!splitShown || termShown)
                 return [
                   // (In three groups, each headed: finding and reading here; the agent; the conversation itself.)
                   { label: t('convoSearch.item'), icon: <Search size={16} />, group: t('menu.group.find'), onSelect: () => (setTurnsShown(false), setSearching(true)) },
                   ...(!inWb ? [{ label: t('palette.title'), icon: <SquareSlash size={16} />, onSelect: openPalette }] : []),
                   ...(convo.of && (convo.bind?.agent === 'claude' || convo.bind?.agent === 'codex' || convo.bind?.agent === 'agy') ? [{ label: t('turns.item'), icon: <ListOrdered size={16} />, onSelect: () => (setSearching(false), setTurnsShown(true)) }] : []),
                   ...(sideBind ? [{ label: t('side.item'), icon: <MessageSquarePlus size={16} />, onSelect: () => setBtwShown(sideIdent) }] : []),
-                  ...(canTermView ? [{ label: t(termShown ? 'convo.view.toChat' : 'convo.view.toTerm'), icon: termShown ? <MessagesSquare size={16} /> : <SquareTerminal size={16} />, keys: [TERM_VIEW_KEY], onSelect: () => showTermView(!termShown) }] : []),
+                  ...(canTermView && !hidePhoneTermToggleInMore ? [{ label: t(termShown ? 'convo.view.toChat' : 'convo.view.toTerm'), icon: termShown ? <MessagesSquare size={16} /> : <SquareTerminal size={16} />, keys: [TERM_VIEW_KEY], onSelect: () => showTermView(!termShown) }] : []),
                   ...(hideDesktopLineage && lineageBar?.onNewSubagent ? [{ label: t('convo.lineage.newSubagent'), icon: <Plus size={16} />, onSelect: () => lineageBar.onNewSubagent?.() }] : []),
                   // (All steps opened or folded: the menu's, as Ctrl+O is a Mac's only.)
                   { label: t(allOpen === 0 ? 'pageKeys.openAll' : allOpen === 1 ? 'pageKeys.openFull' : 'pageKeys.foldAll'), icon: allOpen === 2 ? <ChevronsDownUp size={16} /> : <ChevronsUpDown size={16} />, keys: mac ? ['Ctrl+O'] : undefined, disabled: !list.length, onSelect: toggleAllOpen },
                   // (Only where the bar shows no ⓘ for it, as the menu opens: beside the dock's button, a way to its info
-                  // tab; a phone's width or a split, where terminal.css hides the ⓘ. Doc item 38, 11-24: the menu said
-                  // again what the button next to it does; review of 11-24: then a phone, a split, had no way to it.)
-                  ...(!dockable && files?.open
+                  // tab; a phone's width or a split, where terminal.css hides the ⓘ. On phone when the dedicated
+                  // Mobile Workspace Sheet button is present, Files / Changes / Info live in that sheet instead.)
+                  ...(!dockable && !hasMobileWbSheet && files?.open
                     ? [{ label: t('files.title'), icon: <FolderOpen size={16} />, onSelect: () => files.open!('.') }]
                     : []),
-                  ...(!dockable && convo.of && convo.status === 'ready'
+                  ...(!dockable && !hasMobileWbSheet && convo.of && convo.status === 'ready'
                     ? [{ label: t('dock.changes'), icon: <GitCompareArrows size={16} />, onSelect: () => setGitChanges({ against: 'work' }) }]
                     : []),
-                  ...(convo.of && convo.status === 'ready' && (dockable || !cardBtn.current?.offsetParent)
+                  ...(convo.of && convo.status === 'ready' && !hasMobileWbSheet && (dockable || !cardBtn.current?.offsetParent)
                     ? [{
                         label: t('card.open'),
                         icon: <Info size={16} />,
@@ -5312,39 +5341,49 @@ export function ConversationView({
         )
       })()}
       {(() => {
-        const waitingSubs = convo.waitingSubagents
-        if (!waitingSubs || waitingSubs.length === 0) return null
-        const first = waitingSubs[0]
-        const headline =
-          waitingSubs.length === 1
-            ? t('convo.subagentWaitingOne')
-            : t('convo.subagentWaiting', { n: waitingSubs.length })
-        const subTitle = (first.title || first.agent_name || first.id.slice(0, 8)).trim()
-        const hasPane = Boolean(first.session_id && first.pane)
-        const actionLabel = hasPane ? t('convo.subagentWaiting.openSubagent') : t('convo.subagentWaiting.openTerminal')
-        const handleAction = () => {
-          if (hasPane && onOpenSubagentPane) {
-            onOpenSubagentPane(first.session_id!, first.pane!)
-          } else {
-            switchToTerminal()
-          }
-        }
-        return (
-          <div className="convo-subagent-waiting" role="status" data-subagent-waiting-mode={hasPane ? 'pane' : 'terminal'}>
-            <span className="convo-other-waiting-ic" aria-hidden="true">
-              <Bell size={14} strokeWidth={1.9} />
-            </span>
-            <span className="convo-other-waiting-label">{headline}</span>
-            {subTitle && (
-              <span className="convo-other-waiting-title" title={subTitle}>
-                {subTitle}
-              </span>
-            )}
-            <button type="button" className="convo-subagent-waiting-act" onClick={handleAction}>
-              {actionLabel}
-            </button>
-          </div>
-        )
+        const effectiveConvo =
+          isMobileWb && !termShown && waitingChildren.length > 0 && convo.waitingSubagents?.length
+            ? { ...convo, waitingSubagents: filterUncoveredWaitingSubagents(convo.waitingSubagents, waitingChildren) }
+            : convo
+        return ((convo) => (
+          <>
+            {(() => {
+              const waitingSubs = convo.waitingSubagents
+              if (!waitingSubs || waitingSubs.length === 0) return null
+              const first = waitingSubs[0]
+              const headline =
+                waitingSubs.length === 1
+                  ? t('convo.subagentWaitingOne')
+                  : t('convo.subagentWaiting', { n: waitingSubs.length })
+              const subTitle = (first.title || first.agent_name || first.id.slice(0, 8)).trim()
+              const hasPane = Boolean(first.session_id && first.pane)
+              const actionLabel = hasPane ? t('convo.subagentWaiting.openSubagent') : t('convo.subagentWaiting.openTerminal')
+              const handleAction = () => {
+                if (hasPane && onOpenSubagentPane) {
+                  onOpenSubagentPane(first.session_id!, first.pane!)
+                } else {
+                  switchToTerminal()
+                }
+              }
+              return (
+                <div className="convo-subagent-waiting" role="status" data-subagent-waiting-mode={hasPane ? 'pane' : 'terminal'}>
+                  <span className="convo-other-waiting-ic" aria-hidden="true">
+                    <Bell size={14} strokeWidth={1.9} />
+                  </span>
+                  <span className="convo-other-waiting-label">{headline}</span>
+                  {subTitle && (
+                    <span className="convo-other-waiting-title" title={subTitle}>
+                      {subTitle}
+                    </span>
+                  )}
+                  <button type="button" className="convo-subagent-waiting-act" onClick={handleAction}>
+                    {actionLabel}
+                  </button>
+                </div>
+              )
+            })()}
+          </>
+        ))(effectiveConvo)
       })()}
       {(() => {
         if (!agyQuotaOf) return null
@@ -5434,100 +5473,44 @@ export function ConversationView({
           </div>
         )
       })()}
-      {!readOnly && agyBusyModal && (() => {
-        const { extra, targetAccount, restartSharedServer } = agyBusyModal
-        const hasActiveLocalWork = Boolean(
-          extra.turn_active || (extra.active_subagents ?? 0) > 0 || (extra.bg_cmds ?? 0) > 0,
-        )
-        const sharedTurns = extra.shared_server_active_turns ?? 0
-        return (
-          <Dialog
-            title={t('convo.agyAcct.busyTitle')}
-            icon={<TriangleAlert size={16} />}
-            tone="warn"
-            compact
-            busy={agyRestarting}
-            className="agy-busy-guard-dialog"
+      {!readOnly && agyBusyModal && (
+        <LazyDialogSlot
+          reset={LazyAgyBusyRestartDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setAgyBusyModal(null)
+          }}
+        >
+          <LazyAgyBusyRestartDialog
+            extra={agyBusyModal.extra}
+            targetAccount={agyBusyModal.targetAccount}
+            restartSharedServer={agyBusyModal.restartSharedServer}
+            restarting={agyRestarting}
+            onToggleRestartShared={(checked) =>
+              setAgyBusyModal((cur) => (cur ? { ...cur, restartSharedServer: checked } : null))
+            }
+            onWaitIdle={() => {
+              if (agyQuotaKey) {
+                setPendingAutoRestart({
+                  key: agyQuotaKey,
+                  targetAccount: agyBusyModal.targetAccount,
+                  expectedHostAccount: (agyHostAccount || agyBusyModal.targetAccount).trim(),
+                  restartSharedServer: Boolean(agyBusyModal.extra.shared_server && agyBusyModal.restartSharedServer),
+                })
+              }
+              setAgyBusyModal(null)
+            }}
+            onForceRestart={() =>
+              void triggerAgyAccountRestart({
+                requireIdle: false,
+                restartSharedServer: agyBusyModal.extra.shared_server ? agyBusyModal.restartSharedServer : undefined,
+                targetAccountOverride: agyBusyModal.targetAccount,
+              })
+            }
             onClose={() => setAgyBusyModal(null)}
-          >
-            <p className="hint">{t('convo.agyAcct.busyIntro')}</p>
-            <ul className="agy-busy-guard-list">
-              {extra.turn_active && <li>{t('convo.agyAcct.busyTurn')}</li>}
-              {(extra.active_subagents ?? 0) > 0 && (
-                <li>{t('convo.agyAcct.busySubagents', { n: extra.active_subagents! })}</li>
-              )}
-              {(extra.bg_cmds ?? 0) > 0 && <li>{t('convo.agyAcct.busyBgCmds', { n: extra.bg_cmds! })}</li>}
-              {extra.shared_server && <li>{t('convo.agyAcct.busySharedServer')}</li>}
-              {extra.shared_server && sharedTurns > 0 && (
-                <li>{t('convo.agyAcct.busySharedServerTurns', { n: sharedTurns })}</li>
-              )}
-            </ul>
-            {extra.shared_server && (
-              <div className="agy-busy-guard-shared">
-                <label className="agy-busy-guard-check">
-                  <input
-                    type="checkbox"
-                    checked={restartSharedServer}
-                    disabled={agyRestarting}
-                    onChange={(e) =>
-                      setAgyBusyModal((cur) => (cur ? { ...cur, restartSharedServer: e.target.checked } : null))
-                    }
-                  />
-                  <span>{t('convo.agyAcct.restartSharedCheck')}</span>
-                </label>
-                {sharedTurns > 0 && (
-                  <p className="agy-busy-guard-warn">{t('convo.agyAcct.restartSharedWarn', { n: sharedTurns })}</p>
-                )}
-              </div>
-            )}
-            <div className="dialog-actions">
-              <button
-                type="button"
-                className="btn"
-                disabled={agyRestarting}
-                onClick={() => setAgyBusyModal(null)}
-              >
-                {t('common.cancel')}
-              </button>
-              {hasActiveLocalWork && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={agyRestarting}
-                  onClick={() => {
-                    if (agyQuotaKey) {
-                      setPendingAutoRestart({
-                        key: agyQuotaKey,
-                        targetAccount,
-                        expectedHostAccount: (agyHostAccount || targetAccount).trim(),
-                        restartSharedServer: Boolean(extra.shared_server && restartSharedServer),
-                      })
-                    }
-                    setAgyBusyModal(null)
-                  }}
-                >
-                  {t('convo.agyAcct.waitIdleBtn')}
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn btn-danger"
-                disabled={agyRestarting}
-                aria-busy={agyRestarting || undefined}
-                onClick={() =>
-                  void triggerAgyAccountRestart({
-                    requireIdle: false,
-                    restartSharedServer: extra.shared_server ? restartSharedServer : undefined,
-                    targetAccountOverride: targetAccount,
-                  })
-                }
-              >
-                {agyRestarting ? t('convo.agyAcct.restarting') : t('convo.agyAcct.forceRestartBtn')}
-              </button>
-            </div>
-          </Dialog>
-        )
-      })()}
+          />
+        </LazyDialogSlot>
+      )}
       {card && sessionCardData && (
         <LazyDialogSlot
           reset={LazySessionCard.reset}
@@ -5543,6 +5526,28 @@ export function ConversationView({
             anchor={card === 'pop' ? cardBtn.current : null}
             sheet={card === 'sheet'}
             onClose={() => setCard('')}
+          />
+        </LazyDialogSlot>
+      )}
+      {wbSheetOpen && isMobileWb && !dockable && sessionCardData && convo.of && (
+        <LazyDialogSlot
+          reset={LazyMobileWorkspaceSheet.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setWbSheetOpen(false)
+          }}
+        >
+          <LazyMobileWorkspaceSheet
+            data={sessionCardData}
+            acts={sessionCardActs}
+            quota={mobileWbSheetQuota}
+            changedCount={passiveMobileGitCount}
+            onOpenChanges={() => setGitChanges({ against: 'work' })}
+            onOpenFiles={files?.open ? () => files.open!('.') : undefined}
+            onOpenSubscriptions={() => openSettingsModal('subscriptions')}
+            onGitInfo={handleMobileWbGitInfo}
+            onClose={() => setWbSheetOpen(false)}
+            returnFocus={() => wbSheetBtn.current}
           />
         </LazyDialogSlot>
       )}
@@ -6015,7 +6020,7 @@ export function ConversationView({
               letters: dockTerminal.letters,
               who: convo.bind?.agent === 'claude' ? 'Claude Code' : agentName(convo.bind?.agent),
               // (F6 out of it: to the bar's switch, as the dock's terminal goes to its tabs.)
-              onLeave: () => (mainEl.current?.querySelector<HTMLElement>('.convo-viewseg-btn.is-on') ?? mainEl.current?.querySelector<HTMLElement>('.convo-bar-more'))?.focus(),
+              onLeave: () => (mainEl.current?.querySelector<HTMLElement>('.convo-viewseg-btn.is-on') ?? mainEl.current?.querySelector<HTMLElement>('.convo-bar-viewtoggle') ?? mainEl.current?.querySelector<HTMLElement>('.convo-bar-more'))?.focus(),
             }}
           />
         </div>
@@ -6303,8 +6308,36 @@ function AskDock({ children }: { children: ReactNode }) {
     watch()
     const mo = new MutationObserver(watch)
     mo.observe(el, { childList: true })
+    let rafId = 0
+    let settleTimer: number | undefined
+    const keepFocusedVisible = (node?: EventTarget | null) => {
+      if (window.innerWidth >= 760) return
+      const active = node instanceof HTMLElement ? node : document.activeElement instanceof HTMLElement ? document.activeElement : null
+      if (!active || !el.contains(active)) return
+      if (active.tagName !== 'INPUT' && active.tagName !== 'TEXTAREA') return
+      cancelAnimationFrame(rafId)
+      if (settleTimer !== undefined) window.clearTimeout(settleTimer)
+      const reveal = () => {
+        if (!active.isConnected || !el.contains(active)) return
+        active.scrollIntoView({ block: 'nearest' })
+        look()
+      }
+      rafId = requestAnimationFrame(reveal)
+      settleTimer = window.setTimeout(reveal, 120)
+    }
+    const onFocusIn = (e: FocusEvent) => keepFocusedVisible(e.target)
+    const onViewportResize = () => keepFocusedVisible(document.activeElement)
+    el.addEventListener('focusin', onFocusIn)
+    window.addEventListener('resize', onViewportResize)
+    const vv = window.visualViewport
+    vv?.addEventListener('resize', onViewportResize)
     return () => {
+      cancelAnimationFrame(rafId)
+      if (settleTimer !== undefined) window.clearTimeout(settleTimer)
       el.removeEventListener('scroll', look)
+      el.removeEventListener('focusin', onFocusIn)
+      window.removeEventListener('resize', onViewportResize)
+      vv?.removeEventListener('resize', onViewportResize)
       ro.disconnect()
       mo.disconnect()
     }
@@ -7871,26 +7904,39 @@ function Runs({ head, statusAt, modelAt, envAt, quiet, meta, goal, active, mode,
   // (Where it compacts of itself, a mark on the gauge — as on the bar in its details.)
   const tick = used > 0 ? Math.min(1, compactThreshold(windows[0], agentKind, compactPre, meta.auto_compact).at / windows[0]) : 0
   // (Asking nothing before it acts: said in red where it is, not as any other mode — workbench 11-23.)
-  const bypass = !collabNow && !mode?.agy && (mode?.now || meta.mode) === 'bypassPermissions'
+  const policyNow = isCodexRuns
+    ? meta.mode || (mode?.now && mode.now !== 'default' && mode.now !== 'plan' ? mode.now : undefined)
+    : mode?.now || meta.mode
+  const { bypass, modeToneClass } = resolveComposerModeTone({
+    isCodex: isCodexRuns,
+    isAgy: !!mode?.agy,
+    isOpenCode: !!mode?.opencode,
+    collabNow,
+    agyModeNow,
+    policyNow,
+    codexAutoReview,
+  })
   const modeEl = (mode?.now || meta.mode || codexAutoReview || (mode?.codex && meta.collab) || (mode?.agy && mode.onPick)) &&
         (mode?.onPick || mode?.busy ? (
           <button
             ref={modeBtn}
             type="button"
-            className={'convo-runs-item convo-runs-mode is-switch' + (bypass ? ' is-bypass' : '')}
+            className={'convo-runs-item convo-runs-mode is-switch' + modeToneClass}
             aria-expanded={open === 'mode'}
             aria-haspopup="menu"
+            aria-label={`${t('convo.modeTitle')}: ${shownMode}`}
             aria-disabled={mode.busy || undefined}
             aria-busy={mode.busy || undefined}
             title={t(codexAutoReview ? 'convo.modeSwitchAutoReview' : 'convo.modeSwitch')}
             onClick={() => !mode.busy && setOpen(open === 'mode' ? false : 'mode')} // (not disabled while busy: the focus it has stays)
           >
-            {mode.busy ? <span className="convo-spin" aria-hidden="true" /> : null}
+            {mode.busy ? <span className="convo-spin" aria-hidden="true" /> : <Shield size={14} className="convo-runs-mode-ic" aria-hidden="true" />}
             <span className="convo-runs-mode-name">{mode.busy ? t('convo.modeSwitching') : shownMode}</span>
-            {!mode.busy && <ChevronsUpDown size={12} aria-hidden="true" />}
+            {!mode.busy && <ChevronsUpDown size={12} className="convo-runs-mode-caret" aria-hidden="true" />}
           </button>
         ) : (
-          <span className={'convo-runs-item convo-runs-mode' + (bypass ? ' is-bypass' : '')} title={t(codexAutoReview ? 'convo.modeHintAutoReview' : 'convo.modeHint')}>
+          <span className={'convo-runs-item convo-runs-mode' + modeToneClass} title={t(codexAutoReview ? 'convo.modeHintAutoReview' : 'convo.modeHint')}>
+            <Shield size={14} className="convo-runs-mode-ic" aria-hidden="true" />
             <span className="convo-runs-mode-name">{shownMode}</span>
           </span>
         ))
@@ -10623,11 +10669,146 @@ export const RowAge = memo(function RowAge({
 
 type SidebarPickHow = Parameters<ConvoListRow['onPick']>[0]
 
+export function filterUncoveredWaitingSubagents<T extends { session_id?: string; pane?: string }>(
+  waitingSubs: readonly T[] | undefined,
+  waitingChildren: readonly { key: string; alertTargets?: string[] }[],
+): T[] {
+  if (!waitingSubs || waitingSubs.length === 0) return []
+  if (waitingChildren.length === 0) return [...waitingSubs]
+  const coveredTargets = new Set(collectWaitingAlertTargets(waitingChildren))
+  const childKeys = new Set(waitingChildren.map((c) => c.key))
+  return waitingSubs.filter((ws) => {
+    if (!ws.session_id || !ws.pane) return true
+    const target = `${ws.session_id}\0${ws.pane}`
+    if (coveredTargets.has(target)) return false
+    if (childKeys.has(`${ws.session_id} ${ws.pane}`) || childKeys.has(`${ws.session_id}:${ws.pane}`)) return false
+    return true
+  })
+}
+
+export function areAllWaitingSubagentsCovered(
+  waitingSubs: readonly { session_id?: string; pane?: string }[] | undefined,
+  waitingChildren: readonly { key: string; alertTargets?: string[] }[],
+): boolean {
+  if (!waitingSubs || waitingSubs.length === 0) return false
+  return filterUncoveredWaitingSubagents(waitingSubs, waitingChildren).length === 0
+}
+
+export function resolveComposerModeTone(opts: {
+  isCodex?: boolean
+  isAgy?: boolean
+  isOpenCode?: boolean
+  collabNow?: string
+  agyModeNow?: string
+  policyNow?: string
+  codexAutoReview?: boolean
+}): {
+  bypass: boolean
+  isDefaultMode: boolean
+  isPlanMode: boolean
+  isElevatedMode: boolean
+  modeToneClass: string
+} {
+  const policy = opts.policyNow || ''
+  if (opts.isCodex) {
+    const collab = opts.collabNow || 'default'
+    const bypass = policy === 'never'
+    const isPlanMode = !bypass && collab === 'plan'
+    const isDefaultPolicy = !policy || policy === 'on-request' || policy === 'default'
+    const isDefaultMode = !bypass && !isPlanMode && collab === 'default' && !opts.codexAutoReview && isDefaultPolicy
+    const isElevatedMode = !bypass && !isDefaultMode && !isPlanMode
+    const modeToneClass = bypass
+      ? ' is-bypass'
+      : isDefaultMode
+        ? ' is-default-mode'
+        : isPlanMode
+          ? ' is-plan'
+          : isElevatedMode
+            ? ' is-elevated'
+            : ''
+    return { bypass, isDefaultMode, isPlanMode, isElevatedMode, modeToneClass }
+  }
+  const bypass = !opts.collabNow && !opts.isAgy && policy === 'bypassPermissions'
+  const effectiveModeKey = opts.isAgy
+    ? (opts.agyModeNow || 'default')
+    : opts.isOpenCode
+      ? (policy || 'build')
+      : (policy || 'default')
+  const isDefaultMode =
+    !bypass &&
+    (!effectiveModeKey ||
+      effectiveModeKey === 'default' ||
+      effectiveModeKey === 'on-request' ||
+      (!!opts.isOpenCode && effectiveModeKey === 'build'))
+  const isPlanMode = !bypass && effectiveModeKey === 'plan'
+  const isElevatedMode = !bypass && !isDefaultMode && !isPlanMode
+  const modeToneClass = bypass
+    ? ' is-bypass'
+    : isDefaultMode
+      ? ' is-default-mode'
+      : isPlanMode
+        ? ' is-plan'
+        : isElevatedMode
+          ? ' is-elevated'
+          : ''
+  return { bypass, isDefaultMode, isPlanMode, isElevatedMode, modeToneClass }
+}
+
+// Module-level MRU visit timestamps for the mobile fast conversation switcher's
+// "Recent" horizontal quick-switch strip.
+const recentConvoVisitedAt = new Map<string, number>()
+
+export function recordRecentConvoVisit(key: string, now = Date.now()): void {
+  if (!key) return
+  recentConvoVisitedAt.delete(key)
+  recentConvoVisitedAt.set(key, now)
+  if (recentConvoVisitedAt.size > 64) {
+    const oldest = recentConvoVisitedAt.keys().next().value
+    if (oldest !== undefined) recentConvoVisitedAt.delete(oldest)
+  }
+}
+
+export function selectRecentPickerRows(
+  rows: readonly ConvoListRow[],
+  visitedAt: ReadonlyMap<string, number> = recentConvoVisitedAt,
+  limit = 4,
+): ConvoListRow[] {
+  const candidates = rows.filter((r) => !r.current && !r.exited)
+  if (!candidates.length || limit <= 0) return []
+  const priority = (r: ConvoListRow) => {
+    const st = r.liveStatus ?? r.status
+    if (st === 'blocked') return 3
+    if (st === 'working') return 2
+    if (st === 'done') return 1
+    return 0
+  }
+  return [...candidates]
+    .sort((a, b) => {
+      const va = visitedAt.get(a.key) ?? 0
+      const vb = visitedAt.get(b.key) ?? 0
+      if (va !== vb) return vb - va
+      const pa = priority(a)
+      const pb = priority(b)
+      if (pa !== pb) return pb - pa
+      const sa = a.since ?? a.createdAt ?? 0
+      const sb = b.since ?? b.createdAt ?? 0
+      if (sa !== sb) return sb - sa
+      return a.title.localeCompare(b.title)
+    })
+    .slice(0, limit)
+}
+
 export interface SidebarRowSub {
   counts: ParentChildCounts
   count: number
   collapsed: boolean
   dot: string
+}
+
+export interface SidebarRowBgCmdFold {
+  count: number
+  expanded: boolean
+  live: boolean
 }
 
 export interface SidebarRowProps {
@@ -10642,6 +10823,7 @@ export interface SidebarRowProps {
   drafted: boolean
   lang: string
   sub?: SidebarRowSub
+  bgCmdFold?: SidebarRowBgCmdFold
   onPickRow: (key: string, how?: SidebarPickHow) => void
   onRowNav: (e: React.KeyboardEvent<HTMLButtonElement>) => void
   onMenuKey: (key: string, e: React.KeyboardEvent) => void
@@ -10650,6 +10832,7 @@ export interface SidebarRowProps {
   onMouseEnter: (key: string, el: HTMLElement) => void
   onMouseLeave: () => void
   onToggleParent: (key: string) => void
+  onToggleBgCmds?: (key: string) => void
 }
 
 function sameParentChildCounts(a: ParentChildCounts, b: ParentChildCounts): boolean {
@@ -10760,7 +10943,14 @@ export function areSidebarRowPropsEqual(prev: SidebarRowProps, next: SidebarRowP
     prev.onMouseEnter === next.onMouseEnter &&
     prev.onMouseLeave === next.onMouseLeave &&
     prev.onToggleParent === next.onToggleParent &&
+    prev.onToggleBgCmds === next.onToggleBgCmds &&
     sameSidebarSub(prev.sub, next.sub) &&
+    (prev.bgCmdFold === next.bgCmdFold ||
+      (!!prev.bgCmdFold &&
+        !!next.bgCmdFold &&
+        prev.bgCmdFold.count === next.bgCmdFold.count &&
+        prev.bgCmdFold.expanded === next.bgCmdFold.expanded &&
+        prev.bgCmdFold.live === next.bgCmdFold.live)) &&
     sameSidebarRowData(prev.row, next.row)
   )
 }
@@ -10777,6 +10967,7 @@ export const SidebarRow = memo(function SidebarRow({
   drafted,
   lang,
   sub,
+  bgCmdFold,
   onPickRow,
   onRowNav,
   onMenuKey,
@@ -10785,6 +10976,7 @@ export const SidebarRow = memo(function SidebarRow({
   onMouseEnter,
   onMouseLeave,
   onToggleParent,
+  onToggleBgCmds,
 }: SidebarRowProps) {
   const isChild = r.nestDepth === 1
   const isNestedVisual = isTree || isChild
@@ -10959,6 +11151,32 @@ export const SidebarRow = memo(function SidebarRow({
                 {sub.dot && <span className={'convo-list-gdot is-' + sub.dot} />}
                 {sub.collapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
                 {sub.count > 0 && sub.count}
+              </span>
+            )}
+            {flat && bgCmdFold && bgCmdFold.count > 0 && (
+              <span
+                role="button"
+                tabIndex={0}
+                className={'convo-list-bgcmd-badge' + (bgCmdFold.expanded ? ' is-open' : '') + (bgCmdFold.live ? ' is-live' : '')}
+                aria-expanded={bgCmdFold.expanded}
+                aria-label={t('mobileWb.bgCmdToggle', { n: bgCmdFold.count })}
+                title={t('mobileWb.bgCmdToggle', { n: bgCmdFold.count })}
+                onClick={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  onMouseLeave()
+                  onToggleBgCmds?.(r.key)
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    onToggleBgCmds?.(r.key)
+                  }
+                }}
+              >
+                {bgCmdFold.live && <span className="convo-list-bgcmd-dot" aria-hidden="true" />}
+                <span>{t('mobileWb.bgCmdBadge', { n: bgCmdFold.count })}</span>
               </span>
             )}
             {flat && whereText && <span className="convo-list-where"><span className="convo-list-where-t">{whereText}</span></span>}
@@ -11487,7 +11705,7 @@ export function ListOrderMenu({ disabled }: { disabled?: boolean } = {}) {
   )
 }
 
-export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPicked, placed, query: given, onQuery, search, showSearch, onSearchLeft, hint, compact, showNew, showHintBanner = true, highlightCurrent, tools, statusFilters, beforeGroups, empty, openTaskIds }: { rows: ConvoListRow[]; totalCount?: number; menus?: boolean; onPicked?: () => void; placed?: Map<string, ConvoListRow>; query?: string; onQuery?: (q: string) => void; search?: number; showSearch?: boolean; onSearchLeft?: () => void; hint?: boolean; compact?: boolean; showNew?: boolean; showHintBanner?: boolean; highlightCurrent?: boolean; tools?: ReactNode; statusFilters?: ReactNode; beforeGroups?: ReactNode; empty?: ReactNode; openTaskIds?: ReadonlySet<string> }) {
+export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPicked, placed, query: given, onQuery, search, showSearch, onSearchLeft, hint, compact, showNew, showHintBanner = true, highlightCurrent, tools, statusFilters, beforeGroups, empty, openTaskIds, foldBgCmds = false }: { rows: ConvoListRow[]; totalCount?: number; menus?: boolean; onPicked?: () => void; placed?: Map<string, ConvoListRow>; query?: string; onQuery?: (q: string) => void; search?: number; showSearch?: boolean; onSearchLeft?: () => void; hint?: boolean; compact?: boolean; showNew?: boolean; showHintBanner?: boolean; highlightCurrent?: boolean; tools?: ReactNode; statusFilters?: ReactNode; beforeGroups?: ReactNode; empty?: ReactNode; openTaskIds?: ReadonlySet<string>; foldBgCmds?: boolean }) {
   const wbList = useWorkbench()
   const sideBanner = useCorraldSideBanner()
   // (compact: one line a row, its name, the session's title in grey after it, its
@@ -11664,6 +11882,10 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
   // (Background tasks hung under an agent's row: shut by default, opened out by a tap — UI item 8, 11-25.)
   const [tasksOpen, setTasksOpenNow] = useState<string[]>(() => keptNames(SIDE_TASKS_OPEN_KEY))
   const [tasksAll, setTasksAll] = useState<string[]>([])
+  const [pickerBgExpanded, setPickerBgExpanded] = useState<string[]>([])
+  const togglePickerBgExpanded = useCallback((key: string) => {
+    setPickerBgExpanded((cur) => (cur.includes(key) ? cur.filter((k) => k !== key) : [...cur, key]))
+  }, [])
   const toggleTasks = (key: string) =>
     setTasksOpenNow((f) => {
       const next = f.includes(key) ? f.filter((x) => x !== key) : [...f, key].slice(-200)
@@ -12165,13 +12387,25 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
             </div>
           )
         }
-        const renderRow = (r: ConvoListRow, sub?: SidebarRowSub) => {
+        const renderRow = (r: ConvoListRow, sub?: SidebarRowSub, bgCmdFold?: SidebarRowBgCmdFold) => {
           const isChild = r.nestDepth === 1
           const { bgTasks: otherTasks } = splitRowTasks(r.tasks)
           const hasMenu = !!(menus && r.menu)
           // (Words typed to it and not sent, it not in front: "Draft" where its time was, a pencil
           // before — as a chat app marks one; no more weight than its time had. Doc UI item 20, 11-26.)
           const drafted = !r.current && hasAgentDraft(r.key)
+          const rawNestedTaskList = isChild ? visibleChildTasks(r, query, false, matchQuery) : []
+          const nestedBgCmds = isChild && foldBgCmds && !query.trim() ? rawNestedTaskList.filter((x) => x.kind === 'cmd') : []
+          const nestedBgFolded = nestedBgCmds.length > 0 && !pickerBgExpanded.includes(r.key)
+          const effectiveBgCmdFold =
+            bgCmdFold ??
+            (nestedBgCmds.length > 0
+              ? {
+                  count: nestedBgCmds.length,
+                  expanded: !nestedBgFolded,
+                  live: nestedBgCmds.some((x) => bgTaskState(x) === 'live'),
+                }
+              : undefined)
           const item = (
             <SidebarRow
               key={r.key}
@@ -12186,6 +12420,7 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
               drafted={drafted}
               lang={lang}
               sub={sub}
+              bgCmdFold={effectiveBgCmdFold}
               onPickRow={stablePickRow}
               onRowNav={rowNav}
               onMenuKey={stableMenuKey}
@@ -12194,9 +12429,10 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
               onMouseEnter={stableRowMouseEnter}
               onMouseLeave={clearRowTip}
               onToggleParent={toggleParentFolded}
+              onToggleBgCmds={foldBgCmds ? togglePickerBgExpanded : undefined}
             />
           )
-          const nestedTaskList = isChild ? visibleChildTasks(r, query, false, matchQuery) : []
+          const nestedTaskList = nestedBgFolded ? rawNestedTaskList.filter((x) => x.kind !== 'cmd') : rawNestedTaskList
           const nestedEntries = nestedTaskList.length > 0 ? mergeAndSortChildren([], nestedTaskList) : []
           const isNestedIdleOpen = nestedEntries.length > 0 && idleExpanded.includes(r.key)
           const nestedIdleSplit =
@@ -12298,7 +12534,21 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
             }
             const isParentCollapsed = !query.trim() && parentFolded.includes(r.key)
             const isIdleOpen = idleExpanded.includes(r.key)
-            const expandedVisibleTasks = visibleChildTasks(r, query, false, matchQuery)
+            const allExpandedVisibleTasks = visibleChildTasks(r, query, false, matchQuery)
+            const foldedCmdCandidates = foldBgCmds && !query.trim() ? allExpandedVisibleTasks.filter((x) => x.kind === 'cmd') : []
+            const bgCmdsFolded = foldedCmdCandidates.length > 0 && !pickerBgExpanded.includes(r.key)
+            const bgCmdsExplicitlyExpanded = foldedCmdCandidates.length > 0 && !bgCmdsFolded
+            const expandedVisibleTasks = foldedCmdCandidates.length > 0
+              ? allExpandedVisibleTasks.filter((x) => x.kind !== 'cmd')
+              : allExpandedVisibleTasks
+            const rowBgCmdFold: SidebarRowBgCmdFold | undefined =
+              foldedCmdCandidates.length > 0
+                ? {
+                    count: foldedCmdCandidates.length,
+                    expanded: !bgCmdsFolded,
+                    live: foldedCmdCandidates.some((x) => bgTaskState(x) === 'live'),
+                  }
+                : undefined
             const subCounts = parentChildCounts(
               r,
               kidsInList,
@@ -12308,7 +12558,9 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
                       ? r.tasks
                       : expandedVisibleTasks,
                   }
-                : undefined,
+                : foldedCmdCandidates.length > 0
+                  ? { tasks: (r.tasks ?? []).filter((x) => x.kind !== 'cmd') }
+                  : undefined,
             )
             const rawVisibleTasks = isParentCollapsed ? [] : expandedVisibleTasks
             const rawVisibleKids = isParentCollapsed
@@ -12318,8 +12570,14 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
               ? (childMap.get(r.key) ?? kidsInList).filter((k) => !showWhenParentCollapsed(k))
               : []
             const mergedChildren = mergeAndSortChildren(rawVisibleKids, rawVisibleTasks)
-            const idleSplit = !isParentCollapsed && !query.trim() ? splitIdleChildEntries(mergedChildren, isIdleOpen, { openTaskIds }) : null
-            const visibleChildren = idleSplit ? idleSplit.visible : mergedChildren
+            const idleSplit =
+              !isParentCollapsed && !query.trim()
+                ? splitIdleChildEntries(mergedChildren, isIdleOpen, { openTaskIds })
+                : null
+            const baseVisibleChildren = idleSplit ? idleSplit.visible : mergedChildren
+            const visibleChildren = bgCmdsExplicitlyExpanded
+              ? [...baseVisibleChildren, ...mergeAndSortChildren([], foldedCmdCandidates)]
+              : baseVisibleChildren
             const foldedIdleCount = idleSplit ? idleSplit.foldedCount : 0
             const canCollapseIdle = !!idleSplit && isIdleOpen && idleSplit.foldableCount > IDLE_CHILDREN_KEEP
             const collapsedPill = isParentCollapsed
@@ -12334,6 +12592,7 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
                   subCounts.hasToggle
                     ? { counts: pillCounts, count: pillCounts.count, collapsed: isParentCollapsed, dot: subDot }
                     : undefined,
+                  rowBgCmdFold,
                 )}
                 {(visibleChildren.length > 0 || foldedIdleCount > 0 || canCollapseIdle) && (
                   <div className="convo-list-children">
@@ -12442,76 +12701,6 @@ export const SEARCH_FROM = 5
 const keySearch = (_wb?: boolean) => (mac ? '⌘P' : 'Ctrl+P')
 const KEY_SIDE = mac ? '⌘B' : 'Ctrl+B'
 
-// What the session card shows of the conversation as the page has it: the
-// files its answers changed (by the log, of what is loaded: each with the
-// latest answer that changed it, whose changes panel opens on it), what runs,
-// its tasks, its context (its window only where known: past the window, not
-// that one), its model, effort and mode as they are now (a switch's, before
-// the log says it).
-function cardData(
-  convo: Convo,
-  list: Item[],
-  mode?: ModeSwitch,
-  effort?: EffortSwitch,
-  cmds?: RowCmds,
-  running?: ConvoRunning[],
-  bgTasks?: { live: RowTask[]; ended: RowTask[]; overflowCount?: number; openTaskIds?: ReadonlySet<string> },
-  hostId?: number,
-): CardData {
-  const [sid, ofPane] = (convo.of ?? '').split(' ')
-  const pane = ofPane || convo.bind?.pane || '' // (a tmux session's conversation: its own pane, not the focused one)
-  const files = new Map<string, { path: string; add: number; del: number; key: string }>()
-  let add = 0
-  let del = 0
-  for (const it of list) {
-    if (it.kind !== 'answer' || !it.edits) continue
-    for (const f of it.edits.files) {
-      const was = files.get(f.path)
-      files.set(f.path, { path: f.path, add: (was?.add ?? 0) + f.add, del: (was?.del ?? 0) + f.del, key: it.key })
-      add += f.add
-      del += f.del
-    }
-  }
-  const meta = convo.meta ?? ({} as ConvoMeta)
-  const used = meta.context ?? 0
-  const eff = effort?.now || meta.effort
-  const isCodexCard = !!(mode?.codex || convo.bind?.agent === 'codex')
-  const cardCollab = isCodexCard ? mode?.now || meta.collab || 'default' : undefined
-  const md = isCodexCard ? (cardCollab === 'plan' || meta.mode || isCodexAutoReview(meta, true) ? 'codex' : '') : mode?.now || meta.mode
-  const cardMode = !md
-    ? undefined
-    : isCodexCard
-      ? formatCodexModeLabel({
-          meta,
-          isCodex: true,
-          collabNow: cardCollab,
-          modeName,
-          wrapAutoReview: (base) => t('convo.mode.autoReviewWrap', { mode: base }),
-          autoReviewOnly: t('convo.mode.autoReviewOnly'),
-        })
-      : modeName(md)
-  return {
-    sid,
-    pane,
-    hostId,
-    pid: convo.bind?.pid,
-    start: convo.bind?.start,
-    gen: convo.gen,
-    sessionId: convo.bind?.session,
-    agent: convo.bind?.agent,
-    sessionName: convo.bind?.agent === 'claude' || convo.bind?.agent === 'agy' ? convo.bind?.session_name : undefined,
-    edits: files.size ? { files: [...files.values()].reverse(), add, del } : null,
-    running: running ?? convo.running ?? [],
-    cmds,
-    bgTasks,
-    tasks: convo.tasks?.length ? convo.tasks : null,
-    ctx: used ? { used, window: meta.window && used <= meta.window ? meta.window : undefined } : null,
-    model: meta.model ? modelName(meta.model) : undefined,
-    effort: eff ? effortName(eff) : undefined,
-    mode: cardMode,
-  }
-}
-
 // The keys of this page, as this computer has them (plans/4a-shortcuts.md);
 // side: the list of agents beside it, with its own.
 function PageKeysHelp({ onClose, side }: { onClose: () => void; side: boolean }) {
@@ -12605,6 +12794,76 @@ function PageKeysHelp({ onClose, side }: { onClose: () => void; side: boolean })
       </div>
     </Dialog>
   )
+}
+
+// What the session card shows of the conversation as the page has it: the
+// files its answers changed (by the log, of what is loaded: each with the
+// latest answer that changed it, whose changes panel opens on it), what runs,
+// its tasks, its context (its window only where known: past the window, not
+// that one), its model, effort and mode as they are now (a switch's, before
+// the log says it).
+function cardData(
+  convo: Convo,
+  list: Item[],
+  mode?: ModeSwitch,
+  effort?: EffortSwitch,
+  cmds?: RowCmds,
+  running?: ConvoRunning[],
+  bgTasks?: { live: RowTask[]; ended: RowTask[]; overflowCount?: number; openTaskIds?: ReadonlySet<string> },
+  hostId?: number,
+): CardData {
+  const [sid, ofPane] = (convo.of ?? '').split(' ')
+  const pane = ofPane || convo.bind?.pane || '' // (a tmux session's conversation: its own pane, not the focused one)
+  const files = new Map<string, { path: string; add: number; del: number; key: string }>()
+  let add = 0
+  let del = 0
+  for (const it of list) {
+    if (it.kind !== 'answer' || !it.edits) continue
+    for (const f of it.edits.files) {
+      const was = files.get(f.path)
+      files.set(f.path, { path: f.path, add: (was?.add ?? 0) + f.add, del: (was?.del ?? 0) + f.del, key: it.key })
+      add += f.add
+      del += f.del
+    }
+  }
+  const meta = convo.meta ?? ({} as ConvoMeta)
+  const used = meta.context ?? 0
+  const eff = effort?.now || meta.effort
+  const isCodexCard = !!(mode?.codex || convo.bind?.agent === 'codex')
+  const cardCollab = isCodexCard ? mode?.now || meta.collab || 'default' : undefined
+  const md = isCodexCard ? (cardCollab === 'plan' || meta.mode || isCodexAutoReview(meta, true) ? 'codex' : '') : mode?.now || meta.mode
+  const cardMode = !md
+    ? undefined
+    : isCodexCard
+      ? formatCodexModeLabel({
+          meta,
+          isCodex: true,
+          collabNow: cardCollab,
+          modeName,
+          wrapAutoReview: (base) => t('convo.mode.autoReviewWrap', { mode: base }),
+          autoReviewOnly: t('convo.mode.autoReviewOnly'),
+        })
+      : modeName(md)
+  return {
+    sid,
+    pane,
+    hostId,
+    pid: convo.bind?.pid,
+    start: convo.bind?.start,
+    gen: convo.gen,
+    sessionId: convo.bind?.session,
+    agent: convo.bind?.agent,
+    sessionName: convo.bind?.agent === 'claude' || convo.bind?.agent === 'agy' ? convo.bind?.session_name : undefined,
+    edits: files.size ? { files: [...files.values()].reverse(), add, del } : null,
+    running: running ?? convo.running ?? [],
+    cmds,
+    bgTasks,
+    tasks: convo.tasks?.length ? convo.tasks : null,
+    ctx: used ? { used, window: meta.window && used <= meta.window ? meta.window : undefined } : null,
+    model: meta.model ? modelName(meta.model) : undefined,
+    effort: eff ? effortName(eff) : undefined,
+    mode: cardMode,
+  }
 }
 
 export function ListSearch({ value, onChange, focus, onLeft, hint, onNav }: { value: string; onChange: (v: string) => void; focus?: number; onLeft?: () => void; hint?: string; onNav?: (e: React.KeyboardEvent<HTMLInputElement>) => void }) {
@@ -12815,7 +13074,13 @@ function Picker({
   showHintBanner?: boolean
   openTaskIds?: ReadonlySet<string>
 }) {
+  const isMobileWb = !useWorkbench()
   const [first] = useState(() => new Map(rows.map((r) => [r.key, asHeld(r)])))
+  const [pickerQuery, setPickerQuery] = useState('')
+  const recentRows = useMemo(
+    () => (isMobileWb ? selectRecentPickerRows(rows, recentConvoVisitedAt, 4) : []),
+    [isMobileWb, rows],
+  )
   const box = useRef<HTMLDivElement>(null)
   const [placement, setPlacement] = useState<PickerPlacement | null>(null)
 
@@ -12943,14 +13208,14 @@ function Picker({
           box): its search the head, "new" and the order beside it, the rows as the side list's, the keys at its foot.
           A touch screen keeps its heading, its close and its big "new". */}
       <div
-        className={'convo-picker' + (isTouchOnly ? '' : ' is-keyed')}
+        className={'convo-picker' + (isTouchOnly ? '' : ' is-keyed') + (isMobileWb ? ' is-phone-switcher' : '')}
         role="dialog"
         aria-modal="true"
         aria-label={t('convo.pick')}
         ref={box}
         style={placement ? { left: placement.left, top: placement.top, maxHeight: placement.maxHeight } : undefined}
       >
-        {isTouchOnly && (
+        {(isTouchOnly || isMobileWb) && (
           <div className="convo-picker-title">
             <span>{t('convo.pick')}</span>
             <button type="button" className="icon-btn convo-picker-close" onClick={onClose} aria-label={t('common.close')} title={t('common.close')}>
@@ -12958,8 +13223,54 @@ function Picker({
             </button>
           </div>
         )}
-        <AgentList rows={rows} menus placed={first} onPicked={onClose} showSearch={searchFirst || !isTouchOnly} compact showNew showHintBanner={showHintBanner} highlightCurrent openTaskIds={openTaskIds} />
-        {!isTouchOnly && (
+        <AgentList
+          rows={rows}
+          menus
+          placed={first}
+          query={pickerQuery}
+          onQuery={setPickerQuery}
+          onPicked={onClose}
+          showSearch={searchFirst || !isTouchOnly || isMobileWb}
+          compact
+          showNew
+          showHintBanner={showHintBanner}
+          highlightCurrent
+          openTaskIds={openTaskIds}
+          foldBgCmds={isMobileWb}
+          beforeGroups={
+            isMobileWb && recentRows.length > 0 && !pickerQuery.trim() ? (
+              <div className="convo-picker-recent" role="region" aria-label={t('mobileWb.recentActive')}>
+                <div className="convo-picker-recent-label">{t('mobileWb.recentActive')}</div>
+                <div className="convo-picker-recent-strip">
+                  {recentRows.map((r) => {
+                    const st = r.liveStatus ?? r.status
+                    return (
+                      <button
+                        key={r.key}
+                        type="button"
+                        className={'convo-picker-recent-chip is-' + st}
+                        onClick={() => {
+                          onClose()
+                          r.onPick()
+                        }}
+                        title={r.where ? `${r.title} · ${r.where}` : r.title}
+                      >
+                        <AgentIcon
+                          program={r.program}
+                          size={14}
+                          bare
+                          dot={st === 'blocked' || st === 'working' || st === 'done' ? st : undefined}
+                        />
+                        <span className="convo-picker-recent-name">{r.title}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            ) : undefined
+          }
+        />
+        {!isTouchOnly && !isMobileWb && (
           <div className="convo-picker-foot" aria-hidden="true">
             <span>
               <kbd>↑</kbd> <kbd>↓</kbd> {t('palette.move')}

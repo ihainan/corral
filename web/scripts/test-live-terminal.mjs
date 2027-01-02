@@ -238,7 +238,7 @@ for (const unsupported of ['codex', 'opencode', 'devin', 'pi', 'other']) {
 assert.match(chatSrc, /import\s*\{\s*hostHistorySupported\s*\}\s*from\s*'\.\.\/terminal\/hostHistoryPolicy'/)
 assert.match(chatSrc, /const HostHistoryDialog = lazyRetry\(\(\) => import\('\.\.\/terminal\/hostHistory'\)\.then\(\(m\) => \(\{ default: m\.HostHistoryDialog \}\)\)\)/)
 assert.match(chatSrc, /const canHostHistory = hostHistorySupported\(/)
-assert.match(chatSrc, /\.\.\.\(canHostHistory \? \[\{\s*label:\s*t\('hostHistory\.open'\),\s*icon:/)
+assert.doesNotMatch(chatSrc, /className="composer-plus"[\s\S]{0,600}hostHistory\.open/)
 assert.match(chatSrc, /\.\.\.\(canHostHistory \? \[\{\s*label:\s*t\('hostHistory\.open'\),\s*separator:/)
 assert.match(chatSrc, /onHostHistory=\{canHostHistory \? \(\) => setHostHistory\(true\) : undefined\}/)
 assert.match(chatSrc, /<HostHistoryDialog[\s\S]*?agent=\{agy \? 'agy' : 'claude'\}/)

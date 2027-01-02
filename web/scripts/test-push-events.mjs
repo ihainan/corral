@@ -764,4 +764,60 @@ function makeFakeSocket() {
   )
 }
 
+// 10. Cover frames forward gateway version to onVersion listeners (even when hosts is unchanged).
+{
+  assert.deepEqual(parsePushMessage('{"t":"cover","hosts":[5,2],"version":"v1.4.0"}'), {
+    t: 'cover',
+    hosts: [2, 5],
+    version: 'v1.4.0',
+  })
+  assert.deepEqual(parsePushMessage('{"t":"cover","hosts":[5,2],"version":"   "}'), {
+    t: 'cover',
+    hosts: [2, 5],
+  })
+
+  const clock = makeClock()
+  const sockets = []
+  const optVersions = []
+  const subVersions = []
+  const client = new PushEventClient({
+    createSocket: () => {
+      const s = makeFakeSocket()
+      sockets.push(s)
+      return s
+    },
+    isHidden: () => false,
+    onVersion: (v) => optVersions.push(v),
+    timers: clock.timers,
+    pingEveryMs: 0,
+  })
+  const off = client.onVersion((v) => subVersions.push(v))
+  client.setActive(true)
+  sockets[0].emitOpen()
+
+  // Initial empty cover with version fires onVersion even though coveredHosts stays empty.
+  sockets[0].emitMsg({ t: 'cover', hosts: [], version: 'v2.0.0' })
+  assert.deepEqual(optVersions, ['v2.0.0'])
+  assert.deepEqual(subVersions, ['v2.0.0'])
+
+  // Cover without version does not fire onVersion.
+  sockets[0].emitMsg({ t: 'cover', hosts: [1] })
+  assert.deepEqual(optVersions, ['v2.0.0'])
+  assert.deepEqual(subVersions, ['v2.0.0'])
+
+  // Reconnect to upgraded gateway delivers new version on cover frame.
+  off()
+  sockets[0].emitDrop()
+  clock.advance(1000)
+  sockets[1].emitOpen()
+  sockets[1].emitMsg({ t: 'cover', hosts: [], version: 'v2.1.0' })
+  assert.deepEqual(optVersions, ['v2.0.0', 'v2.1.0'])
+  assert.deepEqual(subVersions, ['v2.0.0'])
+
+  client.setActive(false)
+
+  const pushEventsSrc = readFileSync(fileURLToPath(new URL('../src/terminal/pushEvents.ts', import.meta.url)), 'utf8')
+  assert.match(pushEventsSrc, /onVersion:\s*noteGatewayVersion/, 'pushEvents.ts must forward cover version to noteGatewayVersion')
+}
+
 console.log('test-push-events.mjs: all assertions passed')
